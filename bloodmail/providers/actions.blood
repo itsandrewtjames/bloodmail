@@ -11,7 +11,7 @@ fn valid_message_id(id: str) -> bool {
 
 fn valid_action(action: str) -> bool {
     action == "read" || action == "unread" || action == "star" || action == "unstar" ||
-    action == "archive" || action == "restore" || action == "trash"
+    action == "archive" || action == "restore" || action == "trash" || action == "spam" || action == "unspam"
 }
 
 fn applied() -> u8 needs { std.sys.Stdio } { emit("{\"applied\":true}") }
@@ -48,7 +48,8 @@ fn graph_action(action: str, id: str) -> u8 needs { std.sys.Env, std.sys.Process
         if request("PATCH", base, token, body, prefer).is_some() { return applied() }
         return unconfirmed()
     }
-    let target = if action == "archive" { "archive" } else if action == "restore" { "inbox" } else { "deleteditems" }
+    let target = if action == "archive" { "archive" } else if action == "restore" || action == "unspam" { "inbox" }
+        else if action == "spam" { "junkemail" } else { "deleteditems" }
     let folder_url = std.text.join(["https://graph.microsoft.com/v1.0/me/mailFolders/", target, "?$$select=id"], "")
     let .Some(raw_folder) = request("GET", folder_url, token, "", prefer) else { return failed() }
     let folder = try { std.json.decode<FolderId>(raw_folder)? } catch { _ => return failed() }
@@ -108,15 +109,23 @@ fn jmap_action(action: str, id: str) -> u8 needs { std.sys.Env, std.sys.Process,
         let args = std.json.encode(AccountArgs { accountId: account.clone() })
         let .Some(raw_boxes) = jmap_call(session.apiUrl, token, "Mailbox/get", args) else { return failed() }
         let .Some(boxes) = jmap_response<Mailboxes>(raw_boxes, "Mailbox/get") else { return failed() }
-        let role = if action == "archive" { "archive" } else if action == "restore" { "inbox" } else { "trash" }
+        let role = if action == "archive" { "archive" } else if action == "restore" || action == "unspam" { "inbox" }
+            else if action == "spam" { "junk" } else { "trash" }
         let .Some(target) = mailbox_role(boxes.list, role) else { return failed() }
-        if action == "trash" {
-            if (state.mailboxIds.lookup(target) ?? false) && state.mailboxIds.len() == 1 { return applied() }
+        if action == "trash" || action == "spam" {
+            let junk = state.keywords.lookup("$$junk") ?? false
+            let not_junk = state.keywords.lookup("$$notjunk") ?? false
+            if (state.mailboxIds.lookup(target) ?? false) && state.mailboxIds.len() == 1 &&
+                (action == "trash" || (junk && !not_junk)) { return applied() }
             patch.push("\"mailboxIds\":{")
             patch.push(std.json.encode(target))
             patch.push(":true}")
+            if action == "spam" { patch.push(",\"keywords/$$junk\":true,\"keywords/$$notjunk\":null") }
         } else {
-            let source_roles = if action == "archive" { ["inbox", "trash"] } else { ["trash", "archive"] }
+            let source_roles = Vec.new<str>()
+            if action == "archive" { source_roles.push("inbox"); source_roles.push("trash") }
+            else if action == "unspam" { source_roles.push("junk") }
+            else { source_roles.push("trash"); source_roles.push("archive") }
             let target_present = state.mailboxIds.lookup(target) ?? false
             let removed = false
             for role in source_roles {
@@ -128,9 +137,11 @@ fn jmap_action(action: str, id: str) -> u8 needs { std.sys.Env, std.sys.Process,
                     }
                 }
             }
+            let train = action == "unspam" && removed
             if target_present && !removed { return applied() }
             patch.push(std.json.encode(std.text.join(["mailboxIds/", pointer_segment(target)], "")))
             patch.push(":true")
+            if train { patch.push(",\"keywords/$$junk\":null,\"keywords/$$notjunk\":true") }
         }
     }
     let update = std.text.join([

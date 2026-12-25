@@ -56,7 +56,7 @@ fn smtp_request(handle: i64, request: str, expected: str) -> bool needs { Transp
     write_wire(handle, "${request}\r\n") && smtp_response(handle, expected)
 }
 
-fn smtp_connect(host: str, port: u64, user: str, password: str) -> i64 needs { Transport } {
+fn smtp_connect(host: str, port: u64, user: str, password: str) -> i64 needs { Transport,std.sys.Env } {
     if host.is_empty() || port == 0 || (user.is_empty() != password.is_empty()) ||
        !no_controls(user) || !no_controls(password) { return 0 }
     let handle = Transport.open(std.bytes.of_str(host), port)
@@ -70,7 +70,10 @@ fn smtp_connect(host: str, port: u64, user: str, password: str) -> i64 needs { T
            Transport.tls(handle, std.bytes.of_str(host)) != 1 ||
            !smtp_request(handle, "EHLO bloodmail.local", "250") { Transport.close(handle); return 0 }
     }
-    if !user.is_empty() {
+    if setting("BLOODMAIL_MAIL_AUTH","")=="xoauth2" {
+        let payload=xoauth_response(user,password)
+        if user.is_empty() || !smtp_request(handle,"AUTH XOAUTH2 ${payload}","235") {Transport.close(handle);return 0}
+    } else if !user.is_empty() {
         let credential = std.bytes.Bytes.new()
         credential.push_byte(0)
         credential.push_str(user)

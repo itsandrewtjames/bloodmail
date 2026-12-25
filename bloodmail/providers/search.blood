@@ -1,0 +1,47 @@
+namespace bloodmail_provider
+
+fn search_query(raw: str) -> Option<str> {
+    if raw.len() > 4096 { return .None }
+    for i in 0..raw.len() {
+        if raw.byte(i) < 32 || raw.byte(i) == 127 { return .None }
+    }
+    let query = raw.trim()
+    if query.is_empty() { .None } else { .Some(query.clone()) }
+}
+
+fn graph_search_phrase(raw: str) -> Option<str> {
+    let .Some(query) = search_query(raw) else { return .None }
+    let safe = query
+    for ch in ["\"", "\\", "(", ")", ":", "<", ">", "=", "~", "*", "«", "»", "“", "”", "„", "‟", "＂", "：", "（", "）", "＊"] {
+        safe = safe.replace(ch, " ")
+    }
+    let words = Vec.new<str>()
+    for part in safe.split(" ") {
+        let word = part.trim()
+        while word.starts_with("+") || word.starts_with("-") { word = word[1..word.len()].clone() }
+        if word.is_empty() { continue }
+        if word == "AND" || word == "OR" || word == "NOT" { word = std.text.ascii_lower_str(word) }
+        words.push(word.clone())
+    }
+    if words.is_empty() { return .None }
+    .Some(std.text.join(["\"", std.text.join(words, " "), "\""], ""))
+}
+
+fn search_row_size(row: Message) -> u64 {
+    row.id.len() + row.sender.len() + row.subject.len() + row.body.len() + row.html.len() +
+        row.recipient.len() + row.cc.len() + row.bcc.len() + row.thread.len() + row.folder.len() + row.draftId.len() + 256
+}
+
+fn provider_search(provider: str, raw: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(query) = search_query(raw) else { return 2 }
+    let result = if provider == "graph" { graph_search(query) }
+        else if provider == "jmap" { jmap_search(query) }
+        else if provider == "hey" {
+            if query.starts_with("-") { return 2 }
+            hey_search(query)
+        } else { return 2 }
+    let .Some(messages) = result else { return failed() }
+    let encoded = encode_messages(messages)
+    if encoded.len() > 67108864 { return failed() }
+    emit(encoded)
+}

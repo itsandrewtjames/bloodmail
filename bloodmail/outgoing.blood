@@ -1,0 +1,102 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct Signature { account:str, text:str }
+
+fn signature_for(s:State) -> str {
+    for sig in s.signatures {if sig.account==s.source {return sig.text.clone()}}
+    ""
+}
+
+fn edit_format(mut s:State) {
+    let lines=signature_for(s).split("\n")
+    s.signature_fields=[]
+    for i in 0..3u64 {
+        let f=ui.TextField {}
+        if i<lines.len() {f.set(lines[i])}
+        s.signature_fields.push(move f)
+    }
+    s.panel="Formatting"
+}
+
+fn set_signature(mut s:State) needs {std.sys.Fs} {
+    load_preferences(mut s)
+    let entries=Vec.new<Signature>()
+    for item in s.signatures {
+        if item.account!=s.source {entries.push(item.clone())}
+    }
+    let lines=Vec.new<str>()
+    for field in s.signature_fields {
+        if !field.value.trim().is_empty() {lines.push(field.value.clone())}
+    }
+    let value=std.text.join(lines,"\n")
+    if !value.is_empty() {entries.push(Signature {account:s.source.clone(),text:value.clone()})}
+    s.signatures=move entries
+    s.signature=value.clone()
+    s.dirty=true
+    save_preferences(mut s)
+    s.panel="Compose"
+}
+
+fn escape_mail(text:str) -> str {
+    text.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+}
+
+fn message_text(s:State) -> str {
+    let body=body_text(s)
+    if s.signature.is_empty() {return body}
+    "${body}\n\n-- \n${s.signature}"
+}
+
+fn message_html(s:State) -> str {
+    if !s.styles.contains("Heading") && !s.styles.contains("Quote") && !s.styles.contains("Code") && !s.styles.contains("Bold") {return ""}
+    let html="<div>"
+    for i in 0..s.lines.len() {
+        let text=escape_mail(s.lines[i].value)
+        let style=if i<s.styles.len() {s.styles[i].clone()} else {""}
+        if text.is_empty() {html.push("<br>")}
+        else if style=="Heading" {html.push("<h2>${text}</h2>")}
+        else if style=="Quote" {html.push("<blockquote>${text}</blockquote>")}
+        else if style=="Code" {html.push("<pre>${text}</pre>")}
+        else if style=="Bold" {html.push("<div><strong>${text}</strong></div>")}
+        else {html.push("<div>${text}</div>")}
+    }
+    if !s.signature.is_empty() {
+        let sign=escape_mail(s.signature).replace("\n","<br>")
+        html.push("<br><div>-- <br>${sign}</div>")
+    }
+    html.push("</div>")
+    html
+}
+
+fn format_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let n=s.line+1
+    if s.source!="hey" {
+        v.text_box("label","Paragraph ${n}",.Fill,.Hug,hint)
+        v.row("style",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+            for name in ["Normal","Heading","Bold"] {
+                v.button_box(name,name,.Fill,.Hug,if s.styles[s.line]==name {primary} else {btn},.Style(name.clone()))
+            }
+        }
+        v.row("extra",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+            for name in ["Quote","Code"] {
+                v.button_box(name,name,.Fill,.Hug,if s.styles[s.line]==name {primary} else {btn},.Style(name.clone()))
+            }
+        }
+    }
+    v.text_box("signature","Signature for ${mailbox_name(s.source)}",.Fill,.Hug,hint)
+    for i in 0..s.signature_fields.len() {
+        v.text_field("sig-${i}","Line ${i+1}",s.signature_fields[i],ui.FieldSpec {style:field},{move c => Msg.SignatureEdit(i,move c)})
+    }
+    v.button_box("save","Save signature for this account",.Fill,.Hug,primary,.SignatureSave)
+    if !s.signature.is_empty() {v.button_box("skip","Omit from this message",.Fill,.Hug,btn,.SignatureSkip)}
+}
+
+test "outgoing formatting never evaluates user markup and keeps a text alternative" {
+    let s=State {theme:dark_palette(),mail:Mailbox {},path:"",source:"imap",signature:"A & B"}
+    body_set(mut s,"<img src=x>\nnext")
+    assert message_html(s)==""
+    s.styles[0]="Heading"
+    assert message_html(s)=="<div><h2>&lt;img src=x&gt;</h2><div>next</div><br><div>-- <br>A &amp; B</div></div>"
+    assert message_text(s)=="<img src=x>\nnext\n\n-- \nA & B"
+}

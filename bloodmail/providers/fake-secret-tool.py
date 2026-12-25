@@ -4,7 +4,7 @@ import pathlib
 import sys
 
 root = pathlib.Path(__file__).resolve().parent
-store = root / "keyring-token"
+store = root / ("outlook-keyring-token" if "outlook-account" in sys.argv else "keyring-token")
 action = sys.argv[1]
 if any(key.startswith("BLOODMAIL_") for key in os.environ):
     sys.exit(9)

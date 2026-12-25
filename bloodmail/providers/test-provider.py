@@ -60,14 +60,20 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
         self.server.calls.append((self.path, self.headers.get("Authorization"), request))
         method, args, tag = request["methodCalls"][0]
         if method == "Mailbox/get":
-            data = {"list": [{"id": "in", "name": "Inbox", "role": "inbox"},
-                             {"id": "ar", "name": "Archive", "role": "archive"},
+            data = {"list": [{"id": "in", "name": "Boîte de réception" if getattr(self.server, "localized", False) else "Inbox", "role": "inbox"},
+                             {"id": "ar", "name": "Archivado" if getattr(self.server, "localized", False) else "Archive", "role": "archive"},
                              {"id": "tr", "name": "Trash", "role": "trash"},
+                             {"id": "junk", "name": "Junk", "role": "junk"},
                              {"id": "dr", "name": "Drafts", "role": "drafts"},
                              {"id": "se", "name": "Sent", "role": "sent"}]}
         elif method == "Email/query":
-            data = {"ids": ["m1", "m2"] if args["position"] == 0 else [],
-                    "queryState": "state1"}
+            if getattr(self.server, "search_pages", False) and "filter" in args:
+                pos = args["position"]
+                data = {"ids":["m1"] if pos == 0 else ["m2"] if pos == 1 else [],
+                        "queryState":"state2" if getattr(self.server, "search_change", False) and pos else "state1"}
+            else:
+                data = {"ids": ["m1", "m2"] if args["position"] == 0 else [],
+                        "queryState": "state1"}
         elif method == "Email/get" and getattr(self.server, "draft_mode", False) and "blobId" in args["properties"] and "textBody" not in args["properties"]:
             ids = args["ids"]
             rows = [self.server.draft_records[i] for i in ids if i in self.server.draft_records]
@@ -119,6 +125,10 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
                  "subject": None, "receivedAt": "2026-01-02T12:00:00Z",
                  "textBody": [], "bodyValues": {}},
             ], "notFound": []}
+            if getattr(self.server, "search_pages", False):
+                data["list"] = [row for row in data["list"] if row["id"] in args["ids"]]
+                for row in data["list"]:
+                    if row["id"] == "m2": row["mailboxIds"] = {"tr":True}
             if getattr(self.server, "sync_draft", False):
                 for i, row in enumerate(data["list"]):
                     row.update({"mailboxIds":{"dr":True}, "keywords":{"$draft":True}, "blobId":"blob" + str(i),
@@ -207,6 +217,11 @@ class ProviderTests(unittest.TestCase):
                 ]})
                 self.assertTrue(all(call[1] == "Bearer synthetic-token" for call in server.calls))
                 self.assertTrue(any(call[0] == "/api" for call in server.calls))
+                server.localized = True
+                result = self.run_cli(["jmap", "sync"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([m["folder"] for m in json.loads(result.stdout)["messages"]], ["Inbox", "Archive"])
+                server.localized = False
                 server.html_body = True
                 result = self.run_cli(["jmap", "sync"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -295,6 +310,8 @@ class ProviderTests(unittest.TestCase):
                     ("restore", {"id":"m1", "mailboxIds":{"in":True}, "keywords":{}}),
                     ("trash", {"id":"m1", "mailboxIds":{"tr":True}, "keywords":{}}),
                     ("restore", {"id":"m1", "mailboxIds":{"in":True}, "keywords":{}}),
+                    ("spam", {"id":"m1", "mailboxIds":{"junk":True}, "keywords":{"$junk":True}}),
+                    ("unspam", {"id":"m1", "mailboxIds":{"in":True}, "keywords":{"$notjunk":True}}),
                 ]:
                     result = self.run_cli(["jmap", "action", action, "m1"], env)
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -306,6 +323,22 @@ class ProviderTests(unittest.TestCase):
                     self.assertFalse(any(len(call) == 3 and call[2]["methodCalls"][0][0] == "Email/set"
                                          for call in server.calls))
                 server.upload_url = f"https://localhost:{server.server_port}/upload/{{accountId}}"
+                server.search_pages = True
+                server.calls.clear()
+                result = self.run_cli(["jmap", "search", 'invoice "雪"'], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([row["id"] for row in json.loads(result.stdout)["messages"]], ["m1"])
+                queries = [call[2]["methodCalls"][0][1] for call in server.calls if len(call) == 3
+                           and call[2]["methodCalls"][0][0] == "Email/query"]
+                self.assertEqual([q["position"] for q in queries], [0, 1, 2])
+                self.assertEqual(queries[0]["filter"], {"operator":"AND","conditions":[
+                    {"text":'invoice "雪"'}, {"inMailboxOtherThan":["tr", "junk"]}]})
+                server.search_change = True
+                result = self.run_cli(["jmap", "search", "invoice"], env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                server.search_change = False
+                server.search_pages = False
                 server.sync_draft = True
                 result = self.run_cli(["jmap", "sync"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -425,6 +458,11 @@ class ProviderTests(unittest.TestCase):
             self.assertTrue(calls)
             self.assertTrue(all(not c["leaked"] for c in calls))
             self.assertTrue(all("Authorization: Bearer synthetic-token" in c["headers"] for c in calls))
+            (root / "localized").touch()
+            result = self.run_cli(["graph", "sync"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["messages"][0]["folder"], "Inbox")
+            (root / "localized").unlink()
             calls_path.unlink()
             payload = {"recipient":"a@example.org","cc":"b@example.org","bcc":"c@example.org",
                        "subject":"Hello","body":"Line 1\nLine 2"}
@@ -479,13 +517,27 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout), {"messages": [
                 {"id":"12:34","sender":"Ada <ada@example.org>","subject":"Hello",
                  "body":"First\n\n---\n\nSecond","date":"2026-01-01",
-                 "unread":True,"starred":False,"folder":"imbox","thread":"34"}
+                 "unread":True,"starred":False,"folder":"Inbox","thread":"34"}
             ]})
             calls_path = root / "hey-calls.jsonl"
             calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
             self.assertTrue(all(not call["leaked"] for call in calls))
             self.assertTrue(any(call["args"] == ["box","imbox","--json","--page","2"] for call in calls))
             calls_path.unlink()
+            for action, expected in [("read", ["seen", "12", "--json"]),
+                                     ("unread", ["unseen", "12", "--json"]),
+                                     ("trash", ["trash", "12", "--json"]),
+                                     ("spam", ["spam", "12", "--json"]),
+                                     ("restore", ["move", "12", "--to", "imbox", "--json"])]:
+                result = self.run_cli(["hey", "action", action, "12:34"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"applied":True})
+                self.assertEqual(json.loads(calls_path.read_text().splitlines()[-1])["args"], expected)
+            calls_path.unlink()
+            for action, message_id in [("star", "12:34"), ("archive", "12:34"),
+                                       ("unspam", "12:34"), ("read", "12:bad")]:
+                self.assertEqual(self.run_cli(["hey", "action", action, message_id], env).returncode, 2)
+            self.assertFalse(calls_path.exists())
             payload = {"recipient":"a@example.org","subject":"Hello","body":"Private body","cc":"b@example.org"}
             result = self.run_cli(["hey", "send"], env, json.dumps(payload))
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -560,6 +612,52 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertFalse(calls.exists())
 
+    def test_graph_search_follows_safe_pages_and_excludes_trash_and_junk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            curl = root / "curl"
+            curl.write_text(FAKE_CURL)
+            curl.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_GRAPH_TOKEN="synthetic-token")
+            result = self.run_cli(["graph", "search", 'invoice" OR from:evil*'], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = json.loads(result.stdout)["messages"]
+            self.assertEqual([(row["id"], row["folder"]) for row in rows], [("hit1","Inbox"),("hit2","Projects")])
+            from urllib.parse import parse_qs, urlsplit
+            calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+            queries = [parse_qs(urlsplit(c["url"]).query) for c in calls if "$search=" in c["url"]]
+            self.assertEqual(len(queries), 2)
+            self.assertEqual(queries[0]["$search"], ['"invoice or from evil"'])
+            self.assertEqual(queries[1]["$skiptoken"], ["next"])
+            (root / "evil-search").touch()
+            result = self.run_cli(["graph", "search", "invoice"], env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+            self.assertTrue(all(c["url"].startswith("https://graph.microsoft.com/") for c in calls))
+
+    def test_hey_search_pages_and_rejects_flags_and_stalls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            hey = root / "hey"
+            hey.write_text(FAKE_HEY)
+            hey.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+            result = self.run_cli(["hey", "search", "invoice 雪"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = json.loads(result.stdout)["messages"]
+            self.assertEqual([(r["id"],r["sender"],r["body"]) for r in rows],
+                             [("12:34","Ada <ada@example.org>","First\n\n---\n\nSecond"),
+                              ("13:35","Bea <bea@example.org>","Second body")])
+            calls = [json.loads(line)["args"] for line in (root / "hey-calls.jsonl").read_text().splitlines()]
+            self.assertIn(["search","invoice 雪","--json","--page","3"], calls)
+            result = self.run_cli(["hey", "search", "--help"], env)
+            self.assertEqual(result.returncode, 2)
+            (root / "hey-repeat").touch()
+            result = self.run_cli(["hey", "search", "invoice"], env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
     def test_graph_actions_are_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -574,6 +672,7 @@ class ProviderTests(unittest.TestCase):
                 ("unstar", "flag", {"flagStatus":"notFlagged"}),
                 ("archive", "parentFolderId", "ar"), ("restore", "parentFolderId", "in"),
                 ("trash", "parentFolderId", "tr"), ("restore", "parentFolderId", "in"),
+                ("spam", "parentFolderId", "junk"), ("unspam", "parentFolderId", "in"),
             ]:
                 result = self.run_cli(["graph", "action", action, "m1"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -626,6 +725,48 @@ class ProviderTests(unittest.TestCase):
                                           json.dumps(dict(payload, attachments=[str(path)])))
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertFalse(calls.exists())
+
+    def test_outlook_device_login_and_mail_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "imap").mkdir()
+            imap = root / "imap" / "bloodmail-imap"
+            imap.write_text("""#!/usr/bin/python3
+import sys,os,json
+assert os.environ["BLOODMAIL_IMAP_HOST"]=="outlook.office365.com"
+assert os.environ["BLOODMAIL_MAIL_AUTH"]=="xoauth2"
+assert os.environ["BLOODMAIL_IMAP_USER"]=="me@example.org"
+assert os.environ["BLOODMAIL_SMTP_HOST"]=="smtp-mail.outlook.com"
+assert "BLOODMAIL_GRAPH_TOKEN" not in os.environ
+assert os.environ["BLOODMAIL_IMAP_PASSWORD"]==("access-login" if sys.argv[1]=="mailboxes" else "access-rotated")
+if sys.argv[1]=="send":
+    assert json.load(sys.stdin)["body"]=="synthetic"
+if sys.argv[1]=="search":
+    assert sys.argv[2:]==["synthetic query"]
+print('{"messages":[]}')
+""")
+            imap.chmod(0o755)
+            for name, source in [("curl", FAKE_CURL), ("secret-tool", (ROOT / "fake-secret-tool.py").read_text())]:
+                path = root / name
+                path.write_text(source)
+                path.chmod(0o755)
+            env = dict(PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_ROOT=tmp,
+                       BLOODMAIL_OUTLOOK_CLIENT_ID="12345678-1234-1234-1234-123456789abc",
+                       BLOODMAIL_OUTLOOK_ACCOUNT="me@example.org", BLOODMAIL_GRAPH_TOKEN="different")
+            for op in ["login", "sync", "send"]:
+                result = self.run_cli(["outlook",op], env, '{"body":"synthetic"}' if op=="send" else None)
+                self.assertEqual(result.returncode, 0, (op, result.stderr))
+                self.assertNotIn("access-", result.stdout + result.stderr)
+            result = self.run_cli(["outlook", "search", "synthetic query"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"messages":[]})
+            result = self.run_cli(["outlook", "logout"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = (root / "calls.jsonl").read_text()
+            self.assertIn("IMAP.AccessAsUser.All", calls)
+            self.assertIn("SMTP.Send", calls)
+            self.assertNotIn("graph.microsoft.com", calls)
+            self.assertFalse((root / "outlook-keyring-token").exists())
 
     def test_graph_device_login_refresh_keyring_and_logout(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,24 +1,28 @@
 # Omamail workflow audit
 
-Reference revision `bb6168b` of [Omamail](../README.md), with its [keyboard guide](../docs/KEYS.md) and [mailbox guide](../docs/MAILBOXES.md). This audit covers the Linux Blood app in this directory. Provider tests are synthetic. Full parity is open.
+Reference revision `bb6168b` of [Omamail](../README.md), with its [keyboard guide](../docs/KEYS.md) and [mailbox guide](../docs/MAILBOXES.md). This audit covers the Linux Blood app in this directory. Provider tests are synthetic. Full parity is open. See the [source comparison and acceptance checks](WORKFLOWS.md).
 
 | Area | Working in this build | Remaining work |
 | --- | --- | --- |
-| Accounts | Gmail and Graph sign-in dialogs, Gmail account choice, HEY CLI, JMAP token, IMAP and SMTP TLS | Live sign-in verification, independent profiles for every provider, keyring support for all secrets |
+| Accounts | Gmail, Graph and Outlook sign-in, Gmail account choice, HEY CLI login, JMAP and IMAP/SMTP keyring forms | Live sign-in verification, independent profiles for every provider, keyring support for all secrets |
 | Inbox | Folder rail, account switch, thread grouping, paging, keyboard and mouse navigation, unread state, range selection, Gmail label changes, per-flag refresh | Smooth list scrolling, full provider folder and label management, incremental reconciliation, scale beyond the bounded cache |
-| Search | Cached text across folders, from, to, subject, in, read and star filters, Gmail server search from the UI | Server search on other providers, richer syntax, Unicode case folding |
-| Triage | Local archive, trash, read, star, spam, one-hour snooze and undo. Explicit server actions for Gmail, Graph, JMAP and IMAP | Provider-backed undo, bulk server actions, configurable snooze and durable offline replay |
+| Search | Cached text across folders, from, to, subject, in, read and star filters, provider-specific server search | Paging beyond provider limits, richer syntax, Unicode case folding |
+| Triage | Bulk server changes with partial results, reversible server actions across restarts, provider-specific spam moves and one-hour snooze | IMAP move identity, spam feedback, configurable snooze and durable offline replay |
 | Reader | Native rendering of HTML structure, plain text, thread navigation, saved zoom, blocked remote content | Inline emphasis, complex tables, controlled remote images and full link handling |
-| Composer | Reply, reply all, forward, Cc, Bcc, paragraph editing, account-scoped completion, Gmail and local drafts, review, delayed delivery and cancellation | Soft wrapping during editing, directory contacts, rich text, detached windows, draft sync outside Gmail, conflict resolution and recovery after app exit |
-| Attachments | List and save from EML, Maildir, IMAP, Gmail, Graph and JMAP, invitation details, outgoing Gmail, SMTP, JMAP and Graph files | Graph reference and item attachments, HEY downloads and uploads, inline previews and full invitation handling |
-| Calendar | BloodCal agenda, join links, month browser, local timed event creation and editing, confirmed RSVP command for supported Google events | Verify RSVP with a live account, match invitation files directly to events, support guest lists, recurrence, all-day and remote editing |
-| Assistant | Explicit sharing, Codex and Claude CLI, persistent per-message chats, local commands and proposed replies for review | OpenCode, system default and model selection |
+| Composer | Reply, reply all, forward, Cc, Bcc, paragraph editing, local and CardDAV contacts, vCard import, recipient picker, local and online drafts, detached composer, paragraph styles, signatures, recovery, review, configurable delayed delivery and cancellation | Soft wrapping during editing, Google People, inline formatting, conflict resolution, attachment recovery and failure handling after interrupted delivery |
+| Attachments | List and save from EML, Maildir, IMAP, Gmail, Graph and JMAP, reviewed RSVP for matching Google invitations, outgoing Gmail, SMTP, JMAP and Graph files | Graph reference and item attachments, HEY downloads and uploads, inline previews and full invitation handling |
+| Calendar | BloodCal agenda, join links, day, week and month views, timed and all-day creation, recurrence scopes, editing and confirmed deletion, confirmed RSVP command for supported Google events | Verify RSVP with a live account, verify invitation UIDs, support guest lists, verify remote editing and changing all-day status |
+| Assistant | Explicit sharing, Codex, Claude, OpenCode and compatible Omarchy default, model selection, persistent per-message chats, local commands and proposed replies for review | Live CLI compatibility and cancellation |
 | Desktop | Optional mailto advertisement, launcher, Papercraft icon, count notifications, compact windows, live palette, optional Omarchy widget and reversible defaults | Live shell validation, global font sizing, platform builds and updater |
 
 ## UI review
 
 | Before | After | Why |
 | --- | --- | --- |
+| Week view shared a narrow form width | Week expands to 1020 pixels with three-day paging at compact sizes | More room for overlapping meetings |
+| Modifier clicks behaved like plain clicks | Wayland passes button and modifier details to the list | Ranges and right-click actions work without opening an email |
+| Writing covered the mailbox | Alt+D opens a separate draft window | The inbox stays available for reference |
+| Undo time was fixed | The review screen adjusts the delay | The sender sees the cancellation window before confirming |
 | Composer showed one line with paging controls | Paragraphs share a scrollable writing area | Writers can see adjacent lines without changing screens |
 | Help mixed commands into a block of prose | A two-column list groups shortcuts by context | Narrow windows keep keys beside their actions |
 | Accounts displayed internal provider names | The dialog separates sign-in from refresh and uses provider names | Users can see what each action does |

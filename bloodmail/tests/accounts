@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+import base64
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import socketserver
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+FAKE_SECRET = "synthetic%password"
+
+PINENTRY = r'''#!/usr/bin/env python3
+import os, sys, urllib.parse
+commands = sys.stdin.buffer.read()
+if b"GETPIN\n" not in commands:
+    sys.exit(1)
+if os.environ.get("TEST_CANCEL"):
+    print("OK ready\nOK\nOK\nOK\nERR 1 cancelled\nOK")
+else:
+    value = urllib.parse.quote_from_bytes(os.environ["TEST_PIN"].encode(), safe="").encode()
+    sys.stdout.buffer.write(b"OK ready\nOK\nOK\nOK\nD " + value + b"\nOK\nOK\n")
+'''
+
+SECRET_TOOL = r'''#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys
+root = pathlib.Path(os.environ["TEST_ROOT"])
+args = sys.argv[1:]
+with (root / "tool-args").open("a") as f:
+    f.write(json.dumps(args) + "\n")
+key = hashlib.sha256(json.dumps(args[2:] if args[0] == "store" else args[1:]).encode()).hexdigest()
+path = root / ("key-" + key)
+if args[0] == "store":
+    if os.environ.get("TEST_STORE_FAIL"):
+        sys.exit(1)
+    path.write_bytes(sys.stdin.buffer.read())
+elif args[0] == "lookup":
+    if not path.exists(): sys.exit(1)
+    sys.stdout.buffer.write(path.read_bytes() + b"\n")
+elif args[0] == "clear":
+    if not path.exists(): sys.exit(1)
+    path.unlink()
+else:
+    sys.exit(1)
+'''
+
+PROVIDER = r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ["TEST_ROOT"])
+kind = "imap" if "bloodmail-imap" in sys.argv[0] else "jmap"
+valid = ((sys.argv[1:] == ["mailboxes"] and os.environ.get("BLOODMAIL_IMAP_PASSWORD") == os.environ["TEST_EXPECT"])
+         if kind == "imap" else
+         (sys.argv[1:] == ["jmap", "sync"] and os.environ.get("BLOODMAIL_JMAP_TOKEN") == os.environ["TEST_PIN"]))
+with (root / "provider-calls").open("a") as f:
+    f.write(json.dumps({"kind":kind,"valid":valid,"args":sys.argv[1:]}) + "\n")
+sys.exit(0 if valid and not os.environ.get("TEST_PROVIDER_FAIL") else 1)
+'''
+
+
+class SMTPPeer(socketserver.BaseRequestHandler):
+    def handle(self):
+        conn = self.request
+        conn.settimeout(5)
+        reader = conn.makefile("rb")
+        conn.sendall(b"220 localhost test\r\n")
+        tls = False
+        try:
+            while line := reader.readline(8192):
+                verb = line.split(b" ", 1)[0].strip().upper()
+                self.server.commands.append(verb.decode())
+                if verb == b"EHLO":
+                    conn.sendall(b"250-localhost\r\n250 AUTH PLAIN\r\n" if tls else
+                                 b"250-localhost\r\n250 STARTTLS\r\n")
+                elif verb == b"STARTTLS" and not tls:
+                    conn.sendall(b"220 ready\r\n")
+                    reader.close()
+                    conn = self.server.context.wrap_socket(conn, server_side=True)
+                    reader = conn.makefile("rb")
+                    tls = True
+                elif verb == b"AUTH" and tls:
+                    try:
+                        data = base64.b64decode(line.split()[2]).split(b"\0")
+                        ok = data[-2:] == [b"ada", self.server.password.encode()]
+                    except (ValueError, IndexError):
+                        ok = False
+                    conn.sendall(b"235 authenticated\r\n" if ok else b"535 refused\r\n")
+                else:
+                    conn.sendall(b"500 unsupported\r\n")
+                    break
+        finally:
+            reader.close()
+            conn.close()
+
+
+class SMTPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class JMAPPeer(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def reply(self, data):
+        raw = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self.server.calls.append((self.path, self.headers.get("Authorization") == "Bearer " + FAKE_SECRET))
+        account = "acct2" if self.server.other_account else "acct1"
+        self.reply({"apiUrl":self.server.api, "primaryAccounts":{
+            "urn:ietf:params:jmap:mail":account, "urn:ietf:params:jmap:submission":account}})
+
+    def do_POST(self):
+        self.server.calls.append((self.path, self.headers.get("Authorization") == "Bearer " + FAKE_SECRET))
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if [x[0] for x in body["methodCalls"]] != ["Identity/get", "Mailbox/get"]:
+            self.send_error(400)
+            return
+        self.reply({"methodResponses":[["Identity/get", {"list":[{"id":"ident","email":"ada@example.test"}]}, "0"],
+                                       ["Mailbox/get", {"list":[{"role":"drafts"},{"role":"sent"}]}, "1"]]})
+
+
+class JMAPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class Accounts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.certdir = tempfile.TemporaryDirectory()
+        cls.cert = Path(cls.certdir.name) / "cert.pem"
+        cls.key = Path(cls.certdir.name) / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(cls.key),
+                        "-out", str(cls.cert), "-days", "1", "-subj", "/CN=localhost",
+                        "-addext", "subjectAltName=DNS:localhost"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.certdir.cleanup()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.data = self.root / "data"
+        self.data.mkdir(mode=0o700)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.helper = self.root / "account-helper"
+        shutil.copy2(ROOT / "account-helper", self.helper)
+        for path, source in ((self.bin / "pinentry-qt", PINENTRY), (self.bin / "secret-tool", SECRET_TOOL),
+                             (self.root / "imap" / "bloodmail-imap", PROVIDER),
+                             (self.root / "providers" / "bloodmail-provider", PROVIDER)):
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(source)
+            path.chmod(0o755)
+        self.env = {"PATH":str(self.bin) + os.pathsep + "/usr/bin:/bin", "HOME":str(self.root),
+                    "BLOODMAIL_DIR":str(self.data), "TEST_ROOT":str(self.root), "TEST_PIN":FAKE_SECRET,
+                    "TEST_EXPECT":FAKE_SECRET, "SSL_CERT_FILE":str(self.cert), "NO_PROXY":"localhost,127.0.0.1"}
+
+    def call(self, args, data=None, extra=None):
+        return subprocess.run([str(self.helper), *args], input=json.dumps(data) if data is not None else None,
+                              capture_output=True, text=True, env={**self.env, **(extra or {})}, timeout=15)
+
+    def server(self, server):
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def smtp(self):
+        server = SMTPServer(("127.0.0.1", 0), SMTPPeer)
+        server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.context.load_cert_chain(self.cert, self.key)
+        server.password = FAKE_SECRET
+        server.commands = []
+        return self.server(server)
+
+    def imap_config(self, server):
+        return {"host":"imap.example.test", "port":"993", "user":"ada", "smtpHost":"localhost",
+                "smtpPort":str(server.server_address[1]), "fromAddress":"ada@example.test", "url":"", "identity":""}
+
+    def test_imap_setup_run_disconnect_and_identity_pin(self):
+        smtp = self.smtp()
+        cfg = self.imap_config(smtp)
+        result = self.call(["setup", "imap"], cfg)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        profile = self.data / "imap.profile"
+        before = profile.read_bytes()
+        self.assertNotIn(FAKE_SECRET.encode(), before)
+        self.assertEqual(profile.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(before)["host"], cfg["host"])
+        self.assertNotIn("MAIL", smtp.commands)
+        self.assertNotIn("RCPT", smtp.commands)
+        self.assertNotIn("DATA", smtp.commands)
+        self.assertIn("AUTH", smtp.commands)
+        child = ("import os,hashlib,json; print(json.dumps([os.environ['BLOODMAIL_IMAP_HOST'],"
+                 "hashlib.sha256(os.environ['BLOODMAIL_IMAP_PASSWORD'].encode()).hexdigest(),"
+                 "os.environ['BLOODMAIL_SMTP_PASSWORD']==os.environ['BLOODMAIL_IMAP_PASSWORD']]))")
+        result = self.call(["run", "imap", sys.executable, "-c", child])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [cfg["host"], hashlib.sha256(FAKE_SECRET.encode()).hexdigest(), True])
+        tampered = json.loads(before)
+        tampered["smtpHost"] = "attacker.example.test"
+        profile.write_text(json.dumps(tampered))
+        self.assertNotEqual(self.call(["run", "imap", sys.executable, "-c", "print('unexpected')"]).returncode, 0)
+        profile.write_bytes(before)
+        smtp.password = "different"
+        result = self.call(["setup", "imap"], cfg)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(profile.read_bytes(), before)
+        smtp.password = FAKE_SECRET
+        result = self.call(["setup", "imap"], cfg, {"TEST_STORE_FAIL":"1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(profile.read_bytes(), before)
+        (self.data / "mail.json").write_text(json.dumps({"messages":[{"account":"imap"}]}))
+        result = self.call(["setup", "imap"], {**cfg, "user":"other"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(profile.read_bytes(), before)
+        result = self.call(["remove", "imap"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(profile.read_bytes())["disabled"])
+        self.assertFalse(list(self.root.glob("key-*")))
+        self.assertNotEqual(self.call(["run", "imap", sys.executable, "-c", "raise SystemExit(0)"]).returncode, 0)
+        self.assertNotEqual(self.call(["setup", "imap"], {**cfg, "user":"other"}).returncode, 0)
+        self.assertEqual(self.call(["setup", "imap"], cfg).returncode, 0)
+        log = (self.root / "tool-args").read_text() + (self.root / "provider-calls").read_text()
+        self.assertNotIn(FAKE_SECRET, log)
+
+    def test_jmap_identity_and_origin_are_pinned(self):
+        server = JMAPServer(("127.0.0.1", 0), JMAPPeer)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, self.key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.api = f"https://localhost:{server.server_port}/api"
+        server.calls = []
+        server.other_account = False
+        self.server(server)
+        cfg = {"url":f"https://localhost:{server.server_port}/session", "identity":"ident"}
+        result = self.call(["setup", "jmap"], cfg)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        profile = self.data / "jmap.profile"
+        before = profile.read_bytes()
+        data = json.loads(before)
+        self.assertEqual((data["accountId"], data["identityId"], data["identityEmail"]),
+                         ("acct1", "ident", "ada@example.test"))
+        (self.data / "mail.json").write_text(json.dumps({"messages":[{"account":"jmap"}]}))
+        server.other_account = True
+        self.assertNotEqual(self.call(["setup", "jmap"], cfg).returncode, 0)
+        self.assertEqual(profile.read_bytes(), before)
+        server.api = "https://evil.invalid/api"
+        server.calls.clear()
+        self.assertNotEqual(self.call(["setup", "jmap"], cfg).returncode, 0)
+        self.assertEqual(server.calls, [("/session", True)])
+        self.assertEqual(profile.read_bytes(), before)
+        self.assertNotIn(FAKE_SECRET.encode(), before)
+        self.assertTrue(all(ok for _, ok in server.calls))
+
+    def test_invalid_input_cancel_and_legacy_passthrough(self):
+        result = self.call(["run", "imap", sys.executable, "-c", "print('legacy')"])
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "legacy"))
+        self.assertNotEqual(self.call(["setup", "jmap"], {"url":"https://user:pass@example.test/session"}).returncode, 0)
+        self.assertNotEqual(self.call(["setup", "jmap"], {"url":"https://example.test/session","password":"secret"}).returncode, 0)
+        self.assertNotEqual(self.call(["setup", "jmap"], {"url":"https://example.test/session"},
+                                      {"TEST_CANCEL":"1"}).returncode, 0)
+        self.assertFalse((self.data / "jmap.profile").exists())
+        (self.data / "mail.json").write_text(json.dumps({"messages":[{"account":"imap"}]}))
+        self.assertNotEqual(self.call(["setup", "imap"], {"host":"host","port":"993","user":"ada",
+            "smtpHost":"host","smtpPort":"587","fromAddress":"ada@example.test"}).returncode, 0)
+        self.assertFalse((self.data / "imap.profile").exists())
+
+    def test_profile_symlink_and_permissions_fail_closed(self):
+        outside = self.root / "outside"
+        outside.write_text("{}")
+        (self.data / "imap.profile").symlink_to(outside)
+        result = self.call(["run", "imap", sys.executable, "-c", "print('unexpected')"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(outside.read_text(), "{}")
+        (self.data / "imap.profile").unlink()
+        (self.data / "imap.profile").write_text('{"disabled":false}')
+        (self.data / "imap.profile").chmod(0o644)
+        self.assertNotEqual(self.call(["run", "imap", sys.executable, "-c", "print('unexpected')"]).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,7 +6,7 @@ Build the Linux CLI with `./build-linux`. Run `./test-assistant` to build and te
 
 The Ask panel keeps separate chats for each account and message. Completed exchanges are saved under `BLOODMAIL_DIR/assistant` in private files. The file name is a hash of the account and message identifiers. The message body is supplied again when the owner sends a question.
 
-Enter `/history` to read saved chats for the selected message. Enter `/clear` to start a fresh chat while keeping earlier chats in History. Changing the agent also starts a fresh chat. Enter `/diagnose` to see the selected agent and whether private storage is available. These commands run locally and do not contact an agent.
+Enter `/history` to read saved chats for the selected message. Enter `/clear` to start a fresh chat while keeping earlier chats in History. Changing the agent or model also starts a fresh chat. Enter `/diagnose` to see the selected agent and whether private storage is available. These commands run locally and do not contact an agent.
 
 History files contain the chat text in plaintext. Keep the data directory private and include it in your backup and deletion decisions. The app limits each chat to 100 turns and each message history file to 1 MiB. If a chat is full, use `/clear` to start another.
 
@@ -29,8 +29,8 @@ Run `./bloodmail-assistant ask` only after the owner explicitly approves sending
 }
 ```
 
-The CLI accepts `codex` and `claude`. Install and sign in to the chosen CLI separately. The command refuses requests without consent. History is optional and is sent with the request. The standalone command does not save history. The mail window saves completed exchanges separately.
+The CLI accepts `codex`, `claude`, `opencode` and `system`. Install and sign in to the chosen CLI separately. System default resolves through `omarchy-default-agent` and refuses unsupported choices. Set an optional `model` to a validated model ID. The command refuses requests without consent. History is optional and is sent with the request. The standalone command does not save history. The mail window saves completed exchanges separately.
 
 The response contains `answer` and an optional `draft` with `subject` and `body`. Display a draft for review. The assistant cannot send or edit mail.
 
-The CLI starts agents in `/` with fixed arguments that disable tools, plugins, and web search where supported. Agent versions must support these flags. OpenCode is unavailable because this implementation cannot enforce its tool restrictions through a one-shot CLI. Tests use fake executables and do not contact providers.
+The CLI starts agents in `/` with fixed arguments that disable tools, plugins, and web search where supported. Agent versions must support these flags. OpenCode runs through `opencode-run.py` with a private configuration directory, a restricted agent, and no MCP or plugin configuration. It imports only model and provider configuration. Set `BLOODMAIL_ASSISTANT_ROOT` to the absolute assistant directory when invoking the standalone binary with OpenCode. The app worker sets this automatically. Tests use fake executables and do not contact providers.

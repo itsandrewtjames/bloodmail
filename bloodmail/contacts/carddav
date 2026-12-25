@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Read-only CardDAV discovery bound to the configured IMAP account."""
+import base64
+import contextlib
+import fcntl
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import ssl
+import stat
+import subprocess
+import sys
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parent.parent
+LIMIT = 16 * 1024 * 1024
+TOTAL = 32 * 1024 * 1024
+MAX_BOOKS = 64
+MAX_CONTACTS = 10000
+D = "{DAV:}"
+C = "{urn:ietf:params:xml:ns:carddav}"
+PRINCIPAL = b'<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>'
+HOME = b'<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><c:addressbook-home-set/></d:prop></d:propfind>'
+BOOKS = b'<d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:resourcetype/></d:prop></d:propfind>'
+QUERY = b'<c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><c:address-data/></d:prop><c:filter/></c:addressbook-query>'
+
+
+class Failure(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+def directory():
+    path = os.environ.get("BLOODMAIL_DIR", "")
+    if not os.path.isabs(path):
+        raise Failure("contacts_cache_unavailable")
+    return Path(path)
+
+
+def private_file(path, size):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Failure("contacts_cache_unavailable")
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > size:
+            raise Failure("contacts_cache_unavailable")
+        raw = f.read(size + 1)
+        if len(raw) > size:
+            raise Failure("contacts_cache_unavailable")
+        return raw
+
+
+def profile():
+    raw = private_file(directory() / "imap.profile", 16384)
+    try:
+        cfg = json.loads(raw) if raw is not None else None
+        host = cfg["host"].lower()
+        user = cfg["user"]
+        address = cfg["fromAddress"].lower()
+        credential = cfg["credentialId"]
+        if cfg["disabled"] or not named_host(host) or not user or not re.fullmatch(r"[0-9a-f]{32}", credential):
+            raise ValueError()
+        if host == "imap.mail.me.com" or address.rsplit("@", 1)[-1] in ("icloud.com", "me.com", "mac.com"):
+            raise ValueError()
+        if len(user) > 1024 or any(ord(c) < 32 or ord(c) == 127 for c in user):
+            raise ValueError()
+        binding = hashlib.sha256(json.dumps(
+            [host, user, cfg.get("port"), address, credential], separators=(",", ":")).encode()).hexdigest()
+        return host, user, binding
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
+
+
+def named_host(host):
+    if (not isinstance(host, str) or len(host) > 253 or host == "localhost" or host.endswith(".localhost") or
+            not re.fullmatch(r"[a-z0-9.-]+", host) or re.fullmatch(r"[0-9.]+", host) or
+            host.startswith("0x")):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
+    return all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in host.split("."))
+
+
+@contextlib.contextmanager
+def locked():
+    base = directory()
+    try:
+        fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise Failure("contacts_cache_unavailable")
+    lock = None
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise Failure("contacts_cache_unavailable")
+        lock = os.open(".dav-contacts.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                       0o600, dir_fd=fd)
+        st = os.fstat(lock)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise Failure("contacts_cache_unavailable")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        if lock is not None:
+            os.close(lock)
+        os.close(fd)
+
+
+def atomic(path, data):
+    payload = json.dumps(data, ensure_ascii=True, separators=(",", ":")).encode()
+    if len(payload) > LIMIT:
+        raise Failure("contacts_response_too_large")
+    temp = path.parent / (".dav-" + secrets.token_hex(16))
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def saved():
+    raw = private_file(directory() / "dav-contacts.json", LIMIT)
+    if raw is None:
+        return {}
+    try:
+        result = json.loads(raw)
+        if not isinstance(result, dict) or result.get("version") != 1:
+            raise ValueError()
+        return result
+    except (ValueError, UnicodeError):
+        raise Failure("contacts_cache_unavailable")
+
+
+def put(value):
+    atomic(directory() / "dav-contacts.json", dict(value, version=1))
+
+
+def empty(error=""):
+    return {"enabled": False, "books": [], "contacts": [], "fetchedAt": 0, "error": error}
+
+
+def read_bound():
+    current = profile()
+    state = saved()
+    if state and state.get("binding") != (current[2] if current else None):
+        put({"generation": secrets.token_hex(16), "binding": current[2] if current else None})
+        return empty("contacts_server_changed")
+    if not state.get("enabled"):
+        return empty(state.get("error", ""))
+    return {k: state.get(k, v) for k, v in empty().items()}
+
+
+def resolve(base, raw, origin):
+    if not raw or len(raw) > 8192 or "\\" in raw or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise Failure("contacts_invalid_response")
+    url = urllib.parse.urljoin(base, raw)
+    try:
+        p, o = urllib.parse.urlsplit(url), urllib.parse.urlsplit(origin)
+        if (p.scheme != "https" or p.hostname != o.hostname or p.port != o.port or
+                p.username is not None or p.password is not None or p.fragment):
+            raise Failure("contacts_origin_refused")
+    except ValueError:
+        raise Failure("contacts_invalid_response")
+    return url
+
+
+class Transport:
+    def __init__(self, origin, user, password, context=None):
+        self.origin = origin
+        self.context = context or ssl.create_default_context()
+        self.auth = "Basic " + base64.b64encode((user + ":" + password).encode()).decode("ascii")
+        self.deadline = time.monotonic() + 45
+        self.total = 0
+
+    def request(self, method, url, depth, body):
+        for _ in range(4):
+            url = resolve(self.origin, url, self.origin)
+            p = urllib.parse.urlsplit(url)
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise Failure("contacts_timeout")
+            conn = http.client.HTTPSConnection(p.hostname, p.port or 443, timeout=min(15, remaining), context=self.context)
+            try:
+                target = urllib.parse.urlunsplit(("", "", p.path or "/", p.query, ""))
+                conn.request(method, target, body, {"Authorization": self.auth, "Depth": depth,
+                                                    "Content-Type": "application/xml; charset=utf-8"})
+                response = conn.getresponse()
+                if 300 <= response.status < 400:
+                    location = response.getheader("Location")
+                    url = resolve(url, location, self.origin)
+                    continue
+                if response.status in (401, 403):
+                    raise Failure("contacts_auth_refused")
+                if not 200 <= response.status < 300:
+                    raise Failure("contacts_not_found")
+                size = response.getheader("Content-Length")
+                if size and (not size.isdigit() or int(size) > LIMIT):
+                    raise Failure("contacts_response_too_large")
+                data = response.read(LIMIT + 1)
+                self.total += len(data)
+                if len(data) > LIMIT or self.total > TOTAL:
+                    raise Failure("contacts_response_too_large")
+                try:
+                    xml = data.decode("utf-8-sig")
+                except UnicodeError:
+                    raise Failure("contacts_invalid_response")
+                if "<!DOCTYPE" in xml.upper() or "<!ENTITY" in xml.upper():
+                    raise Failure("contacts_invalid_response")
+                return url, ET.fromstring(xml)
+            except TimeoutError:
+                raise Failure("contacts_timeout")
+            except (OSError, http.client.HTTPException):
+                raise Failure("contacts_network_failed")
+            except ET.ParseError:
+                raise Failure("contacts_invalid_response")
+            finally:
+                conn.close()
+        raise Failure("contacts_invalid_response")
+
+
+def properties(root):
+    for response in root.iter(D + "response"):
+        for propstat in response.findall(D + "propstat"):
+            status = propstat.findtext(D + "status", "")
+            prop = propstat.find(D + "prop")
+            if prop is not None and re.search(r"\s2\d\d(?:\s|$)", status):
+                yield response, prop
+
+
+def property_href(root, key):
+    for _, prop in properties(root):
+        node = prop.find(key)
+        if node is not None:
+            href = node.findtext(D + "href", "").strip()
+            if href:
+                return href
+    raise Failure("contacts_not_found")
+
+
+def clean_email(value):
+    value = value.strip()
+    if value.lower().startswith("mailto:"):
+        value = value[7:]
+    if len(value) > 254 or not re.fullmatch(r"[^\s@<>,;\\\"\x00-\x1f\x7f]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", value):
+        return ""
+    return value
+
+
+def unescape(value):
+    return re.sub(r"\\(.)", lambda m: " " if m[1] in "nN" else m[1], value).strip()
+
+
+def vcard(text):
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n ", "").replace("\n\t", "")
+    name = structured = ""
+    emails = []
+    active = False
+    for line in text.splitlines():
+        head, sep, value = line.partition(":")
+        if not sep:
+            continue
+        prop = head.split(";", 1)[0].rsplit(".", 1)[-1].upper()
+        if prop == "BEGIN" and value.upper() == "VCARD":
+            active, name, structured, emails = True, "", "", []
+        elif active and prop == "FN":
+            name = unescape(value)
+        elif active and prop == "N":
+            parts = value.split(";")
+            if len(parts) >= 2:
+                structured = unescape((parts[1] + " " + parts[0]).strip())
+        elif active and prop == "EMAIL":
+            email = clean_email(value)
+            if email:
+                emails.append(email)
+        elif active and prop == "END" and value.upper() == "VCARD":
+            label = name or structured
+            label = "".join(c for c in label if ord(c) >= 32 and ord(c) != 127)
+            if len(label.encode()) > 256:
+                label = ""
+            for email in emails:
+                yield {"name": label, "email": email}
+            active = False
+
+
+def fetch(transport):
+    origin = transport.origin
+    failure = Failure("contacts_not_found")
+    for start in ("/.well-known/carddav", "/"):
+        try:
+            root_url, xml = transport.request("PROPFIND", resolve(origin, start, origin), "0", PRINCIPAL)
+            principal = resolve(root_url, property_href(xml, D + "current-user-principal"), origin)
+            principal, xml = transport.request("PROPFIND", principal, "0", HOME)
+            home = resolve(principal, property_href(xml, C + "addressbook-home-set"), origin)
+            break
+        except Failure as exc:
+            if exc.code in ("contacts_auth_refused", "contacts_origin_refused"):
+                raise
+            failure = exc
+    else:
+        raise failure
+    home, xml = transport.request("PROPFIND", home, "1", BOOKS)
+    books = []
+    seen_books = set()
+    for response, prop in properties(xml):
+        kind = prop.find(D + "resourcetype")
+        if kind is None or kind.find(C + "addressbook") is None:
+            continue
+        href = response.findtext(D + "href", "")
+        url = resolve(home, href, origin)
+        if url in seen_books:
+            continue
+        if len(books) >= MAX_BOOKS:
+            raise Failure("contacts_response_too_large")
+        name = (prop.findtext(D + "displayname") or "").strip()
+        name = "".join(c for c in name if ord(c) >= 32 and ord(c) != 127)
+        if not name or len(name.encode()) > 256:
+            name = "Address book"
+        books.append((url, name))
+        seen_books.add(url)
+    if not books:
+        raise Failure("contacts_not_found")
+    all_people = {}
+    summaries = []
+    for url, name in books:
+        _, xml = transport.request("REPORT", url, "1", QUERY)
+        people = {}
+        for _, prop in properties(xml):
+            card = prop.findtext(C + "address-data", "")
+            for person in vcard(card):
+                key = person["email"].lower()
+                if key not in people:
+                    people[key] = person
+                if len(people) > MAX_CONTACTS:
+                    raise Failure("contacts_response_too_large")
+        summaries.append({"name": name, "contacts": len(people)})
+        for key, person in people.items():
+            all_people.setdefault(key, person)
+        if len(all_people) > MAX_CONTACTS:
+            raise Failure("contacts_response_too_large")
+    return {"enabled": True, "books": summaries, "contacts": [all_people[k] for k in sorted(all_people)],
+            "fetchedAt": int(time.time()), "error": ""}
+
+
+def fetch_with_keyring(host, user, binding):
+    command = [str(ROOT / "account-helper"), "run", "imap", str(Path(__file__).resolve()), "_fetch", host, user, binding]
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=60, check=False)
+        if result.returncode or len(result.stdout) > LIMIT:
+            raise ValueError()
+        answer = json.loads(result.stdout)
+        if not isinstance(answer, dict):
+            raise ValueError()
+        return answer
+    except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
+        return empty("contacts_auth_refused")
+
+
+def operate(operation, host="", user="", fetcher=fetch_with_keyring):
+    with locked():
+        if operation == "read":
+            return read_bound()
+        if operation == "forget":
+            current = profile()
+            put({"generation": secrets.token_hex(16), "binding": current[2] if current else None})
+            return empty()
+        current = profile()
+        if not current or current[:2] != (host, user):
+            return empty("contacts_server_changed")
+        state = saved()
+        if operation == "refresh":
+            if not state.get("enabled") or state.get("binding") != current[2]:
+                return empty("contacts_server_changed")
+            generation = state["generation"]
+        elif operation == "find":
+            generation = secrets.token_hex(16)
+            if state.get("binding") != current[2]:
+                state = {}
+            state = dict(state, binding=current[2], generation=generation)
+            put(state)
+        else:
+            raise Failure("contacts_invalid_response")
+    answer = fetcher(host, user, current[2])
+    with locked():
+        latest = saved()
+        if latest.get("generation") != generation or profile() != current:
+            return empty("contacts_server_changed")
+        if answer.get("enabled") is True:
+            put(dict(answer, binding=current[2], generation=generation))
+            return answer
+        error = answer.get("error") or "contacts_unavailable"
+        if latest.get("enabled"):
+            put(dict(latest, error=error))
+            return dict(read_bound(), error=error)
+        put(dict(latest, error=error))
+        return empty(error)
+
+
+def main(args):
+    if len(args) == 1 and args[0] in ("read", "forget"):
+        return operate(args[0])
+    if len(args) == 3 and args[0] in ("find", "refresh"):
+        return operate(args[0], args[1], args[2])
+    if len(args) == 4 and args[0] == "_fetch":
+        _, host, user, binding = args
+        current = profile()
+        if (current is None or current != (host, user, binding) or
+                os.environ.get("BLOODMAIL_IMAP_HOST", "").lower() != host or
+                os.environ.get("BLOODMAIL_IMAP_USER") != user):
+            return empty("contacts_server_changed")
+        password = os.environ.get("BLOODMAIL_IMAP_PASSWORD", "")
+        if not password:
+            return empty("contacts_auth_refused")
+        return fetch(Transport("https://" + host + "/", user, password))
+    if len(args) == 5 and args[0] == "job" and args[2] in ("find", "refresh"):
+        _, token, operation, host, user = args
+        with open(os.devnull, "r+b", buffering=0) as null:
+            for fd in (0, 1, 2):
+                os.dup2(null.fileno(), fd)
+        if not re.fullmatch(r"[0-9]{1,30}", token):
+            raise Failure("contacts_invalid_response")
+        try:
+            answer = operate(operation, host, user)
+        except Failure as exc:
+            answer = empty(exc.code)
+        atomic(directory() / ("dav-job-" + token + ".ready"), answer)
+        return None
+    raise Failure("contacts_invalid_response")
+
+
+if __name__ == "__main__":
+    try:
+        result = main(sys.argv[1:])
+    except Failure as exc:
+        result = empty(exc.code)
+    except (OSError, ValueError, TypeError, KeyError):
+        result = empty("contacts_unavailable")
+    if result is not None:
+        print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))

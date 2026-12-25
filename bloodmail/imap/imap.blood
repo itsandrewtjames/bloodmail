@@ -87,7 +87,37 @@ fn imap_fetch(handle: i64, uid: u64, validity: u64, folder: str) -> Option<Mail>
         fetched.unread, fetched.starred))
 }
 
-fn sync_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
+fn search_criteria(query:str) -> Option<str> {
+    if query.is_empty() {return .Some("ALL")}
+    if query.len()>2048 || !no_controls(query) || query.trim().is_empty() {return .None}
+    let q=query.trim()
+    let normalized=lower(q)
+    if normalized=="is:unread" {return .Some("UNSEEN")}
+    if normalized=="is:read" {return .Some("SEEN")}
+    if normalized=="is:starred" {return .Some("FLAGGED")}
+    let field="TEXT"
+    let value=q.clone()
+    for name in ["SUBJECT","FROM","TO","CC","BODY"] {
+        if normalized.starts_with("${lower(name)}:") {
+            field=name.clone()
+            value=q[name.len()+1..q.len()].trim().clone()
+            break
+        }
+    }
+    if value.is_empty() {return .None}
+    let .Some(quoted)=quoted_imap(value) else {return .None}
+    .Some("CHARSET UTF-8 ${field} ${quoted}")
+}
+
+test "server queries do not accept protocol commands" {
+    assert search_criteria("is:unread")==.Some("UNSEEN")
+    assert search_criteria("Subject: team review")==.Some("CHARSET UTF-8 SUBJECT \"team review\"")
+    assert search_criteria("test\r\nB001 LOGOUT").is_none()
+    assert search_criteria("from:").is_none()
+}
+
+fn sync_command(query:str) -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
+    let .Some(criteria)=search_criteria(query) else {return failure("Invalid search.")}
     let host = setting("BLOODMAIL_IMAP_HOST", "")
     let port = port_setting("BLOODMAIL_IMAP_PORT", 993)
     let user = setting("BLOODMAIL_IMAP_USER", "")
@@ -99,7 +129,7 @@ fn sync_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
     defer Transport.close(handle)
     let .Some(selection) = imap_request(handle, "EXAMINE ${mailbox}") else { return failure("IMAP folder selection failed.") }
     let .Some(validity) = uid_validity(selection) else { return failure("IMAP folder has no unambiguous UIDVALIDITY.") }
-    let .Some(search) = imap_request(handle, "UID SEARCH ALL") else { return failure("IMAP search failed.") }
+    let .Some(search) = imap_request(handle, "UID SEARCH ${criteria}") else { return failure("IMAP search failed.") }
     let .Some(uids) = search_uids(search) else { return failure("IMAP returned invalid UIDs.") }
     let messages = Vec.new<Mail>()
     for uid in uids {

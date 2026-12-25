@@ -8,6 +8,8 @@ struct Letter {
     body: str
     html: str = ""
     labelIds: Vec<str> = []
+    sendToken:str = ""
+    sendDue:i64 = 0
     draftId: str = ""
     draftUnsafe: bool = false
     localEdits: bool = false
@@ -27,12 +29,20 @@ struct Letter {
     messageId: str = ""
     inReplyTo: str = ""
     references: str = ""
+    paragraphStyles: Vec<str> = []
+    signature: str = ""
     localFiles: Vec<str> = []
     due: i64 = 0
 }
 
 @derive(std.Json)
-struct Mailbox { messages: Vec<Letter> = [] }
+struct Mailbox {
+    messages: Vec<Letter> = []
+    batch: Changes = Changes {}
+    batchToken:str = ""
+    batchStart:i64 = 0
+    reverse:Changes = Changes {}
+}
 
 fn lower(s: str) -> str {
     let b = std.bytes.Bytes.new()
@@ -75,13 +85,17 @@ fn related(a: Letter, b: Letter) -> bool {
 }
 
 fn visible(mail: Mailbox, box: str, query: str, account: str) -> Vec<u64> {
+    visible_with_read(mail,box,query,account,Set.new<str>())
+}
+
+fn visible_with_read(mail:Mailbox,box:str,query:str,account:str,kept:Set<str>) -> Vec<u64> {
     let seen = Set.new<str>()
     let out = Vec.new<u64>()
     for i in 0..mail.messages.len() {
         let m = mail.messages[i]
         if !account.is_empty() && m.account != account { continue }
         if query.is_empty() {
-            if !folder_match(m,box) {continue}
+            if !folder_match(m,box) && !(box=="Unread" && m.folder=="Inbox" && kept.contains(merge_key(m))) {continue}
         } else {
             if (m.folder=="Spam" || m.folder=="Trash") && !lower(query).contains("in:") && box!=m.folder {continue}
             if !matches(m,query) {continue}

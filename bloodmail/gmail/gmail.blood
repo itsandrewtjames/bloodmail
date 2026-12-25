@@ -757,6 +757,8 @@ fn change(store: Store, action: str, id: str) -> bool needs { std.sys.Process } 
     }
     let labels = LabelChange {}
     if action == "archive" { labels.removeLabelIds.push("INBOX") }
+    else if action=="spam" {labels.removeLabelIds.push("INBOX");labels.addLabelIds.push("SPAM")}
+    else if action=="unspam" {labels.removeLabelIds.push("SPAM");labels.addLabelIds.push("INBOX")}
     else if action == "unarchive" { labels.addLabelIds.push("INBOX") }
     else if action == "read" { labels.removeLabelIds.push("UNREAD") }
     else if action == "unread" { labels.addLabelIds.push("UNREAD") }
@@ -1002,7 +1004,7 @@ fn accounts(dir: str) -> Accounts needs { std.sys.Fs } {
 
 fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     if args.is_empty() {
-        std.sys.Stdio.eprintln("Usage: bloodmail-gmail setup CLIENT.json | login | sync [inbox|sent|drafts|trash|spam|starred|archive|all] | get ID | draft | draft-get DRAFT_ID | draft-send DRAFT_ID | send | labels | label ID add|remove LABEL | archive ID | unarchive ID | trash ID | restore ID | read ID | unread ID | star ID | unstar ID")
+        std.sys.Stdio.eprintln("Usage: bloodmail-gmail setup CLIENT.json | login | sync [inbox|sent|drafts|trash|spam|starred|archive|all] | get ID | draft | draft-get DRAFT_ID | draft-send DRAFT_ID | send | labels | label ID add|remove LABEL | archive ID | unarchive ID | spam ID | unspam ID | trash ID | restore ID | read ID | unread ID | star ID | unstar ID")
         return 2
     }
     let action = args[0]
@@ -1011,11 +1013,11 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
          (action == "download" && args.len() == 4 && safe_id(args[1]) && safe_id(args[2])) || (action == "sync" && args.len() == 2 && folder_label(args[1]).is_some()) ||
          ((action == "login" || action == "sync" || action == "send" || action == "draft" || action == "labels" || action == "accounts") && args.len() == 1) ||
          (action == "label" && args.len() == 4 && safe_id(args[1]) && (args[2] == "add" || args[2] == "remove") && safe_id(args[3])) ||
-         ((action == "get" || action == "archive" || action == "unarchive" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && args.len() == 2)) {
+         ((action == "get" || action == "archive" || action == "unarchive" || action=="spam" || action=="unspam" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && args.len() == 2)) {
         std.sys.Stdio.eprintln("Invalid Gmail command or arguments.")
         return 2
     }
-    if (action == "get" || action == "archive" || action == "unarchive" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && !safe_id(args[1]) {
+    if (action == "get" || action == "archive" || action == "unarchive" || action=="spam" || action=="unspam" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && !safe_id(args[1]) {
         std.sys.Stdio.eprintln("Invalid message ID.")
         return 2
     }

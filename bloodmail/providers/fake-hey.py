@@ -18,9 +18,26 @@ if args[0] == "box":
                               "name":"Hello","created_at":"2026-01-01"}], "next_page":2}
     else:
         data = {"postings":postings, "next_page":None}
+elif args[0] == "search":
+    if "--page" not in args:
+        data = [{"id":12,"topic_id":34,"subject":"Invoice","messages":[
+            {"creator":{"name":"Old","email_address":"old@example.org"},"created_at":"old"},
+            {"creator":{"name":"Ada","email_address":"ada@example.org"},"created_at":"2026-01-01"}]}]
+    elif args[args.index("--page") + 1] == "2":
+        data = [{"id":13,"topic_id":35,"subject":"Second","messages":[
+            {"creator":{"name":"Bea","email_address":"bea@example.org"},"created_at":"2026-01-02"}]}]
+    else:
+        data = []
+    if (root / "hey-repeat").exists():
+        data = [{"id":12,"topic_id":34,"subject":"Invoice","messages":[
+            {"creator":{"name":"Ada","email_address":"ada@example.org"},"created_at":"2026-01-01"}]}]
+elif args[:2] == ["threads", "35"]:
+    data = [{"body":"Second body"}]
 elif args[:2] == ["threads", "34"]:
     data = [{"body":"First"}, {"body":"Second"}]
 elif args[0] == "compose":
+    data = {}
+elif args[0] in ("seen", "unseen", "trash", "spam", "move"):
     data = {}
 else:
     print(json.dumps({"ok":False}))

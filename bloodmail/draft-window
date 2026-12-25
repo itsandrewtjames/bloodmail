@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+exec </dev/null >/dev/null 2>&1 9>&-
+cd "$(dirname "$(readlink -f "$0")")"
+file=$1
+exec 8>"$file.window.lock"
+flock -n 8 || exit 1
+[[ -f $file.window && ! -e $file.returned ]] || exit 1
+return_draft() {
+    if [[ -f $file.window.recover ]]; then mv "$file.window.recover" "$file.window"; fi
+    mv -n "$file.window" "$file.returned"
+}
+trap return_draft EXIT
+./bloodmail "$file.window" --draft-window

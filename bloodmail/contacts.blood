@@ -1,0 +1,750 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct ContactEntry { account: str, name: str = "", email: str }
+
+@derive(std.Json)
+struct ContactFile { version: u64 = 1, entries: Vec<ContactEntry> = [] }
+
+struct ContactRow {
+    name: str
+    email: str
+    stored: bool = false
+    index: u64 = 0
+}
+
+@derive(std.Json)
+struct DavPerson { name: str = "", email: str }
+
+@derive(std.Json)
+struct DavBook { name: str, contacts: u64 = 0 }
+
+@derive(std.Json)
+struct DavResult {
+    enabled: bool = false
+    books: Vec<DavBook> = []
+    contacts: Vec<DavPerson> = []
+    fetchedAt: i64 = 0
+    error: str = ""
+}
+
+struct DavState {
+    server: str = ""
+    user: str = ""
+    result: DavResult = DavResult {}
+    job: str = ""
+    started: i64 = 0
+    next_check: i64 = 0
+    next_refresh: i64 = 0
+    discard: bool = false
+    notice: str = ""
+}
+
+struct ContactsState {
+    dav: DavState = DavState {}
+    entries: Vec<ContactEntry> = []
+    account: str = ""
+    page: str = "Books"
+    picking: bool = false
+    editing: bool = false
+    index: u64 = 0
+    query: ui.TextField = ui.TextField {}
+    name: ui.TextField = ui.TextField {}
+    email: ui.TextField = ui.TextField {}
+    file: ui.TextField = ui.TextField {}
+    snapshot: str = ""
+    writable: bool = false
+    notice: str = ""
+}
+
+enum ContactsMsg {
+    OpenPicker, OpenBooks, NextAccount, Query(ui.FieldChange), New, Edit(u64),
+    Field(u64,ui.FieldChange), Save, Remove, ConfirmRemove, Pick(u64,u64),
+    Import, ReadFile, Back, DavFind, DavRefresh, DavForget
+}
+
+fn contact_email_valid(email: str) -> bool {
+    if email.is_empty() || email.len()>254 {return false}
+    let parts=email.split("@")
+    if parts.len()!=2 || parts[0].is_empty() || !parts[1].contains(".") {return false}
+    for i in 0..email.len() {
+        let c=email.byte(i)
+        if c<=32 || c==127 || c==34 || c==44 || c==59 || c==60 || c==62 || c==92 {return false}
+    }
+    let labels=parts[1].split(".")
+    if labels.len()<2 || labels[labels.len()-1].len()<2 {return false}
+    for label in labels {
+        if label.is_empty() || label.starts_with("-") || label.ends_with("-") {return false}
+        for i in 0..label.len() {
+            let c=label.byte(i)
+            if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45) {return false}
+        }
+    }
+    true
+}
+
+fn contact_name_clean(name: str) -> str {
+    name.replace("\r"," ").replace("\n"," ").replace("\t"," ").trim().clone()
+}
+
+fn contact_store_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !dir.starts_with("/") {return .None}
+    .Some(std.path.join(dir,"contacts.json"))
+}
+
+fn contact_store_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? {return .Some("")}
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?)
+    } catch { _ => .None }
+}
+
+fn dav_host_valid(host: str) -> bool {
+    if host.is_empty() || host.len()>253 || host=="localhost" || host.ends_with(".localhost") ||
+        host=="imap.mail.me.com" || host.starts_with("0x") {return false}
+    let named=false
+    for i in 0..host.len() {
+        let c=host.byte(i)
+        if (c>=97 && c<=122) {named=true}
+        else if !((c>=48 && c<=57) || c==45 || c==46) {return false}
+    }
+    if !named {return false}
+    for part in host.split(".") {
+        if part.is_empty() || part.len()>63 || part.starts_with("-") || part.ends_with("-") {return false}
+    }
+    true
+}
+
+fn dav_profile() -> Option<Profile> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(profile)=saved_profile("imap") else {return .None}
+    let address=lower(profile.fromAddress)
+    if profile.disabled || !dav_host_valid(lower(profile.host)) || profile.user.is_empty() ||
+        address.ends_with("@icloud.com") || address.ends_with("@me.com") || address.ends_with("@mac.com") {return .None}
+    .Some(profile)
+}
+
+fn dav_command(operation: str) -> Option<DavResult> needs { std.sys.Env, std.sys.Process } {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
+    let cmd=std.sys.command("${root}/contacts/carddav")
+    std.sys.arg(mut cmd,operation)
+    std.sys.timeout(mut cmd,3000000000u64)
+    try {
+        let out=std.sys.Process.run(cmd)?
+        if out.timed_out || !(out.status is .Code {code:0}) || out.stdout.len()>16777216 {return .None}
+        .Some(std.json.decode<DavResult>(out.stdout)?)
+    } catch { _ => .None }
+}
+
+fn load_dav(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !s.accounts.contains("imap") || s.accounts.contains("Demo") {return}
+    let profile=dav_profile()
+    let server=if profile is .Some(p) {lower(p.host)} else {""}
+    let user=if profile is .Some(p) {p.user.clone()} else {""}
+    if server!=s.contacts.dav.server || user!=s.contacts.dav.user {s.contacts.dav.discard=true}
+    s.contacts.dav.server=server
+    s.contacts.dav.user=user
+    s.contacts.dav.result=dav_command("read") ?? DavResult {error:"contacts_unavailable"}
+    if !s.contacts.dav.result.error.is_empty() {s.contacts.dav.notice=dav_error(s.contacts.dav.result.error)}
+    if s.contacts.dav.server.is_empty() {s.contacts.dav.result=DavResult {}}
+    s.contacts.dav.next_check=std.time.wall_ns()/1000000000+30
+    if s.contacts.dav.result.enabled {
+        s.contacts.dav.next_refresh=std.num.max(s.contacts.dav.next_refresh,s.contacts.dav.result.fetchedAt+1800)
+    }
+}
+
+fn dav_error(code: str) -> str {
+    match code {
+        "contacts_auth_refused" => "The server or keyring refused the mailbox credential."
+        "contacts_server_changed" => "The mailbox server changed. Find its address books again."
+        "contacts_not_found" => "No address books were found on this server."
+        "contacts_timeout" => "The server took too long to answer."
+        "contacts_network_failed" => "The server could not be reached."
+        "contacts_origin_refused" => "The server requested a different origin. No credentials were sent there."
+        "contacts_response_too_large" => "The address books exceed the size limit."
+        "" => ""
+        _ => "The address books could not be read."
+    }
+}
+
+fn start_dav(mut s: State, operation: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !s.contacts.dav.job.is_empty() || s.contacts.dav.server.is_empty() {return}
+    if operation=="refresh" && !s.contacts.dav.result.enabled {return}
+    let .Some(profile)=dav_profile() else {load_dav(mut s);return}
+    if lower(profile.host)!=s.contacts.dav.server || profile.user!=s.contacts.dav.user {load_dav(mut s);return}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {s.contacts.dav.notice="CardDAV is unavailable.";return}
+    let token="${std.time.wall_ns()}"
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","${root}/contacts/carddav","job",token.clone(),operation.clone(),s.contacts.dav.server.clone(),s.contacts.dav.user.clone()] {
+        std.sys.arg(mut cmd,arg.clone())
+    }
+    std.sys.timeout(mut cmd,2000000000u64)
+    let started=try {let out=std.sys.Process.run(cmd)?;!out.timed_out && (out.status is .Code {code:0})} catch { _ => false }
+    if !started {s.contacts.dav.notice="Cannot start CardDAV discovery.";return}
+    s.contacts.dav.job=token
+    s.contacts.dav.started=std.time.wall_ns()/1000000000
+    s.contacts.dav.next_refresh=s.contacts.dav.started+1800
+    s.contacts.dav.discard=false
+    s.contacts.dav.notice=""
+}
+
+fn forget_dav(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(result) = dav_command("forget") else {s.contacts.dav.notice="Could not stop using address books.";return}
+    if !result.error.is_empty() {s.contacts.dav.notice="Could not stop using address books.";return}
+    s.contacts.dav.result=DavResult {}
+    s.contacts.dav.discard=true
+    s.contacts.dav.notice="Stopped using address books."
+}
+
+fn poll_contacts(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if s.accounts.contains("Demo") || !s.accounts.contains("imap") {return}
+    let now=std.time.wall_ns()/1000000000
+    if !s.contacts.dav.job.is_empty() {
+        let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
+        let path="${dir}/dav-job-${s.contacts.dav.job}.ready"
+        let exists=try {std.sys.Fs.exists(path)?} catch { _ => false }
+        if !exists && now-s.contacts.dav.started<75 {return}
+        let result: Option<DavResult> = if exists {
+            try {
+                let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?
+                .Some(std.json.decode<DavResult>(raw)?)
+            } catch { _ => .None }
+        } else {.None}
+        if exists {try {std.sys.Fs.remove(path)?} catch { _ => {} }}
+        let discarded=s.contacts.dav.discard
+        s.contacts.dav.job=""
+        s.contacts.dav.discard=false
+        load_dav(mut s)
+        if !discarded {
+            s.contacts.dav.notice=if result is .Some(r) {dav_error(r.error)} else {"CardDAV discovery timed out or failed."}
+        }
+        return
+    }
+    if now>=s.contacts.dav.next_check {load_dav(mut s)}
+    if !s.detached && s.contacts.dav.result.enabled && now>=s.contacts.dav.next_refresh {
+        start_dav(mut s,"refresh")
+    }
+}
+
+fn load_contacts(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    s.contacts=ContactsState {}
+    if s.accounts.contains("Demo") {s.contacts.writable=true;return}
+    load_dav(mut s)
+    let .Some(path)=contact_store_path() else {return}
+    let .Some(raw)=contact_store_read(path) else {s.contacts.notice="Cannot read the contacts file. It was left unchanged.";return}
+    if !raw.is_empty() {
+        let file=try {std.json.decode<ContactFile>(raw)?} catch { _ => {s.contacts.notice="The contacts file is invalid. It was left unchanged.";return} }
+        if file.version!=1 || file.entries.len()>10000 {
+            s.contacts.notice="Unsupported contacts file. It was left unchanged."
+            return
+        }
+        for entry in file.entries {
+            if entry.account.is_empty() || !contact_email_valid(entry.email) || entry.name.len()>256 {
+                s.contacts.notice="The contacts file contains an invalid entry. It was left unchanged."
+                s.contacts.entries=[]
+                return
+            }
+            s.contacts.entries.push(entry.clone())
+        }
+    }
+    s.contacts.snapshot=raw
+    s.contacts.writable=true
+}
+
+fn save_contacts(s: State) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !s.contacts.writable {return false}
+    if s.accounts.contains("Demo") {return true}
+    let .Some(path)=contact_store_path() else {return false}
+    let .Some(current)=contact_store_read(path) else {return false}
+    if current!=s.contacts.snapshot {return false}
+    let data=std.json.encode(ContactFile {entries:s.contacts.entries.clone()})
+    if data.len()>16777216 {return false}
+    let file=try {std.sys.AtomicFile.create(path,384)?} catch { _ => return false }
+    try {file.write_all(std.bytes.of_str(data))?} catch { _ => {file.abort();return false} }
+    try {file.commit()?;true} catch { _ => false }
+}
+
+fn contacts_commit(mut s: State, move previous: Vec<ContactEntry>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !save_contacts(s) {
+        s.contacts.entries=move previous
+        s.contacts.notice="Contacts could not be saved. Reopen BloodMail to reload the file and check permissions."
+        return false
+    }
+    s.contacts.snapshot=std.json.encode(ContactFile {entries:s.contacts.entries.clone()})
+    true
+}
+
+fn contact_header_parts(text: str) -> Vec<str> {
+    let parts=Vec.new<str>()
+    let start=0u64
+    let quoted=false
+    let angled=false
+    let escaped=false
+    for i in 0..text.len() {
+        let c=text.byte(i)
+        if escaped {escaped=false;continue}
+        if quoted && c==92 {escaped=true;continue}
+        if c==34 {quoted= !quoted}
+        else if !quoted && c==60 {angled=true}
+        else if !quoted && c==62 {angled=false}
+        if !quoted && !angled && (c==44 || c==59) {
+            parts.push(text[start..i].trim().clone())
+            start=i+1
+        }
+    }
+    parts.push(text[start..].trim().clone())
+    parts
+}
+
+fn contact_complete_recipient(text: str, address: str) -> str {
+    let parts=contact_header_parts(text)
+    let head=Vec.new<str>()
+    for i in 0..parts.len()-1 {head.push(parts[i].clone())}
+    head.push(address.clone())
+    std.text.join(head,", ")
+}
+
+fn contact_name_from_header(raw: str) -> str {
+    let parts=raw.split("<")
+    if parts.len()!=2 {return ""}
+    contact_name_clean(parts[0].replace("\"",""))
+}
+
+fn contact_row_add(mut rows: Vec<ContactRow>, mut seen: Set<str>, name: str, email: str, stored: bool, index: u64) {
+    if rows.len()>=10000 || !contact_email_valid(email) || !seen.insert(lower(email)) {return}
+    rows.push(ContactRow {name:contact_name_clean(name),email:email.clone(),stored,index})
+}
+
+fn contacts_rows(s: State, account: str, query: str) -> Vec<ContactRow> {
+    let all=Vec.new<ContactRow>()
+    let seen=Set.new<str>()
+    for i in 0..s.contacts.entries.len() {
+        let entry=s.contacts.entries[i]
+        if entry.account==account {contact_row_add(mut all,mut seen,entry.name,entry.email,true,i)}
+    }
+    if account=="imap" && s.contacts.dav.result.enabled {
+        for person in s.contacts.dav.result.contacts {
+            contact_row_add(mut all,mut seen,person.name,person.email,false,0)
+        }
+    }
+    for message in s.mail.messages {
+        if message.account!=account || message.folder=="Spam" || message.folder=="Trash" {continue}
+        for list in [message.sender.clone(),message.replyTo.clone(),message.recipient.clone(),message.cc.clone()] {
+            let parts=contact_header_parts(list)
+            if parts.len()>5 {continue}
+            for part in parts {
+                contact_row_add(mut all,mut seen,contact_name_from_header(part),mailbox_address(part),false,0)
+            }
+        }
+    }
+    let q=lower(query.trim())
+    if q.is_empty() {return all}
+    let filtered=Vec.new<ContactRow>()
+    for row in all {
+        if lower(row.name).contains(q) || lower(row.email).contains(q) {filtered.push(row.clone())}
+    }
+    filtered
+}
+
+fn contact_recipient_matches(s: State, source: str, value: str) -> Vec<str> {
+    let parts=contact_header_parts(value)
+    let out=Vec.new<str>()
+    if parts.is_empty() {return out}
+    let query=lower(parts[parts.len()-1].trim())
+    if query.len()<2 {return out}
+    let used=Set.new<str>()
+    for i in 0..parts.len()-1 {let _=used.insert(lower(mailbox_address(parts[i])))}
+    let rows=contacts_rows(s,source,query)
+    for prefix in [true,false] {
+        for row in rows {
+            let is_prefix=lower(row.name).starts_with(query) || lower(row.email).starts_with(query)
+            if is_prefix!=prefix || lower(row.email)==query || !used.insert(lower(row.email)) {continue}
+            out.push(row.email.clone())
+            if out.len()==3 {return out}
+        }
+    }
+    out
+}
+
+fn contact_append(text: str, email: str) -> str {
+    let current=text.trim().clone()
+    for part in contact_header_parts(current) {
+        if lower(mailbox_address(part))==lower(email) {return current}
+    }
+    if current.is_empty() {return email.clone()}
+    if current.ends_with(",") || current.ends_with(";") {return "${current} ${email}"}
+    "${current}, ${email}"
+}
+
+fn vcard_unescape(value: str) -> str {
+    value.replace("\\n"," ").replace("\\N"," ").replace("\\,",",").replace("\\;",";").replace("\\\\","\\").trim().clone()
+}
+
+fn vcard_property(line: str) -> (str,str) {
+    for i in 0..line.len() {
+        if line.byte(i)==58 {
+            let head=lower(line[0..i])
+            let base=head.split(";")[0].split(".")
+            return (base[base.len()-1].clone(),line[i+1..].trim().clone())
+        }
+    }
+    ("","")
+}
+
+fn parse_contact_vcards(data: str, account: str) -> Vec<ContactEntry> {
+    let lines=data.replace("\r\n","\n").replace("\r","\n").replace("\n ","").replace("\n\t","")
+    let out=Vec.new<ContactEntry>()
+    let seen=Set.new<str>()
+    let active=false
+    let name=""
+    let structured=""
+    let emails=Vec.new<str>()
+    for line in lines.split("\n") {
+        let (property,value)=vcard_property(line)
+        if property=="begin" && lower(value)=="vcard" {
+            active=true;name="";structured="";emails=[]
+        } else if active && property=="fn" {name=vcard_unescape(value)}
+        else if active && property=="n" {
+            let parts=value.split(";")
+            if parts.len()>=2 {structured=vcard_unescape("${parts[1]} ${parts[0]}")}
+        } else if active && property=="email" {
+            let email=if lower(value).starts_with("mailto:") {value[7..].clone()} else {value.clone()}
+            if contact_email_valid(email) {emails.push(email)}
+        } else if active && property=="end" && lower(value)=="vcard" {
+            let label=contact_name_clean(if name.is_empty() {structured.clone()} else {name.clone()})
+            if label.len()<=256 {
+                for email in emails {
+                    if out.len()==10000 {return out}
+                    if seen.insert(lower(email)) {out.push(ContactEntry {account:account.clone(),name:label.clone(),email:email.clone()})}
+                }
+            }
+            active=false
+        }
+    }
+    out
+}
+
+fn contacts_default_account(s: State) -> str {
+    if !s.account.is_empty() {return s.account.clone()}
+    if !s.accounts.is_empty() {return s.accounts[0].clone()}
+    "Local"
+}
+
+fn close_contacts(mut s: State) {
+    if s.contacts.page=="Remove" {s.contacts.page="Edit";return}
+    if s.contacts.page=="Edit" || s.contacts.page=="Import" {
+        s.contacts.page=if s.contacts.picking {"Picker"} else {"Books"}
+        s.contacts.notice=""
+        return
+    }
+    s.panel=if s.contacts.picking {"Compose"} else {""}
+    s.contacts.notice=""
+}
+
+fn handle_contacts(mut s: State, msg: ContactsMsg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match msg {
+        .OpenPicker => {
+            s.contacts.picking=true
+            s.contacts.account=if s.source.is_empty() {contacts_default_account(s)} else {s.source.clone()}
+            s.contacts.page="Picker";s.contacts.query.set("");s.contacts.notice="";s.panel="Contacts"
+        }
+        .OpenBooks => {
+            s.contacts.picking=false;s.contacts.account=contacts_default_account(s)
+            s.contacts.page="Books";s.contacts.query.set("");s.contacts.notice="";s.panel="Contacts"
+            if s.contacts.dav.job.is_empty() {load_dav(mut s)}
+        }
+        .NextAccount => {
+            if s.contacts.picking || s.accounts.is_empty() {return}
+            let next=s.accounts[0].clone()
+            for i in 0..s.accounts.len() {
+                if s.accounts[i]==s.contacts.account && i+1<s.accounts.len() {next=s.accounts[i+1].clone()}
+            }
+            s.contacts.account=next;s.contacts.query.set("");s.contacts.notice=""
+        }
+        .Query(change) => {let _=s.contacts.query.apply_change(change)}
+        .New => {
+            s.contacts.editing=false;s.contacts.name.set("");s.contacts.email.set("")
+            s.contacts.page="Edit";s.contacts.notice=""
+        }
+        .Edit(i) => {
+            if s.contacts.picking {return}
+            let rows=contacts_rows(s,s.contacts.account,s.contacts.query.value)
+            if i>=rows.len() {return}
+            let row=rows[i]
+            s.contacts.editing=row.stored;s.contacts.index=row.index
+            s.contacts.name.set(row.name);s.contacts.email.set(row.email)
+            s.contacts.page="Edit";s.contacts.notice=""
+        }
+        .Field(i,change) => {
+            if i==0 {let _=s.contacts.name.apply_change(change)}
+            else if i==1 {let _=s.contacts.email.apply_change(change)}
+            else if i==2 {let _=s.contacts.file.apply_change(change)}
+        }
+        .Save => {
+            let email=s.contacts.email.value.trim().clone()
+            let name=contact_name_clean(s.contacts.name.value)
+            if !contact_email_valid(email) || name.len()>256 {s.contacts.notice="Enter a valid email and a name under 257 bytes.";return}
+            for i in 0..s.contacts.entries.len() {
+                let entry=s.contacts.entries[i]
+                if entry.account==s.contacts.account && lower(entry.email)==lower(email) &&
+                    (!s.contacts.editing || i!=s.contacts.index) {s.contacts.notice="This address is already saved.";return}
+            }
+            if !s.contacts.editing && s.contacts.entries.len()>=10000 {s.contacts.notice="The contact limit has been reached.";return}
+            let before=s.contacts.entries.clone()
+            let entry=ContactEntry {account:s.contacts.account.clone(),name,email}
+            if s.contacts.editing && s.contacts.index<s.contacts.entries.len() {s.contacts.entries[s.contacts.index]=move entry}
+            else {s.contacts.entries.push(move entry)}
+            if contacts_commit(mut s,move before) {
+                s.contacts.page=if s.contacts.picking {"Picker"} else {"Books"}
+                s.contacts.notice="Contact saved."
+            }
+        }
+        .Remove => {if s.contacts.editing {s.contacts.page="Remove"}}
+        .ConfirmRemove => {
+            if !s.contacts.editing || s.contacts.index>=s.contacts.entries.len() || s.contacts.entries[s.contacts.index].account!=s.contacts.account {return}
+            let before=s.contacts.entries.clone()
+            let kept=Vec.new<ContactEntry>()
+            for i in 0..s.contacts.entries.len() {if i!=s.contacts.index {kept.push(s.contacts.entries[i].clone())}}
+            s.contacts.entries=move kept
+            if contacts_commit(mut s,move before) {s.contacts.page="Books";s.contacts.notice="Saved contact removed."}
+        }
+        .Pick(i,field) => {
+            if !s.contacts.picking || !(field==0 || field==3 || field==4) || field>=s.fields.len() {return}
+            let rows=contacts_rows(s,s.contacts.account,s.contacts.query.value)
+            if i>=rows.len() {return}
+            let next=contact_append(s.fields[field].value,rows[i].email)
+            if next!=s.fields[field].value {s.fields[field].set(next);s.dirty=true}
+            s.suggestions=[]
+            s.contacts.notice="Added to the message."
+        }
+        .Import => {s.contacts.page="Import";s.contacts.file.set("");s.contacts.notice=""}
+        .ReadFile => {
+            let path=s.contacts.file.value.trim().clone()
+            if !path.starts_with("/") || path.contains("\n") || path.contains("\r") {s.contacts.notice="Enter an absolute path to a vCard file.";return}
+            let raw=try {std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?} catch { _ => {s.contacts.notice="Cannot read this file. Select a regular UTF-8 vCard file under 16 MiB.";return} }
+            let entries=parse_contact_vcards(raw,s.contacts.account)
+            if entries.is_empty() {s.contacts.notice="No valid vCard email addresses were found.";return}
+            let before=s.contacts.entries.clone()
+            let seen=Set.new<str>()
+            for entry in s.contacts.entries {if entry.account==s.contacts.account {let _=seen.insert(lower(entry.email))}}
+            let count=s.contacts.entries.len()
+            for entry in entries {
+                if s.contacts.entries.len()>=10000 {break}
+                if seen.insert(lower(entry.email)) {s.contacts.entries.push(entry.clone())}
+            }
+            let added=s.contacts.entries.len()-count
+            if contacts_commit(mut s,move before) {
+                s.contacts.page=if s.contacts.picking {"Picker"} else {"Books"}
+                s.contacts.notice="Imported ${added} new addresses."
+            }
+        }
+        .DavFind => {start_dav(mut s,"find")}
+        .DavRefresh => {start_dav(mut s,"refresh")}
+        .DavForget => {forget_dav(mut s)}
+        .Back => {close_contacts(mut s)}
+    }
+}
+
+fn contacts_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.StyleId, primary: ui.StyleId, hint: ui.StyleId) {
+    v.text_box("account","Address book    ${mailbox_name(s.contacts.account)}",.Fill,.Hug,hint)
+    if s.contacts.page=="Picker" || s.contacts.page=="Books" {
+        if !s.contacts.picking && s.accounts.len()>1 {v.button_box("account-next","Change account",.Fill,.Hug,btn,.Contacts(.NextAccount))}
+        v.text_field("query","Search contacts",s.contacts.query,ui.FieldSpec {style:field},{move c => Msg.Contacts(.Query(move c))})
+        let rows=contacts_rows(s,s.contacts.account,s.contacts.query.value)
+        v.scroll("contacts-list",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+            if rows.is_empty() {v.text_box("empty","No matching contacts.",.Fill,.Hug,hint)}
+            for i in 0..rows.len() {
+                if i==100 {v.text_box("limit","Showing the first 100 results. Refine the search.",.Fill,.Hug,hint);break}
+                let row=rows[i]
+                v.text_box("name-${i}",if row.name.is_empty() {row.email.clone()} else {"${row.name}  ·  ${row.email}"},.Fill,.Hug,hint)
+                if s.contacts.picking {
+                    v.row("pick-${i}",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+                        for target in [0u64,3u64,4u64] {
+                            let title=if target==0 {"+ To"} else if target==3 {"+ Cc"} else {"+ Bcc"}
+                            v.button_box("target-${target}",title,.Hug,.Hug,btn,.Contacts(.Pick(i,target)))
+                        }
+                    }
+                } else {
+                    v.button_box("edit-${i}",if row.stored {"Edit saved contact"} else {"Save contact…"},.Fill,.Hug,btn,.Contacts(.Edit(i)))
+                }
+            }
+        }
+        if !s.contacts.picking && s.contacts.account=="imap" && !s.contacts.dav.server.is_empty() {
+            let dav=s.contacts.dav
+            v.text_box("dav-title","Address books on ${dav.server}",.Fill,.Hug,hint)
+            if dav.result.enabled {
+                let names=Vec.new<str>()
+                for book in dav.result.books {names.push("${book.name} (${book.contacts})")}
+                v.text_box("dav-books","${std.text.join(names, ", ")} · ${dav.result.contacts.len()} addresses",.Fill,.Hug,hint)
+                if !dav.job.is_empty() {v.text_box("dav-loading","Refreshing address books…",.Fill,.Hug,hint)}
+                else {v.button_box("dav-refresh","Refresh address books",.Fill,.Hug,btn,.Contacts(.DavRefresh))}
+                v.button_box("dav-forget","Stop using address books",.Fill,.Hug,btn,.Contacts(.DavForget))
+            } else if !dav.job.is_empty() {
+                v.text_box("dav-loading","Looking for address books…",.Fill,.Hug,hint)
+                v.button_box("dav-forget","Stop using address books",.Fill,.Hug,btn,.Contacts(.DavForget))
+            } else {
+                v.text_box("dav-consent","Find address books on ${dav.server} to suggest their people. This sends the mailbox password to that server over HTTPS now and at most every 30 minutes while BloodMail is open.",.Fill,.Hug,hint)
+                v.button_box("dav-find","Find address books",.Fill,.Hug,btn,.Contacts(.DavFind))
+            }
+            if !dav.notice.is_empty() {v.text_box("dav-notice",dav.notice,.Fill,.Hug,hint)}
+        }
+        if !s.contacts.picking {
+            v.row("actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                v.button_box("new","Add contact",.Hug,.Hug,primary,.Contacts(.New))
+                v.button_box("import","Import vCard…",.Hug,.Hug,btn,.Contacts(.Import))
+            }
+        }
+    } else if s.contacts.page=="Edit" {
+        v.text_field("name","Name",s.contacts.name,ui.FieldSpec {style:field},{move c => Msg.Contacts(.Field(0,move c))})
+        v.text_field("email","Email address",s.contacts.email,ui.FieldSpec {style:field},{move c => Msg.Contacts(.Field(1,move c))})
+        v.button_box("save","Save contact",.Fill,.Hug,primary,.Contacts(.Save))
+        if s.contacts.editing {v.button_box("remove","Remove contact…",.Fill,.Hug,btn,.Contacts(.Remove))}
+        v.button_box("back","Back",.Fill,.Hug,btn,.Contacts(.Back))
+    } else if s.contacts.page=="Remove" {
+        v.text_box("confirm","Remove this saved contact from the address book? Addresses in mail remain available.",.Fill,.Hug,hint)
+        v.button_box("remove","Remove saved contact",.Fill,.Hug,primary,.Contacts(.ConfirmRemove))
+        v.button_box("back","Cancel",.Fill,.Hug,btn,.Contacts(.Back))
+    } else if s.contacts.page=="Import" {
+        v.text_box("help","Import addresses from a local UTF-8 vCard (.vcf) file. Existing saved addresses are kept.",.Fill,.Hug,hint)
+        v.text_field("file","Absolute path to vCard",s.contacts.file,ui.FieldSpec {style:field},{move c => Msg.Contacts(.Field(2,move c))})
+        v.button_box("import","Import addresses",.Fill,.Hug,primary,.Contacts(.ReadFile))
+        v.button_box("back","Back",.Fill,.Hug,btn,.Contacts(.Back))
+    }
+    if !s.contacts.notice.is_empty() {v.text_box("notice",s.contacts.notice,.Fill,.Hug,hint)}
+}
+
+test "contact search combines saved addresses and account mail without exposing Bcc or other mailboxes" {
+    let first=Letter {id:"1",sender:"Ada Lovelace <ada@example.org>",recipient:"Lee <lee@example.org>",cc:"Grace <grace@example.org>",bcc:"hidden@example.org",account:"work",subject:"",body:""}
+    let mail=Mailbox {messages:[first.clone(),Letter {id:"2",sender:"Other <ada@private.org>",account:"personal",..first.clone()},Letter {id:"3",sender:"Spam <adspam@example.org>",folder:"Spam",..first.clone()}]}
+    let state=State {theme:dark_palette(),path:"unused",mail,contacts:ContactsState {entries:[ContactEntry {account:"work",name:"Adam",email:"adam@example.org"}]}}
+    let found=contact_recipient_matches(state,"work","lee@example.org, ad")
+    assert found.len()==2
+    assert found[0]=="adam@example.org"
+    assert found[1]=="ada@example.org"
+    assert contacts_rows(state,"work","grace").len()==1
+    assert contacts_rows(state,"work","hidden").is_empty()
+    assert contacts_rows(state,"work","adspam").is_empty()
+    assert contacts_rows(state,"personal","adam").is_empty()
+    assert contact_recipient_matches(state,"work","ada@example.org, ad").len()==1
+}
+
+test "contact picker appends to each recipient field without duplicates and returns to compose" {
+    provide {std.sys.Host} {
+        let state=State {theme:dark_palette(),path:"unused",mail:Mailbox {},source:"work",panel:"Compose",contacts:ContactsState {entries:[ContactEntry {account:"work",name:"Ada",email:"ada@example.org"},ContactEntry {account:"personal",name:"Other",email:"other@example.org"}]}}
+        for _ in 0..5u64 {state.fields.push(ui.TextField {})}
+        state.fields[0].set("lee@example.org")
+        handle_contacts(mut state,.OpenPicker)
+        assert state.panel=="Contacts" && state.contacts.account=="work"
+        handle_contacts(mut state,.Pick(0,0))
+        handle_contacts(mut state,.Pick(0,0))
+        handle_contacts(mut state,.Pick(0,3))
+        handle_contacts(mut state,.Pick(0,4))
+        assert state.fields[0].value=="lee@example.org, ada@example.org"
+        assert state.fields[3].value=="ada@example.org"
+        assert state.fields[4].value=="ada@example.org"
+        assert state.dirty
+        close_contacts(mut state)
+        assert state.panel=="Compose"
+    }
+}
+
+test "contacts persist by account and stale editors cannot overwrite newer changes" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bloodmail_contacts_test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide {std.sys.Env.Test} {
+            std.sys.Env.Test.set("BLOODMAIL_DIR",tmp.path())
+            let state=State {theme:dark_palette(),path:"unused",mail:Mailbox {},account:"work"}
+            load_contacts(mut state)
+            handle_contacts(mut state,.OpenBooks)
+            handle_contacts(mut state,.New)
+            state.contacts.name.set("Ada")
+            state.contacts.email.set("ada@example.org")
+            handle_contacts(mut state,.Save)
+            assert state.contacts.entries.len()==1
+            let other=State {theme:dark_palette(),path:"unused",mail:Mailbox {},account:"personal"}
+            load_contacts(mut other)
+            assert other.contacts.entries.len()==1
+            handle_contacts(mut other,.OpenBooks)
+            assert contacts_rows(other,"personal","").is_empty()
+            handle_contacts(mut other,.New)
+            other.contacts.name.set("Grace")
+            other.contacts.email.set("grace@example.org")
+            handle_contacts(mut other,.Save)
+            assert other.contacts.entries.len()==2
+            handle_contacts(mut state,.Edit(0))
+            state.contacts.name.set("Stale")
+            handle_contacts(mut state,.Save)
+            assert state.contacts.page=="Edit"
+            assert state.contacts.entries[0].name=="Ada"
+            load_contacts(mut state)
+            handle_contacts(mut state,.OpenBooks)
+            handle_contacts(mut state,.Edit(0))
+            state.contacts.name.set("Ada Lovelace")
+            handle_contacts(mut state,.Save)
+            handle_contacts(mut state,.Edit(0))
+            handle_contacts(mut state,.Remove)
+            assert state.contacts.entries.len()==2
+            handle_contacts(mut state,.ConfirmRemove)
+            assert state.contacts.entries.len()==1
+            load_contacts(mut state)
+            assert state.contacts.entries.len()==1
+            assert state.contacts.entries[0].account=="personal"
+            assert state.contacts.entries[0].email=="grace@example.org"
+        }
+    }
+}
+
+test "vCard import unfolds values, accepts multiple addresses, and ignores incomplete cards" {
+    let data="BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\\, Countess\r\nitem1.EMAIL;TYPE=work:mailto:ada@exam\r\n ple.org\r\nEMAIL:ada@home.org\r\nEND:VCARD\r\nBEGIN:VCARD\r\nN:Hopper;Grace;;;\r\nEMAIL:grace@example.org\r\nEND:VCARD\r\nBEGIN:VCARD\r\nFN:Incomplete\r\nEMAIL:bad@example.org"
+    let entries=parse_contact_vcards(data,"work")
+    assert entries.len()==3
+    assert entries[0].name=="Ada, Countess" && entries[0].email=="ada@example.org"
+    assert entries[1].email=="ada@home.org"
+    assert entries[2].name=="Grace Hopper" && entries[2].account=="work"
+    assert !contact_email_valid("x\nBcc: bad@example.org")
+}
+
+test "recipient completion preserves commas inside quoted names" {
+    let text="\"Lovelace, Ada\" <ada@example.org>; gr"
+    let result=contact_complete_recipient(text,"grace@example.org")
+    assert result=="\"Lovelace, Ada\" <ada@example.org>, grace@example.org"
+    assert contact_append("\"Lovelace, Ada\" <ada@example.org>","ADA@example.org")=="\"Lovelace, Ada\" <ada@example.org>"
+    let state=State {theme:dark_palette(),path:"unused",mail:Mailbox {messages:[
+        Letter {id:"1",sender:"\"Lovelace, Ada\" <ada@example.org>",account:"work",subject:"",body:""}
+    ]}}
+    let rows=contacts_rows(state,"work","Lovelace")
+    assert rows.len()==1
+    assert rows[0].name=="Lovelace, Ada"
+}
+
+test "vCard import saves only new addresses in the selected account" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bloodmail_vcard_test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide {std.sys.Env.Test} {
+            std.sys.Env.Test.set("BLOODMAIL_DIR",tmp.path())
+            let path=std.path.join(tmp.path(),"people.vcf")
+            let content="BEGIN:VCARD\nFN:Ada\nEMAIL:ada@example.org\nEND:VCARD\nBEGIN:VCARD\nFN:Grace\nEMAIL:grace@example.org\nEND:VCARD"
+            let f=try {std.sys.AtomicFile.create(path,384)?} catch { _ => {assert false;return} }
+            try {f.write_all(std.bytes.of_str(content))?} catch { _ => {f.abort();assert false;return} }
+            let written=try {f.commit()?;true} catch { _ => false }
+            assert written
+            let state=State {theme:dark_palette(),path:"unused",mail:Mailbox {},account:"work"}
+            load_contacts(mut state)
+            handle_contacts(mut state,.OpenBooks)
+            handle_contacts(mut state,.Import)
+            state.contacts.file.set(path)
+            handle_contacts(mut state,.ReadFile)
+            assert state.contacts.entries.len()==2
+            assert state.contacts.entries[0].account=="work"
+            handle_contacts(mut state,.Import)
+            state.contacts.file.set(path)
+            handle_contacts(mut state,.ReadFile)
+            assert state.contacts.entries.len()==2
+            load_contacts(mut state)
+            assert contacts_rows(state,"work","Grace").len()==1
+            assert contacts_rows(state,"personal","Grace").is_empty()
+        }
+    }
+}

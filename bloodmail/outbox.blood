@@ -1,0 +1,100 @@
+namespace bloodmail
+
+fn undo_seconds(value:i64) -> i64 { std.num.clamp(value,0i64,60i64) }
+
+fn outbox_token(value:str) -> bool {
+    if value.len()!=19 {return false}
+    for i in 0..value.len() {
+        if value.byte(i)<48 || value.byte(i)>57 {return false}
+    }
+    true
+}
+
+fn queue_delivery(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {s.notice="Launcher required.";return}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {s.notice="Missing data directory.";return}
+    let m=draft_message(s)
+    if !can_send(m.account) || s.panel!="Confirm" {return}
+    let now=std.time.wall_ns()
+    let token="${now}"
+    if !outbox_token(token) {s.notice="Check your clock.";return}
+    let path="${dir}/job-${token}"
+    m.sendToken=token.clone()
+    m.sendDue=now/1000000000+s.delay
+    if !store_draft(mut s,m) {return}
+    s.panel=""
+    s.pending=.Some(m.clone())
+    let started=try {
+        std.sys.Fs.write_atomic("${path}.queued",std.bytes.of_str(envelope(m)))?
+        let cmd=std.sys.command("setsid")
+        for arg in ["-f","${root}/worker",token.clone(),"queue",m.account.clone(),"${s.delay}"] {std.sys.arg(mut cmd,arg.clone())}
+        std.sys.timeout(mut cmd,2000000000u64)
+        let r=std.sys.Process.run(cmd)?
+        !r.timed_out && (r.status is .Code {code:0})
+    } catch { _ => false }
+    if !started {
+        cancel_latest(mut s)
+        s.notice="Delivery could not be confirmed. Check Sent before retrying."
+        return
+    }
+    s.notice=if s.delay==0 {"Sending…"} else {"Sending in ${s.delay} seconds"}
+}
+
+// Removing the queued file and the worker claiming it by rename are mutually exclusive.
+fn cancel_latest(mut s:State) needs {std.sys.Fs,std.sys.Env} {
+    let .Some(m)=s.pending else {return}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
+    if !outbox_token(m.sendToken) {return}
+    let path="${dir}/job-${m.sendToken}"
+    try {std.sys.Fs.remove("${path}.queued")?} catch { _ => {s.notice="Delivery already started.";return} }
+    for i in 0..s.mail.messages.len() {
+        if s.mail.messages[i].sendToken==m.sendToken {
+            s.mail.messages[i].sendToken=""
+            s.mail.messages[i].sendDue=0
+        }
+    }
+    s.pending=.None
+    s.undo=.None
+    s.notice=if write_box(s.path,s.mail) {"Send canceled. Draft saved."} else {"Canceled. Cache update failed."}
+}
+
+fn poll_outbox(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
+    s.pending=.None
+    let receipts=Vec.new<str>()
+    for i in 0..s.mail.messages.len() {
+        let m=s.mail.messages[i]
+        if m.folder!="Drafts" || !outbox_token(m.sendToken) {continue}
+        let path="${dir}/job-${m.sendToken}"
+        let ok=try {std.sys.Fs.exists("${path}.ready")?} catch { _ => false }
+        let failed=try {std.sys.Fs.exists("${path}.failed")?} catch { _ => false }
+        if !ok && !failed && now<m.sendDue+240 {
+            if s.pending.is_none() {s.pending=.Some(m.clone())}
+            continue
+        }
+        if ok {
+            s.mail.messages[i].draftId=""
+            s.mail.messages[i].localEdits=false
+            s.mail.messages[i].folder="Sent"
+            s.mail.messages[i].date="Sent"
+            receipts.push("${path}.ready")
+            s.notice="Sent"
+        } else {
+            receipts.push("${path}.failed")
+            s.notice="Delivery unconfirmed. Check Sent before retrying. Draft saved."
+        }
+        s.mail.messages[i].sendToken=""
+        s.mail.messages[i].sendDue=0
+    }
+    if receipts.is_empty() {return}
+    s.undo=.None
+    refresh(mut s)
+    if !write_box(s.path,s.mail) {s.notice="Delivery result could not be saved.";return}
+    for path in receipts {try {std.sys.Fs.remove(path)?} catch { _ => {} }}
+}
+
+test "outbox limits and cache token checks" {
+    assert undo_seconds(-4)==0 && undo_seconds(17)==17 && undo_seconds(90)==60
+    assert outbox_token("1798000000000000000")
+    assert !outbox_token("../../1234567890000") && !outbox_token("")
+}

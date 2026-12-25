@@ -89,7 +89,31 @@ fn imap_request(handle: i64, command: str) -> Option<Vec<str>> needs { Transport
     .None
 }
 
-fn imap_connect(host: str, port: u64, user: str, password: str) -> i64 needs { Transport } {
+fn xoauth_response(user:str,access:str) -> str {
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_str("user=${user}")
+    bytes.push_byte(1)
+    bytes.push_str("auth=Bearer ${access}")
+    bytes.push_byte(1)
+    bytes.push_byte(1)
+    std.enc.base64_str(bytes.view_of(),.Standard)
+}
+
+fn imap_oauth(handle:i64,user:str,access:str) -> bool needs {Transport} {
+    if !write_wire(handle,"B001 AUTHENTICATE XOAUTH2\r\n") {return false}
+    let .Some(prompt)=read_line(handle) else {return false}
+    if !prompt.starts_with("+") {return false}
+    let response=xoauth_response(user,access)
+    if !write_wire(handle,"${response}\r\n") {return false}
+    for _ in 0..50 {
+        let .Some(line)=read_line(handle) else {return false}
+        if line.starts_with("B001 ") {return line.starts_with("B001 OK")}
+        if line.starts_with("+") {let _=write_wire(handle,"\r\n");return false}
+    }
+    false
+}
+
+fn imap_connect(host: str, port: u64, user: str, password: str) -> i64 needs { Transport,std.sys.Env } {
     let .Some(q_user) = quoted_imap(user) else { return 0 }
     let .Some(q_password) = quoted_imap(password) else { return 0 }
     if host.is_empty() || user.is_empty() || password.is_empty() || port == 0 { return 0 }
@@ -102,6 +126,10 @@ fn imap_connect(host: str, port: u64, user: str, password: str) -> i64 needs { T
         if imap_request(handle, "STARTTLS").is_none() || Transport.tls(handle, std.bytes.of_str(host)) != 1 {
             Transport.close(handle); return 0
         }
+    }
+    if setting("BLOODMAIL_MAIL_AUTH","")=="xoauth2" {
+        if !imap_oauth(handle,user,password) {Transport.close(handle);return 0}
+        return handle
     }
     if imap_request(handle, "LOGIN ${q_user} ${q_password}").is_none() { Transport.close(handle); return 0 }
     handle

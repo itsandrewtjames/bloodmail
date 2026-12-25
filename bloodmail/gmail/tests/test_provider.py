@@ -233,6 +233,8 @@ class ProviderTest(unittest.TestCase):
         self.connect()
         expected = {
             "archive": {"removeLabelIds": ["INBOX"], "addLabelIds": []},
+            "spam": {"removeLabelIds": ["INBOX"], "addLabelIds": ["SPAM"]},
+            "unspam": {"removeLabelIds": ["SPAM"], "addLabelIds": ["INBOX"]},
             "unarchive": {"removeLabelIds": [], "addLabelIds": ["INBOX"]},
             "read": {"removeLabelIds": ["UNREAD"], "addLabelIds": []},
             "unread": {"removeLabelIds": [], "addLabelIds": ["UNREAD"]},

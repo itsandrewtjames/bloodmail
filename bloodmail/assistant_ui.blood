@@ -11,12 +11,21 @@ struct AssistantAnswer { answer: str, draft: Option<AssistantDraft> = .None }
 
 @derive(std.Json)
 struct AssistantRequest {
-    agent: str, sender: str, subject: str, body: str, question: str,
+    agent: str, model: str = "", sender: str, subject: str, body: str, question: str,
     consent: bool, history: Vec<AssistantTurn>
 }
 
 @derive(std.Json)
-struct AssistantChat { agent: str, turns: Vec<AssistantTurn> = [] }
+struct AssistantChat {
+    agent: str
+    model: str = ""
+    provider: str = ""
+    revision: i64 = 0
+    turns: Vec<AssistantTurn> = []
+}
+
+@derive(std.Json)
+struct AssistantPreferences { agent: str = "opencode", model: str = "", revision: i64 = 0 }
 
 @derive(std.Json)
 struct AssistantRecord {
@@ -29,7 +38,11 @@ struct AssistantRecord {
 struct AssistantIdentity { account: str, message_id: str }
 
 struct AssistantState {
-    agent: str = "codex"
+    agent: str = "opencode"
+    model: str = ""
+    model_field: ui.TextField = ui.TextField {}
+    revision: i64 = 0
+    settings_loaded: bool = false
     question: ui.TextField = ui.TextField {}
     record: Option<AssistantRecord> = .None
     page: str = ""
@@ -54,6 +67,66 @@ fn private_assistant_dir(base: str) -> Option<str> needs { std.sys.Fs } {
 fn assistant_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let .Some(base) = std.sys.Env.var("BLOODMAIL_DIR") else { return .None }
     private_assistant_dir(base)
+}
+
+fn assistant_agent_valid(agent: str) -> bool {
+    agent=="system" || agent=="opencode" || agent=="codex" || agent=="claude"
+}
+
+fn assistant_model_valid(model: str) -> bool {
+    if model.is_empty() {return true}
+    if model.len()>200 {return false}
+    for i in 0..model.len() {
+        let c=model.byte(i)
+        let alnum=(c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122)
+        if !alnum && (i==0 || c>127 || !"-._/:#@+".contains(model[i..i+1])) {return false}
+    }
+    true
+}
+
+fn assistant_provider(agent: str) -> Option<str> needs { std.sys.Process } {
+    if agent!="system" {return if assistant_agent_valid(agent) {.Some(agent.clone())} else {.None}}
+    let cmd=std.sys.command("omarchy-default-agent")
+    std.sys.timeout(mut cmd,5000000000u64)
+    try {
+        let result=std.sys.Process.run(cmd)?
+        let name=result.stdout.trim().clone()
+        if result.timed_out || !(result.status is .Code {code:0}) ||
+            (name!="codex" && name!="claude" && name!="opencode") {return .None}
+        .Some(name)
+    } catch { _ => .None }
+}
+
+fn read_assistant_preferences(dir: str) -> Option<AssistantPreferences> needs { std.sys.Fs } {
+    let path=std.path.join(dir,"settings.json")
+    let exists=try {std.sys.Fs.exists(path)?} catch { _ => return .None }
+    if !exists {return .Some(AssistantPreferences {})}
+    try {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,4096)?.to_str()?
+        let prefs=std.json.decode<AssistantPreferences>(raw)?
+        if !assistant_agent_valid(prefs.agent) || !assistant_model_valid(prefs.model) || prefs.revision<0 {return .None}
+        .Some(prefs)
+    } catch { _ => .None }
+}
+
+fn write_assistant_preferences(dir: str, prefs: AssistantPreferences) -> bool needs { std.sys.Fs } {
+    if !assistant_agent_valid(prefs.agent) || !assistant_model_valid(prefs.model) {return false}
+    let path=std.path.join(dir,"settings.json")
+    let file=try {std.sys.AtomicFile.create(path,384)?} catch { _ => return false }
+    try {file.write_all(std.bytes.of_str(std.json.encode(prefs)))?} catch { _ => {file.abort();return false} }
+    try {file.commit()?;true} catch { _ => false }
+}
+
+fn load_assistant_preferences(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if s.assistant.settings_loaded {return true}
+    let .Some(dir)=assistant_dir() else {return false}
+    let .Some(prefs)=read_assistant_preferences(dir) else {s.notice="Cannot read assistant settings.";return false}
+    s.assistant.agent=prefs.agent.clone()
+    s.assistant.model=prefs.model.clone()
+    s.assistant.model_field.set(prefs.model)
+    s.assistant.revision=prefs.revision
+    s.assistant.settings_loaded=true
+    true
 }
 
 fn assistant_record_path(dir: str, account: str, message_id: str) -> str {
@@ -81,7 +154,9 @@ fn read_assistant_record(dir: str, account: str, message_id: str) -> Option<Assi
         if record.account != account || record.message_id != message_id { return .None }
         if record.chats.len() > 100 { return .None }
         for chat in record.chats {
-            if (chat.agent != "codex" && chat.agent != "claude") || chat.turns.len() > 100 { return .None }
+            if !assistant_agent_valid(chat.agent) || !assistant_model_valid(chat.model) ||
+                ( !chat.provider.is_empty() && (!assistant_agent_valid(chat.provider) || chat.provider=="system")) ||
+                chat.revision<0 || chat.turns.len() > 100 { return .None }
             for turn in chat.turns {
                 if turn.role != "user" && turn.role != "assistant" { return .None }
             }
@@ -104,13 +179,19 @@ fn current_chat(record: AssistantRecord) -> Option<AssistantChat> {
     if record.chats.is_empty() { .None } else { .Some(record.chats[record.chats.len()-1].clone()) }
 }
 
-fn fresh_chat(record: AssistantRecord, agent: str) -> AssistantRecord {
-    let next = record.clone()
-    if next.chats.is_empty() { next.chats.push(AssistantChat { agent: agent.clone() }); return next }
-    let last = next.chats.len()-1
-    if next.chats[last].turns.is_empty() { next.chats[last].agent = agent.clone() }
-    else { next.chats.push(AssistantChat { agent: agent.clone() }) }
+fn fresh_chat(record: AssistantRecord, agent: str, model: str, revision: i64, provider: str) -> AssistantRecord {
+    let next=record.clone()
+    let chat=AssistantChat {agent:agent.clone(),model:model.clone(),revision,provider:provider.clone()}
+    if next.chats.is_empty() {next.chats.push(chat);return next}
+    let last=next.chats.len()-1
+    if next.chats[last].turns.is_empty() {next.chats[last]=chat}
+    else {next.chats.push(chat)}
     next
+}
+
+fn matching_chat(chat: AssistantChat, s: State, provider: str) -> bool {
+    chat.agent==s.assistant.agent && chat.model==s.assistant.model &&
+    chat.revision==s.assistant.revision && (chat.provider.is_empty() || chat.provider==provider)
 }
 
 fn assistant_matches(record: AssistantRecord, m: Letter) -> bool {
@@ -119,6 +200,7 @@ fn assistant_matches(record: AssistantRecord, m: Letter) -> bool {
 
 fn open_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     if !s.assistant.job.is_empty() || s.rows.is_empty() || s.selected >= s.rows.len() { return }
+    if !load_assistant_preferences(mut s) {s.notice="Assistant settings are unavailable.";return}
     let m = s.mail.messages[s.rows[s.selected]]
     if s.assistant.record is .Some(record) {
         if assistant_matches(record, m) { return }
@@ -133,23 +215,39 @@ fn open_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs } {
         s.notice = "Cannot read private assistant history."
         return
     }
-    if current_chat(record) is .Some(chat) { s.assistant.agent = chat.agent.clone() }
     s.assistant.record = .Some(record)
 }
 
-fn select_assistant(mut s: State, agent: str) needs { std.sys.Env, std.sys.Fs } {
-    if !s.assistant.job.is_empty() || (agent != "codex" && agent != "claude") { return }
-    open_assistant(mut s)
-    if agent == s.assistant.agent { return }
-    let .Some(record) = s.assistant.record else { return }
-    let next = fresh_chat(record, agent)
-    let .Some(dir) = assistant_dir() else { s.notice = "Assistant storage is unavailable."; return }
-    if !write_assistant_record(dir, next) { s.notice = "Cannot save private assistant history."; return }
-    s.assistant.record = .Some(next)
-    s.assistant.agent = agent.clone()
-    s.assistant.draft = .None
-    s.assistant.page = ""
-    s.notice = "Started a fresh chat with ${s.assistant.agent}."
+fn update_assistant_preferences(mut s: State, agent: str, model: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !s.assistant.job.is_empty() || !assistant_agent_valid(agent) || !assistant_model_valid(model) {return}
+    if !load_assistant_preferences(mut s) {s.notice="Assistant settings are unavailable.";return}
+    if agent==s.assistant.agent && model==s.assistant.model {return}
+    let .Some(dir)=assistant_dir() else {s.notice="Assistant storage is unavailable.";return}
+    let revision=std.time.wall_ns()
+    let prefs=AssistantPreferences {agent:agent.clone(),model:model.clone(),revision}
+    if !write_assistant_preferences(dir,prefs) {s.notice="Cannot save assistant settings.";return}
+    s.assistant.agent=agent.clone()
+    s.assistant.model=model.clone()
+    s.assistant.model_field.set(model)
+    s.assistant.revision=revision
+    s.assistant.draft=.None
+    s.assistant.page=""
+    if s.assistant.record is .Some(record) {
+        let next=fresh_chat(record,agent,s.assistant.model,revision,"")
+        if write_assistant_record(dir,next) {s.assistant.record=.Some(next)}
+        else {s.notice="Settings saved. Cannot save the new chat.";return}
+    }
+    s.notice="Settings saved. The next question starts a fresh chat."
+}
+
+fn select_assistant(mut s: State, agent: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    update_assistant_preferences(mut s,agent,s.assistant.model.clone())
+}
+
+fn save_assistant_model(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let model=s.assistant.model_field.value.trim().clone()
+    if !assistant_model_valid(model) {s.notice="Use a model ID without spaces or control characters, up to 200 characters.";return}
+    update_assistant_preferences(mut s,s.assistant.agent.clone(),model)
 }
 
 fn assistant_command(mut s: State, question: str) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -165,7 +263,7 @@ fn assistant_command(mut s: State, question: str) -> bool needs { std.sys.Env, s
     } else if question == "/clear" {
         let .Some(record) = s.assistant.record else { s.notice = "Assistant history is unavailable."; return true }
         let .Some(dir) = assistant_dir() else { s.notice = "Assistant storage is unavailable."; return true }
-        let next = fresh_chat(record, s.assistant.agent)
+        let next = fresh_chat(record, s.assistant.agent,s.assistant.model,s.assistant.revision,"")
         if !write_assistant_record(dir, next) { s.notice = "Cannot save private assistant history."; return true }
         s.assistant.record = .Some(next)
         s.assistant.draft = .None
@@ -191,10 +289,17 @@ fn ask_mail(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
     let .Some(record) = s.assistant.record else { s.notice = "Assistant history is unavailable."; return }
     let m = s.mail.messages[s.rows[s.selected]]
     if !assistant_matches(record, m) { s.notice = "Select the original message first."; return }
-    let history = if current_chat(record) is .Some(chat) { chat.turns.clone() } else { [] }
+    let .Some(provider)=assistant_provider(s.assistant.agent) else {
+        s.notice="System default is unsupported. Choose OpenCode, Codex or Claude."
+        return
+    }
+    let active=if current_chat(record) is .Some(chat) && matching_chat(chat,s,provider) {
+        record.clone()
+    } else {fresh_chat(record,s.assistant.agent,s.assistant.model,s.assistant.revision,provider)}
+    let history = if current_chat(active) is .Some(chat) { chat.turns.clone() } else { [] }
     if history.len() > 98 { s.notice = "Chat is full. Use /clear to start a new chat."; return }
     let request = AssistantRequest {
-        agent: s.assistant.agent.clone(), sender: m.sender.clone(), subject: m.subject.clone(),
+        agent: provider.clone(), model: s.assistant.model.clone(), sender: m.sender.clone(), subject: m.subject.clone(),
         body: m.body.clone(), question: question.clone(), consent: true, history: history.clone()
     }
     let raw = std.json.encode(request)
@@ -216,7 +321,7 @@ fn ask_mail(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
         s.notice = "Cannot start assistant."
         return
     }
-    s.assistant.record = .Some(if current_chat(record).is_none() { fresh_chat(record, s.assistant.agent) } else { record.clone() })
+    s.assistant.record = .Some(active)
     s.assistant.pending_question = question
     s.assistant.draft = .None
     s.assistant.page = ""
@@ -288,9 +393,14 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
     let m = s.mail.messages[s.rows[s.selected]]
     v.text_box("source","${m.sender} · ${m.subject}",.Fill,.Hug,text)
     v.row("agents",ui.Box {w:.Fill,gap:8.0}) { mut v =>
-        for agent in ["codex", "claude"] {
-            v.button_box(agent,agent,.Hug,.Hug,if s.assistant.agent == agent {selected} else {btn},.AssistantAgent(agent.clone()))
+        for agent in ["system", "opencode", "codex", "claude"] {
+            let name=if agent=="system" {"System default"} else if agent=="opencode" {"OpenCode"} else if agent=="codex" {"Codex"} else {"Claude"}
+            v.button_box(agent,name,.Hug,.Hug,if s.assistant.agent == agent {selected} else {btn},.AssistantAgent(agent.clone()))
         }
+    }
+    v.row("model",ui.Box {w:.Fill,gap:8.0}) {mut v =>
+        v.text_field("model-field","Model ID (optional)",s.assistant.model_field,ui.FieldSpec {style:field},{move c => Msg.AssistantModelEdit(move c)})
+        v.button_box("model-save","Save model",.Hug,.Hug,btn,.AssistantModelSave)
     }
     v.text_box("commands","Local commands: /history, /clear, /diagnose",.Fill,.Hug,hint)
     v.scroll("transcript",ui.Box {w:.Fill,h:.Fill,gap:8.0}) { mut v =>
@@ -429,7 +539,7 @@ test "assistant completion stays with its original message after navigation" {
             open_assistant(mut state)
             let .Some(dir) = assistant_dir() else { assert false; return }
             let .Some(record) = state.assistant.record else { assert false; return }
-            state.assistant.record = .Some(fresh_chat(record, "codex"))
+            state.assistant.record = .Some(fresh_chat(record, "codex","",0,"codex"))
             state.assistant.job = std.path.join(dir, "turn-123")
             state.assistant.pending_question = "Original question"
             let output = std.json.encode(AssistantAnswer { answer: "Original answer" })
@@ -449,6 +559,46 @@ test "assistant completion stays with its original message after navigation" {
             assert other.account == "personal"
             assert other.chats.is_empty()
             assert state.assistant.draft.is_none()
+        }
+    }
+}
+
+test "assistant model changes persist and start a fresh chat" {
+    provide { std.sys.Host } {
+        let tmp=std.r#test.TempDir.with_prefix("bloodmail_assistant_settings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODMAIL_DIR",tmp.path())
+            let letter=Letter {id:"one",account:"work",sender:"A",subject:"S",body:"B"}
+            let state=State {theme:dark_palette(),path:"unused",mail:Mailbox {messages:[letter]},rows:[0]}
+            open_assistant(mut state)
+            let .Some(dir)=assistant_dir() else {assert false;return}
+            let .Some(record)=state.assistant.record else {assert false;return}
+            let saved=AssistantRecord {account:record.account.clone(),message_id:record.message_id.clone(),
+                chats:[AssistantChat {agent:"opencode",provider:"opencode",turns:[
+                    AssistantTurn {role:"user",text:"Question"},AssistantTurn {role:"assistant",text:"Answer"}
+                ]}]}
+            assert write_assistant_record(dir,saved)
+            state.assistant.record=.None
+            open_assistant(mut state)
+            state.assistant.model_field.set("provider/model#fast")
+            save_assistant_model(mut state)
+            let .Some(prefs)=read_assistant_preferences(dir) else {assert false;return}
+            assert prefs.model=="provider/model#fast" && prefs.revision>0
+            let .Some(next)=read_assistant_record(dir,"work","one") else {assert false;return}
+            assert next.chats.len()==2
+            assert next.chats[0].turns[1].text=="Answer"
+            assert next.chats[1].model=="provider/model#fast" && next.chats[1].turns.is_empty()
+            state.assistant.model_field.set("--unsafe")
+            save_assistant_model(mut state)
+            assert state.assistant.model=="provider/model#fast"
+            state.assistant=AssistantState {}
+            open_assistant(mut state)
+            assert state.assistant.model=="provider/model#fast"
+            assert state.assistant.agent=="opencode"
+            select_assistant(mut state,"system")
+            let .Some(system)=read_assistant_preferences(dir) else {assert false;return}
+            assert system.agent=="system" && system.model=="provider/model#fast"
         }
     }
 }

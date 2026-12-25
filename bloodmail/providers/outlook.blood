@@ -1,0 +1,53 @@
+namespace bloodmail_provider
+
+fn outlook_auth() -> Option<GraphAuth> needs {std.sys.Env} {
+    let client=std.sys.Env.var("BLOODMAIL_OUTLOOK_CLIENT_ID") ?? ""
+    let account=std.sys.Env.var("BLOODMAIL_OUTLOOK_ACCOUNT") ?? ""
+    if !client_guid(client) || !valid_address(account) {return .None}
+    .Some(GraphAuth {client:ascii_lower(client),account:ascii_lower(account),outlook:true})
+}
+
+fn outlook_mail(auth:GraphAuth,access:str,args:Vec<str>,input:str) -> Option<str> needs {std.sys.Env,std.sys.Process} {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
+    if !root.starts_with("/") || !auth.outlook || !safe_token(access) {return .None}
+    let cmd=std.sys.command("${root}/imap/bloodmail-imap")
+    let smtp=if std.sys.Env.var("BLOODMAIL_OUTLOOK_WORK")==.Some("1") {"smtp.office365.com"} else {"smtp-mail.outlook.com"}
+    let env:Vec<str> = ["BLOODMAIL_IMAP_HOST=outlook.office365.com","BLOODMAIL_IMAP_PORT=993","BLOODMAIL_MAIL_AUTH=xoauth2",
+        "BLOODMAIL_IMAP_USER=${auth.account}","BLOODMAIL_IMAP_PASSWORD=${access}","BLOODMAIL_SMTP_HOST=${smtp}",
+        "BLOODMAIL_SMTP_USER=${auth.account}","BLOODMAIL_SMTP_PASSWORD=${access}","BLOODMAIL_SMTP_PORT=587",
+        "BLOODMAIL_SMTP_FROM=${auth.account}"]
+    cmd.env=.Some(move env)
+    for arg in args {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,180000000000)
+    if input.is_empty() {
+        let result=try {std.sys.run_bytes(cmd,67108864)?} catch { _ => return .None }
+        if result.truncated || result.timed_out || !(result.status is .Code {code:0}) {return .None}
+        return try {.Some(std.bytes.to_str(result.stdout)?.clone())} catch { _ => .None }
+    }
+    let child=try {std.sys.spawn_stdin(cmd)?} catch { _ => return .None }
+    let written=try {child.write_all(std.bytes.of_str(input))?;true} catch { _ => false }
+    child.close_stdin()
+    let result=try {child.close()?} catch { _ => return .None }
+    if !written || result.timed_out || !(result.status is .Code {code:0}) {return .None}
+    .Some(result.stdout.clone())
+}
+
+fn outlook_cli(args:Vec<str>) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock} {
+    let .Some(auth)=outlook_auth() else {return 2}
+    if args.len()==2 && args[1]=="login" {return microsoft_login(auth)}
+    if args.len()==2 && args[1]=="logout" {return microsoft_logout(auth)}
+    let op=args[1]
+    if !((args.len()==2 && (op=="sync" || op=="send" || op=="mailboxes")) ||
+         (args.len()==3 && ((valid_action(op) && op!="spam" && op!="unspam") || op=="parts" || op=="invitation" || op=="search")) ||
+         (args.len()==5 && op=="attachment")) {return 2}
+    let input=if op=="send" {
+        let raw=try {std.sys.Stdio.read_all_bytes(20971520)?} catch { _ => return 2 }
+        if raw.len()==0 {return 2}
+        try {raw.to_str()?.clone()} catch { _ => return 2 }
+    } else {""}
+    let .Some(access)=microsoft_refresh(auth) else {return failed()}
+    let command=Vec.new<str>()
+    for i in 1..args.len() {command.push(args[i].clone())}
+    let .Some(result)=outlook_mail(auth,access,command,input) else {return failed()}
+    emit(result)
+}

@@ -13,6 +13,16 @@ The executable runs a native Blood package for JMAP, Microsoft Graph and the off
 
 Sync writes a JSON object with a `messages` array. Each message has string fields `id`, `sender`, `subject`, `body`, `date`, `folder` and `thread`, and boolean fields `unread` and `starred`. Dates retain the provider's timestamp. Failures exit nonzero without printing a partial result.
 
+## Search
+
+```sh
+./bloodmail-provider graph search 'project invoice'
+./bloodmail-provider jmap search 'project invoice'
+./bloodmail-provider hey search 'project invoice'
+```
+
+Search returns the same `messages` shape as sync. The provider follows server or CLI pages internally. It rejects invalid queries, unsafe or stalled pages, and results beyond 10,000 messages or the output size limit. It returns no partial results on failure. Graph searches a quoted phrase with KQL syntax removed and excludes Trash and Junk. JMAP applies a text filter and excludes Trash and Junk. HEY delegates matching to its CLI. HEY search results do not establish the original folder or unread state, so they use `Mail` and `false`. Outlook search forwards to the IMAP provider.
+
 Set `BLOODMAIL_JMAP_URL` to the trusted HTTPS session URL and `BLOODMAIL_JMAP_TOKEN` to its bearer access token. The session's API URL must have the same origin. The caller is responsible for obtaining and refreshing the JMAP token. Graph uses the fixed Microsoft Graph origin. Tokens are never passed in process arguments.
 
 ## Microsoft Graph sign-in
@@ -26,9 +36,14 @@ Run `./bloodmail-provider graph logout` to remove the saved token. Alternatively
 ```sh
 ./bloodmail-provider graph action read <message-id>
 ./bloodmail-provider jmap action archive <message-id>
+./bloodmail-provider hey action spam '<posting-id>:<topic-id>'
 ```
 
-Supported actions are `read`, `unread`, `star`, `unstar`, `archive`, `restore` and `trash`. Use the ID returned by sync. A confirmed or already-satisfied action returns `{"applied":true}`. An unconfirmed write exits 6. Sync before retrying. Restore moves mail to the Inbox. JMAP needs the corresponding mailbox roles.
+Graph and JMAP support `read`, `unread`, `star`, `unstar`, `archive`, `restore`, `trash`, `spam` and `unspam`. Use the ID returned by sync. A confirmed or already-satisfied action returns `{"applied":true}`. An unconfirmed write exits 6. Sync before retrying. Restore and unspam move mail to the Inbox. Graph spam moves mail to Junk Email without guaranteeing spam training. JMAP sets the standard `$junk` or `$notjunk` keyword when moving between Junk and Inbox. JMAP requires the corresponding mailbox roles.
+
+HEY supports `read`, `unread`, `trash`, `spam` and `restore` through its CLI. Restore moves the posting to Imbox. HEY does not expose star or archive actions through the supported CLI operations. Outlook forwards its supported actions to IMAP. Arbitrary provider labels are not writable through this interface.
+
+Sync and search normalize known Graph and JMAP roles to `Inbox`, `Sent`, `Drafts`, `Archive`, `Trash` and `Spam`, while preserving custom folder names. HEY sync uses `Inbox`, `Feed`, `Aside`, `Later`, `Trail` and `Bubble`. HEY search cannot determine a posting's box and uses `Mail`.
 
 ## Receiving attachments
 
@@ -73,4 +88,4 @@ Graph checks the revision and uses conditional requests when changing or sending
 
 Run `blood check`, `blood test` and `./test` in this directory. The integration tests use a local TLS JMAP peer and synthetic Graph and HEY executables. They do not contact real accounts.
 
-Sync covers visible Graph folders and their children, JMAP mailboxes and HEY's named boxes. HEY has no star state. Sync has bounded pagination and response sizes. JMAP bodies larger than the requested 4 MiB limit fail sync if the server reports truncation. JMAP cross-origin API and upload endpoints, JMAP token refresh, HEY HTML composition, incremental sync, and HEY message actions are not implemented here. Live provider compatibility remains unverified.
+Sync covers visible Graph folders and their children, JMAP mailboxes and HEY's named boxes. HEY has no star state. Sync has bounded pagination and response sizes. JMAP bodies larger than the requested 4 MiB limit fail sync if the server reports truncation. JMAP cross-origin API and upload endpoints, JMAP token refresh, HEY HTML composition, and incremental sync are not implemented here. Live provider compatibility remains unverified.

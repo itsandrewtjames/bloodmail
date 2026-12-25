@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import base64
 from email import policy
 from email.parser import BytesParser
 import os
@@ -138,7 +139,12 @@ class TLSFixture:
         while line := stream.readline():
             command = line.decode().strip()
             self.commands.append(command)
-            if command.startswith("B001 LOGIN "):
+            if command == "B001 AUTHENTICATE XOAUTH2":
+                connection.sendall(b"+ \r\n")
+                if base64.b64decode(stream.readline()) != b"user=ada@example.test\x01auth=Bearer synthetic\x01\x01":
+                    raise ValueError("invalid XOAUTH2")
+                connection.sendall(b"B001 OK logged in\r\n")
+            elif command.startswith("B001 LOGIN "):
                 connection.sendall(b"B001 OK logged in\r\n")
             elif command in ('B001 EXAMINE "Inbox"', 'B001 SELECT "Inbox"', 'B001 SELECT "Archive"'):
                 connection.sendall(f"* OK [UIDVALIDITY {self.validity}] stable\r\nB001 OK selected\r\n".encode())
@@ -153,7 +159,7 @@ class TLSFixture:
             elif command.startswith(("B001 UID STORE 7 ", "B001 UID MOVE 7 ",
                                      "B001 UID COPY 7 ", "B001 UID EXPUNGE 7")):
                 connection.sendall(b"B001 OK changed\r\n")
-            elif command == "B001 UID SEARCH ALL":
+            elif command in ("B001 UID SEARCH ALL", 'B001 UID SEARCH CHARSET UTF-8 SUBJECT "team review"'):
                 connection.sendall(b"* SEARCH 7\r\nB001 OK search\r\n")
             elif command == "B001 UID FETCH 7 (UID FLAGS BODY.PEEK[])":
                 message = MESSAGE.replace("\n", "\r\n").encode()
@@ -169,6 +175,10 @@ class TLSFixture:
             self.commands.append(command)
             if command.startswith("EHLO "):
                 connection.sendall(b"250-localhost\r\n250 AUTH PLAIN\r\n")
+            elif command.startswith("AUTH XOAUTH2 "):
+                if base64.b64decode(command.split()[2]) != b"user=ada@example.test\x01auth=Bearer synthetic\x01\x01":
+                    raise ValueError("invalid XOAUTH2")
+                connection.sendall(b"235 authenticated\r\n")
             elif command.startswith("AUTH PLAIN "):
                 connection.sendall(b"235 authenticated\r\n")
             elif command.startswith("MAIL FROM:") or command.startswith("RCPT TO:"):
@@ -193,6 +203,31 @@ class TLSFixture:
             raise self.errors[0]
 
 class NetworkTests(unittest.TestCase):
+    def test_xoauth2_mail_protocols(self):
+        for protocol, action in [("imap", "sync"), ("smtp", "send")]:
+            with self.subTest(protocol=protocol), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, protocol)
+                env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_MAIL_AUTH="xoauth2")
+                for name, value in [("HOST", "localhost"), ("PORT", str(server.port)),
+                                    ("USER", "ada@example.test"), ("PASSWORD", "synthetic")]:
+                    env["BLOODMAIL_" + protocol.upper() + "_" + name] = value
+                payload = json.dumps(dict(recipient="b@example.test", body="Test", subject="Subject"))
+                result = subprocess.run([BINARY, action], env=env, input=payload, capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(any("XOAUTH2" in line for line in server.commands))
+                self.assertFalse(any("LOGIN " in line or "AUTH PLAIN" in line for line in server.commands))
+
+    def test_server_search(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "imap")
+            result = subprocess.run([BINARY, "search", "subject:team review"], env=self.imap_env(server),
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["messages"][0]["id"],"42.7:Inbox")
+            self.assertIn('B001 UID SEARCH CHARSET UTF-8 SUBJECT "team review"',server.commands)
+
     def test_imap_starttls(self):
         with tempfile.TemporaryDirectory() as directory:
             server = TLSFixture(directory, "imap")

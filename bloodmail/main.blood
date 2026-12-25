@@ -1,11 +1,19 @@
 namespace bloodmail
 
 enum Msg {
-    DefaultMail(str), Labels, Label(u64), OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), Login(str), Extend(i64), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
-    Paragraph(u64,ui.FieldChange), ToggleHtml, CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), Answer(str), CalendarSave
+    DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, Label(u64), OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
+    Paragraph(u64,ui.FieldChange), ToggleHtml, CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str)
 }
 
 struct State {
+    contacts:ContactsState = ContactsState {}
+    ms_client:ui.TextField = ui.TextField {}
+    ms_address:ui.TextField = ui.TextField {}
+    ms_work:bool=false
+    setup:SetupForm = SetupForm {}
+    detached: bool = false
+    checkpoint: str = ""
+    window_id: str = ""
     month: MonthState = MonthState {}
     picker: Picker = Picker {}
     attachments: AttachmentState = AttachmentState {}
@@ -36,9 +44,13 @@ struct State {
     dirty: bool = false
     plain: bool = false
     line: u64 = 0
+    styles: Vec<str> = []
+    signatures: Vec<Signature> = []
+    signature: str = ""
+    signature_fields: Vec<ui.TextField> = []
     lines: Vec<ui.TextField> = []
     fields: Vec<ui.TextField> = []
-    gmail_draft: str = ""
+    provider_draft: str = ""
     uploading: Option<Letter> = .None
     draft: str = ""
     parent: str = ""
@@ -55,14 +67,17 @@ struct State {
     job_op: str = ""
     job_start: i64 = 0
     pending: Option<Letter> = .None
-    send_at: i64 = 0
+    delay: i64 = 10
     sidebar: bool = true
     zoom: i64 = 15
+    kept_read:Set<str> = Set.new<str>()
+    anchor:Option<u64> = .None
     checked: Vec<u64> = []
     source: str = ""
 }
 
 fn refresh(mut s: State) {
+    s.anchor=.None
     s.checked = []
     if s.online && s.searching {
         s.rows=[]
@@ -72,7 +87,7 @@ fn refresh(mut s: State) {
             if !s.hits.contains(merge_key(m)) {continue}
             if m.thread.is_empty() || threads.insert(m.thread.clone()) {s.rows.push(i)}
         }
-    } else {s.rows = visible(s.mail, s.folder, s.query.value, s.account)}
+    } else {s.rows = visible_with_read(s.mail, s.folder, s.query.value, s.account,s.kept_read)}
     if s.selected >= s.rows.len() { s.selected = if s.rows.is_empty() { 0 } else { s.rows.len()-1 } }
     if s.rows.is_empty() { s.reading = false }
 }
@@ -89,7 +104,6 @@ fn persist(mut s: State, old: Mailbox) -> bool needs { std.sys.Fs } {
 }
 
 fn compose(mut s: State, kind: str) {
-    if s.pending.is_some() { s.notice="Undo the outgoing message or wait for delivery."; return }
     s.fields = []
     for _ in 0..5u64 { s.fields.push(ui.TextField {}) }
     s.suggestions=[]
@@ -97,19 +111,23 @@ fn compose(mut s: State, kind: str) {
     s.dirty=false
     body_set(mut s,"")
     s.draft = ""
-    s.gmail_draft=""
+    s.provider_draft=""
     s.reply_thread = ""
     s.parent=""
     s.refs=""
     s.source = s.account.clone()
     if s.source.is_empty() && !s.accounts.is_empty() { s.source = s.accounts[0].clone() }
+    s.signature=signature_for(s)
     if kind != "Compose" && !s.rows.is_empty() {
         let m = s.mail.messages[s.rows[s.selected]]
         s.source = m.account.clone()
+        s.signature=signature_for(s)
         if m.folder == "Drafts" {
-            if m.draftUnsafe { s.notice="Open this draft in Gmail to preserve its content and attachments."; return }
+            if !m.sendToken.is_empty() {s.notice="Message is queued for delivery.";return}
+            if !s.detached && m.id==s.window_id {s.notice="This draft is open in another window.";return}
+            if m.draftUnsafe { s.notice="Open this draft with your provider to preserve its content and attachments."; return }
             if s.uploading.is_some() { s.notice="Wait for the draft upload to finish."; return }
-            s.gmail_draft=m.draftId.clone()
+            s.provider_draft=m.draftId.clone()
             s.draft = m.id.clone()
             if m.localEdits || m.id.starts_with("local-") { s.picker.files=m.localFiles.clone() }
             s.reply_thread = m.thread.clone()
@@ -117,7 +135,12 @@ fn compose(mut s: State, kind: str) {
             s.refs=m.references.clone()
             s.fields[0].set(m.recipient)
             s.fields[1].set(m.subject)
-            body_set(mut s,m.body)
+            s.signature=m.signature.clone()
+            let suffix="\n\n-- \n${m.signature}"
+            if !m.signature.is_empty() && m.body.ends_with(suffix) {
+                body_set(mut s,m.body[0..m.body.len()-suffix.len()])
+            } else {body_set(mut s,m.body)}
+            if m.paragraphStyles.len()==s.lines.len() {s.styles=m.paragraphStyles.clone()}
             s.fields[3].set(m.cc)
             s.fields[4].set(m.bcc)
         } else if kind == "Forward" {
@@ -141,9 +164,9 @@ fn draft_message(s: State) -> Letter needs { std.sys.Clock } {
     let stamp = std.time.wall_ns()
     Letter { id: if s.draft.is_empty() { "local-${stamp}" } else { s.draft.clone() },
         sender:"Me", account:s.source.clone(), recipient:s.fields[0].value.clone(),
-        subject:s.fields[1].value.clone(), body:body_text(s),
+        subject:s.fields[1].value.clone(), body:message_text(s),html:message_html(s),signature:s.signature.clone(),paragraphStyles:s.styles.clone(),
         cc:s.fields[3].value.clone(), bcc:s.fields[4].value.clone(),
-        draftId:s.gmail_draft.clone(), localEdits:true,localFiles:s.picker.files.clone(),inReplyTo:s.parent.clone(),references:s.refs.clone(),date:"Draft", folder:"Drafts", unread:false, thread:s.reply_thread.clone() }
+        draftId:s.provider_draft.clone(), localEdits:true,localFiles:s.picker.files.clone(),inReplyTo:s.parent.clone(),references:s.refs.clone(),date:"Draft", folder:"Drafts", unread:false, thread:s.reply_thread.clone() }
 }
 
 fn store_draft(mut s: State, m: Letter) -> bool needs { std.sys.Fs } {
@@ -157,16 +180,23 @@ fn store_draft(mut s: State, m: Letter) -> bool needs { std.sys.Fs } {
     if !persist(mut s,before) { return false }
     s.undo = .None
     s.draft = m.id.clone()
+    clear_recovery(mut s)
     true
 }
 
-fn open_row(mut s: State, pos: u64) needs { std.sys.Fs } {
+fn open_row(mut s: State, pos: u64) needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock } {
     if pos >= s.rows.len() { return }
+    s.anchor=.None
     s.selected = pos
     s.reading = true
     let i = s.rows[pos]
     if s.mail.messages[i].folder == "Drafts" { compose(mut s,"Edit"); return }
-    if s.mail.messages[i].unread && s.folder != "Unread" {
+    if s.mail.messages[i].unread {
+        if s.folder=="Unread" {let _=s.kept_read.insert(merge_key(s.mail.messages[i]))}
+        if change_for(s.mail.messages[i],"read") is .Some(change) {
+            start_changes(mut s,Changes {items:[change.clone()]})
+            return
+        }
         let before = s.mail.clone()
         s.mail.messages[i].localRead=true
         s.mail.messages[i].unread = false
@@ -174,13 +204,20 @@ fn open_row(mut s: State, pos: u64) needs { std.sys.Fs } {
     }
 }
 
-fn act(mut s: State, op: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    if op=="Connect Gmail" || op=="Connect Microsoft" {s.panel=op.clone();s.notice="";return}
+fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if op=="Connect IMAP" || op=="Connect JMAP" {open_setup(mut s,if op=="Connect IMAP" {"imap"} else {"jmap"});return}
+    if op=="Connect Microsoft" || op=="Connect Outlook" {
+        microsoft_form(mut s,if op=="Connect Microsoft" {"graph"} else {"outlook"})
+        s.panel=op.clone()
+        s.notice=""
+        return
+    }
+    if op=="Connect Gmail" || op=="Connect HEY" {s.panel=op.clone();s.notice="";return}
     if op == "Mailboxes" || op == "Accounts" || op == "Help" || op == "Commands" { s.panel = op.clone(); return }
-    if s.pending.is_some() { s.notice="Undo the outgoing message or wait for delivery."; return }
     if op == "Server actions" && !s.rows.is_empty() {
         let m=s.mail.messages[s.rows[s.selected]]
-        if !can_send(m.account) || m.account=="hey" || m.id.starts_with("local-") { s.notice="Server changes unavailable for this message."; return }
+        if !m.sendToken.is_empty() || m.id==s.window_id {s.notice="Finish editing the detached draft first.";return}
+        if !can_send(m.account) || m.id.starts_with("local-") { s.notice="Server changes unavailable for this message."; return }
         if !s.job.is_empty() { s.notice="Wait for the current operation."; return }
         s.remote=.Some(m.clone())
         s.panel="Server actions"
@@ -188,7 +225,13 @@ fn act(mut s: State, op: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     }
     if op == "Assistant" && !s.rows.is_empty() { s.panel="Assistant"; open_assistant(mut s); return }
     if op == "Compose" { compose(mut s,op); return }
+    if s.job_op=="batch" && !s.job.is_empty() {s.notice="Mailbox update in progress.";return}
     if op == "Undo" {
+        if s.undo.is_none() && !s.mail.reverse.items.is_empty() {
+            let reverse=s.mail.reverse.clone()
+            start_changes(mut s,reverse)
+            return
+        }
         if s.undo is .Some(old) {
             let before = s.mail.clone()
             s.mail = old.clone()
@@ -201,11 +244,30 @@ fn act(mut s: State, op: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let before = s.mail.clone()
     let index = s.rows[s.selected]
     let target = before.messages[index]
+    let changes=Changes {}
+    let verb=match op {
+        "Star" => if target.starred {"unstar"} else {"star"}
+        "Read" => "read"
+        "Unread" => "unread"
+        "Inbox" => "restore"
+        "Spam" => if target.folder=="Spam" {"restore"} else {"spam"}
+        "Archive" | "Trash" => if target.folder==op {"restore"} else {lower(op)}
+        _ => ""
+    }
+    let online=false
+    let offline=false
     for i in 0..s.mail.messages.len() {
         let m = before.messages[i]
         if s.checked.is_empty() {
             if !related(m,target) || m.folder != target.folder { continue }
         } else if !s.checked.contains(i) { continue }
+        if !m.sendToken.is_empty() || m.id==s.window_id && m.folder=="Drafts" {continue}
+        if !verb.is_empty() && (op!="Spam" || (m.account!="imap" && m.account!="outlook")) && can_send(m.account) && m.folder!="Snoozed" && !m.id.starts_with("local-") && m.folder!="Drafts" {
+            online=true
+            if change_for(m,verb) is .Some(change) {changes.items.push(change.clone())}
+            continue
+        }
+        offline=true
         if op == "Star" { s.mail.messages[i].localStar=true; s.mail.messages[i].starred = !target.starred }
         else if op == "Read" { s.mail.messages[i].localRead=true; s.mail.messages[i].unread = false }
         else if op == "Unread" { s.mail.messages[i].localRead=true; s.mail.messages[i].unread = true }
@@ -219,6 +281,12 @@ fn act(mut s: State, op: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
             s.mail.messages[i].due = 0
         } else { return }
     }
+    if online {
+        s.mail=before.clone()
+        if offline {s.notice="Select server and local messages separately.";return}
+        start_changes(mut s,changes)
+        return
+    }
     if persist(mut s,before) { s.undo = .Some(before.clone()); s.notice = "Updated locally" }
 }
 
@@ -227,11 +295,17 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Tick => {
             s.theme = palette()
             let now = std.time.wall_ns() / 1000000000
+            checkpoint_draft(mut s)
+            poll_outbox(mut s,now)
             poll_job(mut s,now)
             poll_assistant(mut s)
+            poll_contacts(mut s)
             poll_attachments(mut s)
-            check_compose(mut s)
-            background_sync(mut s,now)
+            if !s.detached {
+                collect_window(mut s)
+                check_compose(mut s)
+                background_sync(mut s,now)
+            }
             for i in 0..s.mail.messages.len() {
                 let m = s.mail.messages[i]
                 if m.folder == "Snoozed" && m.due > 0 && m.due <= now {
@@ -252,12 +326,18 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         }
         .OnlineSearch => {
-            let source=gmail_source(s)
+            let source=search_source(s)
             if !source.is_empty() && !s.query.value.trim().is_empty() && s.job.is_empty() && !s.pending.is_some() {
                 s.search_query=s.query.value.clone()
                 let _=launch(mut s,"search",source)
             }
         }
+        .DetachWindow => detach_draft(mut s)
+        .Format => edit_format(mut s)
+        .Style(name) => {s.styles[s.line]=name.clone();s.dirty=true;s.panel="Compose"}
+        .SignatureEdit(i,c) => {let _=s.signature_fields[i].apply_change(c)}
+        .SignatureSave => set_signature(mut s)
+        .SignatureSkip => {s.signature="";s.dirty=true;s.panel="Compose"}
         .DefaultMail(action) => {
             if !s.accounts.contains("Demo") {
                 s.panel="Mail defaults"
@@ -272,14 +352,23 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 if launch(mut s,"label",account) {s.panel=""}
             }
         }
+        .Contacts(m) => handle_contacts(mut s,m)
+        .ProfileEdit(i,c) => {if i<s.setup.fields.len() {let _=s.setup.fields[i].apply_change(c)}}
+        .ProfileAction(action) => submit_setup(mut s,action)
+        .MicrosoftEdit(client,c) => {
+            if client {let _=s.ms_client.apply_change(c)} else {let _=s.ms_address.apply_change(c)}
+        }
+        .MicrosoftWork => {s.ms_work= !s.ms_work}
         .ClientPath(c) => {let _=s.client_path.apply_change(c)}
         .Login(provider) => start_login(mut s,provider)
+        .RowAction(pos,action) => row_action(mut s,pos,action)
         .Extend(delta) => extend_selection(mut s,delta)
         .Member(delta) => member(mut s,delta)
         .Suggest(delta) => {if !s.suggestions.is_empty() {s.suggestion=std.num.clamp(s.suggestion.to_i64()+delta,0i64,s.suggestions.len().to_i64()-1).to_u64()}}
         .Complete(i) => complete_recipient(mut s,i)
         .Pick(pos) => open_row(mut s,pos)
         .Step(delta) => {
+            s.anchor=.None
             if !s.rows.is_empty() {
                 s.selected = std.num.clamp(s.selected.to_i64()+delta,0i64,s.rows.len().to_i64()-1).to_u64()
             }
@@ -294,15 +383,17 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             else if !launch(mut s,sync_operation(account,s.folder),account) { s.notice="Another job is running or the mailbox is offline." }
         }
         .AssistantEdit(c) => { let _ = s.assistant.question.apply_change(c) }
+        .AssistantModelEdit(c) => {let _=s.assistant.model_field.apply_change(c)}
+        .AssistantModelSave => save_assistant_model(mut s)
         .AssistantAgent(agent) => select_assistant(mut s,agent)
         .AssistantAsk => ask_mail(mut s)
         .AssistantApply => apply_assistant_draft(mut s)
         .AssistantClose => { s.panel="" }
         .Remote(op) => {
             if s.panel=="Server actions" && s.remote is .Some(m) {
-                let source=m.account.clone()
                 s.panel=""
-                if !launch(mut s,"apply-${op}",source) { s.notice="Could not start server action." }
+                if change_for(m,op) is .Some(change) {start_changes(mut s,Changes {items:[change.clone()]})}
+                else {s.notice="No eligible messages."}
             }
         }
         .Parts(part) => handle_parts(mut s,move part)
@@ -327,7 +418,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .FilePath(c) => {let _=s.picker.path.apply_change(c)}
         .AutoSync => { s.auto_sync = !s.auto_sync; s.next_check=0; save_preferences(mut s) }
         .Source => {
-            if !s.gmail_draft.is_empty() {s.notice="A Gmail draft belongs to its original account.";return move cmds}
+            if !s.provider_draft.is_empty() {s.notice="A synced draft belongs to its original account.";return move cmds}
             let next = ""
             for account in s.accounts {
                 if !can_send(account) { continue }
@@ -335,7 +426,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 if account == s.source { next = "" }
             }
             if next.is_empty() { for account in s.accounts { if can_send(account) { next=account.clone(); break } } }
-            if !next.is_empty() && next!=s.source { s.source=move next; s.reply_thread=""; s.parent=""; s.refs=""; s.dirty=true }
+            if !next.is_empty() && next!=s.source { s.source=move next; s.signature=signature_for(s); s.reply_thread=""; s.parent=""; s.refs=""; s.dirty=true }
         }
         .Calendar => {
             s.panel = "Calendar"
@@ -346,20 +437,18 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Event(index) => event_form(mut s,index)
         .EventEdit(i,c) => {let _=s.month.fields[i].apply_change(c)}
         .Answer(answer) => {s.month.answer=answer.clone();s.panel="Confirm RSVP"}
+        .CalendarOption(option) => month_option(mut s,option)
         .CalendarSave => calendar_save(mut s)
         .OpenCalendar => {
             if open_suite("BloodCal") {s.panel=""} else {s.notice="Cannot open BloodCal"}
         }
         .Join(url) => { if open_suite(url) {s.panel=""} }
-        .UndoSend => {
-            if s.pending.is_some() && s.job.is_empty() {
-                s.pending = .None
-                s.notice = "Send canceled. Draft saved."
-            }
-        }
+        .UndoSend => cancel_latest(mut s)
+        .Delay(d) => {load_preferences(mut s);s.delay=undo_seconds(s.delay+d);save_preferences(mut s)}
         .Zoom(d) => { s.zoom = if d==0 {15} else { std.num.clamp(s.zoom+d,11i64,30i64) }; save_preferences(mut s) }
         .Sidebar => { s.sidebar = !s.sidebar; save_preferences(mut s) }
         .Mark(all) => {
+            s.anchor=.None
             if all {
                 if s.checked.len()==s.rows.len() { s.checked=[] } else { s.checked=s.rows.clone() }
             } else if !s.rows.is_empty() {
@@ -369,6 +458,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         }
         .Box(box) => {
+            s.kept_read=Set.new<str>()
             s.panel = ""
             s.folder = box.clone()
             s.query.set("")
@@ -410,15 +500,17 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .Close => {
             if s.panel=="Compose" && !s.suggestions.is_empty() {s.suggestions=[];return move cmds}
-            if s.panel=="Confirm RSVP" { s.panel="Event" }
+            if s.panel=="Contacts" {close_contacts(mut s)}
+            else if s.panel=="Confirm RSVP" { s.panel="Event" }
             else if s.panel=="Event" || s.panel=="New event" { s.panel="Month";s.month.error="" }
-            else if s.panel=="Attach files" || s.panel == "Confirm" || s.panel == "Save draft?" { s.panel = "Compose" }
+            else if s.panel=="Formatting" || s.panel=="Attach files" || s.panel == "Confirm" || s.panel == "Save draft?" { s.panel = "Compose" }
             else if s.panel == "Compose" { s.panel = if s.dirty { "Save draft?" } else { "" } }
             else if !s.panel.is_empty() { s.panel = "" }
             else if s.searching { s.searching = false; s.query.set(""); refresh(mut s) }
+            else if !s.checked.is_empty() {s.checked=[];s.anchor=.None}
             else { s.reading = false; s.notice = "" }
         }
-        .Discard => { s.panel=""; s.notice="Changes discarded" }
+        .Discard => { clear_recovery(mut s); s.panel=""; s.notice="Changes discarded" }
         .ToggleHtml => {s.plain= !s.plain;save_preferences(mut s)}
         .Paragraph(i,c) => {
             s.suggestions=[]
@@ -437,17 +529,18 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 s.dirty=true
                 s.destination=i
                 s.suggestion=0
-                s.suggestions=if i==0 || i==3 || i==4 {recipient_matches(s.mail,s.source,s.fields[i].value)} else {[]}
+                s.suggestions=if i==0 || i==3 || i==4 {contact_recipient_matches(s,s.source,s.fields[i].value)} else {[]}
             } } }
         .CloudSave => {
-            if !s.source.starts_with("gmail:") || !s.job.is_empty() || s.pending.is_some() {
+            if s.detached {s.notice="Save online from the main window.";return move cmds}
+            if !cloud_drafts(s.source) || !s.job.is_empty() || s.pending.is_some() {
                 s.notice="Wait for the current job to finish."
             } else {
                 let m=draft_message(s)
                 if store_draft(mut s,m) {
                     s.uploading=.Some(m.clone())
-                    if launch(mut s,"draft",m.account) {s.panel="";s.notice="Saving to Gmail…"}
-                    else {s.uploading=.None;s.notice="Saved locally. Gmail could not start."}
+                    if launch(mut s,"draft",m.account) {s.panel="";s.notice="Saving online…"}
+                    else {s.uploading=.None;s.notice="Saved locally. Upload could not start."}
                 }
             }
         }
@@ -456,45 +549,57 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if store_draft(mut s,m) { s.panel = ""; s.notice = "Draft saved locally" }
         }
         .Send => {
-            if s.pending.is_some() || !s.job.is_empty() {s.notice="Wait for the current job to finish."}
+            if !s.job.is_empty() {s.notice="Wait for the current job to finish."}
+            else if s.source=="hey" && !message_html(s).is_empty() {s.notice="HEY requires plain text. Remove paragraph styles first."}
             else if !s.picker.files.is_empty() && s.source=="hey" { s.notice="Remove attachments before sending via HEY." }
             else if !can_send(s.source) { s.notice = "Local mailbox. Save as draft instead." }
             else if !s.fields[0].value.contains("@") { s.notice = "Enter a recipient address" }
             else { s.panel = "Confirm" }
         }
-        .Confirm => {
-            let m = draft_message(s)
-            if store_draft(mut s,m) {
-                s.send_at = std.time.wall_ns() / 1000000000 + 10
-                s.pending = .Some(m.clone())
-                s.notice = "Sending in 10 seconds"
-                s.panel = ""
-            }
-        }
+        .Confirm => queue_delivery(mut s)
     }
+    if s.detached && s.panel.is_empty() && s.pending.is_none() && s.job.is_empty() {cmds.quit()}
     move cmds
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 1 { std.sys.Stdio.eprintln("Use the BloodMail launcher."); return 2 }
+        let detached=args.len()==2 && args[1]=="--draft-window" && args[0].ends_with(".window")
+        if !detached && args.len() != 1 { std.sys.Stdio.eprintln("Use the BloodMail launcher."); return 2 }
         let .Some(mail) = read_box(args[0]) else { std.sys.Stdio.eprintln("Cannot read mailbox. File unchanged."); return 1 }
-        let state = State { path:args[0].clone(), theme:palette(), mail:move mail }
+        let state = State { detached,path:args[0].clone(), theme:palette(), mail:move mail }
+        restore_draft(mut state)
+        resume_changes(mut state)
         for m in state.mail.messages { if !state.accounts.contains(m.account) { state.accounts.push(m.account.clone()) } }
-        if !state.accounts.contains("Demo") {
+        if !detached && !state.accounts.contains("Demo") {
+            for name in ["imap","jmap","outlook","graph"] {
+                if saved_profile(name) is .Some(profile) && !profile.disabled && !state.accounts.contains(name) {state.accounts.push(name.clone())}
+            }
             for id in known_mailboxes() { if !state.accounts.contains(id) {state.accounts.push(id.clone())} }
         }
+        load_contacts(mut state)
         load_preferences(mut state)
         if std.sys.Env.var("BLOODMAIL_AUTO_SYNC") is .Some(auto) {state.auto_sync=auto=="1"}
         refresh(mut state)
+        if detached {
+            if state.mail.messages.len()!=1 || state.mail.messages[0].folder!="Drafts" {return 2}
+            state.folder="Drafts"
+            refresh(mut state)
+            compose(mut state,"Edit")
+        } else if read_box("${state.path}.window") is .Some(open) && open.messages.len()==1 {
+            state.window_id=open.messages[0].id.clone()
+        }
         provide { ui.WindowHost } {
-            let win = ui.Window.open(1180.0,740.0,"BloodMail",if light_palette(state.theme) { .Light } else { .Dark },.Standard {})
+            let width=if detached {670.0f32} else {1180.0f32}
+            let height=if detached {610.0f32} else {740.0f32}
+            let win = ui.Window.open(width,height,if detached {"BloodMail Draft"} else {"BloodMail"},if light_palette(state.theme) { .Light } else { .Dark },.Standard {})
             if !win.is_open() { return 2u8 }
             defer win.close()
-            let scene = ui.Scene.new<Msg>(1180.0,740.0)
+            let scene = ui.Scene.new<Msg>(width,height)
             ui.dispatch_with(mut scene, mut state, Msg.Tick, draw, { mut st, move msg, move cmd => on(mut st, move msg, move cmd) })
             win.run_with(mut scene, mut state,16,draw,{ mut st, move msg, move cmd => on(mut st, move msg, move cmd) })
+            save_open_draft(mut state)
             0u8
         }
     }

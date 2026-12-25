@@ -1,0 +1,229 @@
+namespace bloodmail
+
+struct InviteReview {
+    index: u64
+    event: MonthEvent
+    answer: str = ""
+}
+
+fn invite_address(raw: str) -> str {
+    let s=lower(raw.trim())
+    if !s.starts_with("mailto:") { return "" }
+    let address=s[7..].clone()
+    if address.is_empty() || address.contains("?") || address.contains("\r") || address.contains("\n") ||
+        address.contains(" ") || address.split("@").len()!=2 { return "" }
+    address
+}
+
+fn invite_account(account: str) -> str {
+    if !account.starts_with("gmail:") { return "" }
+    let address=lower(account[6..].trim())
+    if address.is_empty() || address.split("@").len()!=2 { return "" }
+    address
+}
+
+fn invite_escape(s: str) -> str {
+    let out=""
+    let hex="0123456789ABCDEF"
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if (c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) ||
+            c==45 || c==46 || c==95 || c==126 {
+            out.push(s[i..i+1])
+        } else {
+            let hi=c.to_u64()/16
+            let lo=c.to_u64()%16
+            out.push("%")
+            out.push(hex[hi..hi+1])
+            out.push(hex[lo..lo+1])
+        }
+    }
+    out
+}
+
+fn invite_eligible(event: AttachmentEvent, account: str) -> bool {
+    let address=invite_account(account)
+    let organizer=invite_address(event.organizer)
+    if address.is_empty() || organizer.is_empty() || organizer==address || lower(event.method)!="request" ||
+        lower(event.status)=="cancelled" || event.uid.is_empty() || event.summary.trim().is_empty() ||
+        !event.recurrence.is_empty() || !event.recurrenceId.is_empty() { return false }
+    for attendee in event.attendees {
+        if invite_address(attendee)==address { return true }
+    }
+    false
+}
+
+// Convert an iCalendar value to a civil minute, after validating every digit.
+fn invite_wall(raw: str) -> Option<i64> {
+    if raw.len()!=8 && raw.len()!=15 && raw.len()!=16 { return .None }
+    for i in 0..raw.len() {
+        if i==8 && raw.byte(i)==84 { continue }
+        if i==15 && raw.byte(i)==90 { continue }
+        if raw.byte(i)<48 || raw.byte(i)>57 || i==8 || i==15 { return .None }
+    }
+    let day=try {std.time.parse_date("${raw[0..4]}-${raw[4..6]}-${raw[6..8]}")?} catch { _ => return .None }
+    let days=std.time.days_from_civil(day)
+    if raw.len()==8 { return .Some(days*1440) }
+    if raw[13..15]!="00" { return .None }
+    let hour=try {std.num.parse_i64(raw[9..11])?} catch { _ => return .None }
+    let minute=try {std.num.parse_i64(raw[11..13])?} catch { _ => return .None }
+    if hour>23 || minute>59 { return .None }
+    .Some(days*1440+hour*60+minute)
+}
+
+fn invite_row_wall(date: str, time: str) -> Option<i64> {
+    if date.len()!=10 || time.len()!=5 { return .None }
+    let day=try {std.time.parse_date(date)?} catch { _ => return .None }
+    if time.byte(2)!=58 { return .None }
+    for i in [0u64,1u64,3u64,4u64] {if time.byte(i)<48 || time.byte(i)>57 {return .None}}
+    let h=try {std.num.parse_i64(time[0..2])?} catch { _ => return .None }
+    let m=try {std.num.parse_i64(time[3..5])?} catch { _ => return .None }
+    if h>23 || m>59 {return .None}
+    .Some(std.time.days_from_civil(day)*1440+h*60+m)
+}
+
+// Resolve IANA zones with the system zone database. Reject ambiguous or missing
+// local times, including DST folds and gaps, before presenting an RSVP.
+fn invite_instant(raw: str, zone: str) -> Option<i64> needs { std.sys.Process } {
+    let .Some(wall)=invite_wall(raw) else {return .None}
+    if raw.len()==16 {
+        if !zone.is_empty() && lower(zone)!="utc" && lower(zone)!="etc/utc" {return .None}
+        return .Some(wall*60000)
+    }
+    if raw.len()!=15 || zone.is_empty() || zone.len()>128 || zone.contains("..") || zone.starts_with("/") {return .None}
+    if lower(zone)=="utc" || lower(zone)=="etc/utc" {return .Some(wall*60000)}
+    for i in 0..zone.len() {
+        let c=zone.byte(i)
+        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) ||
+            c==47 || c==95 || c==45 || c==43) {return .None}
+    }
+    let code="import sys,datetime,zoneinfo\nd=datetime.datetime.strptime(sys.argv[1],'%Y%m%dT%H%M%S')\nz=zoneinfo.ZoneInfo(sys.argv[2])\na=d.replace(tzinfo=z,fold=0); b=d.replace(tzinfo=z,fold=1)\nif a.utcoffset()!=b.utcoffset(): sys.exit(1)\nu=a.astimezone(datetime.timezone.utc)\nif u.astimezone(z).replace(tzinfo=None)!=d: sys.exit(1)\nprint(int(u.timestamp())*1000)"
+    let cmd=std.sys.command("python3")
+    for a in ["-c",code,raw.clone(),zone.clone()] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,2000000000u64)
+    let value=try {
+        let result=std.sys.Process.run(cmd)?
+        if result.timed_out || !(result.status is .Code {code:0}) {return .None}
+        std.num.parse_i64(result.stdout.trim())?
+    } catch { _ => return .None }
+    .Some(value)
+}
+
+fn invite_matches(event: AttachmentEvent, account: str, row: MonthEvent, instant: Option<i64>) -> bool {
+    if !invite_eligible(event,account) || row.title!=event.summary || row.location!=event.location ||
+        row.recurring || !row.sourceId.starts_with("google:") {return false}
+    let parts=row.sourceId.split(":")
+    if parts.len()!=5 || lower(parts[1])!=lower(invite_escape(invite_account(account))) ||
+        parts[2].is_empty() || parts[3].is_empty() || parts[4].is_empty() {return false}
+    let .Some(start)=invite_wall(event.start) else {return false}
+    let .Some(end)=invite_wall(event.end) else {return false}
+    if end<=start {return false}
+    if event.start.len()==8 {
+        if !row.allDay || event.end.len()!=8 {return false}
+        let date=try {std.time.parse_date(row.date)?} catch { _ => return false }
+        let last=if row.endDate.is_empty() {date} else {
+            try {std.time.parse_date(row.endDate)?} catch { _ => return false }
+        }
+        return std.time.days_from_civil(date)*1440==start && (std.time.days_from_civil(last)+1)*1440==end
+    }
+    if row.allDay || event.end.len()==8 {return false}
+    let .Some(rstart)=invite_row_wall(row.date,row.time) else {return false}
+    if event.start.len()==15 && event.timezone.is_empty() {
+        if rstart!=start {return false}
+    } else {
+        let .Some(ms)=instant else {return false}
+        let .Some(rowms)=row.startMs else {return false}
+        if ms!=rowms {return false}
+    }
+    let .Some(rend)=invite_row_wall(if row.endDate.is_empty() {row.date} else {row.endDate},row.endTime) else {return false}
+    rend-rstart==end-start
+}
+
+fn invite_find(event: AttachmentEvent, account: str) -> Option<MonthEvent> needs { std.sys.Process } {
+    if !invite_eligible(event,account) {return .None}
+    let .Some(_) = invite_wall(event.start) else {return .None}
+    let date=try {std.time.parse_date("${event.start[0..4]}-${event.start[4..6]}-${event.start[6..8]}")?} catch { _ => return .None }
+    let instant=if event.start.len()==8 || (event.timezone.is_empty() && event.start.len()==15) {
+        Option<i64>.None
+    } else {invite_instant(event.start,event.timezone)}
+    // The calendar can display a UTC or named-zone event on a neighboring day.
+    let data=calendar_call(["events","list","--from",std.time.format_date(std.time.add_days(date,-1)),
+        "--to",std.time.format_date(std.time.add_days(date,1))])
+    let .Some(raw)=data else {return .None}
+    let rows=try {std.json.decode<Vec<MonthEvent>>(raw)?} catch { _ => return .None }
+    let found=Option<MonthEvent>.None
+    for row in rows {
+        let matched=invite_matches(event,account,row,instant)
+        if matched {
+            if found is .Some(_) {return .None}
+            found=.Some(row.clone())
+        }
+    }
+    found
+}
+
+fn invite_current(review: InviteReview, event: AttachmentEvent, account: str) -> bool needs { std.sys.Process } {
+    let data=calendar_call(["events","show",review.event.sourceId.clone()])
+    let .Some(raw)=data else {return false}
+    let current=try {std.json.decode<MonthEvent>(raw)?} catch { _ => return false }
+    // Compare all visible fields and the revision-bearing source ID.
+    if std.json.encode(current)!=std.json.encode(review.event) {return false}
+    let instant=if event.start.len()==8 || (event.timezone.is_empty() && event.start.len()==15) {
+        Option<i64>.None
+    } else {invite_instant(event.start,event.timezone)}
+    invite_matches(event,account,current,instant)
+}
+
+fn invite_respond(review: InviteReview) -> bool needs { std.sys.Process } {
+    if review.answer!="yes" && review.answer!="maybe" && review.answer!="no" {return false}
+    let result=calendar_call(["events","respond",review.event.sourceId.clone(),review.answer.clone()])
+    if result is .Some(raw) {return raw.trim()=="\"synced\""}
+    false
+}
+
+test "Invitation matches only the invited Google account and exact event details" {
+    let event=AttachmentEvent {uid:"uid@example.test",method:"REQUEST",summary:"Project review",
+        start:"20261228T140000Z",end:"20261228T150000Z",location:"Meeting room 2",
+        organizer:"mailto:ada@example.test",attendees:["mailto:reader@example.test"]}
+    let row=MonthEvent {eventId:0,sourceId:"google:reader%40example.test:primary:event:etag",
+        title:"Project review",date:"2026-12-28",time:"14:00",endTime:"15:00",endDate:"",
+        allDay:false,location:"Meeting room 2",description:"",calendar:"Work",recurring:false,
+        startMs:.Some(1798466400000)}
+    let instant=Option<i64>.Some(1798466400000)
+    assert invite_matches(event,"gmail:reader@example.test",row,instant)
+    assert !invite_matches(event,"gmail:other@example.test",row,instant)
+    assert !invite_matches(event,"outlook",row,instant)
+    assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {location:"Room 3",..row.clone()},instant)
+    assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {endTime:"16:00",..row.clone()},instant)
+    assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {recurring:true,..row.clone()},instant)
+    assert !invite_matches(event,"gmail:reader@example.test",row,Option<i64>.Some(1798466460000))
+    assert !invite_eligible(AttachmentEvent {method:"CANCEL",..event.clone()},"gmail:reader@example.test")
+    assert !invite_eligible(AttachmentEvent {organizer:"mailto:reader@example.test",..event.clone()},"gmail:reader@example.test")
+    assert !invite_eligible(AttachmentEvent {recurrenceId:"20261228T140000Z",..event.clone()},"gmail:reader@example.test")
+    assert !invite_eligible(AttachmentEvent {attendees:["mailto:other@example.test"],..event.clone()},"gmail:reader@example.test")
+}
+
+test "Invitation dates reject malformed or imprecise values and handle all-day ranges" {
+    assert invite_wall("20261228T140000Z").is_some()
+    assert invite_wall("20261228T140030Z").is_none()
+    assert invite_wall("20261228T246000").is_none()
+    assert invite_wall("20261328").is_none()
+    assert invite_wall("20261228T140000X").is_none()
+    let event=AttachmentEvent {uid:"a",method:"REQUEST",summary:"Holiday",start:"20261228",
+        end:"20261230",organizer:"mailto:ada@example.test",attendees:["mailto:reader@example.test"]}
+    let row=MonthEvent {eventId:0,sourceId:"google:reader%40example.test:primary:event:etag",
+        title:"Holiday",date:"2026-12-28",time:"",endTime:"",endDate:"2026-12-29",
+        allDay:true,location:"",description:"",calendar:"Work",recurring:false,startMs:.None}
+    assert invite_matches(event,"gmail:reader@example.test",row,Option<i64>.None)
+    assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {endDate:"2026-12-30",..row.clone()},Option<i64>.None)
+}
+
+test "Floating invitations match the displayed local wall time" {
+    let event=AttachmentEvent {uid:"a",method:"REQUEST",summary:"Review",start:"20261228T140000",
+        end:"20261228T150000",organizer:"mailto:ada@example.test",attendees:["mailto:reader@example.test"]}
+    let row=MonthEvent {eventId:0,sourceId:"google:reader%40example.test:primary:event:etag",
+        title:"Review",date:"2026-12-28",time:"14:00",endTime:"15:00",endDate:"",
+        allDay:false,location:"",description:"",calendar:"Work",recurring:false,startMs:.None}
+    assert invite_matches(event,"gmail:reader@example.test",row,Option<i64>.None)
+    assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {time:"13:00",..row.clone()},Option<i64>.None)
+}

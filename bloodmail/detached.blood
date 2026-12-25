@@ -1,0 +1,84 @@
+namespace bloodmail
+
+fn detach_draft(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    if s.detached || s.panel!="Compose" {return}
+    let path="${s.path}.window"
+    if try {std.sys.Fs.exists(path)? || std.sys.Fs.exists("${s.path}.returned")?} catch { _ => true } {
+        s.notice="Finish the open draft window first."
+        return
+    }
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {s.notice="Start BloodMail with its launcher.";return}
+    let m=draft_message(s)
+    if !store_draft(mut s,m) {return}
+    if !write_box(path,Mailbox {messages:[m.clone()]}) {s.notice="Could not open a separate draft.";return}
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","${root}/draft-window",s.path.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000u64)
+    let started=try {let r=std.sys.Process.run(cmd)?;!r.timed_out && (r.status is .Code {code:0})} catch { _ => false }
+    if !started {
+        try {std.sys.Fs.remove(path)?} catch { _ => {} }
+        s.notice="Draft saved but the window could not open."
+        return
+    }
+    s.window_id=m.id.clone()
+    s.panel=""
+    s.notice="Editing in a separate window"
+}
+
+fn collect_window(mut s:State) needs {std.sys.Fs} {
+    if s.detached || s.pending.is_some() || !s.job.is_empty() {return}
+    let path="${s.path}.returned"
+    if !(try {std.sys.Fs.exists(path)?} catch { _ => false }) {return}
+    let .Some(boxed)=read_box(path) else {s.notice="Cannot read the returned draft.";return}
+    if boxed.messages.len()!=1 {return}
+    let m=boxed.messages[0]
+    if m.folder!="Drafts" && m.folder!="Sent" {return}
+    let old=s.mail.clone()
+    let rows=Vec.new<Letter>()
+    rows.push(m.clone())
+    for item in old.messages {
+        if item.id==m.id && item.account==m.account && item.folder=="Drafts" {continue}
+        rows.push(item.clone())
+    }
+    s.mail.messages=move rows
+    if !persist(mut s,old) {return}
+    load_preferences(mut s)
+    s.window_id=""
+    s.undo=.None
+    try {std.sys.Fs.remove(path)?} catch { _ => {s.notice="Cannot clear the returned draft.";return} }
+    s.notice=if m.folder=="Sent" {"Message sent"} else {"Draft saved locally"}
+}
+
+fn editing_draft(s:State) -> bool {
+    s.fields.len()>=5 && s.dirty &&
+        (s.panel=="Compose" || s.panel=="Confirm" || s.panel=="Save draft?" || s.panel=="Formatting" || s.panel=="Attach files" || (s.panel=="Contacts" && s.contacts.picking))
+}
+
+fn clear_recovery(mut s:State) needs {std.sys.Fs} {
+    s.checkpoint=""
+    try {std.sys.Fs.remove("${s.path}.recover")?} catch { _ => {} }
+}
+
+fn checkpoint_draft(mut s:State) needs {std.sys.Clock,std.sys.Fs} {
+    if !editing_draft(s) {return}
+    let m=draft_message(s)
+    let data=std.json.encode(m)
+    if data==s.checkpoint {return}
+    if write_box("${s.path}.recover",Mailbox {messages:[m.clone()]}) {
+        s.draft=m.id.clone()
+        s.checkpoint=data.clone()
+    } else {s.notice="Draft recovery unavailable. Check disk space."}
+}
+
+fn restore_draft(mut s:State) needs {std.sys.Fs} {
+    let .Some(saved)=read_box("${s.path}.recover") else {return}
+    if saved.messages.len()!=1 || saved.messages[0].folder!="Drafts" {return}
+    if store_draft(mut s,saved.messages[0]) {s.notice="Recovered unfinished message in Drafts"}
+}
+
+fn save_open_draft(mut s:State) needs {std.sys.Clock,std.sys.Fs} {
+    if editing_draft(s) {
+        let message=draft_message(s)
+        let _=store_draft(mut s,message)
+    }
+}

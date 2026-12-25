@@ -42,10 +42,14 @@ struct AttachmentState {
     operation: str = ""
     started: i64 = 0
     notice: str = ""
+    review: Option<InviteReview> = .None
+    uncertain: bool = false
+    responseIndex: Option<u64> = .None
+    responseNote: str = ""
 }
 
 enum AttachmentMsg {
-    Open, Close, Select(u64), Destination(ui.FieldChange), Save
+    Open, Close, Select(u64), Destination(ui.FieldChange), Save, ReviewInvite(u64), InviteAnswer(str), ConfirmInvite, CancelInvite
 }
 
 fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -82,7 +86,7 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
                 else { m.id.clone() }
             s.attachments = AttachmentState { identity, account: m.account.clone() }
             s.panel = "Attachments"
-            if !m.account.starts_with("gmail:") && m.account != "imap" && m.account!="graph" && m.account!="jmap" && !(m.account=="Local" && m.id.starts_with("local:/")) {
+            if !m.account.starts_with("gmail:") && m.account != "imap" && m.account!="graph" && m.account!="outlook" && m.account!="jmap" && !(m.account=="Local" && m.id.starts_with("local:/")) {
                 s.attachments.notice = "Attachments are unavailable for this message."
                 return
             }
@@ -94,6 +98,46 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
                 s.attachments.selected = i
                 s.attachments.destination.set("")
                 s.attachments.notice = ""
+            }
+        }
+        .ReviewInvite(i) => {
+            if i>=s.attachments.events.len() || s.attachments.uncertain || !s.attachments.job.is_empty() {return}
+            s.attachments.review=.None
+            s.attachments.responseIndex=.None
+            s.attachments.responseNote=""
+            let found=invite_find(s.attachments.events[i],s.attachments.account)
+            if found is .Some(event) {
+                s.attachments.review=.Some(InviteReview {index:i,event})
+                s.attachments.notice=""
+            } else {
+                s.attachments.responseIndex=.Some(i)
+                s.attachments.responseNote="No unique supported BloodCal event was found. Review this invitation in your calendar."
+            }
+        }
+        .InviteAnswer(answer) => {
+            if answer!="yes" && answer!="maybe" && answer!="no" {return}
+            if s.attachments.review is .Some(review) {
+                s.attachments.review=.Some(InviteReview {index:review.index,event:review.event.clone(),answer:answer.clone()})
+            }
+        }
+        .CancelInvite => {s.attachments.review=.None;s.attachments.notice=""}
+        .ConfirmInvite => {
+            let .Some(review)=s.attachments.review.clone() else {return}
+            if review.answer.is_empty() || review.index>=s.attachments.events.len() || s.attachments.uncertain {return}
+            let event=s.attachments.events[review.index]
+            if !invite_current(review,event,s.attachments.account) {
+                s.attachments.review=.None
+                s.attachments.responseIndex=.Some(review.index)
+                s.attachments.responseNote="The calendar event changed or is unavailable. Find it again before responding."
+                return
+            }
+            let confirmed=invite_respond(review)
+            s.attachments.review=.None
+            s.attachments.responseIndex=.Some(review.index)
+            if confirmed {s.attachments.responseNote="BloodCal confirmed your response."}
+            else {
+                s.attachments.uncertain=true
+                s.attachments.responseNote="Response unconfirmed. Check BloodCal before trying again."
             }
         }
         .Destination(change) => { let _ = s.attachments.destination.apply_change(change) }
@@ -169,6 +213,32 @@ fn render_attachments(s: State, mut v: ui.View<Msg>) {
                 let guest=event.attendees[j].replace("mailto:",""); v.text_box("attendee-${i}-${j}","Guest    ${guest}",.Fill,.Hug,text)
             }
             if !event.description.is_empty() { v.text_box("description-${i}",event.description,.Fill,.Hug,text) }
+            if invite_eligible(event,s.attachments.account) && !s.attachments.uncertain && !(s.attachments.review is .Some(_)) {
+                v.button_box("find-invite-${i}","Find event in BloodCal",.Hug,.Hug,button,.Parts(.ReviewInvite(i)))
+            } else if !invite_eligible(event,s.attachments.account) && lower(event.method)=="request" &&
+                lower(event.status)!="cancelled" && !(s.attachments.review is .Some(_)) {
+                v.text_box("invite-fallback-${i}","Calendar response unavailable here. Review this invitation in your calendar.",.Fill,.Hug,hint)
+            }
+            if s.attachments.responseIndex is .Some(index) {
+                if index==i {v.text_box("invite-response-${i}",s.attachments.responseNote,.Fill,.Hug,hint)}
+            }
+        }
+        if s.attachments.review is .Some(review) {
+            v.text_box("review-heading","Review calendar response",.Fill,.Hug,label)
+            v.text_box("review-account","Account    ${s.attachments.account}",.Fill,.Hug,text)
+            v.text_box("review-calendar","Calendar    ${review.event.calendar}",.Fill,.Hug,text)
+            v.text_box("review-organizer","Invitation organizer    ${s.attachments.events[review.index].organizer}",.Fill,.Hug,text)
+            v.text_box("review-title","Event    ${review.event.title}",.Fill,.Hug,text)
+            v.text_box("review-time","${review.event.date}  ${review.event.time} – ${review.event.endTime}  ${review.event.endDate}",.Fill,.Hug,text)
+            v.text_box("review-location","Location    ${review.event.location}",.Fill,.Hug,text)
+            v.text_box("review-warning","BloodCal does not expose invitation IDs or organizers. Verify this event and organizer before responding.",.Fill,.Hug,hint)
+            for answer in ["yes","maybe","no"] {
+                v.button_box("answer-${answer}",answer,.Hug,.Hug,if review.answer==answer {active} else {button},.Parts(.InviteAnswer(answer.clone())))
+            }
+            if !review.answer.is_empty() {
+                v.button_box("confirm-invite","Confirm ${review.answer} for this account and event",.Hug,.Hug,active,.Parts(.ConfirmInvite))
+            }
+            v.button_box("cancel-invite","Cancel response",.Hug,.Hug,button,.Parts(.CancelInvite))
         }
     }
 }

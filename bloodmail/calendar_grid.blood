@@ -1,0 +1,253 @@
+namespace bloodmail
+
+struct CalendarBlock {
+    index: u64, column: u64, start: i64, end: i64, lane: u64
+}
+
+fn calendar_week_start(day: std.time.Date) -> std.time.Date {
+    let offset=(std.time.days_from_civil(day)+3)%7
+    std.time.add_days(day,-((offset+7)%7))
+}
+
+fn calendar_minute(time: str) -> i64 {
+    if time.len()!=5 || time.byte(2)!=58 {return -1}
+    for i in 0..5u64 {
+        if i!=2 && (time.byte(i)<48 || time.byte(i)>57) {return -1}
+    }
+    let hour=(time.byte(0)-48).to_i64()*10+(time.byte(1)-48).to_i64()
+    let minute=(time.byte(3)-48).to_i64()*10+(time.byte(4)-48).to_i64()
+    if hour>=24 || minute>=60 {-1} else {hour*60+minute}
+}
+
+fn calendar_hour(hour: i64) -> str {
+    if hour<10 {"0${hour}:00"} else {"${hour}:00"}
+}
+
+fn calendar_grid_option(mut s: State, option: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if option.starts_with("view|") {
+        let mode=option[5..option.len()].clone()
+        if mode=="day" || mode=="week" || mode=="month" {
+            let day=s.month.day
+            calendar_open(mut s,day,mode)
+        }
+        return true
+    }
+    if option=="prev" || option=="next" || option=="today" {
+        let mode=s.month.mode.clone()
+        let n=if option=="prev" {-1i64} else {1i64}
+        let day=if option=="today" {local_day()} else if mode=="month" {
+            std.time.add_months(s.month.day,n)
+        } else {std.time.add_days(s.month.day,if mode=="week" {7*n} else {n})}
+        calendar_open(mut s,day,mode)
+        return true
+    }
+    if option.starts_with("date|") {
+        let date=option[5..option.len()]
+        let day=try {std.time.parse_date(date)?} catch { _ => return true }
+        calendar_open(mut s,day,"day")
+        return true
+    }
+    if option.starts_with("page|") {
+        let direction=option[5..option.len()]
+        let first=calendar_week_start(s.month.day)
+        let offset=std.time.days_from_civil(s.month.day)-std.time.days_from_civil(first)
+        let page=offset/3
+        let next=if direction=="next" {page+1} else {page-1}
+        if next>=0 && next<=2 {s.month.day=std.time.add_days(first,next*3)}
+        return true
+    }
+    if option.starts_with("slot|") {
+        let parts=option.split("|")
+        if parts.len()!=3 {return true}
+        let day=try {std.time.parse_date(parts[1])?} catch { _ => return true }
+        let all=parts[2]=="all"
+        let minute=if all {0i64} else {calendar_minute(parts[2])}
+        if minute<0 {return true}
+        s.month.day=day
+        event_form(mut s,s.month.rows.len())
+        s.month.allDay=all
+        if !all {
+            let hour=minute/60
+            month_field(mut s,2,parts[2].clone())
+            month_field(mut s,3,calendar_hour((hour+1)%24))
+            if hour==23 {month_field(mut s,6,std.time.format_date(std.time.add_days(day,1)))}
+        }
+        return true
+    }
+    false
+}
+
+fn calendar_modes(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active: ui.StyleId) {
+    v.row("calendar-modes",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+        for mode in ["day","week","month"] {
+            let label=match mode {"day"=>"Day","week"=>"Week",_=>"Month"}
+            v.button_box(mode,label,.Hug,.Hug,if s.month.mode==mode {active} else {button},.CalendarOption("view|${mode}"))
+        }
+    }
+}
+
+fn calendar_blocks(rows: Vec<MonthEvent>, first: std.time.Date, days: u64) -> Vec<CalendarBlock> {
+    let blocks=Vec.new<CalendarBlock>()
+    for column in 0..days {
+        let date=std.time.add_days(first,column.to_i64())
+        let key=std.time.format_date(date)
+        let candidates=Vec.new<CalendarBlock>()
+        for i in 0..rows.len() {
+            let e=rows[i]
+            if e.allDay || !month_contains_day(e,date) {continue}
+            let start=if e.date!=key {0i64} else {calendar_minute(e.time)}
+            if start<0 {continue}
+            let finish=if !e.endDate.is_empty() && e.endDate!=key {1440i64} else {calendar_minute(e.endTime)}
+            let end=if finish>start+30 {finish} else if start+30<1440 {start+30} else {1440}
+            candidates.push(CalendarBlock {index:i,column,start,end,lane:0})
+        }
+        candidates.sort_by(|a,b| a.start.cmp(b.start))
+        let ends=Vec.new<i64>()
+        for block in candidates {
+            let lane=0u64
+            while lane<ends.len() && ends[lane]>block.start {lane+=1}
+            if lane==ends.len() {ends.push(block.end)} else {ends[lane]=block.end}
+            blocks.push(CalendarBlock {lane, ..block})
+        }
+    }
+    blocks
+}
+
+fn calendar_lanes(blocks: Vec<CalendarBlock>, column: u64) -> u64 {
+    let count=1u64
+    for block in blocks {if block.column==column && block.lane>=count {count=block.lane+1}}
+    count
+}
+
+fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active: ui.StyleId, field: ui.StyleId, hint: ui.StyleId) {
+    let week= s.month.mode=="week"
+    let week_first=calendar_week_start(s.month.day)
+    let offset=std.time.days_from_civil(s.month.day)-std.time.days_from_civil(week_first)
+    let compact=week && v.width()<500.0
+    let first=if !week {s.month.day} else if compact {std.time.add_days(week_first,(offset/3)*3)} else {week_first}
+    let days=if !week {1u64} else if !compact {7u64} else if offset/3==2 {1u64} else {3u64}
+    let gutter=if v.width()<500.0 {40.0} else {52.0}
+    let scale=56.0
+    let muted=v.style(ui.Style {color:.Some(s.theme.text),font:ui.Font {size_pt:11.0},text_align:.Some(.Center)})
+    let grid=v.style(ui.Style {text_align:.Some(.Center),color:.Some(s.theme.accent),bg:.Some(blend(s.theme.bg,s.theme.surface,0.45)),border:.Some(s.theme.border),border_w:0.5,pad:ui.Insets.zero(),hover_bg:.Some(s.theme.surface),radius:0.0})
+    let current=v.style(ui.Style {bg:.Some(blend(s.theme.bg,s.theme.accent,0.16)),border:.Some(s.theme.border),border_w:0.5,pad:ui.Insets.zero(),hover_bg:.Some(s.theme.surface)})
+    let event=v.style(ui.Style {bg:.Some(s.theme.surface),color:.Some(s.theme.accent),border:.Some(s.theme.accent),border_w:1.0,radius:4.0,pad:ui.Insets.xy(3.0,1.0),font:ui.Font {size_pt:11.0},clip_children:true})
+    let date_style=v.style(ui.Style {bg:.Some(s.theme.surface),color:.Some(s.theme.text),hover_bg:.Some(s.theme.border),radius:5.0,pad:ui.Insets.xy(2.0,5.0),font:ui.Font {size_pt:11.0},text_align:.Some(.Center),clip_children:true})
+    let selected_date=v.style(ui.Style {bg:.Some(s.theme.accent),color:.Some(s.theme.bg),hover_bg:.Some(s.theme.accent),radius:5.0,pad:ui.Insets.xy(2.0,5.0),font:ui.Font {size_pt:11.0},text_align:.Some(.Center),clip_children:true})
+    let blocks=calendar_blocks(s.month.rows,first,days)
+    let base=360i64
+    for block in blocks {
+        if block.start/60*60<base {base=block.start/60*60}
+    }
+    calendar_modes(s,mut v,button,active)
+    v.row("period",ui.Box {w:.Fill,gap:5.0,align:.Center}) {mut v =>
+        let label=if week {
+            "${std.time.format_date(week_first)} to ${std.time.format_date(std.time.add_days(week_first,6))}"
+        } else {std.time.format_date(s.month.day)}
+        v.text_box("date",label,.Fill,.Hug,hint)
+        v.button_box("prev","Prev",.Hug,.Hug,button,.CalendarOption("prev"))
+        v.button_box("today","Today",.Hug,.Hug,button,.CalendarOption("today"))
+        v.button_box("next","Next",.Hug,.Hug,button,.CalendarOption("next"))
+    }
+    if compact {
+        v.row("page",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+            v.button_box("earlier","Earlier days",.Hug,.Hug,button,.CalendarOption("page|prev"))
+            v.button_box("later","Later days",.Hug,.Hug,button,.CalendarOption("page|next"))
+        }
+    }
+    v.row("dates",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+        v.spacer("gutter",.Fixed {pt:gutter},.Hug)
+        for column in 0..days {
+            let day=std.time.add_days(first,column.to_i64())
+            let label="${std.time.weekday_short(std.time.weekday(day))} ${day.day.to_i64()}"
+            v.button_box("date-${column}",label,.Fill,.Hug,if std.time.days_from_civil(day)==std.time.days_from_civil(s.month.day) {selected_date} else {date_style},.CalendarOption("date|${std.time.format_date(day)}"))
+        }
+    }
+    let all_day_rows=1u64
+    for column in 0..days {
+        let day=std.time.add_days(first,column.to_i64())
+        let count=1u64
+        for e in s.month.rows {if e.allDay && month_contains_day(e,day) {count+=1}}
+        if count>all_day_rows {all_day_rows=count}
+    }
+    let all_day_height=if all_day_rows>4 {100.0} else {all_day_rows.to_f32()*25.0}
+    v.scroll("all-day",ui.Box {w:.Fill,h:.Fixed {pt:all_day_height},gap:2.0}) {mut v =>
+        v.row("all-day-columns",ui.Box {w:.Fill,gap:4.0,align:.Start}) {mut v =>
+            v.text_box("label","All day",.Fixed {pt:gutter},.Hug,muted)
+            for column in 0..days {
+                let day=std.time.add_days(first,column.to_i64())
+                v.col("day-${column}",ui.Box {w:.Fill,gap:2.0}) {mut v =>
+                    for i in 0..s.month.rows.len() {
+                        let e=s.month.rows[i]
+                        if e.allDay && month_contains_day(e,day) {
+                            v.button_box("event-${i}",e.title,.Fill,.Fixed {pt:23.0},event,.Event(i))
+                        }
+                    }
+                    v.button_box("add","+",.Fill,.Fixed {pt:21.0},grid,.CalendarOption("slot|${std.time.format_date(day)}|all"))
+                }
+            }
+        }
+    }
+    v.scroll("hours",ui.Box {w:.Fill,h:.Fill}) {mut v =>
+        v.stack("timeline",ui.Box {w:.Fill,h:.Fixed {pt:24.0*scale}}) {mut v =>
+            v.col("hours",ui.Box {w:.Fill,h:.Fill}) {mut v =>
+                for row in 0..24u64 {
+                    let hour=(row+(base/60).to_u64())%24
+                    let time=calendar_hour(hour.to_i64())
+                    v.row("hour-${hour}",ui.Box {w:.Fill,h:.Fixed {pt:scale},gap:4.0}) {mut v =>
+                        v.text_box("label",time,.Fixed {pt:gutter},.Fill,muted)
+                        for column in 0..days {
+                            let day=std.time.add_days(first,column.to_i64())
+                            let today=std.time.days_from_civil(day)==std.time.days_from_civil(s.month.now)
+                            let style=if today && s.month.minute/60==hour.to_i64() {current} else {grid}
+                            v.button_box("slot-${column}","",.Fill,.Fill,style,.CalendarOption("slot|${std.time.format_date(day)}|${time}"))
+                        }
+                    }
+                }
+            }
+            v.row("events",ui.Box {w:.Fill,h:.Fill,gap:4.0}) {mut v =>
+                v.spacer("gutter",.Fixed {pt:gutter},.Hug)
+                for column in 0..days {
+                    let lanes=calendar_lanes(blocks,column)
+                    v.row("day-${column}",ui.Box {w:.Fill,h:.Fill,gap:2.0}) {mut v =>
+                        for lane in 0..lanes {
+                            v.col("lane-${lane}",ui.Box {w:.Fill,h:.Fill}) {mut v =>
+                                let bottom=0.0
+                                for block in blocks {
+                                    if block.column!=column || block.lane!=lane {continue}
+                                    let top=(block.start-base).to_f32()*scale/60.0
+                                    let height=(block.end-block.start).to_f32()*scale/60.0
+                                    if top>bottom {v.spacer("gap-${block.index}",.Fill,.Fixed {pt:top-bottom})}
+                                    let e=s.month.rows[block.index]
+                                    v.button_box("event-${block.index}","${e.time} ${e.title}",.Fill,.Fixed {pt:height},event,.Event(block.index))
+                                    bottom=top+height
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "calendar week and clock slots cross date boundaries" {
+    let day=std.time.parse_date("2027-01-01")?
+    assert std.time.format_date(calendar_week_start(day))=="2026-12-28"
+    assert calendar_minute("23:30")==1410
+    assert calendar_minute("24:00")==-1
+    assert calendar_minute("09:60")==-1
+    assert calendar_hour(9)=="09:00"
+}
+
+test "overlapping calendar blocks share the available lanes" {
+    let first=std.time.parse_date("2026-12-25")?
+    let base=MonthEvent {eventId:1,sourceId:"",title:"Trip",date:"2026-12-24",time:"18:00",endTime:"10:00",endDate:"2026-12-25",
+        allDay:false,location:"",description:"",calendar:"Local",recurring:false,startMs:.None}
+    let meeting=MonthEvent {eventId:2,title:"Meeting",date:"2026-12-25",time:"09:00",endTime:"10:00",endDate:"",..base.clone()}
+    let later=MonthEvent {eventId:3,title:"Later",time:"10:00",endTime:"11:00",..meeting.clone()}
+    let blocks=calendar_blocks([base,meeting,later],first,1)
+    assert blocks.len()==3
+    assert blocks[0].start==0 && blocks[0].end==600 && blocks[0].lane==0
+    assert blocks[1].lane==1 && blocks[2].lane==0
+}

@@ -23,6 +23,10 @@ if [[ -n ${LOCAL_CALENDAR:-} ]]; then
 fi
 export PATH="$tmp/bin:$PATH"
 case ${DATA:-demo} in
+    detach)
+        export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_DIR"
+        cp tests/demo.json "$tmp/mail.json" ;;
     demo) cp tests/demo.json "$tmp/mail.json" ;;
     empty) echo '{"messages":[]}' >"$tmp/mail.json" ;;
     extreme) jq '.messages[0] |= (.sender="Aleksandra Wiśniewska-Kowalczyk <alexandra@northwind-industries-holdings.example.com>" | .subject=("日曜日 • "+("W"*128)) | .body=("https://example.test/"+("a"*320)+"\nMixed text — Καλημέρα 🌅") | .date="2026-12-23T22:57:24Z") | .messages[1].subject="" | .messages[2].sender=""' tests/demo.json >"$tmp/mail.json" ;;
@@ -36,6 +40,19 @@ case ${DATA:-demo} in
         cp "$BLOODMAIL_DIR/mail.json" "$tmp/mail.json" ;;
     rich)
         jq '.messages[0].html="<h1>Lakefront review</h1><p>Open the notes before the review.</p><h2>Next steps</h2><ul><li>Approve the proofs</li><li>Book the studio</li></ul><blockquote>Thanks for your help.</blockquote><script>Never display me</script><img src=\"https://example.test/pixel\">"' tests/demo.json >"$tmp/mail.json" ;;
+    setup)
+        export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
+        cp worker "$BLOODMAIL_ROOT/"
+        echo '{"messages":[]}' >"$tmp/mail.json"
+        echo '{"url":"https://example.test/session","identity":"reader@example.test"}' >"$BLOODMAIL_DIR/jmap.profile"
+        cat > "$BLOODMAIL_ROOT/account-helper" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $* == 'setup jmap' ]]
+jq -e '.url=="https://example.test/session" and .identity=="reader@example.test" and (.password|not) and (.token|not)' > "$HOME/verified"
+MOCK
+        chmod +x "$BLOODMAIL_ROOT/account-helper" ;;
     mock|cloud)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
@@ -44,15 +61,17 @@ case ${DATA:-demo} in
 #!/bin/bash
 set -eu
 case "$*" in
-  'gmail --account reader@example.test draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted"; echo '{"id":"draft-7"}' ;;
+  'gmail --account reader@example.test draft'|'graph draft'|'jmap draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted"; echo '{"id":"draft-7"}' ;;
+  'gmail --account reader@example.test archive b'|'gmail --account reader@example.test unarchive b') echo "$*" >> "$HOME/actions" ;;
+  'gmail --account reader@example.test archive c') exit 6 ;;
   'imap sync') jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
-  'imap send') jq -e '.recipient=="mail@example.test" and .subject=="News" and .body=="Hello"' > "$HOME/submitted" ;;
+  'imap send') jq -e '.recipient=="mail@example.test" and .subject=="News" and .body=="Hello"' >> "$HOME/submitted" ;;
   *) exit 2 ;;
 esac
 MOCK
         chmod +x "$BLOODMAIL_ROOT/run-linux"
         if [[ $DATA == cloud ]]; then
-            jq '.messages |= map(.account="gmail:reader@example.test") | .messages[0].sender="Maya Chen <maya@example.test>"' tests/demo.json >"$tmp/mail.json"
+            jq --arg acc "${CLOUD_ACCOUNT:-gmail:reader@example.test}" '.messages |= map(.account=$acc) | .messages[0].sender="Maya Chen <maya@example.test>"' tests/demo.json >"$tmp/mail.json"
         else
         jq '.messages |= map(.account="imap")' tests/demo.json >"$tmp/mail.json"
         fi ;;
@@ -69,6 +88,16 @@ kill -0 "$pid"
 export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
+        verify-account)
+            [[ $DATA == setup ]]
+            wtype -s 180 -M ctrl -k Return -m ctrl -s 1900
+            test -s "$tmp/verified" ;;
+        range-archive)
+            wtype -s 200 -M shift -k Down -s 150 -k Down -s 150 -k Up -m shift -s 180 -k e -s 300 ;;
+        shift-click:*) wtype -M shift -s 150 -s 1000 -m shift & modifier=$!
+            sleep .3
+            "$POINTER" ${k#shift-click:}
+            wait "$modifier" ;;
         accounts) wtype -s 200 -M ctrl -k comma -m ctrl -s 250 ;;
         assistant) wtype -s 200 -M alt -k g -m alt -s 250 ;;
         month) wtype -s 180 -M alt -k m -m alt -s 400 ;;
@@ -78,12 +107,64 @@ for k in "${@:2}"; do
         picker) wtype -s 180 -k c -s 350 -M ctrl -k o -m ctrl -s 400 ;;
         parts) wtype -s 150 -k i -s 2400 ;;
         sync) wtype -s 180 -k F5 -s 2700 ;;
-        deliver|cancel)
+        deliver|cancel|restart-send|restart-cancel)
             [[ ${DATA:-} == mock ]] || exit 2
             wtype -s 180 -k c -s 300 -d 70 "mail@example.test" -k Tab -s 160 "News" -k Tab -s 160 "Hello" -s 300 -M ctrl -k Return -m ctrl -s 450 -M ctrl -k Return -m ctrl -s 450
-            if [[ $k == cancel ]]; then wtype -s 180 -M alt -k z -m alt -s 350; else sleep 12; test -s "$tmp/submitted"; fi ;;
+            if [[ $k == restart-* ]]; then
+                jq -e '.messages[0].sendToken|length==19' "$tmp/mail.json"
+                kill -KILL "$pid"
+                wait "$pid" 2>/dev/null || true
+                if [[ $k == restart-send ]]; then sleep 11; fi
+                ./bloodmail "$tmp/mail.json" &
+                pid=$!
+                sleep 1.5
+                kill -0 "$pid"
+            fi
+            if [[ $k == *cancel ]]; then
+                wtype -s 180 -M alt -k z -m alt -s 350
+                test ! -e "$tmp/submitted"
+                ! compgen -G "$BLOODMAIL_DIR/*.queued" >/dev/null
+                jq -e '.messages[0].sendToken==""' "$tmp/mail.json"
+            else
+                if [[ $k == deliver ]]; then sleep 12; fi
+                test "$(wc -l <"$tmp/submitted")" == 1
+            fi ;;
+        batch)
+            wtype -s 160 -k j -s 140 -k x -s 140 -k j -s 140 -k x -s 140 -k e -s 2300
+            jq -e '.messages[1].folder=="Archive" and .messages[2].folder=="Inbox" and .reverse.items[0].verb=="unarchive"' "$tmp/mail.json" ;;
+        undo-restart)
+            kill -KILL "$pid"
+            wait "$pid" 2>/dev/null || true
+            ./bloodmail "$tmp/mail.json" &
+            pid=$!
+            sleep 1
+            wtype -s 180 -k z -s 2300
+            grep -q 'unarchive b' "$tmp/actions" ;;
+        contacts) wtype -s 200 -M alt -k p -m alt -s 300 ;;
         cloud-save) wtype -s 200 -M ctrl -M shift -k s -m shift -m ctrl -s 2600 ;;
         completion) wtype -s 180 -k c -s 200 -d 80 "maya" -s 150 -k Return -s 200 -M ctrl -k s -m ctrl -s 300 ;;
+        detach)
+            wtype -s 200 -M alt -k d -m alt -s 1500
+            swaymsg -t get_tree | jq -e '.. | objects | select(.app_id?=="bloodmail-draft") | .app_id'
+            ;;
+        crash-restart)
+            sleep 1.4
+            test -s "$tmp/mail.json.recover"
+            kill -KILL "$pid"
+            wait "$pid" 2>/dev/null || true
+            ./bloodmail "$tmp/mail.json" &
+            pid=$!
+            sleep 1
+            kill -0 "$pid"
+            test ! -e "$tmp/mail.json.recover"
+            ;;
+        rejoin)
+            wtype -s 180 -M ctrl -k s -m ctrl -s 2100
+            test ! -f "$tmp/mail.json.window"
+            test ! -f "$tmp/mail.json.returned"
+            ;;
+        bold) wtype -s 180 -M ctrl -k b -m ctrl -s 250 ;;
+        format) wtype -s 180 -M alt -k f -m alt -s 250 ;;
         paragraphs) wtype -s 180 -k c -s 220 -d 55 "mail@example.test" -k Tab -s 120 "News" -k Tab -s 160 "First" -k Return -s 230 "Second" -s 200 ;;
         save) wtype -s 150 -M ctrl -k s -m ctrl -s 300 ;;
         draft) wtype -s 180 -k c -s 300 -d 70 "mail@example.test" -k Tab -s 160 "News" -k Tab -s 160 "Hello" -s 300 -k Escape -s 400 -k Return -s 400 ;;

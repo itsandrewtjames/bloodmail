@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
 
@@ -12,12 +14,99 @@ HERE = Path(__file__).resolve().parent
 def run(*args, env):
     account = sys.argv[2]
     program = [str(HERE / "mail-parts")]
-    if account in ("graph", "jmap"):
-        program = [str(HERE.parent / "providers" / "bloodmail-provider"), account]
+    if account in ("graph", "outlook", "jmap"):
+        program = [str(HERE.parent / "run-linux"), account]
+    if account == "imap":
+        program = [str(HERE.parent / "account-helper"), "run", account, *program]
     result = subprocess.run([*program, *args], env=env, capture_output=True, timeout=180)
     if result.returncode:
         raise ValueError("Mail operation failed.")
     return json.loads(result.stdout)
+
+
+MAX_FORWARD_BYTES = 2097152
+MAX_FORWARD_FILES = 10
+
+
+def safe_filename(value, index):
+    name = re.split(r"[/\\]", value)[-1]
+    name = re.sub(r"[^A-Za-z0-9._ -]", "_", name).strip(" .-")
+    if not name or name in (".", ".."):
+        name = "attachment-" + str(index + 1) + ".bin"
+    if len(name) > 120:
+        stem, suffix = os.path.splitext(name)
+        suffix = suffix[:16]
+        name = stem[:120 - len(suffix)] + suffix
+    return name
+
+
+def forward_parts(data):
+    items = data["attachments"]
+    if not isinstance(items, list) or len(items) > 100:
+        raise ValueError("Too many attachments.")
+    result, seen = [], set()
+    for index, item in enumerate(items):
+        part, name, mime, size = (item[key] for key in ("part", "name", "contentType", "size"))
+        if (not isinstance(part, str) or not part or len(part) > 4096 or
+                any(ord(c) < 32 or ord(c) == 127 for c in part) or part in seen or
+                not isinstance(name, str) or not isinstance(mime, str) or
+                type(size) is not int or size < 0):
+            raise ValueError("Invalid attachment metadata.")
+        seen.add(part)
+        result.append({"part": part, "name": safe_filename(name, index),
+                       "contentType": mime[:128], "size": size})
+    return result
+
+
+def forward_request(base):
+    fd = os.open(str(base) + ".request", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            raise ValueError("Invalid forwarding request.")
+        return json.loads(stream.read(65537))
+
+
+def hydrate(base, token, identity, env):
+    request = forward_request(base)
+    selected = request["attachments"]
+    if not isinstance(selected, list) or not 1 <= len(selected) <= MAX_FORWARD_FILES:
+        raise ValueError("Invalid forwarding selection.")
+    current = forward_parts(run("parts", identity, env=env))
+    by_id = {item["part"]: item for item in current}
+    seen, total = set(), 0
+    for item in selected:
+        part = item["part"]
+        if part in seen or by_id.get(part) != item:
+            raise ValueError("Attachment list changed.")
+        seen.add(part)
+        total += item["size"]
+    if total > MAX_FORWARD_BYTES:
+        raise ValueError("Attachments exceed the size limit.")
+    stage = base.parent / ("forward-" + token)
+    stage.mkdir(mode=0o700)
+    try:
+        paths, actual = [], 0
+        for index, item in enumerate(selected):
+            folder = stage / str(index)
+            folder.mkdir(mode=0o700)
+            path = folder / item["name"]
+            run("attachment", identity, item["part"], str(path), env=env)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Invalid attachment.")
+                actual += info.st_size
+                if actual > MAX_FORWARD_BYTES:
+                    raise ValueError("Attachments exceed the size limit.")
+            finally:
+                os.close(fd)
+            paths.append(str(path))
+        return {"paths": paths, "attachments": selected}
+    except BaseException:
+        shutil.rmtree(stage)
+        raise
 
 
 def main():
@@ -40,13 +129,22 @@ def main():
             result.update(run("invitation", identity, env=env))
         elif operation == "save":
             result = run("attachment", identity, part, destination, env=env)
+        elif operation == "forward-list":
+            result = {"attachments": forward_parts(run("parts", identity, env=env))}
+        elif operation == "forward-fetch":
+            result = hydrate(base, token, identity, env)
         else:
             raise ValueError("Unknown operation.")
         raw = json.dumps(result, ensure_ascii=False).encode()
         suffix = ".ready"
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         raw = b"failed"
         suffix = ".failed"
+    if operation == "forward-fetch":
+        try:
+            Path(str(base) + ".request").unlink()
+        except FileNotFoundError:
+            pass
     temp = str(base) + ".tmp"
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as stream:

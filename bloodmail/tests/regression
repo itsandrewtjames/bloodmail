@@ -12,22 +12,41 @@ python3 tests/mailto-test.py
 ./desktop/test-install
 ./desktop/test-default
 ./tests/worker
+./tests/accounts
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s contacts -p 'test_*.py'
+VERIFY='.messages[0].folder=="Archive" and .messages[1].folder=="Archive" and .messages[2].folder=="Inbox"' ./tests/screen "$out/range.png" range-archive
 VERIFY='.messages[1].folder=="Archive"' ./tests/screen "$out/archive.png" j e
 VERIFY='.messages[1].folder=="Inbox"' ./tests/screen "$out/undo.png" j e z
 VERIFY='.messages[0].recipient=="mail@example.test" and .messages[0].subject=="News" and .messages[0].body=="Hello"' ./tests/screen "$out/draft.png" draft
 MODE=420x660 ./tests/screen "$out/help.png" F1
 DATA=empty ./tests/screen "$out/accounts.png" accounts
+DATA=empty ./tests/screen "$out/imap.png" accounts i
+DATA=setup ./tests/screen "$out/jmap.png" accounts j verify-account
 DATA=rich ./tests/screen "$out/assistant.png" assistant
 DATA=rich ./tests/screen "$out/formatted.png"
+DATA=cloud VERIFY='.messages[1].folder=="Inbox" and .reverse.items==[]' ./tests/screen "$out/remote-undo.png" batch undo-restart
 DATA=cloud VERIFY='.messages[0].recipient=="maya@example.test"' ./tests/screen "$out/completion.png" completion
 DATA=cloud VERIFY='.messages[0].draftId=="draft-7" and .messages[0].body=="First\nSecond"' ./tests/screen "$out/cloud.png" paragraphs cloud-save
+for account in graph jmap; do
+    DATA=cloud CLOUD_ACCOUNT=$account VERIFY='.messages[0].draftId=="draft-7"' ./tests/screen "$out/$account-save.png" paragraphs cloud-save
+done
+DATA=mock VERIFY='.messages[0].html=="<div><div>First</div><div><strong>Second</strong></div></div>"' ./tests/screen "$out/bold.png" paragraphs bold save
+VERIFY='.messages[0].folder=="Drafts" and .messages[0].body=="First\nSecond"' ./tests/screen "$out/recovered.png" paragraphs crash-restart
+DATA=detach VERIFY='.messages[0].folder=="Drafts" and .messages[0].body=="First\nSecond"' ./tests/screen "$out/detached.png" paragraphs detach rejoin
+./tests/screen "$out/styles.png" paragraphs format
 ./tests/screen "$out/paragraphs.png" paragraphs
 DATA=mock VERIFY='.messages[0].id=="fresh"' ./tests/screen "$out/sync.png" sync
 DATA=mock VERIFY='.messages[0].folder=="Drafts"' ./tests/screen "$out/cancel.png" cancel
 DATA=mock VERIFY='.messages[0].folder=="Sent"' ./tests/screen "$out/delivered.png" deliver
+DATA=mock VERIFY='.messages[0].folder=="Sent"' ./tests/screen "$out/restart-send.png" restart-send
+DATA=mock VERIFY='.messages[0].folder=="Drafts"' ./tests/screen "$out/restart-cancel.png" restart-cancel
 VERIFY='.messages[0].localFiles[0]|endswith("/test.txt")' ./tests/screen "$out/attachment-draft.png" attach
 ./tests/screen "$out/picker.png" picker
 ./tests/screen "$out/month.png" month
+./tests/screen "$out/week.png" month w
+MODE=375x650 ./tests/screen "$out/day.png" month d
+DATA=mock ./tests/screen "$out/contacts.png" c contacts
+DATA=empty ./tests/screen "$out/outlook.png" accounts o
 DATA=mailto ./tests/screen "$out/mailto.png" save-link
 DATA=invite ./tests/screen "$out/invitation.png" parts
 DATA=extreme MODE=375x650 ./tests/screen "$out/narrow.png" Return

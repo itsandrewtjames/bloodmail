@@ -23,13 +23,37 @@ struct GraphMessage {
     id: str, conversationId: str = "", subject: Option<str> = .None,
     r#from: Option<GraphSender> = .None, body: Option<GraphBody> = .None,
     receivedDateTime: str = "", isRead: bool = false, flag: Option<GraphFlag> = .None,
-    isDraft: Option<bool> = .None, changeKey: str = "", hasAttachments: Option<bool> = .None,
+    isDraft: Option<bool> = .None, changeKey: str = "", hasAttachments: Option<bool> = .None, parentFolderId: str = "",
     toRecipients: Option<Vec<GraphSender>> = .None, ccRecipients: Option<Vec<GraphSender>> = .None,
     bccRecipients: Option<Vec<GraphSender>> = .None
 }
 
 @derive(std.Json)
 struct GraphPage { value: Vec<GraphMessage> }
+
+struct GraphRoles { inbox: str, sent: str, drafts: str, archive: str, trash: str, spam: str }
+
+fn graph_roles(token: str) -> Option<GraphRoles> needs { std.sys.Env, std.sys.Process } {
+    let roles = Vec.new<str>()
+    for role in ["inbox", "sentitems", "drafts", "archive", "deleteditems", "junkemail"] {
+        let url = std.text.join(["https://graph.microsoft.com/v1.0/me/mailFolders/", role.clone(), "?$$select=id"], "")
+        let .Some(response) = transport("GET", url, token, "", "IdType=\"ImmutableId\"", false, "", "") else { return .None }
+        if response.status == 404 { roles.push(""); continue }
+        if response.status < 200 || response.status >= 300 { return .None }
+        let box = try { std.json.decode<FolderId>(response.body)? } catch { _ => return .None }
+        if !valid_message_id(box.id) { return .None }
+        roles.push(box.id)
+    }
+    .Some(GraphRoles { inbox: roles[0].clone(), sent: roles[1].clone(), drafts: roles[2].clone(),
+        archive: roles[3].clone(), trash: roles[4].clone(), spam: roles[5].clone() })
+}
+
+fn graph_folder_name(id: str, name: str, roles: GraphRoles) -> str {
+    if id.is_empty() { return name.clone() }
+    if id == roles.inbox { "Inbox" } else if id == roles.sent { "Sent" }
+    else if id == roles.drafts { "Drafts" } else if id == roles.archive { "Archive" }
+    else if id == roles.trash { "Trash" } else if id == roles.spam { "Spam" } else { name.clone() }
+}
 
 fn graph_escape(value: str) -> str {
     let out = ""
@@ -117,6 +141,7 @@ fn graph_folders(base: str, token: str, folders: Vec<GraphFolder>) -> Option<Vec
 
 fn graph_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
     let .Some(token) = graph_token() else { return .None }
+    let .Some(roles) = graph_roles(token) else { return .None }
     let root = "https://graph.microsoft.com/v1.0/me/mailFolders"
     let .Some(folders) = graph_folders(root, token, []) else { return .None }
     let messages = Vec.new<Message>()
@@ -124,6 +149,7 @@ fn graph_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
         if i == folders.len() { return .Some(Messages { messages: messages }) }
         if i > folders.len() { return .None }
         let folder = folders[i].clone()
+        let name = graph_folder_name(folder.id, folder.displayName, roles)
         let path = std.text.join([root.clone(), "/", graph_escape(folder.id)], "")
         if folder.childFolderCount > 0 {
             let children = std.text.join([path.clone(), "/childFolders"], "")
@@ -139,11 +165,11 @@ fn graph_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
             for row in page.value {
                 if row.isDraft ?? false {
                     if graph_plain_draft(row, token) is .Some(plain) {
-                        messages.push(graph_message(plain, folder.displayName, true))
+                        messages.push(graph_message(plain, name.clone(), true))
                         continue
                     }
                 }
-                messages.push(graph_message(row, folder.displayName, false))
+                messages.push(graph_message(row, name.clone(), false))
             }
             let .Some(next) = graph_next(raw, base) else { completed = true; break }
             if next == "invalid" { return .None }
@@ -381,4 +407,60 @@ fn graph_compose(action: str, input: SendInput, files: Vec<Attachment>, stamp: O
     if result is .Some(response) && response.status >= 200 && response.status < 300 { return emit("{\"accepted\":true}") }
     std.sys.Stdio.eprintln("Send unconfirmed. Check Sent Items before retrying.")
     6
+}
+
+fn graph_search(query: str) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    let .Some(phrase) = graph_search_phrase(query) else { return .None }
+    let .Some(token) = graph_token() else { return .None }
+    let .Some(roles) = graph_roles(token) else { return .None }
+    let root = "https://graph.microsoft.com/v1.0/me/mailFolders"
+    let .Some(folders) = graph_folders(root, token, []) else { return .None }
+    for i in 0..2048 {
+        if i == folders.len() { break }
+        if i > folders.len() { return .None }
+        let folder = folders[i]
+        if folder.childFolderCount > 0 {
+            let path = std.text.join([root.clone(), "/", graph_escape(folder.id), "/childFolders"], "")
+            let .Some(next) = graph_folders(path, token, folders) else { return .None }
+            folders = next
+        }
+    }
+    if folders.len() >= 2048 { return .None }
+    let base = "https://graph.microsoft.com/v1.0/me/messages"
+    let url = std.text.join([base.clone(), "?$$search=", graph_escape(phrase),
+        "&$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients,parentFolderId"], "")
+    let messages = Vec.new<Message>()
+    let size = 0u64
+    let seen = Set.new<str>()
+    let visited = Set.new<str>()
+    for _ in 0..1000 {
+        if !visited.insert(url.clone()) { return .None }
+        let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\", outlook.body-content-type=\"html\"") else { return .None }
+        let page = try { std.json.decode<GraphPage>(raw)? } catch { _ => return .None }
+        if page.value.len() > 50 { return .None }
+        for row in page.value {
+            if !valid_message_id(row.id) || row.parentFolderId.is_empty() { return .None }
+            if row.parentFolderId == roles.trash || row.parentFolderId == roles.spam || !seen.insert(row.id.clone()) { continue }
+            let folder = "Mail"
+            for item in folders { if item.id == row.parentFolderId { folder = item.displayName.clone(); break } }
+            folder = graph_folder_name(row.parentFolderId, folder, roles)
+            if row.isDraft ?? false {
+                if graph_plain_draft(row, token) is .Some(plain) {
+                    let message = graph_message(plain, folder, true)
+                    size += search_row_size(message)
+                    if size > 50331648 || messages.len() >= 10000 { return .None }
+                    messages.push(message)
+                    continue
+                }
+            }
+            let message = graph_message(row, folder, false)
+            size += search_row_size(message)
+            if size > 50331648 || messages.len() >= 10000 { return .None }
+            messages.push(message)
+        }
+        let .Some(next) = graph_next(raw, base) else { return .Some(Messages { messages: messages }) }
+        if next == "invalid" { return .None }
+        url = next
+    }
+    .None
 }

@@ -33,9 +33,26 @@ case ${1:-} in
           *) exit 2 ;;
       esac ;;
   gmail) shift; exec "$root/gmail/bloodmail-gmail" "$@" ;;
-  imap) shift; exec "$root/imap/bloodmail-imap" "$@" ;;
-  jmap|graph|hey) exec "$root/providers/bloodmail-provider" "$@" ;;
-  --help) echo "bloodmail [--demo | --compose | mailto:URL | default status|enable|undo | import PATH | sync gmail|imap|graph|jmap|hey | gmail setup CLIENT.json | gmail login]"; exit ;;
+  imap) shift; exec "$root/account-helper" run imap "$root/imap/bloodmail-imap" "$@" ;;
+  jmap) exec "$root/account-helper" run jmap "$root/providers/bloodmail-provider" "$@" ;;
+  graph|outlook)
+      profile="$dir/$1.profile"
+      if [[ ${2:-} == login && -n ${BLOODMAIL_LOGIN_PROFILE:-} ]]; then profile=$BLOODMAIL_LOGIN_PROFILE; fi
+      if [[ -s $profile ]]; then
+          client=$(jq -er .client "$profile")
+          address=$(jq -er .account "$profile")
+          if [[ $1 == graph ]]; then
+              export BLOODMAIL_GRAPH_CLIENT_ID=$client BLOODMAIL_GRAPH_ACCOUNT=$address
+              unset BLOODMAIL_GRAPH_TOKEN
+          else
+              export BLOODMAIL_OUTLOOK_CLIENT_ID=$client BLOODMAIL_OUTLOOK_ACCOUNT=$address
+              export BLOODMAIL_OUTLOOK_WORK=0
+              if jq -e '.work==true' "$profile" >/dev/null; then export BLOODMAIL_OUTLOOK_WORK=1; fi
+          fi
+      fi
+      exec "$root/providers/bloodmail-provider" "$@" ;;
+  hey) exec "$root/providers/bloodmail-provider" "$@" ;;
+  --help) echo "bloodmail [--demo | --compose | mailto:URL | default status|enable|undo | import PATH | sync gmail|imap|outlook|graph|jmap|hey | gmail setup CLIENT.json | gmail login]"; exit ;;
 esac
 exec 9>"$file.lock"
 if ! flock -n 9; then
@@ -46,6 +63,14 @@ if ! flock -n 9; then
     exit 1
 fi
 if [[ ! -e $file ]]; then printf '{"messages":[]}\n' >"$file"; fi
+# Recover a draft left behind when both processes were interrupted.
+if [[ $# == 0 && -f $file.window && ! -e $file.returned ]]; then
+    (
+        flock -n 8 || exit 0
+        if [[ -f $file.window.recover ]]; then mv "$file.window.recover" "$file.window"; fi
+        mv -n "$file.window" "$file.returned"
+    ) 8>"$file.window.lock"
+fi
 if [[ $# == 0 ]]; then exec "$root/bloodmail" "$file"; fi
 [[ $# == 2 ]] || { echo 'Run bloodmail --help for usage.' >&2; exit 2; }
 stage=$(mktemp -d "$dir/.sync.XXXXXX")
@@ -59,7 +84,7 @@ case "$1:$2" in
         fi
         account=gmail:$email
         "$root/run-linux" gmail --account "$email" sync >"$stage/new" ;;
-    sync:imap|sync:jmap|sync:graph|sync:hey)
+    sync:imap|sync:outlook|sync:jmap|sync:graph|sync:hey)
         account=$2
         "$root/run-linux" "$account" sync >"$stage/new" ;;
     *) echo 'Unknown provider or command.' >&2; exit 2 ;;
@@ -73,7 +98,7 @@ jq -e --arg account "$account" --slurpfile fresh "$stage/new" '
   then error("Invalid mailbox response") else . end |
   .messages as $prior |
   INDEX($prior[] | select(.account==$account); .id) as $existing |
-  [$fresh[0].messages[] | del(.localFiles,.localEdits,.localFolder,.localStar,.localRead) | .account=$account |
+  [$fresh[0].messages[] | del(.localFiles,.localEdits,.sendToken,.sendDue,.localFolder,.localStar,.localRead) | .account=$account |
     if (.date|test("^[0-9]{13}$")) then .date=(.date|tonumber / 1000|strflocaltime("%Y-%m-%d %H:%M")) else . end |
     . as $m | $existing[.id] as $old |
     if $old.localEdits then $old else

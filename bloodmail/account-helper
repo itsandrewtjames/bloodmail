@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""Manage IMAP and JMAP credentials without putting secrets on disk or argv."""
+import contextlib
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import smtplib
+import ssl
+import stat
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+ROOT = Path(__file__).resolve().parent
+FIELDS = ("host", "port", "user", "smtpHost", "smtpPort", "fromAddress", "url", "identity")
+META = ("disabled", "credentialId", "accountId", "identityId", "identityEmail")
+PROVIDERS = ("imap", "jmap")
+
+
+class HelperError(Exception):
+    pass
+
+
+def fail(message):
+    raise HelperError(message)
+
+
+def tool_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("BLOODMAIL_")}
+
+
+def run_tool(args, data=None, env=None, timeout=60, capture=False):
+    try:
+        return subprocess.run(args, input=data, stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, env=env if env is not None else tool_env(),
+                              timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        fail("A required account tool could not be run.")
+
+
+def private_stat(st, directory=False):
+    return (st.st_uid == os.getuid() and not (st.st_mode & 0o022) and
+            (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)))
+
+
+@contextlib.contextmanager
+def profile_directory():
+    path = os.environ.get("BLOODMAIL_DIR", "")
+    if not os.path.isabs(path):
+        fail("BLOODMAIL_DIR must be an absolute private directory.")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        fail("Cannot open the account directory.")
+    lock = None
+    try:
+        if not private_stat(os.fstat(fd), True):
+            fail("The account directory must be owned by you and not writable by others.")
+        lock = os.open(".accounts.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                       0o600, dir_fd=fd)
+        if not private_stat(os.fstat(lock)):
+            fail("The account lock is not private.")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        if lock is not None:
+            os.close(lock)
+        os.close(fd)
+
+
+def read_profile(fd, provider):
+    try:
+        handle = os.open(provider + ".profile", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(handle, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not private_stat(st) or st.st_mode & 0o077 or st.st_size > 16384:
+            fail("The account profile is not private or is invalid.")
+        try:
+            obj = json.loads(f.read(16385))
+        except (ValueError, UnicodeError):
+            fail("The account profile is invalid.")
+    if not isinstance(obj, dict) or set(obj) - set(FIELDS + META):
+        fail("The account profile is invalid.")
+    if any(not isinstance(obj.get(k, ""), str) for k in FIELDS + META[1:]):
+        fail("The account profile is invalid.")
+    if not isinstance(obj.get("disabled"), bool):
+        fail("The account profile is invalid.")
+    return obj
+
+
+def write_profile(fd, provider, obj):
+    name = "." + provider + "." + secrets.token_hex(16)
+    handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=fd)
+    try:
+        with os.fdopen(handle, "wb") as f:
+            f.write((json.dumps(obj, ensure_ascii=True, sort_keys=True) + "\n").encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, provider + ".profile", src_dir_fd=fd, dst_dir_fd=fd)
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.unlink(name, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+
+
+def text(value, limit=1024):
+    return isinstance(value, str) and len(value) <= limit and all(ord(c) >= 32 and ord(c) != 127 for c in value)
+
+
+def host(value):
+    if not text(value, 253) or not value:
+        fail("Enter a valid server hostname.")
+    try:
+        ipaddress.ip_address(value)
+        return value.lower()
+    except ValueError:
+        pass
+    if not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", x)
+               for x in value.split(".")):
+        fail("Enter a valid server hostname.")
+    return value.lower()
+
+
+def port(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= 65535:
+        fail("Enter a valid server port.")
+    return str(int(value))
+
+
+def email(value):
+    return (text(value, 254) and bool(re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+", value))
+            and not value.startswith("-"))
+
+
+def https_url(value):
+    if not text(value, 4096):
+        fail("Enter a valid HTTPS JMAP session URL.")
+    try:
+        u = urllib.parse.urlsplit(value)
+        p = u.port
+    except ValueError:
+        fail("Enter a valid HTTPS JMAP session URL.")
+    if (u.scheme != "https" or not u.hostname or u.username is not None or u.password is not None or
+            u.query or u.fragment or not u.path.startswith("/") or
+            not re.fullmatch(r"[A-Za-z0-9.-]+(?::[0-9]{1,5})?", u.netloc) or
+            (p is not None and not 1 <= p <= 65535) or "\\" in value or any(c.isspace() for c in value)):
+        fail("Enter a valid HTTPS JMAP session URL.")
+    host(u.hostname)
+    return value
+
+
+def config_input(provider):
+    raw = sys.stdin.buffer.read(16385)
+    if len(raw) > 16384:
+        fail("Account settings are too large.")
+    try:
+        obj = json.loads(raw)
+    except (ValueError, UnicodeError):
+        fail("Invalid account settings.")
+    if not isinstance(obj, dict) or set(obj) - set(FIELDS) or any(not text(v) for v in obj.values()):
+        fail("Invalid account settings.")
+    cfg = {k: obj.get(k, "") for k in FIELDS}
+    if provider == "imap":
+        cfg["host"] = host(cfg["host"])
+        cfg["port"] = port(cfg["port"])
+        cfg["smtpHost"] = host(cfg["smtpHost"])
+        cfg["smtpPort"] = port(cfg["smtpPort"])
+        if not cfg["user"] or not email(cfg["fromAddress"]) or cfg["url"] or cfg["identity"]:
+            fail("Enter an IMAP username and a valid sender address.")
+    else:
+        cfg["url"] = https_url(cfg["url"])
+        if any(cfg[k] for k in FIELDS[:6]):
+            fail("JMAP settings contain unused fields.")
+        if not text(cfg["identity"], 255):
+            fail("Invalid JMAP identity.")
+    return cfg
+
+
+def prompt_secret(provider):
+    program = shutil.which("pinentry-qt") or shutil.which("pinentry-gnome3")
+    if not program:
+        fail("Install pinentry-qt or pinentry-gnome3 to enter the credential.")
+    description = "Enter your mail password" if provider == "imap" else "Enter your JMAP access token"
+    commands = ("SETTITLE BloodMail\nSETDESC " + description + "\nSETPROMPT Credential\nGETPIN\nBYE\n").encode()
+    result = run_tool([program], commands, timeout=600, capture=True)
+    lines = result.stdout.splitlines()
+    data = [line[2:] for line in lines if line.startswith(b"D ")]
+    if result.returncode or not lines or not lines[0].startswith(b"OK") or any(
+            line.startswith(b"ERR") for line in lines) or len(data) != 1:
+        fail("Credential entry was cancelled or failed.")
+    try:
+        secret = urllib.parse.unquote_to_bytes(data[0]).decode("utf-8")
+    except UnicodeError:
+        fail("The credential is invalid.")
+    if not secret or not text(secret, 8192):
+        fail("The credential is invalid.")
+    return secret
+
+
+def key_attrs(provider, credential_id, profile):
+    if not re.fullmatch(r"[0-9a-f]{32}", credential_id or ""):
+        fail("The stored credential reference is invalid.")
+    fields = {k: profile.get(k, "") for k in FIELDS + ("accountId", "identityId", "identityEmail")}
+    binding = hashlib.sha256(json.dumps(fields, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+    return ["application", "bloodmail", "provider", provider, "account-binding", binding,
+            "credential-id", credential_id]
+
+
+def key_store(provider, credential_id, secret, profile):
+    args = ["secret-tool", "store", "--label=BloodMail " + provider.upper(),
+            *key_attrs(provider, credential_id, profile)]
+    if run_tool(args, secret.encode(), timeout=60).returncode:
+        fail("Could not store the credential in the system keyring.")
+
+
+def key_read(provider, credential_id, profile):
+    result = run_tool(["secret-tool", "lookup", *key_attrs(provider, credential_id, profile)], capture=True)
+    if result.returncode:
+        fail("The account credential is unavailable. Unlock the keyring or reconnect.")
+    try:
+        value = result.stdout.decode("utf-8").removesuffix("\n")
+    except UnicodeError:
+        fail("The stored credential is invalid.")
+    if not value or not text(value, 8192):
+        fail("The stored credential is invalid.")
+    return value
+
+
+def key_clear(provider, credential_id, profile):
+    return run_tool(["secret-tool", "clear", *key_attrs(provider, credential_id, profile)]).returncode == 0
+
+
+def provider_env(provider, cfg, secret):
+    env = tool_env()
+    for key in ("BLOODMAIL_ROOT", "BLOODMAIL_DIR"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    if provider == "imap":
+        env.update(BLOODMAIL_IMAP_HOST=cfg["host"], BLOODMAIL_IMAP_PORT=cfg["port"],
+                   BLOODMAIL_IMAP_USER=cfg["user"], BLOODMAIL_IMAP_PASSWORD=secret,
+                   BLOODMAIL_SMTP_HOST=cfg["smtpHost"], BLOODMAIL_SMTP_PORT=cfg["smtpPort"],
+                   BLOODMAIL_SMTP_USER=cfg["user"], BLOODMAIL_SMTP_PASSWORD=secret,
+                   BLOODMAIL_SMTP_FROM=cfg["fromAddress"])
+    else:
+        env.update(BLOODMAIL_JMAP_URL=cfg["url"], BLOODMAIL_JMAP_TOKEN=secret,
+                   BLOODMAIL_JMAP_IDENTITY=cfg.get("identityId") or cfg["identity"])
+    return env
+
+
+def validate_smtp(cfg, secret):
+    context = ssl.create_default_context()
+    smtp = None
+    try:
+        if cfg["smtpPort"] == "465":
+            smtp = smtplib.SMTP_SSL(cfg["smtpHost"], int(cfg["smtpPort"]), timeout=20, context=context)
+        else:
+            smtp = smtplib.SMTP(cfg["smtpHost"], int(cfg["smtpPort"]), timeout=20)
+            smtp.ehlo()
+            smtp.starttls(context=context)
+        smtp.ehlo()
+        smtp.login(cfg["user"], secret)
+    except (OSError, smtplib.SMTPException, ValueError):
+        fail("SMTP TLS connection or authentication failed.")
+    finally:
+        if smtp is not None:
+            smtp.close()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def jmap_request(url, secret, body=None):
+    if not re.fullmatch(r"[!-~]+", secret):
+        fail("The JMAP token is invalid.")
+    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": "Bearer " + secret, "Accept": "application/json",
+                                          **({"Content-Type": "application/json"} if body is not None else {})})
+    opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    try:
+        with opener.open(req, timeout=20) as response:
+            raw = response.read(2097153)
+            if len(raw) > 2097152:
+                fail("The JMAP response is too large.")
+            return json.loads(raw)
+    except (OSError, ValueError, urllib.error.URLError):
+        fail("JMAP connection or authentication failed.")
+
+
+def validate_jmap(cfg, secret):
+    session = jmap_request(cfg["url"], secret)
+    if not isinstance(session, dict):
+        fail("Invalid JMAP session.")
+    api = session.get("apiUrl")
+    if not isinstance(api, str):
+        fail("Invalid JMAP session.")
+    https_url(api)
+    if urllib.parse.urlsplit(api).netloc != urllib.parse.urlsplit(cfg["url"]).netloc:
+        fail("JMAP API must use the configured session origin.")
+    accounts = session.get("primaryAccounts")
+    if not isinstance(accounts, dict):
+        fail("Invalid JMAP account information.")
+    account = accounts.get("urn:ietf:params:jmap:mail")
+    if not text(account, 255) or not account or accounts.get("urn:ietf:params:jmap:submission") != account:
+        fail("JMAP needs matching mail and submission accounts.")
+    calls = [["Identity/get", {"accountId": account}, "0"],
+             ["Mailbox/get", {"accountId": account}, "1"]]
+    reply = jmap_request(api, secret, {"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
+                                                 "urn:ietf:params:jmap:submission"], "methodCalls": calls})
+    responses = reply.get("methodResponses") if isinstance(reply, dict) else None
+    if not isinstance(responses, list) or len(responses) != 2:
+        fail("Invalid JMAP identity response.")
+    results = {}
+    for response in responses:
+        if not isinstance(response, list) or len(response) != 3 or not isinstance(response[1], dict):
+            fail("Invalid JMAP identity response.")
+        results[(response[0], response[2])] = response[1]
+    identities = results.get(("Identity/get", "0"), {}).get("list")
+    boxes = results.get(("Mailbox/get", "1"), {}).get("list")
+    if not isinstance(identities, list) or not isinstance(boxes, list):
+        fail("Invalid JMAP identity response.")
+    roles = {box.get("role") for box in boxes if isinstance(box, dict)}
+    if not {"drafts", "sent"} <= roles:
+        fail("JMAP needs Drafts and Sent mailboxes.")
+    selected = [item for item in identities if isinstance(item, dict) and
+                (not cfg["identity"] or item.get("id") == cfg["identity"])]
+    if len(selected) != 1:
+        fail("Choose one JMAP identity by its ID.")
+    identity_id, identity_email = selected[0].get("id"), selected[0].get("email")
+    if not text(identity_id, 255) or not identity_id or not email(identity_email):
+        fail("Invalid JMAP identity.")
+    return {"accountId": account, "identityId": identity_id, "identityEmail": identity_email}
+
+
+def validate(provider, cfg, secret):
+    if provider == "imap":
+        env = provider_env(provider, cfg, secret)
+        result = run_tool([str(ROOT / "imap" / "bloodmail-imap"), "mailboxes"], env=env, timeout=120)
+        if result.returncode:
+            fail("IMAP connection or authentication failed.")
+        validate_smtp(cfg, secret)
+        return {}
+    metadata = validate_jmap(cfg, secret)
+    env = provider_env(provider, dict(cfg, **metadata), secret)
+    result = run_tool([str(ROOT / "providers" / "bloodmail-provider"), "jmap", "sync"], env=env, timeout=180)
+    if result.returncode:
+        fail("JMAP provider validation failed.")
+    return metadata
+
+
+def same_account(provider, old, cfg, meta):
+    if provider == "imap":
+        return all(old.get(k) == cfg[k] for k in ("host", "port", "user"))
+    return old.get("url") == cfg["url"] and all(old.get(k) == meta[k]
+        for k in ("accountId", "identityId", "identityEmail"))
+
+
+def has_cached_mail(fd, provider):
+    try:
+        handle = os.open("mail.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(handle, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not private_stat(st) or st.st_size > 67108864:
+            fail("Cannot verify the existing mailbox cache.")
+        try:
+            data = json.loads(f.read(67108865))
+        except (ValueError, UnicodeError):
+            fail("Cannot verify the existing mailbox cache.")
+    if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
+        fail("Cannot verify the existing mailbox cache.")
+    return any(isinstance(row, dict) and row.get("account") == provider for row in data["messages"])
+
+
+def setup(fd, provider):
+    cfg = config_input(provider)
+    old = read_profile(fd, provider)
+    cached = has_cached_mail(fd, provider)
+    mismatch = "Remove this provider's cached mail before changing its mailbox."
+    if cached and (not old or (provider == "imap" and not same_account(provider, old, cfg, {})) or
+                   (provider == "jmap" and old.get("url") != cfg["url"])):
+        fail(mismatch)
+    secret = prompt_secret(provider)
+    meta = validate(provider, cfg, secret)
+    if cached and not same_account(provider, old, cfg, meta):
+        fail(mismatch)
+    credential_id = uuid.uuid4().hex
+    new = dict(cfg, **meta, disabled=False, credentialId=credential_id)
+    key_store(provider, credential_id, secret, new)
+    try:
+        write_profile(fd, provider, new)
+    except BaseException:
+        try:
+            key_clear(provider, credential_id, new)
+        except HelperError:
+            pass
+        raise
+    if old and old.get("credentialId") and old["credentialId"] != credential_id:
+        try:
+            if not key_clear(provider, old["credentialId"], old):
+                print("An older keyring entry could not be removed.", file=sys.stderr)
+        except HelperError:
+            print("An older keyring entry could not be removed.", file=sys.stderr)
+
+
+def remove(fd, provider):
+    old = read_profile(fd, provider)
+    if old is None:
+        return
+    old["disabled"] = True
+    write_profile(fd, provider, old)
+    if old.get("credentialId") and not key_clear(provider, old["credentialId"], old):
+        fail("The account is disabled, but its keyring entry could not be removed.")
+    old.pop("credentialId", None)
+    write_profile(fd, provider, old)
+
+
+def main(args):
+    if len(args) < 2 or args[0] not in ("setup", "run", "remove") or args[1] not in PROVIDERS:
+        fail("Usage: account-helper setup|remove imap|jmap, or run imap|jmap PROGRAM [ARGS...]")
+    action, provider = args[:2]
+    if (action == "run" and len(args) < 3) or (action != "run" and len(args) != 2):
+        fail("Invalid account helper arguments.")
+    execute = None
+    with profile_directory() as fd:
+        if action == "setup":
+            setup(fd, provider)
+        elif action == "remove":
+            remove(fd, provider)
+        else:
+            profile = read_profile(fd, provider)
+            if profile is None:
+                execute = (args[2:], dict(os.environ))
+            else:
+                if profile["disabled"]:
+                    fail("This account is disconnected. Reconnect it before using it.")
+                if not profile.get("credentialId"):
+                    fail("The account credential is unavailable. Reconnect it.")
+                secret = key_read(provider, profile["credentialId"], profile)
+                execute = (args[2:], provider_env(provider, profile, secret))
+    if execute:
+        argv, env = execute
+        os.execvpe(argv[0], argv, env)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except HelperError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+    except (OSError, ValueError, TypeError, KeyError):
+        print("Account operation failed.", file=sys.stderr)
+        sys.exit(1)

@@ -38,7 +38,8 @@ elif "/me?$select=mail,userPrincipalName" in url:
               "userPrincipalName":"wrong@example.org" if (root / "wrong-account").exists() else "me@example.org"}
 elif "/me/mailFolders/" in url and "?$select=id" in url:
     folder = url.split("/mailFolders/")[1].split("?")[0]
-    result = {"id":{"archive":"ar","inbox":"in","deleteditems":"tr"}[folder]}
+    result = {"id":{"archive":"ar","inbox":"in","sentitems":"se","drafts":"dr",
+                    "deleteditems":"tr","junkemail":"junk"}[folder]}
 elif url.endswith("/me/messages/m1/$value"):
     if "output" not in values:
         sys.exit(1)
@@ -118,8 +119,23 @@ elif "/me/messages/m1" in url:
         state["parentFolderId"] = json.loads(body)["destinationId"]
         state_path.write_text(json.dumps(state))
     result = state
+elif "/me/messages?$search=" in url:
+    rows = [
+        {"id":"hit1","conversationId":"t1","subject":"Invoice","body":{"contentType":"text","content":"First"},
+         "parentFolderId":"in","isRead":True},
+        {"id":"hit2","conversationId":"t2","subject":"Second","body":{"contentType":"text","content":"Second"},
+         "parentFolderId":"child","isRead":False},
+        {"id":"trash","conversationId":"t3","subject":"Excluded","parentFolderId":"tr"},
+        {"id":"junk","conversationId":"t4","subject":"Excluded","parentFolderId":"junk"},
+    ]
+    if "$skiptoken=next" in url:
+        result = {"value":rows[1:]}
+    else:
+        result = {"value":rows[:1], "@odata.nextLink":url + "&$skiptoken=next"}
+        if (root / "evil-search").exists():
+            result["@odata.nextLink"] = "https://evil.example/v1.0/me/messages?steal=1"
 elif url.endswith("/mailFolders?$top=100"):
-    result = {"value":[{"id":"in","displayName":"Inbox","childFolderCount":1}]}
+    result = {"value":[{"id":"in","displayName":"Boîte de réception" if (root / "localized").exists() else "Inbox","childFolderCount":1}]}
 elif url.endswith("/in/childFolders?$top=100"):
     result = {"value":[{"id":"child","displayName":"Projects","childFolderCount":0}]}
 elif "/in/messages?" in url:

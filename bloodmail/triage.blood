@@ -1,0 +1,111 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct Change {account:str,id:str,verb:str,inverse:str=""}
+
+@derive(std.Json)
+struct Changes {items:Vec<Change> = []}
+
+@derive(std.Json)
+struct Applied {indexes:Vec<u64> = []}
+
+fn change_for(m:Letter,op:str) -> Option<Change> {
+    if !can_send(m.account) || m.id.starts_with("local-") || m.folder=="Drafts" {return .None}
+    if m.account=="hey" && (op=="star" || op=="unstar" || op=="archive" || (op=="restore" && m.folder!="Trash")) {return .None}
+    if op=="spam" && (m.account=="imap" || m.account=="outlook") {return .None}
+    let verb=op.clone()
+    if op=="restore" && m.account.starts_with("gmail:") && m.folder!="Trash" {verb=if m.folder=="Spam" {"unspam"} else {"unarchive"}}
+    if op=="restore" && m.folder=="Spam" && (m.account=="graph" || m.account=="jmap") {verb="unspam"}
+    let inverse=match verb {
+        "spam" => if m.folder=="Spam" {return .None} else {""}
+        "unspam" => if m.folder!="Spam" {return .None} else {""}
+        "star" => if m.starred {return .None} else {"unstar"}
+        "unstar" => if !m.starred {return .None} else {"star"}
+        "read" => if !m.unread {return .None} else {"unread"}
+        "unread" => if m.unread {return .None} else {"read"}
+        "archive" => if m.folder=="Archive" {return .None} else if m.folder!="Inbox" || (m.account=="imap" || m.account=="outlook") {""} else if m.account.starts_with("gmail:") {"unarchive"} else {"restore"}
+        "trash" => if m.folder=="Trash" {return .None} else if m.folder!="Inbox" || (m.account=="imap" || m.account=="outlook") {""} else {"restore"}
+        "restore" | "unarchive" => if m.folder=="Inbox" {return .None} else if (m.account=="imap" || m.account=="outlook") {""} else if m.folder=="Trash" {"trash"} else if m.folder=="Archive" {"archive"} else {""}
+        _ => return .None
+    }
+    .Some(Change {account:m.account.clone(),id:m.id.clone(),verb:move verb,inverse})
+}
+
+fn start_changes(mut s:State,changes:Changes) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    if changes.items.is_empty() {s.notice="No eligible messages.";return}
+    if !s.job.is_empty() {s.notice="Wait for the current mailbox task.";return}
+    if changes.items.len()>500 {s.notice="Select up to 500 messages.";return}
+    let old=s.mail.clone()
+    let account=changes.items[0].account.clone()
+    s.mail.batch=changes.clone()
+    if !launch(mut s,"batch",account) {
+        s.mail=old.clone()
+        let _=write_box(s.path,s.mail)
+        s.notice="Could not start mailbox changes."
+        return
+    }
+    s.undo=.None
+    s.notice="Updating ${changes.items.len()} messages…"
+}
+
+fn resume_changes(mut s:State) needs {std.sys.Env} {
+    if s.mail.batch.items.is_empty() || !outbox_token(s.mail.batchToken) {return}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
+    s.job="${dir}/job-${s.mail.batchToken}"
+    s.job_op="batch"
+    s.job_start=s.mail.batchStart
+}
+
+fn finish_changes(mut s:State,ready:str,ok:bool) needs {std.sys.Fs} {
+    let applied=if ok {try {
+        let data=std.sys.Fs.read_regular_bounded_nofollow(ready,65536)?
+        std.json.decode<Applied>(data.to_str()?)?
+    } catch { _ => Applied {} }} else {Applied {}}
+    let before=s.mail.clone()
+    let undo=Changes {}
+    let total=before.batch.items.len()
+    let count=0u64
+    let positions=std.Map.new<str,u64>()
+    for i in 0..s.mail.messages.len() {
+        let m=s.mail.messages[i]
+        positions.insert("${m.account.len()}:${m.account}${m.id}",i)
+    }
+    for j in applied.indexes {
+        if j>=total {continue}
+        let change=before.batch.items[j]
+        let .Some(i)=positions.get_cloned("${change.account.len()}:${change.account}${change.id}") else {continue}
+        let op=change.verb
+        if op=="star" || op=="unstar" {
+            s.mail.messages[i].starred=op=="star"
+            s.mail.messages[i].localStar=false
+        } else if op=="read" || op=="unread" {
+            s.mail.messages[i].unread=op=="unread"
+            s.mail.messages[i].localRead=false
+        } else {
+            s.mail.messages[i].localFolder=false
+            s.mail.messages[i].due=0
+            s.mail.messages[i].folder=if op=="archive" {"Archive"} else if op=="spam" {"Spam"} else if op=="trash" {"Trash"} else {"Inbox"}
+        }
+        count=count+1
+        if !change.inverse.is_empty() {
+            undo.items.push(Change {verb:change.inverse.clone(),inverse:"",..change.clone()})
+        }
+    }
+    s.mail.batch=Changes {}
+    s.mail.batchToken=""
+    s.mail.reverse=move undo
+    s.undo=.None
+    if persist(mut s,before) {
+        s.notice=if count==total {"Updated ${count} on server"} else {"Confirmed ${count} of ${total}. Refresh before retrying."}
+    }
+}
+
+test "provider undo depends on the source folder and identifier lifetime" {
+    let m=Letter {id:"id",account:"gmail:a@b",sender:"",subject:"",body:""}
+    let .Some(a)=change_for(m,"archive") else {assert false;return}
+    assert a.inverse=="unarchive"
+    let .Some(b)=change_for(Letter {account:"imap",..m.clone()},"trash") else {assert false;return}
+    assert b.inverse==""
+    assert change_for(m,"unstar").is_none()
+    assert change_for(Letter {account:"Local",..m.clone()},"trash").is_none()
+}

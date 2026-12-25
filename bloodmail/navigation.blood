@@ -3,10 +3,46 @@ namespace bloodmail
 fn extend_selection(mut s: State, delta: i64) {
     if s.rows.is_empty() {return}
     let target=std.num.clamp(s.selected.to_i64()+delta,0i64,s.rows.len().to_i64()-1).to_u64()
-    for pos in [s.selected,target] {
-        if !s.checked.contains(s.rows[pos]) {s.checked.push(s.rows[pos])}
-    }
+    let anchor=s.anchor ?? s.selected
+    s.anchor=.Some(anchor)
+    s.checked=row_range(s.rows,anchor,target)
     s.selected=target
+}
+
+fn row_range(rows:Vec<u64>,anchor:u64,target:u64) -> Vec<u64> {
+    let result=Vec.new<u64>()
+    if anchor>=rows.len() || target>=rows.len() {return result}
+    for i in std.num.min(anchor,target)..std.num.max(anchor,target)+1 {result.push(rows[i])}
+    result
+}
+
+fn row_action(mut s:State,pos:u64,action:str) {
+    if pos>=s.rows.len() {return}
+    let index=s.rows[pos]
+    if action=="menu" {
+        if !s.checked.contains(index) {s.checked=[]}
+        s.panel="Message actions"
+    } else {
+        let range=if action=="range" {row_range(s.rows,s.selected,pos)} else {row_range(s.rows,pos,pos)}
+        let clear=true
+        for i in range {if !s.checked.contains(i) {clear=false}}
+        if clear {
+            let keep=Vec.new<u64>()
+            for i in s.checked {if !range.contains(i) {keep.push(i)}}
+            s.checked=move keep
+        } else {
+            for i in range {if !s.checked.contains(i) {s.checked.push(i)}}
+        }
+    }
+    s.anchor=.None
+    s.selected=pos
+}
+
+test "anchored range grows and shrinks in displayed order" {
+    let rows:Vec<u64> = [6u64,3u64,10u64]
+    let a=row_range(rows,0,2)
+    let b=row_range(rows,0,1)
+    assert a.len()==3 && b.len()==2 && b[1]==3
 }
 
 fn member(mut s: State, delta: i64) {
@@ -53,30 +89,34 @@ fn recipient_matches(mail: Mailbox, source: str, value: str) -> Vec<str> {
 
 fn complete_recipient(mut s: State, index: u64) {
     if index>=s.suggestions.len() {return}
-    let parts=s.fields[s.destination].value.split(",")
-    let out=Vec.new<str>()
-    if !parts.is_empty() {
-        for i in 0..parts.len()-1 {out.push(parts[i].trim().clone())}
-    }
-    out.push(s.suggestions[index].clone())
-    s.fields[s.destination].set(std.text.join(out,", "))
+    s.fields[s.destination].set(contact_complete_recipient(s.fields[s.destination].value,s.suggestions[index]))
     s.suggestions=[]
     s.dirty=true
 }
 
 @derive(std.Json)
-struct Preferences {zoom:i64=15, sidebar:bool=true, plain:bool=false, autoSync:bool=false}
+struct Preferences {delay:i64=10,signatures:Vec<Signature> = [], zoom:i64=15, sidebar:bool=true, plain:bool=false, autoSync:bool=false}
+
+fn prefs_file(s:State) -> str {
+    if s.detached && s.path.ends_with(".window") {
+        let base=s.path[0..s.path.len()-7]
+        return "${base}.settings"
+    }
+    "${s.path}.settings"
+}
 
 fn save_preferences(mut s: State) needs { std.sys.Fs } {
-    let data=std.json.encode(Preferences {zoom:s.zoom,sidebar:s.sidebar,plain:s.plain,autoSync:s.auto_sync})
-    try {std.sys.Fs.write_atomic("${s.path}.settings",std.bytes.of_str(data))?} catch { _ => {s.notice="Settings could not be saved."} }
+    let data=std.json.encode(Preferences {delay:s.delay,signatures:s.signatures.clone(),zoom:s.zoom,sidebar:s.sidebar,plain:s.plain,autoSync:s.auto_sync})
+    try {std.sys.Fs.write_atomic(prefs_file(s),std.bytes.of_str(data))?} catch { _ => {s.notice="Settings could not be saved."} }
 }
 
 fn load_preferences(mut s: State) needs { std.sys.Fs } {
     let prefs=try {
-        let file=std.sys.Fs.read_regular_bounded_nofollow("${s.path}.settings",4096)?
+        let file=std.sys.Fs.read_regular_bounded_nofollow(prefs_file(s),65536)?
         std.json.decode<Preferences>(file.to_str()?)?
     } catch { _ => return }
+    s.signatures=prefs.signatures.clone()
+    s.delay=undo_seconds(prefs.delay)
     s.zoom=std.num.clamp(prefs.zoom,11i64,30i64)
     s.sidebar=prefs.sidebar
     s.plain=prefs.plain
@@ -94,6 +134,7 @@ fn mailbox_name(source:str) -> str {
     if source.starts_with("gmail:") {return source[6..].clone()}
     match source {
         "graph" => "Microsoft 365"
+        "outlook" => "Outlook"
         "imap" => "IMAP"
         "jmap" => "JMAP"
         "hey" => "HEY"
@@ -108,7 +149,7 @@ fn keyboard_guide(s: State, mut v: ui.View<Msg>, heading: ui.StyleId) {
     let entries: Vec<Vec<str>>=[
         ["J / K|Next or previous conversation","Enter / O|Open selection","Space / X|Select message","Shift ↑ / ↓|Extend selection","Ctrl A|Select all","/|Search cached mail","Ctrl Enter|Search Gmail while typing","Ctrl 1–9|Switch folder","Alt 1–9|Switch account","Alt 0|All accounts","Alt A|Cycle accounts"],
         ["N / P|Next or previous message","R / A|Reply or reply all","F|Forward","I|Attachments and invitations","Shift I / U|Mark read or unread","E|Archive or restore","S|Star or unstar","D|Trash or restore","Z|Undo local change","V|Gmail labels","M|Server actions","Alt G|Ask assistant","Ctrl + / −|Adjust text size","Ctrl 0|Reset text size"],
-        ["C|Compose","Enter|Split paragraph","Ctrl J|Join with previous paragraph","Alt ↑ / ↓|Edit adjacent paragraph","Ctrl O|Attach files","Ctrl S|Save locally","Ctrl Shift S|Save to Gmail","Ctrl Enter|Review, then confirm","Alt Z|Cancel pending send"],
+        ["C|Compose","Enter|Split paragraph","Ctrl J|Join with previous paragraph","Alt ↑ / ↓|Edit adjacent paragraph","Ctrl O|Attach files","Alt D|Detach composer","Alt P|Pick a contact","Alt F|Format and signature","Ctrl B|Bold paragraph","Ctrl S|Save locally","Ctrl Shift S|Save online","Ctrl Enter|Review, then confirm","Alt Z|Cancel pending send"],
         ["Alt C|Agenda","Alt M|Month view","H / L|Previous or next month","T|Today","C|Create event in month view"],
         ["Ctrl ,|Accounts","F5|Refresh","[|Toggle sidebar","Ctrl K|Commands","Esc|Back or close"]
     ]
