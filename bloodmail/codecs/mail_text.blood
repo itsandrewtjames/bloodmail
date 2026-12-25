@@ -1,0 +1,72 @@
+namespace mail_text
+
+fn word(data:[u8],index:u64,little:bool) -> u32 {
+    let first=data[index].to_u32()
+    let second=data[index+1].to_u32()
+    if little {first+second*256} else {first*256+second}
+}
+
+fn utf16(data:[u8],little:bool) -> str {
+    let result=""
+    let index=0u64
+    let le=little
+    if data.len()>=2 {
+        let mark=word(data,0,false)
+        if mark==0xfeff || mark==0xfffe {index=2;le=mark==0xfffe}
+    }
+    while index+1<data.len() {
+        let value=word(data,index,le)
+        index+=2
+        if value>=0xd800 && value<=0xdbff && index+1<data.len() {
+            let low=word(data,index,le)
+            if low>=0xdc00 && low<=0xdfff {
+                value=0x10000+(value-0xd800)*1024+(low-0xdc00)
+                index+=2
+            }
+        }
+        if value>=0xd800 && value<=0xdfff {value=0xfffd}
+        result.push(std.text.from_scalar(value))
+    }
+    if index<data.len() {result.push("�")}
+    result
+}
+
+// The byte range 80–9F includes smart punctuation in Windows mail.
+pub fn legacy(data:[u8],charset:str) -> Option<str> {
+    let label=std.text.ascii_lower_str(charset.trim().clone())
+    if label=="utf-16" || label=="utf-16be" || label=="utf-16le" {return .Some(utf16(data,label=="utf-16le"))}
+    let western=label=="windows-1252" || label=="cp1252" || label=="latin1" || label=="iso-8859-1" || label=="iso8859-1"
+    let cyrillic=label=="windows-1251" || label=="cp1251"
+    let latin9=label=="iso-8859-15"
+    if !western && !cyrillic && !latin9 {return .None}
+    let cp1252=[0x20acu32,0xfffd,0x201a,0x0192,0x201e,0x2026,0x2020,0x2021,0x02c6,0x2030,0x0160,0x2039,0x0152,0xfffd,0x017d,0xfffd,
+        0xfffd,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,0x02dc,0x2122,0x0161,0x203a,0x0153,0xfffd,0x017e,0x0178]
+    let cp1251=[0x0402u32,0x0403,0x201a,0x0453,0x201e,0x2026,0x2020,0x2021,0x20ac,0x2030,0x0409,0x2039,0x040a,0x040c,0x040b,0x040f,
+        0x0452,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,0xfffd,0x2122,0x0459,0x203a,0x045a,0x045c,0x045b,0x045f,
+        0x00a0,0x040e,0x045e,0x0408,0x00a4,0x0490,0x00a6,0x00a7,0x0401,0x00a9,0x0404,0x00ab,0x00ac,0x00ad,0x00ae,0x0407,
+        0x00b0,0x00b1,0x0406,0x0456,0x0491,0x00b5,0x00b6,0x00b7,0x0451,0x2116,0x0454,0x00bb,0x0458,0x0405,0x0455,0x0457]
+    let out=std.bytes.Bytes.new()
+    for b in data {
+        if b<128 {out.push_byte(b);continue}
+        let value=b.to_u32()
+        if western && b<160 {value=cp1252[b.to_u64()-128]}
+        if cyrillic {value=if b<192 {cp1251[b.to_u64()-128]} else {0x410+value-192}}
+        if latin9 {
+            value=match b {
+                164=>0x20ac, 166=>0x0160, 168=>0x0161, 180=>0x017d
+                184=>0x017e, 188=>0x0152, 189=>0x0153, 190=>0x0178, _=>value
+            }
+        }
+        out.push_bytes(std.bytes.of_str(std.text.from_scalar(value)))
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+test "MIME legacy and UTF-16 labels decode safely" {
+    assert legacy([0x93u8,0x80,0x94],"Windows-1252")==.Some("“€”")
+    assert legacy([0xcfu8,0xf0,0xe8,0xe2,0xe5,0xf2],"CP1251")==.Some("Привет")
+    assert legacy([0xa4u8],"iso-8859-15")==.Some("€")
+    assert legacy([0xffu8,0xfe,65,0,0x3d,0xd8,0,0xde],"utf-16")==.Some("A😀")
+    assert legacy([0xd8u8,0,0,66,1],"utf-16be")==.Some("�B�")
+    assert legacy([0xffu8],"unknown").is_none()
+}

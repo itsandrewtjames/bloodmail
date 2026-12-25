@@ -1,9 +1,10 @@
 namespace bloodmail
 
-enum AboutAction { Open, Check, Toggle, Releases, Diagnose, Copy }
+enum AboutAction { Open, Check, Stage, Toggle, Releases, Diagnose, Copy }
 
 struct AppInfo {
     check_on_launch:bool=false
+    offer:str=""
     startup:bool=false
     status:str=""
     report:str=""
@@ -27,6 +28,7 @@ fn check_release(mut s:State,quiet:bool) needs {std.sys.Env,std.sys.Clock,std.sy
         if !quiet {s.info.status="Finish the current task first."}
         return
     }
+    s.info.offer=""
     s.info.startup=quiet
     s.info.status="Checking GitHub releases…"
     s.notice=""
@@ -34,17 +36,34 @@ fn check_release(mut s:State,quiet:bool) needs {std.sys.Env,std.sys.Clock,std.sy
 
 fn release_result(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
     let result=if ok {try {std.sys.Fs.read_regular_bounded_nofollow(path,120)?.to_str()?} catch {_=>""}} else {""}
-    s.info.status=if result=="current" {"BloodMail is up to date."} else if result=="newer" {"An update is available. Review it on GitHub."}
-        else if result=="none" {"No public release is available."} else {"Could not check for updates."}
-    if s.info.startup && result=="newer" {s.notice="BloodMail update available. See Accounts → About."}
+    if s.job_op=="stage-release" {
+        if result=="staged" {
+            s.info.offer=""
+            s.info.status="Signature verified. Close BloodMail and reopen to install."
+        } else {s.info.status="Could not stage this release. Check the package and its signature."}
+        s.notice=s.info.status.clone()
+        return
+    }
+    if result.starts_with("offer:") && result.len()>6 {
+        s.info.offer=result[6..result.len()].clone()
+        s.info.status="BloodMail ${s.info.offer} is available."
+    } else {s.info.status=if result=="current" {"BloodMail is up to date."} else if result=="newer" {"An update is available. Review it on GitHub."}
+        else if result=="none" {"No public release is available."} else {"Could not check for updates."}}
+    s.notice=""
+    if s.info.startup && (result=="newer" || !s.info.offer.is_empty()) {s.notice="BloodMail update available. See Accounts → About."}
     s.info.startup=false
 }
 
 fn about_action(mut s:State,action:AboutAction) needs {std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Fs} {
     if action is .Open {s.panel="About BloodMail";s.notice="";return}
-    if s.panel!="About BloodMail" {return}
+    if (s.panel!="About BloodMail" && !(s.panel=="Preferences" && s.settings_section=="About")) {return}
     match action {
         .Check => check_release(mut s,false)
+        .Stage => {
+            if s.info.offer.is_empty() || s.pending.is_some() || !launch(mut s,"stage-release","application") {
+                s.info.status="Finish the current task first."
+            } else {s.info.status="Downloading and verifying the signed release…"}
+        }
         .Toggle => {
             s.info.check_on_launch= !s.info.check_on_launch
             save_preferences(mut s)
@@ -67,10 +86,13 @@ fn about_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId,hint:
     v.scroll("about",ui.Box {w:.Fill,h:.Fill,gap:10.0}) {mut v =>
         v.text_box("version","Version ${app_version()}    ·    Linux / Wayland",.Fill,.Hug,hint)
         if !s.accounts.contains("Demo") {
-            v.text_box("source","Checks contact GitHub for public BloodMail releases. Installation is manual.",.Fill,.Hug,hint)
+            v.text_box("source","Checks contact GitHub. Signed updates require your approval.",.Fill,.Hug,hint)
             v.row("update",ui.Box {w:.Fill,gap:7.0}) {mut v =>
                 v.button_box("check","Check for updates",.Fill,.Hug,primary,.About(.Check))
                 v.button_box("releases","View releases ↗",.Fill,.Hug,btn,.About(.Releases))
+            }
+            if !s.info.offer.is_empty() && s.job.is_empty() {
+                v.button_box("stage","Download ${s.info.offer} and install on next launch",.Fill,.Hug,primary,.About(.Stage))
             }
             v.button_box("startup",if s.info.check_on_launch {"Check at launch    On"} else {"Check at launch    Off"},.Fill,.Hug,btn,.About(.Toggle))
             if !s.info.status.is_empty() {v.text_box("status",s.info.status,.Fill,.Hug,hint)}

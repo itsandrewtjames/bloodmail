@@ -18,7 +18,7 @@ fn can_send(source: str) -> bool {
 fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     if s.offline.contains(account) && op!="setup" && op!="login" && op!="logout" {return false}
     let calendar=account=="calendar" && (op=="calendar-enable" || op=="calendar-login" || op=="calendar-logout" || op=="calendar-accounts")
-    if !s.job.is_empty() || (!calendar && !(op=="unsubscribe" && account=="public" && !s.accounts.contains("Demo")) && !can_send(account) && !(op=="check-release" && account=="application") && !(op=="login" && account=="gmail")) { return false }
+    if !s.job.is_empty() || (!calendar && !(op=="unsubscribe" && account=="public" && !s.accounts.contains("Demo")) && !can_send(account) && !((op=="check-release" || op=="stage-release") && account=="application") && !(op=="login" && account=="gmail")) { return false }
     let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
     let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
     let token = "${std.time.wall_ns()}"
@@ -27,6 +27,10 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
         let data=CalendarAccessRequest {email:if op=="calendar-enable" {s.access.additional.clone()} else if op=="calendar-logout" {s.access.disconnect.clone()} else {lower(s.access.email.value.trim())},
             client:if op=="calendar-login" {s.access.client.value.trim().clone()} else {""}}
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(data)))?} catch {_=>return false}
+    }
+    if op=="stage-release" {
+        if s.info.offer.is_empty() || (s.panel!="About BloodMail" && !(s.panel=="Preferences" && s.settings_section=="About")) {return false}
+        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(s.info.offer))?} catch {_=>return false}
     }
     if op=="rsvp" {
         let .Some(reply)=s.rsvp else {return false}
@@ -209,7 +213,7 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     else if s.job_op=="rsvp" {finish_mail_rsvp(mut s,ready,ok)}
     else if s.job_op=="search-page" {finish_search_page(mut s,ready,ok,now)}
     else if s.job_op=="labels" || s.job_op=="label" {finish_labels(mut s,ready,ok)}
-    else if s.job_op=="check-release" {release_result(mut s,ok,ready)}
+    else if s.job_op=="check-release" || s.job_op=="stage-release" {release_result(mut s,ok,ready)}
     else if s.job_op=="create-folder" {finish_new_folder(mut s,ok,ready)}
     else if s.job_op=="move" && s.job_account.starts_with("gmail:") {finish_gmail_move(mut s,ok,ready)}
     else if s.job_op=="move" {finish_move(mut s,ok,ready)}

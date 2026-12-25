@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Package an already built native Linux runtime without credentials or user files."""
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+arch = platform.machine()
+if len(sys.argv) != 2 or arch not in ("aarch64", "x86_64"):
+    sys.exit("Usage on a supported Linux build host: desktop/package-release OUTPUT_DIRECTORY")
+output = Path(sys.argv[1]).resolve()
+output.mkdir(parents=True, exist_ok=True)
+archive = output / f"bloodmail-linux-{arch}.tar.gz"
+version = (root / "VERSION").read_text().strip()
+if (f'fn app_version() -> str {{"{version}"}}' not in (root / "about.blood").read_text() or
+        f'--arg current {version} ' not in (root / "worker").read_text()):
+    sys.exit("Align the build, updater and package versions first.")
+with tempfile.TemporaryDirectory() as tmp:
+    env = dict(os.environ, DESTDIR=tmp, PREFIX="/opt/BloodMail", HOME=tmp)
+    env.pop("BLOODMAIL_UPDATE_KEY", None)
+    subprocess.run([root / "install-linux"], env=env, check=True, stdout=subprocess.DEVNULL)
+    runtime = Path(tmp) / "opt/BloodMail/lib/bloodmail"
+    with tarfile.open(archive, "x:gz") as package:
+        for item in sorted(runtime.rglob("*")):
+            if item.is_file() and not item.is_symlink():
+                info = package.gettarinfo(str(item), str(item.relative_to(runtime)))
+                info.uid = info.gid = info.mtime = 0
+                info.uname = info.gname = ""
+                with item.open("rb") as data:
+                    package.addfile(info, data)
+print(archive)

@@ -8,6 +8,7 @@ import stat
 import subprocess
 import tempfile
 import sys
+import unicodedata
 
 HERE = Path(__file__).resolve().parent
 
@@ -186,6 +187,174 @@ def preview(base, identity, env):
         raise
 
 
+def desktop_name(raw):
+    name = re.split(r"[/\\]", unicodedata.normalize("NFKC", raw))[-1]
+    name = "".join("_" if unicodedata.category(c).startswith("C") else c for c in name).strip(" .")
+    if not name:
+        return "attachment"
+    stem, suffix = os.path.splitext(name)
+    if len(suffix.encode()) > 32:
+        stem, suffix = name, ""
+    while len((stem + suffix).encode()) > 220:
+        stem = stem[:-1]
+    return (stem or "attachment") + suffix
+
+
+def desktop_openable(name, data):
+    ext = os.path.splitext(name)[1].lower()
+    signatures = {
+        ".png": (b"\x89PNG\r\n\x1a\n",), ".jpg": (b"\xff\xd8\xff",),
+        ".jpeg": (b"\xff\xd8\xff",), ".gif": (b"GIF87a", b"GIF89a"),
+        ".bmp": (b"BM",), ".pdf": (b"%PDF-",),
+    }
+    if ext == ".webp":
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if ext in signatures:
+        return data.startswith(signatures[ext])
+    if ext != ".txt":
+        return False
+    try:
+        text = data.decode("utf-8-sig").lstrip().lower()
+    except UnicodeError:
+        return False
+    markers = ("<!doctype", "<html", "<head", "<body", "<script", "<iframe", "<meta", "<svg", "<?xml", "[desktop entry]")
+    return "\0" not in text and not text.startswith("#!") and not any(marker in text for marker in markers)
+
+
+def desktop_downloads(env):
+    home = env.get("HOME", "")
+    direct = env.get("XDG_DOWNLOAD_DIR", "")
+    if direct.startswith("/"):
+        return direct
+    if not home.startswith("/"):
+        raise ValueError("Downloads directory unavailable.")
+    config = env.get("XDG_CONFIG_HOME") or str(Path(home) / ".config")
+    try:
+        fd = os.open(str(Path(config) / "user-dirs.dirs"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if stat.S_ISREG(info.st_mode) and info.st_size <= 65536:
+                data = stream.read(65537)
+                if len(data) <= 65536:
+                    for line in data.decode().splitlines():
+                        match = re.fullmatch(r'\s*XDG_DOWNLOAD_DIR="([^"\n]*)"\s*', line)
+                        if match:
+                            value = match.group(1)
+                            if value == "$HOME" or value.startswith("$HOME/"):
+                                value = home + value[5:]
+                            if value.startswith("/"):
+                                return value
+    except (OSError, UnicodeError):
+        pass
+    return str(Path(home) / "Downloads")
+
+
+def desktop_directory(path, create=False):
+    if not path.startswith("/") or len(os.fsencode(path)) >= 4096:
+        raise ValueError("Invalid directory.")
+    parts = path[1:].split("/")
+    if any(part in ("", ".", "..") or "\0" in part for part in parts):
+        raise ValueError("Invalid directory.")
+    directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for index, part in enumerate(parts):
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=directory)
+            except FileNotFoundError:
+                if not create or index != len(parts) - 1:
+                    raise
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return directory
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def desktop_write(directory, name, data):
+    stem, suffix = os.path.splitext(name)
+    for index in range(1, 1000):
+        candidate = name if index == 1 else f"{stem} ({index}){suffix}"
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=directory)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            os.unlink(candidate, dir_fd=directory)
+            raise
+        return candidate
+    raise ValueError("Too many files with this name.")
+
+
+def desktop_attachment(base, identity, part, env, opening, expected):
+    if not isinstance(expected, dict) or expected.get("part") != part:
+        raise ValueError("Invalid attachment selection.")
+    forward_parts({"attachments": [expected]})
+    items = run("parts", identity, env=env, timeout=25)["attachments"]
+    matches = [item for item in items if item.get("part") == part]
+    if len(matches) != 1:
+        raise ValueError("Attachment changed.")
+    item = matches[0]
+    forward_parts({"attachments": [item]})
+    if any(item.get(key, "") != expected.get(key, "") for key in ("part", "name", "contentType", "size", "contentId")):
+        raise ValueError("Attachment changed.")
+    if item["size"] > 20 * 1024 * 1024:
+        raise ValueError("Attachment is too large.")
+    name = desktop_name(item["name"])
+    with tempfile.TemporaryDirectory(prefix="attachment-", dir=base.parent) as staging:
+        source = str(Path(staging) / "source")
+        run("attachment", identity, part, source, env=env, timeout=45)
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 20 * 1024 * 1024:
+                raise ValueError("Invalid attachment.")
+            data = stream.read(20 * 1024 * 1024 + 1)
+        if len(data) > 20 * 1024 * 1024 or (item["size"] and len(data) != item["size"]):
+            raise ValueError("Attachment size changed.")
+    if opening and not desktop_openable(name, data):
+        return {"status": "refused"}
+    private = tempfile.mkdtemp(prefix="opened-attachment-", dir=base.parent) if opening else None
+    target = private if opening else desktop_downloads(env)
+    try:
+        directory = desktop_directory(target, create=not opening)
+        try:
+            saved = desktop_write(directory, name, data)
+        finally:
+            os.close(directory)
+        path = str(Path(target) / saved)
+        if not opening:
+            return {"status": "saved", "path": path}
+        try:
+            process = subprocess.Popen(["xdg-open", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+            try:
+                if process.wait(timeout=0.25) != 0:
+                    return {"status": "open-failed", "path": path}
+            except subprocess.TimeoutExpired:
+                pass
+        except OSError:
+            return {"status": "open-failed", "path": path}
+        return {"status": "opened", "path": path}
+    except BaseException:
+        if private:
+            shutil.rmtree(private, ignore_errors=True)
+        raise
+
+
 def main():
     with open(os.devnull, "r+b", buffering=0) as null:
         for fd in (0, 1, 2):
@@ -216,6 +385,8 @@ def main():
             result = draft_fetch(base, token, identity, env)
         elif operation == "preview":
             result = preview(base, identity, env)
+        elif operation == "download" or operation == "open-desktop":
+            result = desktop_attachment(base, identity, part, env, operation == "open-desktop", json.loads(destination))
         else:
             raise ValueError("Unknown operation.")
         raw = json.dumps(result, ensure_ascii=False).encode()

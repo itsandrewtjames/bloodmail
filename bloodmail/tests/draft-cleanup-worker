@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+SOURCE = Path(__file__).resolve().parent.parent / "worker"
+PROVIDER = '''#!/usr/bin/env python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ["TEST_ROOT"])
+account, operation, *args = sys.argv[1:]
+with (root / "calls").open("a") as log:
+    log.write(json.dumps([account, operation, *args]) + "\\n")
+if operation == "send":
+    message = json.load(sys.stdin)
+    assert message["body"] == "Reviewed" and "draftId" not in message
+    if os.environ.get("SEND_FAIL"): sys.exit(6)
+    print(json.dumps({"ok":True, **({"warning":"sent-copy-failed"} if os.environ.get("COPY_FAIL") else {})}))
+elif operation == "cleanup-draft":
+    assert args == ["42.7:Drafts"]
+    if os.environ.get("CLEAN_FAIL"): sys.exit(1)
+    print('{"removed":true}')
+else:
+    sys.exit(2)
+'''
+
+
+class WorkerCleanupTests(unittest.TestCase):
+    def run_case(self, account, draft="42.7:Drafts", **options):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copy2(SOURCE, root / "worker")
+            (root / "run-linux").write_text(PROVIDER)
+            (root / "run-linux").chmod(0o700)
+            data = root / "data" / "bloodmail"
+            data.mkdir(parents=True)
+            (root / "home").mkdir()
+            (data / "job-1.queued").write_text(json.dumps({"body":"Reviewed", "draftId":draft}))
+            env = dict(os.environ, HOME=str(root / "home"), XDG_DATA_HOME=str(root / "data"), TEST_ROOT=directory, **options)
+            result = subprocess.run([root / "worker", "1", "queue", account, "0"], env=env, timeout=15)
+            calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+            ready = json.loads((data / "job-1.ready").read_text()) if (data / "job-1.ready").exists() else None
+            return result.returncode, calls, ready, (data / "job-1.failed").exists()
+
+    def test_cleanup_only_after_accepted_send(self):
+        for account in ("imap", "outlook"):
+            with self.subTest(account=account):
+                code, calls, ready, failed = self.run_case(account)
+                self.assertEqual(code, 0)
+                self.assertEqual(calls, [[account, "send"], [account, "cleanup-draft", "42.7:Drafts"]])
+                self.assertEqual(ready, {"messages":[]})
+                self.assertFalse(failed)
+        _, calls, ready, failed = self.run_case("imap", SEND_FAIL="1")
+        self.assertEqual(calls, [["imap", "send"]])
+        self.assertIsNone(ready)
+        self.assertTrue(failed)
+
+    def test_cleanup_failure_preserves_accepted_receipt(self):
+        for copy_fail, warning in [(False, "older-copy"), (True, "sent-copy-and-older-copy")]:
+            opts = {"CLEAN_FAIL":"1", **({"COPY_FAIL":"1"} if copy_fail else {})}
+            _, calls, ready, failed = self.run_case("imap", **opts)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(ready, {"messages":[], "warning":warning})
+            self.assertFalse(failed)
+        _, calls, ready, failed = self.run_case("imap", draft="", COPY_FAIL="1")
+        self.assertEqual(calls, [["imap", "send"]])
+        self.assertEqual(ready, {"messages":[], "warning":"sent-copy-failed"})
+        self.assertFalse(failed)
+
+
+if __name__ == "__main__":
+    unittest.main()

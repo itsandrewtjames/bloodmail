@@ -26,7 +26,7 @@ struct PreviewRequest { attachment: AttachmentPart }
 @derive(std.Json)
 struct PreviewDimensions { width: u64 = 0, height: u64 = 0 }
 
-enum PreviewMsg { Open(u64), ReaderInspect(u64), ReaderOpen(u64), ReaderRetry, Load, Step(i64), Zoom(i64), Close }
+enum PreviewMsg { Open(u64), ReaderInspect(u64), ReaderOpen(u64), ReaderRetry, Load, Step(i64), Zoom(i64), Download, OpenDesktop, Close }
 
 fn preview_kind(part: AttachmentPart) -> str {
     let mime=lower(part.contentType.split(";")[0].trim())
@@ -100,14 +100,13 @@ fn preview_open(mut s: State, index: u64) {
         if i==index {chosen=indices.len()}
         indices.push(i)
     }
-    let first=if chosen>=12 {chosen-11} else {0}
-    for i in first..indices.len() {
-        if next.entries.len()==12 {break}
+    for i in 0..indices.len() {
         if i==chosen {next.selected=next.entries.len()}
         next.entries.push(PreviewEntry {part:s.attachments.items[indices[i]].clone()})
     }
     if next.entries.is_empty() {return}
     s.preview=move next
+    s.attachments.notice=""
     s.panel="Image preview"
 }
 
@@ -129,7 +128,6 @@ fn preview_open_inline(mut s: State) -> bool {
     if indices.is_empty() { return false }
     let next = PreviewState { active:true }
     for index in indices {
-        if next.entries.len() >= 12 { break }
         next.entries.push(PreviewEntry { part:s.attachments.items[index].clone() })
     }
     s.preview = move next
@@ -180,7 +178,6 @@ fn handle_preview(mut s: State, move msg: PreviewMsg) needs { std.sys.Env, std.s
             if !preview_load(mut s) {s.preview.notice="Could not load this image. The limit is 16 MiB."}
         }
         .Step(delta) => {
-            if !s.preview.job.is_empty() {return}
             let count=s.preview.entries.len()
             if count==0 {return}
             let next=(s.preview.selected.to_i64()+delta%count.to_i64()+count.to_i64())%count.to_i64()
@@ -191,13 +188,28 @@ fn handle_preview(mut s: State, move msg: PreviewMsg) needs { std.sys.Env, std.s
             if s.preview.entries[s.preview.selected].cache.is_empty() {let _=preview_load(mut s)}
         }
         .Zoom(delta) => {
+            if delta==0 {s.preview.zoom=100;return}
             let n=if delta>0 {s.preview.zoom*5/4} else {s.preview.zoom*4/5}
             s.preview.zoom=std.num.clamp(n.to_i64(),10i64,800i64).to_u64()
+        }
+        .Download => preview_desktop_start(mut s,"download")
+        .OpenDesktop => preview_desktop_start(mut s,"open-desktop")
+    }
+}
+
+fn preview_desktop_start(mut s:State,operation:str) needs {std.sys.Env,std.sys.Process,std.sys.Clock} {
+    if s.preview.selected>=s.preview.entries.len() || !s.attachments.job.is_empty() {return}
+    let part=s.preview.entries[s.preview.selected].part.part.clone()
+    for i in 0..s.attachments.items.len() {
+        if s.attachments.items[i].part==part {
+            s.attachments.selected=i
+            attachment_desktop_start(mut s,operation)
+            return
         }
     }
 }
 
-fn poll_preview(mut s: State) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+fn poll_preview(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost } {
     if s.preview.job.is_empty() {return}
     let job=s.preview.job.clone()
     let ready="${job}.ready"
@@ -220,7 +232,7 @@ fn poll_preview(mut s: State) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost }
         if s.preview.selected==index {preview_show(mut s)}
     } else {
         preview_remove(cache)
-        if s.preview.active {s.preview.notice="Image could not be loaded or is unsupported."}
+        if s.preview.active && s.preview.selected==index {s.preview.notice="Image could not be loaded or is unsupported."}
     }
     preview_remove(ready)
     preview_remove(failed)
@@ -228,6 +240,10 @@ fn poll_preview(mut s: State) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost }
     preview_remove("${job}.request")
     s.preview.job=""
     if !s.preview.active {s.preview=PreviewState {}}
+    else if s.preview.selected!=index && s.preview.selected<s.preview.entries.len() {
+        preview_show(mut s)
+        if s.preview.entries[s.preview.selected].cache.is_empty() {let _=preview_load(mut s)}
+    }
 }
 
 fn preview_view(s: State, mut v: ui.View<Msg>) {
@@ -241,15 +257,21 @@ fn preview_view(s: State, mut v: ui.View<Msg>) {
     v.text_box("name",preview_label(entry.part.name),.Fill,.Hug,label)
     v.text_box("position","${s.preview.selected+1} / ${s.preview.entries.len()}    ·    ${s.preview.zoom}%",.Fill,.Hug,hint)
     v.row("nav",ui.Box {w:.Fill,gap:6.0}) {mut v =>
-        if s.preview.job.is_empty() && s.preview.entries.len()>1 {
+        if s.preview.entries.len()>1 {
             v.button_box("previous","Previous",.Hug,.Hug,btn,.Preview(.Step(-1)))
             v.button_box("next","Next",.Hug,.Hug,btn,.Preview(.Step(1)))
         }
         if !s.preview.image.is_none() {
             v.button_box("out","−",.Hug,.Hug,btn,.Preview(.Zoom(-1)))
             v.button_box("in","+",.Hug,.Hug,btn,.Preview(.Zoom(1)))
+            v.button_box("fit","Fit",.Hug,.Hug,btn,.Preview(.Zoom(0)))
         }
     }
+    v.row("image-actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+        v.button_box("download-image","Save to Downloads",.Hug,.Hug,btn,.Preview(.Download))
+        v.button_box("open-image","Open in another app…",.Hug,.Hug,btn,.Preview(.OpenDesktop))
+    }
+    if !s.attachments.notice.is_empty() {v.text_box("attachment-notice",s.attachments.notice,.Fill,.Hug,hint)}
     if !s.preview.notice.is_empty() {v.text_box("notice",s.preview.notice,.Fill,.Hug,hint)}
     if !s.preview.image.is_none() && entry.width>0 && entry.height>0 {
         let scale=if entry.width*260>entry.height*420 {420.0/entry.width.to_f32()} else {260.0/entry.height.to_f32()}
@@ -263,4 +285,16 @@ fn preview_view(s: State, mut v: ui.View<Msg>) {
         v.button_box("load",if s.preview.notice.is_empty() {"Load image"} else {"Try again"},.Hug,.Hug,active,.Preview(.Load))
     }
     v.button_box("close","Back to attachments",.Hug,.Hug,btn,.Preview(.Close))
+}
+
+test "gallery includes pictures after the thumbnail strip" {
+    let items=Vec.new<AttachmentPart>()
+    for i in 0..18u64 {
+        items.push(AttachmentPart {part:"${i}",name:"photo.png",contentType:"image/png",size:12})
+    }
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},attachments:AttachmentState {items}}
+    preview_open(mut s,15)
+    assert s.preview.entries.len()==18
+    assert s.preview.selected==15
+    assert s.preview.entries[17].part.part=="17"
 }

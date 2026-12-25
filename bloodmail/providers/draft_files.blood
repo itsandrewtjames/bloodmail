@@ -70,10 +70,24 @@ fn draft_mixed_count(raw: str) -> Option<u64> {
         let kind=std.text.ascii_lower_str(type_name.split(";")[0].trim())
         if !id.is_empty() || kind.starts_with("multipart/") {return .None}
         if i==1 {
-            if kind!="text/plain" || !disp.is_empty() {return .None}
+            if (kind!="text/plain" && kind!="text/html") || !disp.is_empty() {return .None}
+            let fields=type_name.split(";")
+            if fields.len()>2 || (fields.len()==2 && !std.text.ascii_lower_str(fields[1].trim()).starts_with("charset=")) {return .None}
         } else if std.text.ascii_lower_str(disp.split(";")[0].trim())!="attachment" {return .None}
     }
     .Some(parts.len()-3)
+}
+
+fn draft_mixed_body_html(raw:str) -> bool {
+    let .Some((content,_,_))=draft_mime_headers(raw) else {return false}
+    let fields=content.split(";")
+    if fields.len()!=2 || !std.text.ascii_lower_str(fields[1].trim()).starts_with("boundary=") {return false}
+    let boundary=fields[1].trim()[9..].trim().replace("\"","")
+    let end=try {raw.find("\r\n\r\n")?} catch {_=>return false}
+    let parts="\r\n${raw[end+4..]}".split("\r\n--${boundary}")
+    if parts.len()<3 || !parts[1].starts_with("\r\n") {return false}
+    let .Some((kind,_,_))=draft_mime_headers(parts[1][2..].clone()) else {return false}
+    std.text.ascii_lower_str(kind.split(";")[0].trim())=="text/html"
 }
 
 fn graph_draft_files(id: str, token: str, count: u64) -> bool needs { std.sys.Env, std.sys.Process } {

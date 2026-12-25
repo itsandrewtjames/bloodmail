@@ -11,3 +11,12 @@ test "Draft attachment classification accepts only complete preservable files" {
     assert mail.draftNeedsFiles
     assert !mail.draftUnsafe
 }
+
+test "Rich draft with files retains both preservation flags" {
+    let raw="Content-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\nContent-Type: multipart/alternative; boundary=inner\r\n\r\n--inner\r\nContent-Type: text/plain\r\n\r\nHello\r\n--inner\r\nContent-Type: text/html\r\n\r\n<div><h2>Hello</h2></div>\r\n--inner--\r\n--outer\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=notes.txt\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--outer--\r\n"
+    let mail=parse_mail(raw,"42.7:Drafts","Drafts",false,false)
+    mark_draft(mut mail,std.bytes.of_str(raw))
+    assert mail.draftNeedsFiles && mail.draftRichCandidate && !mail.draftUnsafe
+    assert !editable_draft_files(std.bytes.of_str(raw.replace("Content-Type: text/html","Content-Type: text/html\r\nContent-ID: <inline>")))
+    assert !editable_draft_files(std.bytes.of_str(raw.replace("--inner--","--wrong--")))
+}

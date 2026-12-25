@@ -255,7 +255,7 @@ def fake_curl():
         sys.stdout.write("{}\n404")
         return
     if os.environ.get("MOCK_BAD_RECEIPT") and method in ("POST", "PUT") and (
-            url.endswith("/drafts") or "/drafts/" in url):
+            url.endswith(("/drafts", "/messages/send")) or "/drafts/" in url):
         result = {"id": "wrong/id"}
     sys.stdout.write(json.dumps(result) + "\n200")
 
@@ -1064,6 +1064,30 @@ class ProviderTest(unittest.TestCase):
         self.assertTrue(view["draftUnsafe"])
         self.assertFalse(view.get("draftRichCandidate", False))
 
+    def test_rich_draft_with_files_preserves_both_before_replacement(self):
+        self.connect()
+        attachment = self.root / "report.bin"
+        attachment.write_bytes(b"report\x00\xff")
+        compose = {"recipient":"a@example.org", "body":"Title", "htmlBody":"<div><h2>Title</h2></div>",
+                   "attachments":[str(attachment)]}
+        receipt = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)
+        path = Path(self.env["MOCK_DRAFTS"])
+        drafts = json.loads(path.read_text())
+        drafts[receipt["id"]]["message"]["payload"]["parts"][1]["partId"] = "1"
+        path.write_text(json.dumps(drafts))
+        view = json.loads(self.cli("draft-get", receipt["id"]).stdout)
+        self.assertTrue(view["draftNeedsFiles"])
+        self.assertTrue(view["draftRichCandidate"])
+        edit = dict(compose, draftId=receipt["id"], draftRevision=receipt["draftRevision"],
+                    draftOriginalFiles=[str(attachment)], body="Edited", htmlBody="<div><h2>Edited</h2></div>")
+        self.cli("draft", data=json.dumps(edit))
+        drafts = json.loads(path.read_text())
+        drafts[receipt["id"]]["message"]["payload"]["parts"][0]["parts"][1]["body"]["size"] += 1
+        path.write_text(json.dumps(drafts))
+        view = json.loads(self.cli("draft-get", receipt["id"]).stdout)
+        self.assertFalse(view.get("draftRichCandidate", False))
+        self.assertFalse(view.get("draftNeedsFiles", False))
+
     def test_draft_subject_decodes_rfc2047_words(self):
         self.connect()
         payload = {
@@ -1085,6 +1109,8 @@ class ProviderTest(unittest.TestCase):
         result = self.cli("draft", data=json.dumps(dict(compose, draftId=created["id"])), ok=False)
         self.assertIn("Check Drafts", result.stderr)
         result = self.cli("draft-send", created["id"], data=json.dumps(compose), ok=False)
+        self.assertIn("Check Sent", result.stderr)
+        result = self.cli("send", data=json.dumps(compose), ok=False)
         self.assertIn("Check Sent", result.stderr)
 
     def test_attachment_boundaries_refuse_before_network(self):

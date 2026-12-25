@@ -64,7 +64,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:109},ui.Mods {cmd:true,shift:true},.Close)
         v.key(.Char {ch:77},ui.Mods {cmd:true,shift:true},.Close)
         v.key(.Char {ch:91},plain,.Sidebar)
-        for i in 0..10u64 {v.key(.Char {ch:48+i.to_u32()},ui.Mods {opt:true},.Switch(i))}
+        account_slot_keys(mut v)
     }
     if s.panel=="Attach files" || s.panel=="Import signature" { v.key(.Enter,plain,.Visit(s.picker.path.value.clone())) }
     if s.panel=="Formatting" {
@@ -132,8 +132,12 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="Move message" {for i in 0..9u64 {v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.Folder(.Choose(i)))}}
     if s.panel=="Confirm move" {v.key(.Enter,ui.Mods {cmd:true},.Folder(.Apply))}
     if s.panel=="Preferences" {
-        let modes=appearance_modes()
-        for i in 0..modes.len() {v.key(.Char {ch:49+i.to_u32()},plain,.Appearance(modes[i].clone()))}
+        let sections:Vec<str>=["Reading","Mail","Assistant","About"]
+        for i in 0..sections.len() {v.key(.Char {ch:49+i.to_u32()},ui.Mods {cmd:true},.SettingsSection(sections[i].clone()))}
+        if s.settings_section=="Reading" {
+            let modes=appearance_modes()
+            for i in 0..modes.len() {v.key(.Char {ch:49+i.to_u32()},plain,.Appearance(modes[i].clone()))}
+        }
     }
     if s.panel=="Unsubscribe" || s.panel=="Review unsubscribe" {list_keys(s,mut v)}
     if s.panel=="Select message text" {reader_selection_keys(s,mut v)}
@@ -161,7 +165,10 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:100},ui.Mods {opt:true},.MicrosoftMethod)
     }
     if s.job.is_empty() && s.panel=="Connect Gmail" {v.key(.Enter,ui.Mods {cmd:true},.Login("gmail"))}
-    if s.job.is_empty() && s.panel=="Connect HEY" {v.key(.Enter,ui.Mods {cmd:true},.Login("hey"))}
+    if s.job.is_empty() && s.panel=="Connect HEY" {
+        if s.hey_missing {v.key(.Enter,ui.Mods {cmd:true},.HeyGuide)}
+        else {v.key(.Enter,ui.Mods {cmd:true},.Login("hey"))}
+    }
     if s.panel=="Connect IMAP" && !s.setup.disconnect {v.key(.Char {ch:115},ui.Mods {opt:true},.ProfileAction("suggest"))}
     if (s.panel=="Connect IMAP" || s.panel=="Connect JMAP") && !s.setup.disconnect {v.key(.Enter,ui.Mods {cmd:true},.ProfileAction("setup"))}
     if s.panel=="Image preview" {
@@ -203,6 +210,9 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     }
     if s.panel=="New event" || s.panel=="Event" {v.key(.Enter,ui.Mods {cmd:true},.CalendarSave)}
     if s.panel=="Assistant" {
+        if s.assistant.page=="diagnose" {
+            for ch in [67u32,99u32] {v.key(.Char {ch},ui.Mods {shift:true,cmd:true},.AssistantCopy)}
+        }
         if !assistant_choices(s.assistant).is_empty() && s.assistant.job.is_empty() {
             v.key(.Down,plain,.CommandStep(1))
             v.key(.Up,plain,.CommandStep(-1))
@@ -233,13 +243,18 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     }
     if s.selected<s.rows.len() && (s.reading || v.width()>=990.0) {
         if !s.thread_lookup.cards.drafts.is_empty() {v.key(.Char {ch:100},ui.Mods {opt:true},.ContinueThread(0))}
+        v.key(.Char {ch:104},ui.Mods {opt:true},.HeaderDetails)
+        if !s.mail.messages[reader_index(s)].html.is_empty() {
+            let next=if s.body_mode=="Reader" {"Original"} else if s.body_mode=="Original" {"Plain text"} else {"Reader"}
+            v.key(.Char {ch:114},ui.Mods {opt:true},.ReadMode(next))
+        }
         v.key(.Char {ch:105},ui.Mods {opt:true},.ShowRemoteImages(reader_index(s)))
     }
     v.key(.Char {ch:98},plain,.WebMessage)
     for ch in [98u32,66u32] {v.key(.Char {ch},ui.Mods {shift:true},.WebMailbox)}
     if !s.rows.is_empty() {v.key(.Char {ch:108},plain,.Links(reader_index(s)))}
     v.key(.Char {ch:118},plain,.Act("Move to"))
-    for i in 0..10u64 {v.key(.Char {ch:48+i.to_u32()},ui.Mods {opt:true},.Switch(i))}
+    account_slot_keys(mut v)
     v.key(.Space,plain,.Mark(false))
     v.key(.Char {ch:111},plain,.Pick(s.selected))
     v.key(.Right,plain,.Pick(s.selected))
@@ -341,6 +356,8 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
     let bold = ink(mut v,p.text,14.0,true)
     let secondary = ink(mut v,blend(p.text,p.bg,0.25),12.0,false)
     let accent = ink(mut v,p.accent,13.0,true)
+    let quick_style=v.style(ui.Style {bg:.Some(blend(p.surface,p.accent,0.10)),hover_bg:.Some(blend(p.surface,p.accent,0.25)),
+        color:.Some(p.text),radius:5.0,pad:ui.Insets.xy(8.0,1.0),font:ui.Font.sized(12.0,ui.FACE_SEMIBOLD)})
     let items = s.rows.len()
     let w = if wide { ui.Sizing.Fixed {pt:334.0} } else { ui.Sizing.Fill }
     v.col("listing",ui.Box {w,h:.Fill,pad:ui.Insets.xy(12.0,14.0),gap:9.0}) { mut v =>
@@ -358,6 +375,7 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                 let add = control(mut v,p,true)
                 v.button_box("connect","Mailbox setup",.Hug,.Hug,add,.Act("Accounts"))
             } else if items == 0 { v.text_box("empty",if !s.query.value.is_empty() {"No matches"} else {"No messages here"},.Fill,.Hug,secondary) }
+            let hover=row_drop_hover(s,v.hovered())
             for pos in at.first..at.end {
                 let m = s.mail.messages[s.rows[pos]]
                 let flags=row_flags(s,m)
@@ -366,7 +384,11 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                 let style = v.style(ui.Style {bg:.Some(if chosen {blend(p.bg,p.accent,0.18)} else if checked {blend(p.bg,p.accent,0.10)} else {p.bg}),hover_bg:.Some(if chosen || checked {blend(p.bg,p.accent,0.21)} else {p.surface}),
                     pad:ui.Insets.xy(11.0,9.0),radius:9.0,clip_children:true})
                 let card = v.open_col("thread-${pos}",ui.Box {w:.Fill,h:.Fixed {pt:82.0},style,gap:4.0})
-                v.on_click(.PreviewRow(pos))
+                let card_id=v.last_id()
+                let quick=v.hover_within(card_id) && s.panel.is_empty() && !s.row_drag.active && s.checked.is_empty() &&
+                    m.folder!="Drafts" && m.sendToken.is_empty() && !s.offline.contains(m.account)
+                let destination=hover.clone()
+                v.on_drag(|ev:ui.DragEvent| -> Option<Msg> { .Some(.RowDrag(pos,ev,destination.clone())) })
                     v.row("sender",ui.Box {w:.Fill,align:.Center,gap:6.0}) { mut v =>
                         if checked { v.text("checked","✓",accent) }
                         else if flags.unread { v.text("new","●",accent) }
@@ -378,6 +400,11 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                         v.text("time",clipped(m.date,10),secondary)
                     }
                     draw_subject(mut v,m.subject,s.direction,p,if flags.unread {bold} else {normal},flags.unread,true)
+                    if quick {
+                        v.row("quick",ui.Box {w:.Fill,h:.Fixed {pt:19.0},gap:6.0,align:.Center}) {mut v =>
+                            row_quick_actions(s,pos,mut v,quick_style)
+                        }
+                    } else {
                     let summary=clipped(m.body,40).replace("\n"," ").replace("\r"," ")
                     let summary_style=message_ink(mut v,summary,blend(p.text,p.bg,0.25),12.0,false,resolve_body_rtl(summary,s.direction),secondary)
                     v.row("snippet",ui.Box {w:.Fill,h:.Fixed {pt:17.0},gap:6.0,align:.Center}) {mut v =>
@@ -389,11 +416,17 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                         if flags.files {v.text("attachment","File",accent)}
                         v.text_box("preview",summary,.Fill,.Fixed {pt:17.0},summary_style)
                     }
+                    }
                 v.end(move card)
                 v.on_input {move e =>
                     if e.kind is .Wheel {dy,..} {return .Send(.ScrollRows(dy,height))}
-                    if e.kind is .Down {button:.Middle,..} {return .Send(.RowAction(pos,"archive"))}
-                    if e.kind is .Down {button:.Right,..} {return .Send(.RowAction(pos,"menu"))}
+                    if e.kind is .Down {button:.Middle,..} {return .Send(.RowAction(pos,"arm-archive"))}
+                    if e.kind is .Up {button:.Middle} {
+                        let inside=e.x>=0.0 && e.y>=0.0 && e.x<e.rect.w && e.y<e.rect.h
+                        return .Send(.RowAction(pos,if inside {"archive"} else {"cancel-archive"}))
+                    }
+                    if e.kind is .Cancel {return .Send(.RowAction(pos,"cancel-archive"))}
+                    if e.kind is .Down {button:.Right,..} {return .Send(.RowMenuAt(pos,e.rect.x+e.x,e.rect.y+e.y))}
                     if e.kind is .Down {button:.Left,..} {
                         if e.mods.shift {return .Send(.RowAction(pos,"range"))}
                         if e.mods.cmd || e.mods.ctrl {return .Send(.RowAction(pos,"toggle"))}
@@ -437,16 +470,18 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
             let flags=if s.reading && s.checked.is_empty() {display_flags(s.mail.batch,m)} else {row_flags(s,m)}
             v.row("actions",ui.Box {w:.Fill,gap:6.0,align:.Center}) { mut v =>
                 if !wide { v.button_box("back","Back",.Hug,.Hug,btn,.Close) }
+                let room=reader_width-(if wide {0.0f32} else {60.0f32})-(if s.zoom==100 {0.0f32} else {74.0f32})
+                if s.zoom!=100 {v.button_box("reset-zoom","${s.zoom}%",.Hug,.Hug,selected,.Zoom(0))}
                 if s.offline.contains(m.account) {
                     v.text_box("offline","Cached mail",.Fill,.Hug,detail)
                     v.button_box("connect","Reconnect",.Hug,.Hug,btn,.AccountAction(.Select(m.account.clone())))
                 } else {
                 if m.account!="hey" {
                 v.button_box("archive",if m.folder=="Archive" || m.folder=="Snoozed" {"Inbox"} else {"Archive"},.Hug,.Hug,btn,.Act(if m.folder=="Snoozed" {"Inbox"} else {"Archive"}))
-                v.button_box("star",if flags.starred {"Unstar"} else {"Star"},.Hug,.Hug,btn,.Act("Star"))
+                if room>=226.0 {v.button_box("star",if flags.starred {"Unstar"} else {"Star"},.Hug,.Hug,btn,.Act("Star"))}
                 }
-                if v.width()>410.0 || m.account=="hey" { v.button_box("read",if flags.unread {"Mark read"} else {"Unread"},.Hug,.Hug,btn,.Act(if flags.unread {"Read"} else {"Unread"})) }
-                if v.width() > 750.0 { v.button_box("snooze","Snooze 1h",.Hug,.Hug,btn,.Act("Snooze")) }
+                if room>=319.0 || m.account=="hey" { v.button_box("read",if flags.unread {"Mark read"} else {"Unread"},.Hug,.Hug,btn,.Act(if flags.unread {"Read"} else {"Unread"})) }
+                if room>=416.0 { v.button_box("snooze","Snooze 1h",.Hug,.Hug,btn,.Act("Snooze")) }
                 v.button_box("trash",if m.folder=="Trash" {"Restore"} else {"Trash"},.Hug,.Hug,btn,.Act("Trash"))
                 }
             }
@@ -544,13 +579,19 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
     let width=if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {940.0f32} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
     let height=if s.panel=="Switch account" {
         200.0f32+std.num.min(8u64,s.accounts.len()+1).to_f32()*39.0
-    } else if s.panel=="Unsubscribe" || s.panel=="Review unsubscribe" {380.0f32} else if s.panel=="Connect Outlook" {if s.ms_work {610.0f32} else {550.0f32}} else if s.panel=="Restore attachments" {180.0f32} else if s.panel=="Connect Microsoft" {400.0f32} else if s.panel=="Connect HEY" {290.0f32} else if s.panel=="Connect Gmail" {375.0f32} else if s.panel=="Open link?" {
+    } else if s.panel=="Unsubscribe" || s.panel=="Review unsubscribe" {380.0f32} else if s.panel=="Connect Outlook" {if s.ms_work {610.0f32} else {550.0f32}} else if s.panel=="Restore attachments" {180.0f32} else if s.panel=="Connect Microsoft" {400.0f32} else if s.panel=="Connect HEY" {if compact {280.0f32} else {230.0f32}} else if s.panel=="Preferences" {627.0f32} else if s.panel=="Connect Gmail" {375.0f32} else if s.panel=="Open link?" {
         if s.url.len()>250 {440.0f32} else if s.url.starts_with("mailto:") {338.0f32} else if v.width()<520.0 {320.0f32} else {248.0f32}
     } else if s.panel=="Message actions" {if s.checked.len()>1 {320.0f32} else {480.0f32}} else if s.panel=="Image preview" || s.panel=="Remote images" {760.0f32} else if calendar && s.month.mode=="month" {740.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {155.0f32} else {530.0f32}
-    let pad = if s.detached && s.panel=="Compose" {ui.Insets.all(0.0)} else {ui.Insets.xy(panel_margin(v.width(),width),panel_margin(v.height(),height))}
+    let pad = if s.detached && s.panel=="Compose" {ui.Insets.all(0.0)} else if s.panel=="Message actions" {
+        row_menu_pointer_pad(s,v.width(),v.height(),width,height)
+    } else {ui.Insets.xy(panel_margin(v.width(),width),panel_margin(v.height(),height))}
     v.stack("shade",ui.Box {w:.Fill,h:.Fill,style:overlay}) { mut v =>
         v.describe_dialog()
         keys(s,mut v)
+        if s.panel=="Message actions" {
+            v.rect("dismiss-menu",ui.Box {w:.Fill,h:.Fill})
+            v.on_click(.Close)
+        }
         v.col("center",ui.Box {w:.Fill,h:.Fill,pad}) { mut v =>
             v.col("dialog",ui.Box {w:.Fill,h:.Fill,style:bg,gap:10.0}) { mut v =>
                 v.row("title",ui.Box {w:.Fill,align:.Center}) { mut v =>

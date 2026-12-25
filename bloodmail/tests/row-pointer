@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+: "${BLOODMAIL_ROW_TEST_BINARY:?Set this to an isolated BloodMail test build}"
+[[ $BLOODMAIL_ROW_TEST_BINARY == /* && -x $BLOODMAIL_ROW_TEST_BINARY ]]
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bm-row-screen-XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/tests" "$scratch/home"
+cp tests/screen tests/demo.json "$scratch/tests/"
+ln -s "$BLOODMAIL_ROW_TEST_BINARY" "$scratch/bloodmail"
+cc -Wall -Wextra -O2 tests/row-pointer.c -lwayland-client -o "$scratch/pointer"
+python3 - "$scratch/tests/screen" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+assert s.count('    many) jq ') == 1 and s.count('        click:*) "$POINTER"') == 1
+setup = '''
+    rowfolders)
+        export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
+        cat >"$BLOODMAIL_ROOT/worker" <<'WORKER'
+#!/bin/sh
+set -eu
+[ "$2" = move ] || exit 2
+cp "$BLOODMAIL_DIR/job-$1.request" "$HOME/move-request"
+exit 2
+WORKER
+        chmod +x "$BLOODMAIL_ROOT/worker"
+        jq '.messages=[(.messages[0] | .account="imap" | .id="42.7:INBOX" | .folder="Inbox" | .thread="" | .unread=false),
+                       (.messages[1] | .account="imap" | .id="42.8:INBOX" | .folder="Inbox" | .thread="" | .unread=false)] |
+            .indexes=[{account:"imap",boxes:[{id:"INBOX",name:"Inbox",folder:"Inbox",kind:"inbox"},
+                                             {id:"Projects/Plans",name:"Plans",folder:"IMAP folder Projects/Plans",kind:"folder"}]}]' tests/demo.json >"$tmp/mail.json" ;;
+'''
+s = s.replace('    many) jq ', setup + '    many) jq ')
+actions = '''
+        right:*) "$POINTER" --right ${k#right:} ;;
+        middle:*) "$POINTER" --middle ${k#middle:} ;;
+        move:*) "$POINTER" --move ${k#move:} ;;
+        drag:*) "$POINTER" --drag ${k#drag:} ;;
+        row-folder-confirm)
+            [[ $DATA == rowfolders && $BLOODMAIL_ROOT == "$tmp/mock" && ! -e $HOME/move-request ]]
+            "$POINTER" 640 305
+            for _ in {1..80}; do [[ -s $HOME/move-request ]] && break; sleep .1; done
+            jq -e '.id=="42.8:INBOX" and .target=="Projects/Plans"' "$HOME/move-request" >/dev/null ;;
+'''
+s = s.replace('        click:*) "$POINTER"', actions + '        click:*) "$POINTER"')
+p.write_text(s)
+PY
+run_screen() {
+    local name=$1 data=$2 verify=$3
+    shift 3
+    env -i HOME="$scratch/home" PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
+        TMPDIR="$scratch" BLOODMAIL_ROW_TEST_POINTER=1 POINTER="$scratch/pointer" \
+        DATA="$data" MODE=1280x800 SCALE=1 VERIFY="$verify" \
+        ./tests/screen "$scratch/$name.png" "$@"
+}
+cd "$scratch"
+# The menu action is clicked at the pointer-anchored position.
+run_screen menu demo 'any(.messages[]; .id=="b" and .folder=="Trash") and any(.messages[]; .id=="a1" and .folder!="Trash")' \
+    'right:350 230' 'click:420 519'
+run_screen dismiss demo 'any(.messages[]; .id=="c" and .folder=="Trash") and any(.messages[]; .id=="b" and .folder!="Trash")' \
+    'right:350 230' 'click:900 500' 'right:350 315' d
+run_screen hover demo 'any(.messages[]; .id=="b" and .starred==true)' 'move:350 230' 'click:336 254'
+run_screen middle demo 'any(.messages[]; .id=="b" and .folder=="Archive")' 'middle:350 230'
+run_screen drag demo 'any(.messages[]; .id=="b" and .folder=="Archive")' 'drag:350 230 75 419'
+run_screen folder rowfolders 'any(.messages[]; .id=="42.8:INBOX" and .folder=="Inbox")' \
+    'drag:350 230 60 502' row-folder-confirm
+echo 'Row pointer tests passed.'

@@ -34,7 +34,8 @@ class DiscoveryTests(unittest.TestCase):
         self.home.mkdir()
         self.data = self.base / "data"
         self.data.mkdir(mode=0o700)
-        self.env = mock.patch.dict(os.environ, {"HOME": str(self.home), "BLOODMAIL_DIR": str(self.data)})
+        self.env = mock.patch.dict(os.environ, {"HOME": str(self.home), "BLOODMAIL_DIR": str(self.data),
+                                                "XDG_CONFIG_HOME": str(self.base / "config")})
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -75,6 +76,16 @@ class DiscoveryTests(unittest.TestCase):
         inside.mkdir()
         (inside / "abook.sqlite").symlink_to(outside)
         self.assertEqual(discover.main(["scan", "imap"])["contacts"], [])
+
+    def test_omamail_address_files_are_deduplicated_and_private(self):
+        config = self.base / "config" / "omamail"
+        config.mkdir(parents=True)
+        (config / "contacts.json").write_text(json.dumps({"Ada": "ada@example.org", "lee@example.org": "Lee"}))
+        (config / "contacts.vcf").write_text("BEGIN:VCARD\nFN:Ada\nEMAIL:ada@example.org\nEND:VCARD\n"
+                                            "BEGIN:VCARD\nFN:Zoe\nEMAIL:zoe@example.org\nEND:VCARD\n")
+        result = discover.main(["scan", "imap"])
+        self.assertEqual([p["email"] for p in result["contacts"]], ["ada@example.org", "lee@example.org", "zoe@example.org"])
+        self.assertFalse(discover.main(["read", "gmail:other@example.org"])["enabled"])
 
     def test_google_revocation_fences_late_results_and_preserves_other_account(self):
         first, second = "first@example.org", "second@example.org"

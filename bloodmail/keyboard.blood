@@ -28,7 +28,7 @@ fn keyboard_agenda_command(key: str, event_count: u64) -> Option<Msg> {
     match key {
         "d" => .Some(.CalendarOption("view|day"))
         "w" => .Some(.CalendarOption("view|week"))
-        "m" => .Some(.Month(0))
+        "m" => .Some(.CalendarOption("view|month"))
         "c" => .Some(.Event(event_count))
         "u" => .Some(.CalendarOption("undo"))
         _ => .None
@@ -36,6 +36,11 @@ fn keyboard_agenda_command(key: str, event_count: u64) -> Option<Msg> {
 }
 
 fn keyboard_agenda_keys(s: State, mut v: ui.View<Msg>) {
+    v.key(.Left,ui.Mods {},.AgendaPeriod(-1))
+    v.key(.Right,ui.Mods {},.AgendaPeriod(1))
+    v.key(.Char {ch:104},ui.Mods {},.AgendaPeriod(-1))
+    v.key(.Char {ch:108},ui.Mods {},.AgendaPeriod(1))
+    v.key(.Char {ch:116},ui.Mods {},.AgendaPeriod(0))
     for (key, ch) in [("d",100u32),("w",119u32),("m",109u32),("c",99u32),("u",117u32)] {
         if keyboard_agenda_command(key,s.month.rows.len()) is .Some(message) {
             v.key(.Char {ch},ui.Mods {},message)
@@ -51,8 +56,15 @@ test "agenda shortcuts route views, creation and undo" {
     let undo=keyboard_agenda_command("u",3)
     assert day is .Some(.CalendarOption("view|day"))
     assert week is .Some(.CalendarOption("view|week"))
-    assert month is .Some(.Month(0))
+    assert month is .Some(.CalendarOption("view|month"))
     assert create is .Some(.Event(3))
     assert undo is .Some(.CalendarOption("undo"))
     assert keyboard_agenda_command("r",3) is .None
+}
+
+fn account_slot_keys(mut v:ui.View<Msg>) {
+    for i in 1..11u64 {
+        v.key(.Char {ch:48+(i%10).to_u32()},ui.Mods {opt:true},.Switch(i))
+    }
+    v.key(.Char {ch:48},ui.Mods {cmd:true,opt:true},.Switch(0))
 }

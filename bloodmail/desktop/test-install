@@ -23,7 +23,7 @@ class InstallTest(unittest.TestCase):
                                capture_output=True, text=True)
                 installed = stage / prefix.lstrip("/")
                 lib = installed / "lib/bloodmail"
-                for name in ("bloodmail", "cli/bloodmail-cli", "desktop/notify-worker", "account-helper", "calendar-dav-worker", "ms-calendar-worker", "contacts/carddav", "contacts/google", "contacts/discover", "imap/preview-image", "providers/public-image-worker", "draft-window", "assistant/opencode-run.py", "run-linux", "worker", "preview-worker",
+                for name in ("bloodmail", "cli/bloodmail-cli", "desktop/notify-worker", "desktop/update", "account-helper", "calendar-dav-worker", "ms-calendar-worker", "contacts/carddav", "contacts/google", "contacts/discover", "imap/preview-image", "providers/public-image-worker", "draft-window", "assistant/opencode-run.py", "run-linux", "worker", "preview-worker",
                              "gmail/bloodmail-gmail", "gcal/bloodmail-gcal", "imap/bloodmail-imap", "imap/mail-parts",
                              "providers/bloodmail-provider", "providers/bloodmail-provider.bin",
                              "assistant/bloodmail-assistant", "assistant/worker"):
@@ -45,6 +45,27 @@ class InstallTest(unittest.TestCase):
                 widget = stage / "config/omarchy/plugins/bloodmail.inbox"
                 self.assertEqual((widget / "manifest.json").exists(), optional)
                 self.assertEqual((widget / "Inbox.qml").exists(), optional)
+                if optional:
+                    self.assertEqual((widget / "launcher").read_text().strip(),prefix+"/bin/bloodmail")
+                    launcher = widget / "launch"
+                    self.assertTrue(os.access(launcher,os.X_OK))
+                    app = root / "mock app"
+                    tools = root / "mock tools"
+                    tools.mkdir()
+                    (widget / "launcher").write_text(str(app))
+                    tool = tools / "xdg-open"
+                    tool.write_text('#!/bin/sh\necho "install $1"\n')
+                    tool.chmod(0o755)
+                    def run_widget(action):
+                        return subprocess.run([launcher, action],env=dict(env, PATH=str(tools)+":/usr/bin:/bin"),
+                                              text=True, capture_output=True, check=True).stdout.strip()
+                    self.assertEqual(run_widget("status"),"missing")
+                    self.assertEqual(run_widget("open"),"install https://github.com/itsandrewtjames/bloodmail#readme")
+                    app.write_text('#!/bin/sh\necho "opened $*"\n')
+                    app.chmod(0o755)
+                    self.assertEqual(run_widget("status"),"installed")
+                    self.assertEqual(run_widget("open"),"opened")
+                    self.assertEqual(run_widget("compose"),"opened --compose")
                 result = subprocess.run([str(link), "--help"], env=env | {"XDG_DATA_HOME": str(root / "data")},
                                         check=True, capture_output=True, text=True)
                 self.assertIn("bloodmail", result.stdout)

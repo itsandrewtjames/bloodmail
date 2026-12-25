@@ -448,6 +448,12 @@ fn graph_plain_draft(row: GraphMessage, token: str) -> Option<GraphMessage> need
             html_only=true
         }
     }
+    let files=if plain_mime_header(raw) || html_only {0u64} else {
+        let .Some(count)=draft_mixed_count(raw) else {return .None}
+        if !graph_draft_files(row.id,token,count) {return .None}
+        if draft_mixed_body_html(raw) {html_only=true}
+        count
+    }
     if html_only {
         let .Some(current)=graph_draft_state(row.id,token,"html") else {return .None}
         let message=current.message
@@ -455,13 +461,8 @@ fn graph_plain_draft(row: GraphMessage, token: str) -> Option<GraphMessage> need
             message.bccRecipients.is_none() || message.replyTo.is_none() {return .None}
         let .Some(body)=message.body else {return .None}
         if std.text.ascii_lower_str(body.contentType)!="html" || body.content.len()>8388608 ||
-            (graph_file_status(row.id,token,[]) ?? 2)!=0 {return .None}
-        return .Some(GraphMessage {body:message.body,draftRichCandidate:true,..row.clone()})
-    }
-    let files=if plain_mime_header(raw) {0u64} else {
-        let .Some(count)=draft_mixed_count(raw) else {return .None}
-        if !graph_draft_files(row.id,token,count) {return .None}
-        count
+            (files==0 && (graph_file_status(row.id,token,[]) ?? 2)!=0) {return .None}
+        return .Some(GraphMessage {body:message.body,draftRichCandidate:true,draftNeedsFiles:files>0,..row.clone()})
     }
     let .Some(current) = graph_draft_state(row.id, token, "text") else { return .None }
     let message = current.message

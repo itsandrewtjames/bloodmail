@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+loader = importlib.machinery.SourceFileLoader("parts_worker", str(Path(__file__).resolve().parents[1] / "imap" / "parts-worker"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+worker = importlib.util.module_from_spec(spec)
+loader.exec_module(worker)
+
+
+class DesktopTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.base = self.root / "parts-123"
+        self.env = {"HOME": str(self.root)}
+        self.item = {"part": "1", "name": "photo.png", "contentType": "image/png", "size": 12}
+        self.data = b"\x89PNG\r\n\x1a\nDATA"
+
+    def provider(self, *args, **kwargs):
+        if args[0] == "parts":
+            return {"attachments": [self.item]}
+        if args[0] == "attachment":
+            Path(args[3]).write_bytes(self.data)
+            return {"ok": True}
+        self.fail("unexpected provider operation")
+
+    def test_save_unique_and_never_follow_links(self):
+        with patch.object(worker, "run", side_effect=self.provider), patch.object(worker.subprocess, "Popen") as opened:
+            first = worker.desktop_attachment(self.base, "message", "1", self.env, False, self.item)
+            self.assertEqual(Path(first["path"]).read_bytes(), self.data)
+            downloads = self.root / "Downloads"
+            victim = self.root / "victim"
+            victim.write_bytes(b"keep")
+            (downloads / "photo (2).png").symlink_to(victim)
+            second = worker.desktop_attachment(self.base, "message", "1", self.env, False, self.item)
+            self.assertEqual(Path(second["path"]).name, "photo (3).png")
+            self.assertEqual(victim.read_bytes(), b"keep")
+            opened.assert_not_called()
+        alias = self.root / "alias"
+        alias.symlink_to(downloads, target_is_directory=True)
+        with patch.object(worker, "run", side_effect=self.provider):
+            with self.assertRaises(OSError):
+                worker.desktop_attachment(self.base, "message", "1", {"XDG_DOWNLOAD_DIR": str(alias)}, False, self.item)
+
+    def test_open_only_verified_types_and_use_argument_vector(self):
+        with patch.object(worker, "run", side_effect=self.provider), patch.object(worker.subprocess, "Popen") as opened:
+            opened.return_value.wait.return_value = 0
+            result = worker.desktop_attachment(self.base, "message", "1", self.env, True, self.item)
+            self.assertEqual(result["status"], "opened")
+            self.assertEqual(Path(result["path"]).read_bytes(), self.data)
+            self.assertEqual(opened.call_args.args[0], ["xdg-open", result["path"]])
+            self.assertTrue(opened.call_args.kwargs["start_new_session"])
+            self.item["name"] = "invoice.desktop"
+            opened.reset_mock()
+            self.assertEqual(worker.desktop_attachment(self.base, "message", "1", self.env, True, self.item)["status"], "refused")
+            opened.assert_not_called()
+        self.assertFalse(worker.desktop_openable("invoice.txt", b"#!/bin/sh\necho bad"))
+        self.assertFalse(worker.desktop_openable("invoice.txt", b"<html>active</html>"))
+        self.assertFalse(worker.desktop_openable("invoice.pdf", b"#!/bin/sh"))
+        self.assertEqual(worker.desktop_name("．．／victim.txt"), "victim.txt")
+
+    def test_changed_or_missing_parts_and_failed_open(self):
+        with patch.object(worker, "run", side_effect=self.provider), patch.object(worker.subprocess, "Popen", side_effect=FileNotFoundError):
+            with self.assertRaises(ValueError):
+                worker.desktop_attachment(self.base, "message", "missing", self.env, True, self.item)
+            with self.assertRaises(ValueError):
+                worker.desktop_attachment(self.base, "message", "1", self.env, True, {**self.item, "name": "other.png"})
+            self.item["size"] += 1
+            with self.assertRaises(ValueError):
+                worker.desktop_attachment(self.base, "message", "1", self.env, True, self.item)
+            self.item["size"] -= 1
+            result = worker.desktop_attachment(self.base, "message", "1", self.env, True, self.item)
+            self.assertEqual(result["status"], "open-failed")
+            self.assertEqual(Path(result["path"]).read_bytes(), self.data)
+
+    def test_download_configuration_is_data_only(self):
+        config = self.root / ".config"
+        config.mkdir()
+        (config / "user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Incoming files"\n')
+        self.assertEqual(worker.desktop_downloads(self.env), str(self.root / "Incoming files"))
+        (config / "user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$(touch /tmp/never)"\n')
+        self.assertEqual(worker.desktop_downloads(self.env), str(self.root / "Downloads"))
+
+
+if __name__ == "__main__":
+    unittest.main()

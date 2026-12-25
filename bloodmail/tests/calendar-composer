@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+: "${BLOODMAIL_CALENDAR_TEST_BINARY:?Set this to an isolated BloodMail test build}"
+[[ $BLOODMAIL_CALENDAR_TEST_BINARY == /* && -x $BLOODMAIL_CALENDAR_TEST_BINARY ]]
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bm-calendar-screen-XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/tests"
+cp tests/screen tests/demo.json "$scratch/tests/"
+ln -s "$BLOODMAIL_CALENDAR_TEST_BINARY" "$scratch/bloodmail"
+printf '#!/bin/sh\nexit 2\n' >"$scratch/worker"
+chmod +x "$scratch/worker"
+cc -Wall -Wextra -O2 tests/calendar-pointer.c -lwayland-client -o "$scratch/pointer"
+export CALENDAR_FIXTURE="$root/tests/calendar-fixture"
+export POINTER="$scratch/pointer" BLOODMAIL_CALENDAR_TEST_POINTER=1
+export DATA=mock MODE=1280x800 SCALE=1
+python3 - "$scratch/tests/screen" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+launch = 'if [[ ${DATA:-} == mailto ]]; then'
+case = '        calendar-composer)\n'
+assert s.count(launch) == 1 and s.count('    case "$k" in\n') == 1
+setup = '''
+[[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+cp "$CALENDAR_FIXTURE" "$BLOODMAIL_ROOT/gcal/bloodmail-gcal"
+chmod +x "$BLOODMAIL_ROOT/gcal/bloodmail-gcal"
+printf '%s' reader@example.test >"$HOME/calendar-grant"
+printf '%s' '{"sources":[{"account":"reader@example.test","id":"primary","name":"Primary","writable":true,"primary":true,"selected":true,"canCreateMeet":true,"timeZone":"UTC"}]}' >"$BLOODMAIL_DIR/gcal-calendars.json"
+'''
+workflow = '''
+            wtype -s 200 -M alt -k m -m alt -s 500
+            for _ in {1..80}; do
+                if [[ -f $HOME/calendar-jobs.jsonl ]] && grep -q '"operation": "sync"' "$HOME/calendar-jobs.jsonl"; then break; fi
+                sleep .1
+            done
+            test -s "$HOME/calendar-jobs.jsonl"
+            wtype -s 200 -k j -s 250 -k Return -s 700
+            if [[ -n ${CALENDAR_CAPTURE_DIR:-} ]]; then grim "$CALENDAR_CAPTURE_DIR/event.png"; fi
+            "$POINTER" 457 166
+            for _ in {1..80}; do
+                if grep -q '"operation": "edit-series"' "$HOME/calendar-jobs.jsonl"; then break; fi
+                sleep .1
+            done
+            grep -q '"operation": "edit-series"' "$HOME/calendar-jobs.jsonl"
+            sleep 2
+            if [[ -n ${CALENDAR_CAPTURE_DIR:-} ]]; then grim "$CALENDAR_CAPTURE_DIR/series.png"; fi
+            "$POINTER" 455 659
+            sleep .7
+            if [[ -n ${CALENDAR_CAPTURE_DIR:-} ]]; then grim "$CALENDAR_CAPTURE_DIR/advanced.png"; fi
+            # Reject an invalid zone before changing the series and its reminder.
+            "$POINTER" 501 698
+            wtype -s 150 -M ctrl -k a -m ctrl -d 40 "Invalid Zone" -s 250 -M ctrl -k Return -m ctrl -s 500
+            ! grep -q '"operation": "patch"' "$HOME/calendar-jobs.jsonl"
+            "$POINTER" 501 698
+            wtype -s 150 -M ctrl -k a -m ctrl -d 40 "Europe/Paris" -s 250
+            "$POINTER" 470 585
+            sleep .5
+            if [[ -n ${CALENDAR_CAPTURE_DIR:-} ]]; then grim "$CALENDAR_CAPTURE_DIR/changed.png"; fi
+            ! grep -q '"operation": "patch"' "$HOME/calendar-jobs.jsonl"
+            wtype -s 200 -M ctrl -k Return -m ctrl -s 500
+            for _ in {1..80}; do
+                if grep -q '"operation": "patch"' "$HOME/calendar-jobs.jsonl"; then break; fi
+                sleep .1
+            done
+            jq -se '[.[]|select(.operation=="patch")] |
+                length==1 and .[0].eventId=="series_1" and .[0].etag=="\\"master1\\"" and
+                .[0].timeZone=="Europe/Paris" and .[0].reminder.mode=="custom" and .[0].reminder.minutes==10' \
+                "$HOME/calendar-jobs.jsonl" >/dev/null
+            sleep 2
+            ! grep -q '"operation": "undo"' "$HOME/calendar-jobs.jsonl"
+            wtype -s 200 -k u -s 500
+            for _ in {1..80}; do
+                if grep -q '"operation": "undo"' "$HOME/calendar-jobs.jsonl"; then break; fi
+                sleep .1
+            done
+            jq -se '[.[]|select(.operation=="undo")] |
+                length==1 and .[0].eventId=="series_1" and .[0].undo.reminders.useDefault==true' \
+                "$HOME/calendar-jobs.jsonl" >/dev/null ;;
+'''
+s = s.replace(launch, setup + '\n' + launch)
+s = s.replace('    case "$k" in\n', '    case "$k" in\n' + case + workflow)
+p.write_text(s)
+PY
+cd "$scratch"
+export TMPDIR="$scratch"
+./tests/screen "$scratch/final.png" calendar-composer

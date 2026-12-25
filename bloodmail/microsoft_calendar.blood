@@ -132,7 +132,9 @@ fn ms_calendar_apply(mut s:State) needs {std.sys.Env,std.sys.Fs} {
         let found=false
         for source in catalog {if source.account==id.account && source.id==id.calendar && s.accounts.contains(source.account) {found=true}}
         let end=if row.endDate.is_empty() {row.date.clone()} else {row.endDate.clone()}
-        if found && row.date<=last && end>=first && !calendar_source_hidden(s.month.prefs,ms_calendar_source_id(id.account,id.calendar)) {
+        if found && row.date<=last && end>=first &&
+            !calendar_source_hidden(s.month.prefs,ms_calendar_source_id(id.account,id.calendar)) &&
+            calendar_source_in_scope(s.month.prefs,s.account,ms_calendar_source_id(id.account,id.calendar)) {
             rows.push(row.clone())
         }
     }
@@ -182,8 +184,9 @@ fn ms_calendar_tick(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,s
         return
     }
     if pending.action=="sync" {
-        if s.panel=="Month" {
+        if s.panel=="Month" || s.panel=="Calendar" {
             ms_calendar_apply(mut s)
+            if s.panel=="Calendar" {refresh_agenda(mut s)}
             let (first,last)=google_calendar_range(s.month.day,s.month.mode)
             if first!=pending.from || last!=pending.to {let _=ms_calendar_start(mut s,MsCalendarJob {action:"sync",from:first,to:last})}
         } else if s.panel=="Calendar settings" {s.month.sources=calendar_sources(s);s.month.destinations=calendar_destinations()}

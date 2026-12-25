@@ -27,6 +27,7 @@ if os.environ.get('BLOCK_PROVIDER'):
         time.sleep(0.01)
 if os.environ.get('FAIL_PROVIDER'):
     sys.exit(6)
+print(os.environ.get('PROVIDER_REPLY', '{"accepted":true}'))
 '''
 
 SLEEP = '''#!/usr/bin/env python3
@@ -156,6 +157,18 @@ class QueueTests(unittest.TestCase):
         self.queued.write_text('{"body":"Duplicate"}')
         self.assertEqual(self.start().wait(timeout=10), 0)
         self.assertEqual(len(self.calls()), 1)
+
+    def test_unconfirmed_send_cannot_be_replayed(self):
+        for reply in ('', '{}', '{"accepted":false}', '{"ok":true}', '{"accepted":true} {}'):
+            with self.subTest(reply=reply):
+                self.failed.unlink(missing_ok=True)
+                self.queued.write_text('{"body":"Reviewed"}')
+                before = len(self.calls())
+                self.assertNotEqual(self.start(PROVIDER_REPLY=reply).wait(timeout=10), 0)
+                self.assertTrue(self.failed.exists())
+                self.assertFalse(self.ready.exists())
+                self.assertEqual(self.start().wait(timeout=10), 0)
+                self.assertEqual(len(self.calls()), before + 1)
 
     def test_existing_ready_receipt_prevents_replay(self):
         self.ready.write_text('{"messages":[]}')

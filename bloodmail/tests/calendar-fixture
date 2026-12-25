@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Synthetic Google Calendar companion for the private desktop test."""
+import json
+import os
+import sys
+from datetime import date
+from pathlib import Path
+
+home = Path(os.environ["HOME"])
+data = Path(os.environ["BLOODMAIL_DIR"])
+if not str(data).startswith(str(home) + "/") or not (home / "calendar-grant").is_file():
+    sys.exit(2)
+
+if sys.argv[1:] == ["accounts"]:
+    print('{"accounts":["reader@example.test"]}')
+    sys.exit()
+if len(sys.argv) != 3 or sys.argv[1] != "job" or not sys.argv[2].isdigit():
+    sys.exit(2)
+
+stem = data / ("gcal-job-" + sys.argv[2])
+request = json.loads(stem.with_suffix(".request").read_text())
+with (home / "calendar-jobs.jsonl").open("a") as log:
+    print(json.dumps(request), file=log)
+
+today = date.today().isoformat()
+base = {
+    "eventId": 0, "title": "Studio series", "date": today, "time": "10:00",
+    "endTime": "11:00", "endDate": "", "allDay": False, "location": "Studio",
+    "description": "Synthetic meeting", "calendar": "Google", "recurring": True,
+    "startMs": None, "uid": "series@example.test", "organizer": "reader@example.test",
+    "canEdit": True, "canManageGuests": True, "canDrag": True, "canDelete": True,
+    "timeZone": "UTC", "canCreateMeet": True,
+}
+occurrence = dict(base, sourceId="gcal:reader%40example.test:instance_1:%22rev1%22")
+master = dict(base, sourceId="gcal:reader%40example.test:series_1:%22master1%22",
+              simpleRepeat={"frequency": "weekly", "interval": "1", "count": "5"})
+op = request.get("operation")
+if op == "sync":
+    result = {"ok": True, "rows": [occurrence]}
+elif op == "edit-series":
+    result = {"ok": True, "rows": [master]}
+elif op == "patch":
+    result = {"ok": True, "rows": [], "undo": {"etag": '"next"', "reminders": {"useDefault": True}}}
+elif op == "undo":
+    result = {"ok": True, "rows": []}
+else:
+    result = {"ok": False, "error": "Unsupported synthetic operation."}
+stem.with_suffix(".result").write_text(json.dumps(result))

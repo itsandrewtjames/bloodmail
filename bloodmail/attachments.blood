@@ -54,6 +54,9 @@ struct AttachmentResult {
     events: Vec<AttachmentEvent> = []
 }
 
+@derive(std.Json)
+struct DesktopAttachmentReceipt {status:str="",path:str=""}
+
 struct AttachmentState {
     identity: str = ""
     account: str = ""
@@ -73,7 +76,7 @@ struct AttachmentState {
 }
 
 enum AttachmentMsg {
-    MailReview(u64), MailReply(str), MailConfirm(bool), Open, InlineImages, Close, Select(u64), Destination(ui.FieldChange), Save, ReviewInvite(u64), InviteAnswer(str), ConfirmInvite, CancelInvite
+    MailReview(u64), MailReply(str), MailConfirm(bool), Open, InlineImages, Close, Select(u64), Destination(ui.FieldChange), Save, Download, OpenDesktop, ReviewInvite(u64), InviteAnswer(str), ConfirmInvite, CancelInvite
 }
 
 fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -85,9 +88,12 @@ fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.s
     let part = if s.attachments.selected < s.attachments.items.len() {
         s.attachments.items[s.attachments.selected].part.clone()
     } else { "" }
+    let destination = if (operation=="download" || operation=="open-desktop") && s.attachments.selected<s.attachments.items.len() {
+        std.json.encode(s.attachments.items[s.attachments.selected])
+    } else {s.attachments.destination.value.clone()}
     let cmd = std.sys.command("setsid")
     for arg in ["-f", "${root}/imap/parts-worker", token, s.attachments.account.clone(), operation.clone(),
-        s.attachments.identity.clone(), part, s.attachments.destination.value.clone()] {
+        s.attachments.identity.clone(), part, destination] {
         std.sys.arg(mut cmd, arg.clone())
     }
     std.sys.timeout(mut cmd, 2000000000u64)
@@ -96,7 +102,8 @@ fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.s
     s.attachments.job = job
     s.attachments.operation = operation.clone()
     s.attachments.started = std.time.wall_ns() / 1000000000
-    s.attachments.notice = if operation == "inspect" || operation == "reader-list" { "Loading attachments..." } else { "Saving attachment..." }
+    s.attachments.notice = if operation == "inspect" || operation == "reader-list" { "Loading attachments..." }
+        else if operation=="open-desktop" {"Opening attachment…"} else {"Saving attachment..."}
     true
 }
 
@@ -199,7 +206,14 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
             }
             if !parts_launch(mut s, "save") { s.attachments.notice = "Could not start attachment download." }
         }
+        .Download => attachment_desktop_start(mut s,"download")
+        .OpenDesktop => attachment_desktop_start(mut s,"open-desktop")
     }
+}
+
+fn attachment_desktop_start(mut s:State,operation:str) needs {std.sys.Env,std.sys.Process,std.sys.Clock} {
+    if s.attachments.selected>=s.attachments.items.len() || !s.attachments.job.is_empty() {return}
+    if !parts_launch(mut s,operation) {s.attachments.notice="Could not start the attachment operation."}
 }
 
 fn poll_attachments(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
@@ -219,11 +233,21 @@ fn poll_attachments(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
         s.attachments.notice = if s.attachments.items.is_empty() && s.attachments.events.is_empty() {
             "No attachments or invitations found."
         } else { "" }
+    } else if ok && (s.attachments.operation=="download" || s.attachments.operation=="open-desktop") {
+        let receipt=try {std.json.decode<DesktopAttachmentReceipt>(std.sys.Fs.read_regular_bounded_nofollow(ready,8192)?.to_str()?)?}
+            catch {_=>DesktopAttachmentReceipt {}}
+        s.attachments.notice=match receipt.status {
+            "saved" => "Saved to ${receipt.path}"
+            "opened" => "Sent to the desktop application."
+            "refused" => "This file type cannot be opened safely. Save it to Downloads instead."
+            "open-failed" => "Could not start the desktop application. File saved to ${receipt.path}."
+            _ => "The attachment operation was unconfirmed. Check Downloads before retrying."
+        }
     } else if ok {
         s.attachments.notice = "Attachment saved."
         s.attachments.destination.set("")
     } else {
-        s.attachments.notice = if s.attachments.operation == "save" {
+        s.attachments.notice = if s.attachments.operation == "save" || s.attachments.operation=="download" || s.attachments.operation=="open-desktop" {
             "Save failed or is unconfirmed. Check the destination before retrying."
         } else { "Could not load attachments or invitations." }
     }
@@ -255,6 +279,10 @@ fn render_attachments(s: State, mut v: ui.View<Msg>) {
             v.text_field("destination","New absolute destination path",s.attachments.destination,ui.FieldSpec {style:field},
                 { move change => Msg.Parts(.Destination(move change)) })
             v.button_box("save-part","Save attachment",.Hug,.Hug,active,.Parts(.Save))
+            v.row("desktop-actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                v.button_box("download-part","Save to Downloads",.Hug,.Hug,button,.Parts(.Download))
+                v.button_box("open-part","Open in another app…",.Hug,.Hug,button,.Parts(.OpenDesktop))
+            }
             if s.attachments.selected<s.attachments.items.len() && !preview_kind(s.attachments.items[s.attachments.selected]).is_empty() {
                 v.button_box("preview-part","Preview image…",.Hug,.Hug,button,.Preview(.Open(s.attachments.selected)))
             }

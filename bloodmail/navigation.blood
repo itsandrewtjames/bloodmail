@@ -42,6 +42,7 @@ fn row_action(mut s:State,pos:u64,action:str) {
     s.anchor=.None
     s.focused_member=.None
     s.selected=pos
+    if action=="menu" {s.row_menu_target=row_menu_capture(s)}
 }
 
 test "anchored range grows and shrinks in displayed order" {
@@ -204,7 +205,7 @@ fn keyboard_guide(s: State, mut v: ui.View<Msg>, heading: ui.StyleId) {
     let cap=v.style(ui.Style {bg:.Some(s.theme.bg),color:.Some(s.theme.text),radius:5.0,font:ui.Font {size_pt:13.0},pad:ui.Insets.xy(6.0,5.0),text_align:.Some(.Center)})
     let groups=["Inbox","Conversation","Compose","Calendar","General"]
     let entries: Vec<Vec<str>>=[
-        ["J / K|Next or previous conversation","Enter / O|Open selection","Space / X|Select message","Shift ↑ / ↓|Extend selection","Ctrl A|Select all","/|Search cached mail","Ctrl Enter|Search current server","Ctrl 1–9|Switch folder","Alt 1–9|Switch account","Alt 0|All accounts","Alt A|Find and switch accounts","Shift F5|Refresh folders","Ctrl Shift N|Create IMAP folder"],
+        ["J / K|Next or previous conversation","Enter / O|Open selection","Space / X|Select message","Shift ↑ / ↓|Extend selection","Ctrl A|Select all","/|Search cached mail","Ctrl Enter|Search current server","Ctrl 1–9|Switch folder","Alt 1–0|Switch account","Ctrl Alt 0|All accounts","Alt A|Find and switch accounts","Shift F5|Refresh folders","Ctrl Shift N|Create IMAP folder"],
         ["N / P|Next or previous message","Shift J / K|Scroll the open message","R / A|Reply or reply all","F|Forward","I|Attachments and invitations","Shift I / U|Mark read or unread","E|Archive or restore","S|Star or unstar","D|Trash or restore","Z|Undo last change","B|Open web message","Shift B|Open Gmail mailbox","L|Review links","V|Gmail labels or move folder","M|Server actions","Alt G|Ask assistant","Ctrl + / −|Adjust text size","Ctrl 0|Reset text size"],
         ["C|Compose","Enter|Split paragraph","Ctrl J|Join with previous paragraph","Alt ↑ / ↓|Edit adjacent paragraph","Ctrl O|Attach files","Alt D|Detach composer","Alt P|Pick a contact","Alt S|Sender and Reply-To","Alt G|Ask about this draft","Alt Q|Toggle original","Alt F|Format and signature","Ctrl B|Bold paragraph","Ctrl S|Save locally","Ctrl Shift S|Save online","Ctrl Enter|Review, then confirm","Alt Z|Cancel pending send"],
         ["Alt C|Agenda","Alt M|Month view","D / W / M|Day, week or month","H / L|Previous or next period","J / K|Next or previous event","Enter|Open selected event","Ctrl + / −|Adjust hour height","T|Today","C|Create an event"],
@@ -257,4 +258,15 @@ test "escape cannot quit a window with a draft, reader, selection or search open
     s.checked=[]
     s.query.set("search")
     assert !at_mail_root(s)
+}
+
+test "right-click captures the clicked row after moving the cursor" {
+    let first=Letter {id:"a",account:"imap",sender:"A",subject:"A",body:""}
+    let second=Letter {id:"b",..first.clone()}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[first,second]},rows:[0,1],checked:[0]}
+    row_action(mut s,1,"menu")
+    assert s.checked.is_empty() && row_menu_valid(s)
+    assert s.row_menu_target.current.id=="b"
+    s.rows=[1,0]
+    assert !row_menu_valid(s)
 }

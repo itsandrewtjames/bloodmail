@@ -62,6 +62,7 @@ struct AssistantState {
     event:Option<EventCandidate> = .None
     events:Vec<EventCandidate> = []
     history_index: u64 = 0
+    history_offset:u64=0
     canceling: bool = false
 }
 
@@ -271,10 +272,11 @@ fn assistant_command(mut s: State, question: str) -> bool needs { std.sys.Env, s
     if !question.starts_with("/") { return false }
     if question == "/history" {
         s.assistant.page = "history"
+        s.assistant.history_offset=0
         s.assistant.question.set("")
     } else if question == "/diagnose" {
         let storage = if assistant_dir().is_some() { "private storage available" } else { "private storage unavailable" }
-        s.assistant.diagnostic = "Agent: ${s.assistant.agent}. ${storage}. No provider request was made."
+        s.assistant.diagnostic = "${diagnosis(s)}\nAgent: ${s.assistant.agent}\nHistory: ${storage}\nNo provider request was made."
         s.assistant.page = "diagnose"
         s.assistant.question.set("")
     } else if question == "/clear" {
@@ -471,21 +473,7 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
-    let compact=v.width()<500.0
-    let agent_btn=v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),font:ui.Font {size_pt:13.0},pad:ui.Insets.xy(4.0,8.0),text_align:.Some(.Center),radius:6.0,hover_bg:.Some(blend(p.bg,p.text,0.1))})
-    let agent_selected=v.style(ui.Style {bg:.Some(p.accent),color:.Some(p.bg),font:ui.Font {size_pt:13.0},pad:ui.Insets.xy(4.0,8.0),text_align:.Some(.Center),radius:6.0})
-    v.row("agents",ui.Box {w:.Fill,gap:4.0}) { mut v =>
-        for agent in ["system", "opencode", "codex", "claude"] {
-            let name=agent_title(agent,compact)
-            v.button_box(agent,name,.Fill,.Hug,if s.assistant.agent == agent {agent_selected} else {agent_btn},.AssistantAgent(agent.clone()))
-        }
-    }
-    v.row("model",ui.Box {w:.Fill,gap:8.0}) {mut v =>
-        v.text_field("model-field","Model ID (optional)",s.assistant.model_field,ui.FieldSpec {style:field},{move c => Msg.AssistantModelEdit(move c)})
-        v.on_key(.Enter,ui.Mods {},.AssistantModelSave)
-        v.on_key(.Enter,ui.Mods {cmd:true},.AssistantModelSave)
-        v.button_box("model-save","Save model",.Hug,.Hug,btn,.AssistantModelSave)
-    }
+    agent_settings(s,mut v,field,btn)
     let options=assistant_choices(s.assistant)
     if !options.is_empty() && s.assistant.job.is_empty() {
         v.row("commands",ui.Box {w:.Fill,gap:4.0}) {mut v =>
@@ -497,14 +485,26 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
     v.scroll("transcript",ui.Box {w:.Fill,h:.Fill,gap:8.0}) { mut v =>
         if s.assistant.page == "diagnose" {
             v.text_box("diagnose",s.assistant.diagnostic,.Fill,.Hug,text)
+            v.button_box("copy-diagnosis","Copy report    Ctrl+Shift+C",.Hug,.Hug,btn,.AssistantCopy)
         }
         if s.assistant.record is .Some(record) {
             if assistant_matches(record, m) {
                 if s.assistant.page == "history" {
-                    v.text_box("history-title","Chat history for this message",.Fill,.Hug,text)
-                    if record.chats.is_empty() { v.text_box("no-history","No saved chats yet.",.Fill,.Hug,hint) }
-                    for offset in 0..record.chats.len() {
-                        let i=record.chats.len()-1-offset
+                    let available=history_count(record)
+                    let start=std.num.min(s.assistant.history_offset,available)
+                    let end=std.num.min(start+10,available)
+                    if available==0 {v.text_box("no-history","No saved chats yet.",.Fill,.Hug,hint)}
+                    else {
+                        v.text_box("history-title","Chats ${start+1}–${end} of ${available}",.Fill,.Hug,text)
+                        if available>10 {
+                            v.row("pages",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                                if start>0 {v.button_box("newer","Newer chats",.Fill,.Hug,btn,.AssistantPage(false))}
+                                if end<available {v.button_box("older","Older chats",.Fill,.Hug,btn,.AssistantPage(true))}
+                            }
+                        }
+                    }
+                    for offset in start..end {
+                        let i=available-1-offset
                         let chat = record.chats[i]
                         v.button_box("chat-${i}","Chat ${i+1} · ${chat.agent} · ${chat.turns.len()} turns",.Fill,.Hug,btn,.AssistantHistory(i))
                     }
@@ -706,9 +706,11 @@ test "assistant model changes persist and start a fresh chat" {
             assert write_assistant_record(dir,saved)
             state.assistant.record=.None
             open_assistant(mut state)
+            state.assistant.question.set("Keep this unsent question")
             state.assistant.model_field.set("provider/model#fast")
             save_assistant_model(mut state)
             let .Some(prefs)=read_assistant_preferences(dir) else {assert false;return}
+            assert state.assistant.question.value=="Keep this unsent question"
             assert prefs.model=="provider/model#fast" && prefs.revision>0
             let .Some(next)=read_assistant_record(dir,"work","one") else {assert false;return}
             assert next.chats.len()==2
@@ -867,4 +869,54 @@ test "escape dismisses commands and history one step at a time without losing in
     assert assistant_leave_layer(mut a) && a.page=="history"
     assert assistant_leave_layer(mut a) && a.page.is_empty()
     assert !assistant_leave_layer(mut a)
+}
+
+fn history_count(record:AssistantRecord) -> u64 {
+    let n=record.chats.len()
+    if n>0 && record.chats[n-1].turns.is_empty() {return n-1}
+    n
+}
+
+fn assistant_page(mut a:AssistantState,older:bool) {
+    if a.page!="history" || !a.job.is_empty() {return}
+    let .Some(record)=a.record else {return}
+    if older {
+        if a.history_offset+10<history_count(record) {a.history_offset+=10}
+    } else if a.history_offset>=10 {a.history_offset-=10}
+}
+
+test "assistant history pages exclude the unused composer and preserve unsent input" {
+    let record=AssistantRecord {account:"mail",message_id:"m"}
+    for i in 0..21 {record.chats.push(AssistantChat {agent:"codex",turns:[AssistantTurn {role:"user",text:"Question ${i}"}]})}
+    record.chats.push(AssistantChat {agent:"codex"})
+    assert history_count(record)==21
+    let a=AssistantState {record:.Some(record),page:"history"}
+    a.question.set("Follow up")
+    assistant_page(mut a,true)
+    assert a.history_offset==10
+    assistant_page(mut a,true)
+    assistant_page(mut a,true)
+    assert a.history_offset==20
+    assistant_page(mut a,false)
+    assistant_page(mut a,false)
+    assert a.history_offset==0 && a.question.value=="Follow up"
+}
+
+fn agent_settings(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId) {
+    let p=s.theme
+    let compact=v.width()<500.0
+    let agent_btn=v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),font:ui.Font {size_pt:13.0},pad:ui.Insets.xy(4.0,8.0),text_align:.Some(.Center),radius:6.0,hover_bg:.Some(blend(p.bg,p.text,0.1))})
+    let agent_selected=v.style(ui.Style {bg:.Some(p.accent),color:.Some(p.bg),font:ui.Font {size_pt:13.0},pad:ui.Insets.xy(4.0,8.0),text_align:.Some(.Center),radius:6.0})
+    v.row("agents",ui.Box {w:.Fill,gap:4.0}) { mut v =>
+        for agent in ["system", "opencode", "codex", "claude"] {
+            let name=agent_title(agent,compact)
+            v.button_box(agent,name,.Fill,.Hug,if s.assistant.agent == agent {agent_selected} else {agent_btn},.AssistantAgent(agent.clone()))
+        }
+    }
+    v.row("model",ui.Box {w:.Fill,gap:8.0}) {mut v =>
+        v.text_field("model-field","Model ID (optional)",s.assistant.model_field,ui.FieldSpec {style:field},{move c => Msg.AssistantModelEdit(move c)})
+        v.on_key(.Enter,ui.Mods {},.AssistantModelSave)
+        v.on_key(.Enter,ui.Mods {cmd:true},.AssistantModelSave)
+        v.button_box("model-save","Save model",.Hug,.Hug,btn,.AssistantModelSave)
+    }
 }

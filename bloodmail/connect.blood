@@ -4,8 +4,14 @@ fn connect_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.StyleI
     let text=ink(mut v,s.theme.text,14.0,false)
     if s.panel=="Connect IMAP" || s.panel=="Connect JMAP" {profile_view(s,mut v,field,btn,hint);return}
     if s.panel=="Connect HEY" {
-        v.text_box("about","Use the official HEY CLI to sign in through your browser. The CLI manages your credentials.",.Fill,.Hug,text)
-        v.button_box("hey","Continue with HEY",.Fill,.Hug,btn,.Login("hey"))
+        if s.hey_missing {
+            v.text_box("about","BloodMail uses the official HEY CLI from 37signals. After installing it, check again.",.Fill,.Hug,text)
+            v.button_box("install","Open HEY CLI installation guide ↗",.Fill,.Hug,btn,.HeyGuide)
+            v.button_box("check","Check again",.Fill,.Hug,field,.Act("Connect HEY"))
+            return
+        }
+        v.text_box("about","Sign in through your browser with the official HEY CLI. Your credentials stay with the CLI.",.Fill,.Hug,text)
+        if s.job.is_empty() {v.button_box("hey","Continue with HEY",.Fill,.Hug,btn,.Login("hey"))}
     } else if s.panel=="Connect Gmail" {
         v.text_box("about","Use a Google desktop OAuth client with the Gmail API enabled.",.Fill,.Hug,text)
         v.text_box("path-label","Client JSON path",.Fill,.Hug,hint)
@@ -57,6 +63,7 @@ fn start_login(mut s: State, provider: str) needs { std.sys.Process, std.sys.Env
         s.notice="Sign-in is unavailable during another job or in demo mode."
         return
     }
+    if provider=="hey" && !setup_tools("Connect HEY").is_empty() {s.hey_missing=true;s.notice="";return}
     if provider=="gmail" && !s.client_path.value.is_empty() && !s.client_path.value.starts_with("/") {
         s.notice="Enter the full path to the client JSON."
         return

@@ -11,7 +11,7 @@ struct MonthEvent {
     endDate: str, allDay: bool, location: str, description: str, calendar: str,
     recurring: bool, startMs: Option<i64>, uid: str = "", guests:str="", organizer:str="", canEdit:bool=false, canReply:bool=false,
     canManageGuests:bool=false,canTransfer:bool=false,canDrag:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,reminderMode:str="default",reminderMinutes:str="",simpleRepeat:Option<GoogleCalendarRepeat>=.None,
-    transparency:str="",visibility:str=""
+    transparency:str="",visibility:str="",canCreateMeet:bool=false,hasConference:bool=false,conferenceUrl:str="",timeZone:str=""
 }
 
 struct MonthState {
@@ -37,6 +37,7 @@ struct MonthState {
     answer: str = ""
     error: str = ""
     undo: Option<CalendarUndo> = .None
+    googleUndo: Option<GoogleCalendarUndo> = .None
     drag: Option<CalendarDrag> = .None
     slot: Option<CalendarSlot> = .None
     googlePending:Option<GoogleCalendarPending> = .None
@@ -49,7 +50,8 @@ struct MonthState {
     googleMoveSeries:Option<MonthEvent>=.None
     googleDragReview:bool=false
     googleSeriesOriginal:Option<GoogleCalendarSeriesEdit>=.None
-    googleAdvanced:bool=false,googleAvailability:str="keep",googleVisibility:str="keep"
+    googleAdvanced:bool=false,googleAvailability:str="keep",googleVisibility:str="keep",googleMeetRequest:str=""
+    googleZone:ui.TextField=ui.TextField {},googleZoneOriginal:str=""
 }
 
 struct GoogleCalendarSeriesEdit {index:u64,occurrence:MonthEvent,masterSource:str}
@@ -80,17 +82,21 @@ fn calendar_call(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
 fn calendar_open(mut s: State, day: std.time.Date, mode: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     s.panel="Month"
     let undo=s.month.undo.clone()
+    let googleUndo=s.month.googleUndo.clone()
     let googlePending=s.month.googlePending.clone()
     let stamp=std.time.Timestamp {ns:std.time.wall_ns()}
     let dt=try {std.time.local(stamp)?} catch { _ => std.time.utc(stamp) }
-    s.month=MonthState {day, mode:mode.clone(), now:dt.date, minute:dt.time.hour.to_i64()*60+dt.time.minute.to_i64(), prefs:calendar_preferences_read(), undo,googlePending}
-    let start=if mode=="day" {day} else if mode=="week" {calendar_week_start(day)} else {monday_grid(day)}
-    let span=if mode=="day" {0i64} else if mode=="week" {6i64} else {41i64}
-    let data=calendar_call(["events","list","--from",std.time.format_date(start),"--to",std.time.format_date(std.time.add_days(start,span))])
+    s.month=MonthState {day, mode:mode.clone(), now:dt.date, minute:dt.time.hour.to_i64()*60+dt.time.minute.to_i64(),
+        prefs:calendar_preferences_read(), undo,googleUndo,googlePending}
+    let (first,last)=google_calendar_range(day,mode)
+    let data=calendar_call(["events","list","--from",first,"--to",last])
     if data is .Some(raw) {
         let rows=try {std.json.decode<Vec<MonthEvent>>(raw)?} catch { _ => {s.month.error="Cannot read calendar data.";return} }
         let visible=Vec.new<MonthEvent>()
-        for row in rows {if !calendar_source_hidden(s.month.prefs,calendar_source_id(row)) {visible.push(row.clone())}}
+        for row in rows {
+            let source=calendar_source_id(row)
+            if !calendar_source_hidden(s.month.prefs,source) && calendar_source_in_scope(s.month.prefs,s.account,source) {visible.push(row.clone())}
+        }
         s.month.rows=move visible
     } else {s.month.error="BloodCal is unavailable."}
     google_calendar_open(mut s)
@@ -127,6 +133,7 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
     s.month.googleAdvanced=false
     s.month.googleAvailability="keep"
     s.month.googleVisibility="keep"
+    s.month.googleMeetRequest=""
     s.month.selected=index
     s.month.error=""
     s.month.allDay=false
@@ -143,12 +150,15 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
         s.panel="Event"
         if !local_event(e) && !connected_event(e) {return}
         s.month.allDay=e.allDay
+        if google_calendar_id(e.sourceId) is .Some(_) {s.month.notifyGuests=true}
         s.month.repeat=if e.recurring {"keep"} else {""}
+        if google_calendar_id(e.sourceId) is .Some(_) {s.month.repeat="keep"}
         values=[e.title.clone(),e.date.clone(),e.time.clone(),e.endTime.clone(),e.location.clone(),e.description.clone(),e.endDate.clone(),"","","","",""]
     } else {
         s.panel="New event"
-        s.month.destinations=calendar_destinations()
+        s.month.destinations=calendar_scoped_destinations(calendar_destinations(),s.month.prefs,s.account)
         s.month.destination=calendar_preferred_destination(s.month.destinations,s.month.prefs,s.account)
+        if google_calendar_new_account(s) is .Some(_) {s.month.notifyGuests=true}
     }
     for value in values {
         let f=ui.TextField {}
@@ -168,6 +178,10 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
             month_field(mut s,10,repeat.count.clone())
         }
     }
+    if index<s.month.rows.len() && !s.month.rows[index].recurring && google_calendar_id(s.month.rows[index].sourceId) is .Some(_) {
+        month_field(mut s,8,"1")
+    }
+    google_calendar_zone_reset(mut s)
 }
 
 fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
@@ -176,7 +190,11 @@ fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Cloc
     if google_calendar_composer_option(mut s,option) {return}
     if google_calendar_move_option(mut s,option) {return}
     if google_calendar_delete_option(mut s,option) {return}
-    if option=="undo" {calendar_undo(mut s);return}
+    if option=="undo" {
+        if s.month.googleUndo is .Some(_) {google_calendar_undo(mut s)} else {calendar_undo(mut s)}
+        return
+    }
+    if option=="google-undo" {google_calendar_undo(mut s);return}
     if calendar_settings_option(mut s,option) {return}
     if calendar_grid_option(mut s,option) {return}
     let editing=s.month.selected<s.month.rows.len()
@@ -186,8 +204,11 @@ fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Cloc
         if i<s.month.destinations.len() {
             let oldGoogle=google_calendar_new_account(s) is .Some(_)
             s.month.destination=i
+            s.month.googleMeetRequest=""
+            google_calendar_zone_reset(mut s)
             s.month.guestSuggestions=[]
             let newGoogle=google_calendar_new_account(s) is .Some(_)
+            if newGoogle && !oldGoogle {s.month.notifyGuests=true}
             if (oldGoogle || newGoogle) && s.month.fields.len()>7 {month_field(mut s,7,"")}
             if oldGoogle || newGoogle {
                 s.month.repeat=""
@@ -360,6 +381,7 @@ fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.F
         if local_event(e) && !e.recurring {previous=.Some(e.clone())}
     }
     s.month.undo=.None
+    s.month.googleUndo=.None
     let result=calendar_call(args)
     if result is .Some(raw) {
         if s.panel=="Confirm RSVP" && raw.trim()!="\"synced\"" {
@@ -397,6 +419,12 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
             v.row("calendar-undo",ui.Box {w:.Fill,gap:5.0,align:.Center}) {mut v =>
                 v.text_box("changed","Changed ${change.before.title}",.Fill,.Hug,hint)
                 v.button_box("undo","Undo",.Hug,.Hug,btn,.CalendarOption("undo"))
+            }
+        }
+        if s.month.googleUndo is .Some(change) && change.scope==google_calendar_scope(s) {
+            v.row("google-calendar-undo",ui.Box {w:.Fill,gap:5.0,align:.Center}) {mut v =>
+                v.text_box("changed-google","Changed ${change.title}",.Fill,.Hug,hint)
+                v.button_box("undo-google","Undo",.Hug,.Hug,btn,.CalendarOption("google-undo"))
             }
         }
         if !s.month.error.is_empty() {v.text_box("calendar-error",s.month.error,.Fill,.Hug,hint)}
@@ -546,8 +574,8 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     }
                 }
                 if !s.month.googleDragReview {calendar_google_reminder_form_view(s,mut v,field,btn,active,hint)}
-                if !s.month.googleDragReview {google_calendar_composer_options_view(s,mut v,btn,active,hint)}
-                if s.month.googleSeriesOriginal is .Some(_) {google_calendar_series_repeat_view(s,mut v,field,btn,active,hint)}
+                if !s.month.googleDragReview {google_calendar_composer_options_view(s,mut v,field,btn,active,hint)}
+                if s.month.googleSeriesOriginal is .Some(_) || !e.recurring {google_calendar_series_repeat_view(s,mut v,field,btn,active,hint)}
                 if s.month.googleDragReview {
                     v.text_box("drag-review","Review the time change and choose whether Google should notify guests.",.Fill,.Hug,hint)
                 }
@@ -556,6 +584,9 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
             } else {
                 v.text_box("title-detail",e.title,.Fill,.Hug,hint)
                 v.text_box("details","${e.date}    ${e.time} - ${e.endTime}\n${e.location}\n${e.description}",.Fill,.Hug,text)
+            }
+            if google_calendar_meet_url(e.conferenceUrl) && !s.month.deleting && !s.month.googleDragReview {
+                v.button_box("join-meet","Join Google Meet",.Hug,.Hug,btn,.CalendarOption("google-join-meet"))
             }
             if !e.organizer.is_empty() {v.text_box("organizer","Organizer · ${e.organizer}",.Fill,.Hug,hint)}
             if !e.guestRows.is_empty() {
@@ -668,7 +699,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     v.button_box("guest-suggest-${i}",label,.Fill,.Hug,if i==s.month.guestHighlight {active} else {btn},.CalendarOption("guest-pick|${i}"))
                 }
                 calendar_google_reminder_form_view(s,mut v,field,btn,active,hint)
-                google_calendar_composer_options_view(s,mut v,btn,active,hint)
+                google_calendar_composer_options_view(s,mut v,field,btn,active,hint)
                 v.button_box("notify",if s.month.notifyGuests {"Notify guests on save: on"} else {"Notify guests on save: off"},.Hug,.Hug,btn,.CalendarOption("notify-google-guests"))
             }
             if local {

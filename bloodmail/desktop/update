@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Verify and stage a Linux release. Activation requires an exclusive launcher lock."""
+import ctypes
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+KEY = ROOT / "update.pem"
+QUEUE = ROOT.parent / ".bloodmail-update"
+ARCH = platform.machine()
+BASE = "https://github.com/itsandrewtjames/bloodmail/releases/download"
+LIMIT = 256 * 1024 * 1024
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("invalid package")
+
+
+def version(tag):
+    require(re.fullmatch(r"v?[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}", tag))
+    return tuple(map(int, tag.removeprefix("v").split(".")))
+
+
+def read_small(path):
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 64)
+    return path.read_text("ascii").strip()
+
+
+def eligible(tag):
+    require(ARCH in ("aarch64", "x86_64"))
+    require(ROOT.name == "bloodmail" and ROOT.parent.name == "lib")
+    require(KEY.is_file() and not KEY.is_symlink())
+    require(version(tag) > version(read_small(ROOT / "VERSION")))
+
+
+def verify(folder, tag):
+    eligible(tag)
+    archive = folder / "package.tar.gz"
+    signature = folder / "package.sig"
+    for path, limit in ((archive, LIMIT), (signature, 8192)):
+        require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= limit)
+    subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(KEY),
+                    "-signature", str(signature), str(archive)], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    return archive
+
+
+def fetch(tag):
+    eligible(tag)
+    name = f"bloodmail-linux-{ARCH}.tar.gz"
+    with tempfile.TemporaryDirectory(dir=ROOT.parent) as temporary:
+        folder = Path(temporary)
+        for suffix, dest, limit in [("", "package.tar.gz", LIMIT), (".sig", "package.sig", 8192)]:
+            subprocess.run(["curl", "-q", "--fail", "--silent", "--location", "--proto", "=https",
+                            "--proto-redir", "=https", "--max-redirs", "4", "--max-time", "75",
+                            "--max-filesize", str(limit), "--output", str(folder / dest),
+                            f"{BASE}/{tag}/{name}{suffix}"], check=True, timeout=80)
+        archive = verify(folder, tag)
+        with tempfile.TemporaryDirectory(dir=ROOT.parent) as check:
+            unpack(archive, Path(check), tag)
+        (folder / "tag").write_text(tag)
+        folder.rename(QUEUE)
+    print("staged", end="")
+
+
+def unpack(archive, destination, tag):
+    total = 0
+    seen = set()
+    with tarfile.open(archive, "r|gz") as package:
+        for item in package:
+            path = PurePosixPath(item.name)
+            require(item.isfile() and not path.is_absolute() and ".." not in path.parts)
+            require(path.parts and path not in seen and len(seen) < 512 and item.size >= 0)
+            require(str(path) != "update.pem")
+            seen.add(path)
+            total += item.size
+            require(total <= 512 * 1024 * 1024)
+            target = destination / path
+            target.parent.mkdir(exist_ok=True, parents=True)
+            with package.extractfile(item) as src, target.open("xb") as out:
+                shutil.copyfileobj(src, out)
+            require(target.stat().st_size == item.size)
+            target.chmod(0o755 if item.mode & 0o111 else 0o644)
+    require(read_small(destination / "VERSION") == tag.removeprefix("v"))
+    require(read_small(destination / "ARCH") == ARCH)
+    for name in ["bloodmail", "run-linux", "worker", "desktop/update"]:
+        require((destination / name).is_file() and os.access(destination / name, os.X_OK))
+    for old in ROOT.rglob("*"):
+        if old.is_file() and old != KEY:
+            new = destination / old.relative_to(ROOT)
+            require(new.is_file() and (not os.access(old, os.X_OK) or os.access(new, os.X_OK)))
+    shutil.copyfile(KEY, destination / "update.pem")
+
+
+def apply():
+    require(QUEUE.is_dir() and not QUEUE.is_symlink())
+    tag = read_small(QUEUE / "tag")
+    archive = verify(QUEUE, tag)
+    with tempfile.TemporaryDirectory(dir=ROOT.parent) as temporary:
+        destination = Path(temporary) / "bloodmail"
+        destination.mkdir()
+        unpack(archive, destination, tag)
+        # An exchange leaves the original tree intact on any pre-activation failure.
+        swap = ctypes.CDLL(None, use_errno=True).renameat2
+        if swap(-100, os.fsencode(destination), -100, os.fsencode(ROOT), 2) != 0:
+            raise OSError(ctypes.get_errno(), "Could not activate update")
+        shutil.rmtree(QUEUE, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        if sys.argv[1:] == ["apply"]:
+            apply()
+        elif sys.argv[1:] == ["stage"]:
+            fetch(sys.stdin.read(64).strip())
+        else:
+            sys.exit(2)
+    except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError, AttributeError):
+        if sys.argv[1:] == ["apply"] and QUEUE.is_dir() and not QUEUE.is_symlink():
+            # Release the staging slot after a failed activation.
+            try:
+                for name in ("package.tar.gz", "package.sig", "tag"):
+                    (QUEUE / name).unlink(missing_ok=True)
+                QUEUE.rmdir()
+            except OSError:
+                pass
+        sys.exit("Could not verify or install the BloodMail update. Check the release and installation.")

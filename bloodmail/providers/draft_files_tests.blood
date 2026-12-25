@@ -1,11 +1,25 @@
 namespace bloodmail_provider
 
+test "JMAP rich draft files require complete matching parts and body values" {
+    let raw="{\"id\":\"m1\",\"threadId\":\"t1\",\"mailboxIds\":{\"drafts\":true},\"keywords\":{\"$$draft\":true},\"blobId\":\"b1\",\"textBody\":[{\"partId\":\"p\",\"type\":\"text/plain\"}],\"htmlBody\":[{\"partId\":\"h\",\"type\":\"text/html\"}],\"attachments\":[{\"partId\":\"f\",\"type\":\"text/plain\",\"name\":\"notes.txt\",\"disposition\":\"attachment\",\"size\":2}],\"bodyStructure\":{\"type\":\"multipart/mixed\",\"subParts\":[{\"type\":\"multipart/alternative\",\"subParts\":[{\"partId\":\"p\",\"type\":\"text/plain\"},{\"partId\":\"h\",\"type\":\"text/html\"}]},{\"partId\":\"f\",\"type\":\"text/plain\",\"name\":\"notes.txt\",\"disposition\":\"attachment\",\"size\":2}]},\"bodyValues\":{\"p\":{\"value\":\"Hi\"},\"h\":{\"value\":\"<div><h2>Hi</h2></div>\"}}}"
+    let email=try {std.json.decode<Email>(raw)?} catch {_=>return}
+    assert jmap_rich_candidate(email,true)
+    assert !jmap_rich_candidate(email,false)
+    let truncated=try {std.json.decode<Email>(raw.replace("\"value\":\"Hi\"","\"value\":\"Hi\",\"isTruncated\":true"))?} catch {_=>return}
+    assert !jmap_rich_candidate(truncated,true)
+    let inline=try {std.json.decode<Email>(raw.replace("\"attachment\"","\"inline\""))?} catch {_=>return}
+    assert !jmap_rich_candidate(inline,true)
+}
+
 test "Graph draft MIME classification rejects incomplete and inline structures" {
     let raw="Content-Type: multipart/mixed; boundary=\"abc\"\r\n\r\n--abc\r\nContent-Type: text/plain\r\n\r\nHello\r\n--abc\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=notes.pdf\r\n\r\nabc\r\n--abc--\r\n"
     assert draft_mixed_count(raw)==.Some(1)
     assert draft_mixed_count(raw.replace("--abc--","--other--")).is_none()
     assert draft_mixed_count(raw.replace("attachment;","inline;")).is_none()
-    assert draft_mixed_count(raw.replace("text/plain","text/html")).is_none()
+    assert draft_mixed_count(raw.replace("text/plain","text/html"))==.Some(1)
+    assert draft_mixed_body_html(raw.replace("text/plain","text/html"))
+    assert !draft_mixed_body_html(raw)
+    assert draft_mixed_count(raw.replace("text/plain","application/json")).is_none()
     assert draft_file_type("notes.pdf","application/pdf")
     assert !draft_file_type("../notes.pdf","application/pdf")
     assert !draft_file_type("notes.pdf","text/plain")

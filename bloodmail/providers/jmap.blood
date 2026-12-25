@@ -220,31 +220,29 @@ fn jmap_message_ids(ids: Option<Vec<str>>, first: bool) -> str {
     result
 }
 
-fn jmap_editable(email: Email, recipients_complete: bool) -> bool {
-    if draft_stamp(email.id, email.blobId).is_empty() || !recipients_complete ||
-        !email.htmlBody.is_empty() || email.textBody.len() != 1 { return false }
-    let .Some(parts) = email.attachments else { return false }
-    let .Some(part) = email.bodyStructure else { return false }
+fn jmap_draft_body(email:Email) -> Option<Part> {
+    let .Some(parts) = email.attachments else {return .None}
+    let .Some(part) = email.bodyStructure else {return .None}
     let body_part=part.clone()
     if !parts.is_empty() {
         if part.r#type!="multipart/mixed" || !(part.name ?? "").is_empty() ||
             !(part.disposition ?? "").is_empty() || !(part.cid ?? "").is_empty() ||
-            parts.len()>10 {return false}
-        let .Some(children)=part.subParts else {return false}
-        if children.len()!=parts.len()+1 {return false}
+            parts.len()>10 {return .None}
+        let .Some(children)=part.subParts else {return .None}
+        if children.len()!=parts.len()+1 {return .None}
         body_part=children[0].clone()
         let seen=Set.new<str>()
         let total=0u64
         for i in 1..children.len() {
             let child=children[i]
-            let .Some(id)=child.partId else {return false}
+            let .Some(id)=child.partId else {return .None}
             let name=child.name ?? ""
-            let .Some(size)=child.size else {return false}
+            let .Some(size)=child.size else {return .None}
             if !(child.cid ?? "").is_empty() || (child.disposition ?? "")!="attachment" ||
                 child.subParts.is_some() || !draft_file_type(name,child.r#type) || !seen.insert(id.clone()) ||
-                size>2097152 {return false}
+                size>2097152 {return .None}
             total+=size
-            if total>2097152 {return false}
+            if total>2097152 {return .None}
             let found=false
             for other in parts {
                 if (other.partId ?? "")==id && (other.name ?? "")==name && other.r#type==child.r#type &&
@@ -252,9 +250,16 @@ fn jmap_editable(email: Email, recipients_complete: bool) -> bool {
                     found=true
                 }
             }
-            if !found {return false}
+            if !found {return .None}
         }
     }
+    .Some(body_part)
+}
+
+fn jmap_editable(email: Email, recipients_complete: bool) -> bool {
+    if draft_stamp(email.id, email.blobId).is_empty() || !recipients_complete ||
+        !email.htmlBody.is_empty() || email.textBody.len() != 1 { return false }
+    let .Some(body_part)=jmap_draft_body(email) else {return false}
     if body_part.r#type != "text/plain" || !(body_part.name ?? "").is_empty() ||
         !(body_part.disposition ?? "").is_empty() || !(body_part.cid ?? "").is_empty() ||
         body_part.subParts.is_some() { return false }
@@ -267,9 +272,8 @@ fn jmap_editable(email: Email, recipients_complete: bool) -> bool {
 
 fn jmap_rich_candidate(email:Email, recipients_complete:bool) -> bool {
     if !recipients_complete || draft_stamp(email.id,email.blobId).is_empty() ||
-        email.textBody.len()!=1 || email.htmlBody.len()!=1 || !(email.attachments ?? []).is_empty() ||
-        email.attachments.is_none() {return false}
-    let .Some(root)=email.bodyStructure else {return false}
+        email.textBody.len()!=1 || email.htmlBody.len()!=1 {return false}
+    let .Some(root)=jmap_draft_body(email) else {return false}
     let .Some(children)=root.subParts else {return false}
     if root.r#type!="multipart/alternative" || !(root.name ?? "").is_empty() ||
         !(root.disposition ?? "").is_empty() || !(root.cid ?? "").is_empty() || children.len()!=2 {return false}
@@ -361,7 +365,8 @@ fn jmap_message(email: Email, boxes: Vec<Mailbox>, recipients_complete: bool, un
         draftId: if email.keywords.lookup("$$draft") ?? false { draft_stamp(email.id, email.blobId) } else { "" },
         draftUnsafe: (flagged_draft || in_drafts) &&
             (!flagged_draft || !in_drafts || email.mailboxIds.len() != 1 || !jmap_editable(email, recipients_complete)),
-        draftNeedsFiles: flagged_draft && in_drafts && email.mailboxIds.len()==1 && jmap_editable(email, recipients_complete) &&
+        draftNeedsFiles: flagged_draft && in_drafts && email.mailboxIds.len()==1 &&
+            (jmap_editable(email, recipients_complete) || jmap_rich_candidate(email, recipients_complete)) &&
             !((email.attachments ?? []).is_empty()),
         draftRichCandidate: flagged_draft && in_drafts && email.mailboxIds.len()==1 && jmap_rich_candidate(email,recipients_complete),
         subject: (email.subject ?? "").clone(), body: body, html: html, date: email.receivedAt.clone(),

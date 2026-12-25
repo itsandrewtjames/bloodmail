@@ -1,0 +1,229 @@
+namespace bloodmail
+
+// Desktop row drags follow the same sidebar verbs as the upstream list.
+struct RowDrag {
+    target:RowMenuTarget=RowMenuTarget {}, pos:u64=0, active:bool=false, rejected:bool=false,
+    moved:bool=false, x:f32=0.0, y:f32=0.0, hover:str=""
+}
+
+fn row_drag_axis(dx:f32,dy:f32) -> str {
+    let x=if dx<0.0 {-dx} else {dx}
+    let y=if dy<0.0 {-dy} else {dy}
+    if x>=12.0 && x>=y {"horizontal"}
+    else if y>10.0 && y>x {"vertical"}
+    else {""}
+}
+
+fn row_drop_hover(s:State,hover:ui.Id) -> str {
+    if hover.is_none() || !s.sidebar {return ""}
+    let rail=ui.key("window").child("base").child("content").child("rail").child("boxes")
+    for box in mailbox_rail_roots(s) {
+        if rail.child(box)!=hover {continue}
+        for supported in ["Inbox","Archive","Trash","Spam","Starred","Unread","All mail"] {
+            if box==supported {return box.clone()}
+        }
+    }
+    let tree=if search_source(s).starts_with("gmail:") {gmail_branches(s)} else {mailbox_rail_tree(s)}
+    for i in 0..tree.len() {
+        let row=tree[i]
+        if row.selectable && rail.child("folder-${i}").child("folder")==hover {return row.folder.clone()}
+    }
+    ""
+}
+
+// Folder moves already have a review and a receipt path for a single message.
+fn row_drop_folder_plan(s:State,target:RowMenuTarget,box:str) -> Option<FolderMove> {
+    if target.members.len()!=1 || box.is_empty() || s.folder==box {return .None}
+    let identity=target.members[0]
+    let account=search_source(s)
+    if identity.account!=account || s.offline.contains(account) {return .None}
+    for m in s.mail.messages {
+        if !same_row_identity(identity,row_identity(m)) {continue}
+        if m.folder=="Drafts" || m.folder==box || m.id.starts_with("local-") || !m.sendToken.is_empty() {return .None}
+        if account.starts_with("gmail:") {
+            if !gmail_label_id(gmail_source_id(account,box)) {return .None}
+        } else if !movable(m) {return .None}
+        for index in s.mail.indexes {
+            if index.account!=account {continue}
+            for folder in index.boxes {
+                if folder.folder!=box || folder.id.is_empty() {continue}
+                if account.starts_with("gmail:") && folder.id!=gmail_source_id(account,box) {return .None}
+                if !account.starts_with("gmail:") && (folder.kind!="folder" || m.id.ends_with(":${folder.id}")) {return .None}
+                return .Some(FolderMove {account:account.clone(),id:m.id.clone(),
+                    source:if account.starts_with("gmail:") {s.folder.clone()} else {m.folder.clone()},
+                    target:folder.id.clone(),folder:folder.folder.clone(),name:folder.name.clone()})
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+fn row_drop_is_folder(s:State,box:str) -> bool {
+    if box.is_empty() {return false}
+    let tree=if search_source(s).starts_with("gmail:") {gmail_branches(s)} else {mailbox_rail_tree(s)}
+    for row in tree {if row.selectable && row.folder==box {return true}}
+    false
+}
+
+fn row_drop_verb(s:State,target:RowMenuTarget,box:str) -> str {
+    if target.members.is_empty() || box.is_empty() {return ""}
+    if s.query.value.is_empty() && s.folder==box {return ""}
+    if box=="All mail" && (!s.query.value.is_empty() || (s.folder!="Inbox" && s.folder!="Trash")) {return ""}
+    let changes=false
+    for member in target.members {
+        let found=false
+        for m in s.mail.messages {
+            if !same_row_identity(member,row_identity(m)) {continue}
+            found=true
+            if m.folder=="Drafts" || !m.sendToken.is_empty() || s.offline.contains(m.account) {return ""}
+            if (box=="Archive" || box=="Starred" || box=="Unread") && m.account=="hey" {return ""}
+            if box=="Spam" && !can_report_spam(s,m.account) {return ""}
+            let flags=row_flags(s,m)
+            if box=="Inbox" && m.folder!="Inbox" {changes=true}
+            if box=="Archive" && m.folder!="Archive" {changes=true}
+            if box=="Trash" && m.folder!="Trash" {changes=true}
+            if box=="Spam" && m.folder!="Spam" {changes=true}
+            if box=="Starred" && !flags.starred {changes=true}
+            if box=="Unread" && !flags.unread {changes=true}
+            if box=="All mail" && m.folder==s.folder {changes=true}
+            break
+        }
+        if !found {return ""}
+    }
+    if !changes {return ""}
+    match box {
+        "Inbox" => "Inbox"
+        "Archive" => "Archive"
+        "Trash" => "Trash"
+        "Spam" => "Spam"
+        "Starred" => "Star"
+        "Unread" => "Unread"
+        "All mail" => if s.folder=="Trash" {"Inbox"} else {"Archive"}
+        _ => ""
+    }
+}
+
+fn row_drag_handle(mut s:State,pos:u64,ev:ui.DragEvent,hover:str) needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Env} {
+    if ev.kind is .Cancel {s.row_drag=RowDrag {};return}
+    if ev.kind is .Start {
+        s.row_drag=RowDrag {}
+        if !s.panel.is_empty() || s.detached || pos>=s.rows.len() {return}
+        let target=row_menu_capture_at(s,pos)
+        if target.members.is_empty() {return}
+        s.row_drag=RowDrag {target,pos,active:true}
+        return
+    }
+    let drag=s.row_drag.clone()
+    if !drag.active {return}
+    if !s.panel.is_empty() || !same_row_target(row_menu_capture_at(s,pos),drag.target) || pos!=drag.pos {
+        s.row_drag=RowDrag {};return
+    }
+    let dx=if ev.dx<0.0 {-ev.dx} else {ev.dx}
+    let dy=if ev.dy<0.0 {-ev.dy} else {ev.dy}
+    if !drag.moved && !drag.rejected {
+        let axis=row_drag_axis(ev.dx,ev.dy)
+        if axis=="horizontal" {drag.moved=true}
+        else if axis=="vertical" {drag.rejected=true}
+    }
+    if ev.kind is .Move {
+        drag.x=ev.x;drag.y=ev.y;drag.hover=hover.clone()
+        s.row_drag=move drag
+        return
+    }
+    if !(ev.kind is .End) {return}
+    s.row_drag=RowDrag {}
+    if drag.rejected {return}
+    if !drag.moved {
+        if dx<12.0 && dy<=10.0 {
+            s.searching=false
+            if s.mail.messages[s.rows[pos]].folder!="Drafts" {consider_event(mut s,pos)}
+            open_row(mut s,pos)
+        }
+        return
+    }
+    // An Up without a matching final Move can carry stale hover information.
+    let gap_x=if ev.x<drag.x {drag.x-ev.x} else {ev.x-drag.x}
+    let gap_y=if ev.y<drag.y {drag.y-ev.y} else {ev.y-drag.y}
+    if gap_x>2.0 || gap_y>2.0 || hover!=drag.hover || ev.x>=174.0 {return}
+    if row_drop_is_folder(s,hover) {
+        if !s.job.is_empty() || s.pending.is_some() {s.notice="Wait for the current task.";return}
+        let .Some(plan)=row_drop_folder_plan(s,drag.target,hover) else {
+            s.notice="Move one synced message to a folder at a time."
+            return
+        }
+        let m=s.mail.messages[s.rows[pos]]
+        s.remote=.Some(m.clone())
+        s.moving=move plan
+        s.panel="Confirm move"
+        s.notice=""
+        return
+    }
+    let op=row_drop_verb(s,drag.target,hover)
+    if op.is_empty() {return}
+    if !s.job.is_empty() || s.pending.is_some() {s.notice="Wait for the current task.";return}
+    if !s.checked.contains(s.rows[pos]) {s.checked=[]}
+    s.selected=pos
+    s.anchor=.None
+    s.focused_member=.None
+    s.searching=false
+    act(mut s,op)
+}
+
+test "horizontal drags win diagonal movement and vertical gestures cancel" {
+    assert row_drag_axis(-17.0,11.0)=="horizontal"
+    assert row_drag_axis(8.0,-14.0)=="vertical"
+    assert row_drag_axis(3.0,4.0)==""
+    assert row_drag_axis(12.0,12.0)=="horizontal"
+}
+
+test "sidebar drops require a changed supported destination and stable identities" {
+    let one=Letter {id:"1",account:"gmail:a@example.test",sender:"",subject:"",body:"",folder:"Inbox"}
+    let two=Letter {id:"2",account:"gmail:a@example.test",sender:"",subject:"",body:"",folder:"Archive",unread:false}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[one.clone(),two.clone()]},rows:[0,1]}
+    let target=row_menu_capture_at(s,0)
+    assert row_drop_verb(s,target,"Inbox")==""
+    assert row_drop_verb(s,target,"Archive")=="Archive"
+    assert row_drop_verb(s,target,"Starred")=="Star"
+    s.checked=[0,1]
+    let both=row_menu_capture_at(s,0)
+    assert row_drop_verb(s,both,"Inbox")==""
+    assert row_drop_verb(s,both,"Unread")=="Unread"
+    s.mail.messages[1]=Letter {account:"hey",..two.clone()}
+    assert !same_row_target(both,row_menu_capture_at(s,0))
+    assert row_drop_verb(s,row_menu_capture_at(s,0),"Starred")==""
+    s.offline.insert(one.account.clone())
+    assert row_drop_verb(s,row_menu_capture_at(s,0),"Trash")==""
+}
+
+test "folder drops bind the selected account and validate the destination" {
+    let account="gmail:reader@example.test"
+    let box=gmail_box(account,"Label_3")
+    let m=Letter {id:"m1",account:account.clone(),sender:"",subject:"",body:""}
+    let folder=ProviderMailbox {id:"Label_3",name:"Work",folder:box.clone(),kind:"label"}
+    let s=State {theme:dark_palette(),path:"",account:account.clone(),rows:[0],mail:Mailbox {
+        messages:[m.clone()],indexes:[FolderIndex {account:account.clone(),boxes:[folder]}]}}
+    let target=row_menu_capture_at(s,0)
+    let .Some(plan)=row_drop_folder_plan(s,target,box) else {assert false;return}
+    assert plan.account==account && plan.id=="m1" && plan.target=="Label_3" && plan.name=="Work"
+    assert row_drop_folder_plan(s,target,gmail_box("gmail:other@example.test","Label_3")).is_none()
+    s.offline.insert(account)
+    assert row_drop_folder_plan(s,target,box).is_none()
+}
+
+test "folder drops refuse other accounts, multiple messages and stale folders" {
+    let box="IMAP folder Projects/Plans"
+    let one=Letter {id:"42.7:INBOX",account:"imap",sender:"",subject:"",body:""}
+    let two=Letter {id:"42.8:INBOX",..one.clone()}
+    let folder=ProviderMailbox {id:"Projects/Plans",name:"Plans",folder:box.clone(),kind:"folder"}
+    let s=State {theme:dark_palette(),path:"",account:"imap",rows:[0,1],mail:Mailbox {
+        messages:[one.clone(),two.clone()],indexes:[FolderIndex {account:"imap",boxes:[folder]}]}}
+    let target=row_menu_capture_at(s,0)
+    assert row_drop_folder_plan(s,target,box).is_some()
+    assert row_drop_folder_plan(s,target,"IMAP folder Missing").is_none()
+    s.checked=[0,1]
+    assert row_drop_folder_plan(s,row_menu_capture_at(s,0),box).is_none()
+    s.checked=[]
+    s.mail.messages[0]=Letter {account:"outlook",..one.clone()}
+    assert row_drop_folder_plan(s,row_menu_capture_at(s,0),box).is_none()
+}

@@ -439,6 +439,56 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(saved["summary"], "Review")
         self.assertEqual(saved["visibility"], "private")
 
+    def test_meet_requires_fresh_calendar_capability_and_preserves_existing_conferences(self):
+        self.enable_discovery()
+        identity = {"account": "reader@example.test", "eventId": "event_1", "etag": '"rev1"',
+                    "uid": "uid@example.test", "organizer": "reader@example.test", "operation": "patch",
+                    "updateGuests": False, "notify": False, "meetRequest": "bm123456789"}
+        self.assertFalse(self.job(identity, 1)["ok"])
+        calendars = json.loads(self.env["MOCK_CALENDARS"])
+        calendars[0]["conferenceProperties"] = {"allowedConferenceSolutionTypes": ["hangoutsMeet"]}
+        self.env["MOCK_CALENDARS"] = json.dumps(calendars)
+        self.assertTrue(self.job(identity, 2)["ok"])
+        writes = [entry for entry in self.log() if entry["method"] == "PATCH"]
+        self.assertEqual(len(writes), 1)
+        self.assertIn("conferenceDataVersion=1", writes[0]["url"])
+        self.assertEqual(json.loads(writes[0]["body"])["conferenceData"]["createRequest"],
+                         {"requestId": "bm123456789", "conferenceSolutionKey": {"type": "hangoutsMeet"}})
+        self.assertFalse(self.job(dict(identity, etag='"next"'), 3)["ok"])
+        self.assertEqual(len([entry for entry in self.log() if entry["method"] == "PATCH"]), 1)
+
+    def test_recurring_time_zone_create_and_series_edit_preserve_instants(self):
+        self.login()
+        create = {"operation": "create", "account": "reader@example.test", "eventId": "bm123456789", "notify": False,
+                  "guests": [], "timeZone": "Europe/Paris", "recurrence": {"frequency": "weekly", "interval": "1"},
+                  "details": {"title": "Meeting", "date": "2026-12-25", "time": "09:00", "endTime": "10:00",
+                              "endDate": "", "location": "", "description": ""}}
+        self.assertFalse(self.job(dict(create, timeZone="../../etc/passwd"), 1)["ok"])
+        self.assertTrue(self.job(create, 2)["ok"])
+        created = json.loads((self.root / "event").read_text())
+        self.assertEqual(created["start"]["timeZone"], "Europe/Paris")
+        self.assertEqual(created["start"]["dateTime"], "2026-12-25T09:00:00+00:00")
+        master = dict(self.event, id="series_1", etag='"master1"', recurrence=["RRULE:FREQ=WEEKLY"],
+                      start={"dateTime": "2026-12-25T09:00:00Z", "timeZone": "UTC"},
+                      end={"dateTime": "2026-12-25T10:00:00Z", "timeZone": "UTC"})
+        (self.root / "master").write_text(json.dumps(master))
+        patch = {"operation": "patch", "account": "reader@example.test", "eventId": "series_1", "etag": '"master1"',
+                 "uid": "uid@example.test", "organizer": "reader@example.test", "updateGuests": False,
+                 "notify": False, "timeZone": "America/New_York"}
+        self.assertTrue(self.job(patch, 3)["ok"])
+        saved = json.loads((self.root / "master").read_text())
+        self.assertEqual(saved["start"], {"dateTime": "2026-12-25T09:00:00Z", "timeZone": "America/New_York"})
+        self.assertEqual(saved["end"]["dateTime"], "2026-12-25T10:00:00Z")
+        self.assertEqual(saved["recurrence"], ["RRULE:FREQ=WEEKLY"])
+        self.assertFalse(self.job(dict(patch, eventId="event_1", etag=created["etag"], uid="new@example.test"), 4)["ok"])
+        (self.root / "master").write_text(json.dumps(master))
+        details = {"title": "Review", "date": "2026-12-26", "time": "11:00", "endTime": "12:00",
+                   "endDate": "", "location": "Room", "description": ""}
+        self.assertTrue(self.job(dict(patch, timeZone="Europe/Paris", details=details), 5)["ok"])
+        saved = json.loads((self.root / "master").read_text())
+        self.assertEqual(saved["start"], {"dateTime": "2026-12-26T11:00:00Z", "timeZone": "Europe/Paris"})
+        self.assertEqual(saved["end"], {"dateTime": "2026-12-26T12:00:00Z", "timeZone": "Europe/Paris"})
+
     def test_discovery_failure_and_revoked_write_role_do_not_write(self):
         self.enable_discovery()
         self.env["MOCK_FAIL_DISCOVERY"] = "1"
@@ -641,6 +691,43 @@ class CalendarTests(unittest.TestCase):
         self.assertFalse(self.job(patch, 5)["ok"])
         self.assertEqual(len([entry for entry in self.log() if entry["method"] == "PATCH"]), 1)
 
+    def test_undo_restores_confirmed_private_edit_with_revision_guard(self):
+        self.login()
+        original = dict(self.event, attendees=[self.event["attendees"][0]])
+        (self.root / "event").write_text(json.dumps(original))
+        identity = {"account": "reader@example.test", "eventId": "event_1",
+                    "etag": '"rev1"', "uid": "uid@example.test", "organizer": "reader@example.test"}
+        patch = dict(identity, operation="patch", updateGuests=False, notify=False,
+                     details={"title": "Changed", "date": "2026-12-25", "time": "09:00",
+                              "endTime": "10:00", "endDate": "", "location": "Room", "description": ""})
+        changed = self.job(patch, 1)
+        self.assertTrue(changed["ok"])
+        snapshot = changed["undo"]
+        self.assertEqual(snapshot["etag"], '"next"')
+        self.assertEqual(snapshot["details"]["title"], "Review")
+        undo = dict(identity, operation="undo", etag=snapshot["etag"], updateGuests=False, undo=snapshot)
+        self.assertTrue(self.job(undo, 2)["ok"])
+        restored = json.loads((self.root / "event").read_text())
+        self.assertEqual(restored["summary"], "Review")
+        self.assertEqual(restored["start"], original["start"])
+        self.assertFalse(self.job(dict(undo, etag='"rev1"'), 3)["ok"])
+        restored["attendees"].append({"email": "guest@example.test"})
+        (self.root / "event").write_text(json.dumps(restored))
+        self.assertFalse(self.job(undo, 4)["ok"])
+        writes = [entry for entry in self.log() if entry["method"] == "PATCH"]
+        self.assertEqual(len(writes), 2)
+        self.assertIn('If-Match: "next"', writes[1]["headers"])
+        self.assertIn("sendUpdates=none", writes[1]["url"])
+
+    def test_undo_not_offered_for_events_with_other_guests(self):
+        self.login()
+        request = {"operation": "patch", "account": "reader@example.test", "eventId": "event_1",
+                   "etag": '"rev1"', "uid": "uid@example.test", "organizer": "reader@example.test",
+                   "updateGuests": False, "notify": False, "visibility": "private"}
+        result = self.job(request, 1)
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result.get("undo"))
+
     def test_rsvp_only_updates_self(self):
         self.login()
         event = dict(self.event, organizer={"email": "host@example.test"})
@@ -786,6 +873,17 @@ class CalendarTests(unittest.TestCase):
         event = json.loads((self.root / "event").read_text())
         self.assertEqual(event["start"]["timeZone"], "America/New_York")
         self.assertEqual(event["recurrence"], ["RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR;UNTIL=20270101T045959Z"])
+
+    def test_recurring_until_uses_selected_zone_not_host_zone(self):
+        self.login()
+        request = {"operation": "create", "account": "reader@example.test", "eventId": "bm123456789",
+                   "guests": [], "notify": False, "timeZone": "Europe/Paris",
+                   "details": {"title": "Daily", "date": "2026-12-25", "time": "09:00",
+                               "endTime": "10:00", "endDate": "", "location": "", "description": ""},
+                   "recurrence": {"frequency": "daily", "until": "2026-12-31"}}
+        self.assertTrue(self.job(request, 1)["ok"])
+        event = json.loads((self.root / "event").read_text())
+        self.assertEqual(event["recurrence"], ["RRULE:FREQ=DAILY;INTERVAL=1;UNTIL=20261231T225959Z"])
 
     def test_reminder_delivery_deduplicates_and_snoozes(self):
         self.login()

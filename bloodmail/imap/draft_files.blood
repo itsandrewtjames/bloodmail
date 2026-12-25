@@ -63,6 +63,7 @@ fn draft_safe_filename(name: str) -> bool {
 
 fn editable_draft_files(raw: [u8]) -> bool {
     let .Some(sep)=mime_separator(raw) else {return false}
+    if !editable_mime_headers(raw[0..sep.0]) {return false}
     let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
     let content=header_value(headers,"content-type")
     if lower(content.split(";")[0].trim())!="multipart/mixed" ||
@@ -77,6 +78,7 @@ fn editable_draft_files(raw: [u8]) -> bool {
     for i in 0..ranges.len() {
         let part=body[ranges[i].0..ranges[i].1]
         let .Some(psep)=mime_separator(part) else {return false}
+        if !editable_mime_headers(part[0..psep.0]) {return false}
         let h=std.text.from_utf8_lossy(part[0..psep.0]).replace("\r\n","\n")
         let kind=lower(header_value(h,"content-type").split(";")[0].trim())
         let disposition=header_value(h,"content-disposition")
@@ -85,7 +87,7 @@ fn editable_draft_files(raw: [u8]) -> bool {
         if encoding!="" && encoding!="base64" && encoding!="quoted-printable" && encoding!="7bit" && encoding!="8bit" {return false}
         let .Some(data)=decode_part(part[psep.1..],encoding) else {return false}
         if i==0 {
-            if kind!="text/plain" || !editable_plain_draft(part) {return false}
+            if !editable_plain_draft(part) && !editable_rich_draft(part) {return false}
             continue
         }
         let name=parameter(disposition,"filename")
@@ -96,4 +98,14 @@ fn editable_draft_files(raw: [u8]) -> bool {
         if total>2097152 {return false}
     }
     true
+}
+
+fn editable_rich_draft_files(raw:[u8]) -> bool {
+    if !editable_draft_files(raw) {return false}
+    let .Some(sep)=mime_separator(raw) else {return false}
+    let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
+    let boundary=parameter(header_value(headers,"content-type"),"boundary")
+    let body=raw[sep.1..]
+    let ranges=multipart_ranges(body,boundary)
+    !ranges.is_empty() && editable_rich_draft(body[ranges[0].0..ranges[0].1])
 }

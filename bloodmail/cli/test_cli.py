@@ -20,8 +20,16 @@ class MailCliTest(unittest.TestCase):
         for name in ("package.blood", "mailcli.blood", "chronology.blood"):
             shutil.copy2(source / name, root / name)
         subprocess.run(["blood", "build", "mailcli.main", "-o", "bloodmail-cli"], cwd=root, check=True)
+        # Keep the standalone CLI build outside the parser workspace.
+        (root / "package.blood").rename(root / "cli-package.txt")
         imap = root / "imap"
         imap.mkdir()
+        (root / "codecs").mkdir()
+        for path in (source.parent / "codecs").glob("*.blood"):
+            shutil.copy2(path, root / "codecs" / path.name)
+        (root / "workspace.blood").write_text(
+            'Workspace {members:["imap","codecs"],toolchain:"0.0.19"}\n'
+        )
         for path in (source.parent / "imap").glob("*.blood"):
             if path.is_file():
                 shutil.copy2(path, imap / path.name)

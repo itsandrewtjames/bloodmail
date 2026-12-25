@@ -167,14 +167,7 @@ fn quoted_bytes(s: str, word: bool) -> Vec<u8> {
 }
 
 fn decoded_text(bytes: [u8], charset: str) -> str {
-    if lower(charset) == "iso-8859-1" || lower(charset) == "latin1" || lower(charset) == "windows-1252" {
-        let out = std.bytes.Bytes.new()
-        for b in bytes {
-            if b < 128 { out.push_byte(b) }
-            else { out.push_byte(192 + b / 64); out.push_byte(128 + b % 64) }
-        }
-        return std.text.from_utf8_lossy(out.view_of())
-    }
+    if mail_text.legacy(bytes,charset) is .Some(decoded) {return decoded.clone()}
     std.text.from_utf8_lossy(bytes)
 }
 
@@ -340,7 +333,7 @@ fn draft_has_files(raw: [u8], depth: u64) -> bool {
 fn mark_draft(mut mail: Mail, raw: [u8]) {
     mail.draftId=mail.id.clone()
     mail.draftNeedsFiles=editable_draft_files(raw)
-    mail.draftRichCandidate=editable_rich_draft(raw)
+    mail.draftRichCandidate=editable_rich_draft(raw) || (mail.draftNeedsFiles && editable_rich_draft_files(raw))
     mail.draftUnsafe=!mail.draftNeedsFiles && !editable_plain_draft(raw)
     if mime_separator(raw) is .Some(sep) {
         let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")

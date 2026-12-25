@@ -8,6 +8,7 @@ export BLOODMAIL_NOTIFICATIONS=0
 python3 cli/test_cli.py
 python3 cli/test_worker_batch.py
 python3 imap/test-sent-filing
+python3 imap/test-sent-draft-cleanup
 python3 imap/test-drafts
 python3 imap/test-draft-parts
 python3 imap/test-reader-mime
@@ -35,16 +36,21 @@ python3 providers/test-graph-item-attachments.py
 BLOODMAIL_PROVIDER="$PWD/providers/bloodmail-provider.bin" python3 providers/test-jmap-identities.py
 python3 tests/mailto-test.py
 ./desktop/test-install
+./desktop/test-update
 ./desktop/test-default
 ./desktop/notify-test
 ./tests/worker
 ./tests/outbox-worker
+./tests/draft-cleanup-worker
 ./tests/window-recovery
 ./tests/unsubscribe-worker
 python3 tests/outlook-login
 ./tests/accounts
 ./tests/profiles
 ./tests/preview-worker
+./tests/attachment-desktop
+BLOODMAIL_ROW_TEST_BINARY="$PWD/bloodmail" ./tests/row-pointer
+BLOODMAIL_CALENDAR_TEST_BINARY="$PWD/bloodmail" ./tests/calendar-composer
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s contacts -p 'test_*.py'
 VERIFY='.messages[0].folder=="Archive" and .messages[1].folder=="Archive" and .messages[2].folder=="Inbox"' ./tests/screen "$out/range.png" range-archive
 VERIFY='.messages[1].folder=="Archive"' ./tests/screen "$out/archive.png" j e
@@ -70,10 +76,17 @@ DATA=empty ./tests/screen "$out/accounts.png" accounts
 DATA=profiles ./tests/screen "$out/account-choose.png" account-find account-choose
 DATA=inline-picture ./tests/screen "$out/inline-picture.png" picture-ready
 ./tests/screen "$out/agenda-day.png" agenda-day
+MODE=375x650 ./tests/screen "$out/agenda-week.png" agenda-period
+DATA=ten-accounts ./tests/screen "$out/ten-accounts.png" tenth-account
 MODE=375x650 DATA=profiles ./tests/screen "$out/narrow-accounts.png" accounts
 MODE=375x650 DATA=mock ./tests/screen "$out/calendar-access.png" accounts calendar-login
 ./tests/screen "$out/zoom.png" Return zoom-restart preferences
 DATA=mock ./tests/screen "$out/light.png" preferences light
+DATA=mock ./tests/screen "$out/preferences-mail.png" preferences prefs-mail
+DATA=mock MODE=375x650 ./tests/screen "$out/preferences-assistant.png" preferences prefs-agent
+DATA=mock ./tests/screen "$out/preferences-about.png" preferences prefs-about
+DATA=mock BLOODMAIL_TEST_SCHEME=prefer-light ./tests/screen "$out/appearance-cycle.png" preferences appearance-cycle
+DATA=mock ./tests/screen "$out/help-scroll.png" F1 help-scroll
 DATA=empty ./tests/screen "$out/imap.png" accounts i
 DATA=profiles VERIFY='.messages|length==2 and .[0].account=="imap:2222222222222222" and .[0].subject=="Only mailbox two" and .[1].subject!="Only mailbox two"' ./tests/screen "$out/profiles.png" second-profile profile-restart sync
 DATA=profiles VERIFY='.messages[0].subject=="Only mailbox one"' ./tests/screen "$out/profile-missing.png" second-profile profile-missing sync
@@ -94,6 +107,7 @@ DATA=cloud VERIFY='.messages[0].account=="gmail:reader@example.test"' ./tests/sc
 DATA=mock ./tests/screen "$out/new-folder.png" new-folder
 DATA=mock VERIFY='.messages[0].body=="First\nSecond"' ./tests/screen "$out/compose-settings.png" paragraphs settings-return save
 DATA=mock ./tests/screen "$out/local-command.png" assistant slash-command
+DATA=mock ./tests/screen "$out/assistant-diagnosis.png" assistant assistant-copy
 DATA=cloud VERIFY='.messages[0].folder=="Inbox"' ./tests/screen "$out/cancel-gmail-move.png" gmail-move Escape
 DATA=cloud VERIFY='.messages[0].folder=="Archive" and .messages[0].labelIds==["Label_7"]' ./tests/screen "$out/gmail-move.png" gmail-move move-confirm
 DATA=mock VERIFY='.messages[0].id=="a1"' ./tests/screen "$out/move-cancel.png" move-dialog Escape
@@ -133,6 +147,8 @@ DATA=mock WATCH_CASE=oversized ./tests/screen "$out/watch-inbox.png" watch-inbox
 DATA=cloud VERIFY='[.messages[] | select(.id=="r1" or .id=="r2")] | length==2' ./tests/screen "$out/search-pages.png" search-pages
 DATA=original ./tests/screen "$out/original.png"
 DATA=headers MODE=375x650 ./tests/screen "$out/headers.png" Return
+DATA=headers MODE=375x650 ./tests/screen "$out/header-details.png" Return reader-details reader-smaller
+DATA=original INITIAL_ORIGINAL=0 ./tests/screen "$out/reader-cycle.png" Return reader-cycle
 DATA=rtl ./tests/screen "$out/rtl.png"
 DATA=rtl MODE=375x650 ./tests/screen "$out/rtl-formatted.png" j
 DATA=heavy MODE=375x650 ./tests/screen "$out/heavy.png" Return
@@ -170,7 +186,10 @@ MODE=375x650 ./tests/screen "$out/month-narrow.png" month
 ./tests/screen "$out/week.png" month w
 MODE=375x650 ./tests/screen "$out/day.png" month d
 DATA=mock ./tests/screen "$out/contacts.png" c contacts
+DATA=mock CONTACT_LOCAL_TEST=1 ./tests/screen "$out/local-contacts.png" accounts contact-local
 CONTACT_FIXTURE=1 DATA=mock VERIFY='.messages[0] | .recipient=="lee@example.test" and .cc=="ada@example.test" and .bcc=="zoe@example.test"' ./tests/screen "$out/contact-targets.png" c contacts Down Return contact-cc Up Return contact-bcc type:zoe Return Escape save
+DATA=hey-missing MODE=375x650 ./tests/screen "$out/hey-missing.png" h verify-hey
+DATA=hey-login ./tests/screen "$out/hey-login.png" h verify-hey
 DATA=empty ./tests/screen "$out/outlook.png" accounts o
 DATA=mailto ./tests/screen "$out/mailto.png" save-link
 DATA=invite ./tests/screen "$out/invitation.png" parts

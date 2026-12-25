@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 from urllib.parse import quote
 
@@ -71,6 +72,18 @@ def profiles(root):
 
 def scan(home):
     people = {}
+    def collect(display, email):
+        if not isinstance(email, str):
+            return
+        email = local.clean_email(email)
+        if not email:
+            return
+        key = email.lower()
+        display = "".join(c for c in (display if isinstance(display, str) else "")
+                          if ord(c) >= 32 and ord(c) != 127).strip()[:128]
+        if key not in people and len(people) < local.MAX_CONTACTS:
+            people[key] = {"name": display, "email": email}
+
     for name in (".thunderbird", ".betterbird"):
         root = home / name
         for profile in profiles(root):
@@ -91,18 +104,40 @@ def scan(home):
                                             "FROM properties GROUP BY card LIMIT 10000")
                         for display, primary, second in rows:
                             for email in (primary, second):
-                                if not isinstance(email, str):
-                                    continue
-                                email = local.clean_email(email)
-                                if not email:
-                                    continue
-                                key = email.lower()
-                                display = "".join(c for c in (display if isinstance(display, str) else "")
-                                                  if ord(c) >= 32 and ord(c) != 127).strip()[:128]
-                                if key not in people and len(people) < local.MAX_CONTACTS:
-                                    people[key] = {"name": display, "email": email}
+                                collect(display, email)
                 except (OSError, sqlite3.Error, ValueError):
                     continue
+    config = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    if not config.is_absolute():
+        config = home / ".config"
+    for filename in ("contacts.json", "contacts.vcf"):
+        try:
+            fd = os.open(config / "omamail" / filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as f:
+                info = os.fstat(f.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
+                    continue
+                raw = f.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024:
+                continue
+            if filename.endswith(".vcf"):
+                for person in local.vcard(raw.decode("utf-8")):
+                    collect(person.get("name"), person.get("email"))
+            else:
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    for person in data:
+                        if isinstance(person, dict):
+                            collect(person.get("name"), person.get("email"))
+                elif isinstance(data, dict):
+                    for key, value in data.items():
+                        if isinstance(value, str):
+                            if local.clean_email(key):
+                                collect(value, key)
+                            else:
+                                collect(key, value)
+        except (OSError, ValueError, UnicodeError, TypeError):
+            continue
     return sorted(people.values(), key=lambda p: (p["name"] or p["email"]).lower())
 
 

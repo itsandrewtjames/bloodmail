@@ -1,5 +1,107 @@
 namespace bloodmail
 
+struct RowIdentity { account:str="", id:str="" }
+
+// A menu owns identities, since a list refresh can recycle its row indices.
+struct RowMenuTarget {
+    current:RowIdentity=RowIdentity {}, members:Vec<RowIdentity>=[],
+    pointer:bool=false, x:f32=0.0, y:f32=0.0
+}
+
+// Keep a pointer-opened menu in the viewport, flipping at the right and bottom edges.
+fn row_menu_pointer_pad(s:State,vw:f32,vh:f32,width:f32,height:f32) -> ui.Insets {
+    let target=s.row_menu_target
+    if !target.pointer || !std.f32.is_finite(target.x) || !std.f32.is_finite(target.y) {
+        return ui.Insets.xy(panel_margin(vw,width),panel_margin(vh,height))
+    }
+    if vw<=16.0 || vh<=16.0 {return ui.Insets.zero()}
+    let w=if vw-16.0<width {vw-16.0} else {width}
+    let h=if vh-16.0<height {vh-16.0} else {height}
+    let x=if target.x+w+8.0>vw {target.x-w} else {target.x}
+    let y=if target.y+h+8.0>vh {target.y-h} else {target.y}
+    let left=if x<8.0 {8.0} else if x>vw-w-8.0 {vw-w-8.0} else {x}
+    let top=if y<8.0 {8.0} else if y>vh-h-8.0 {vh-h-8.0} else {y}
+    ui.Insets {left,top,right:if vw-left-w<0.0 {0.0} else {vw-left-w},bottom:if vh-top-h<0.0 {0.0} else {vh-top-h}}
+}
+
+test "pointer menus flip and stay within the viewport" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    let centered=row_menu_pointer_pad(s,1280.0,800.0,370.0,480.0)
+    assert centered.left==455.0 && centered.top==160.0
+    s.row_menu_target=RowMenuTarget {pointer:true,x:350.0,y:230.0}
+    let near=row_menu_pointer_pad(s,1280.0,800.0,370.0,480.0)
+    assert near.left==350.0 && near.top==230.0 && near.right==560.0 && near.bottom==90.0
+    s.row_menu_target.x=1200.0
+    s.row_menu_target.y=750.0
+    let edge=row_menu_pointer_pad(s,1280.0,800.0,370.0,480.0)
+    assert edge.left==830.0 && edge.top==270.0 && edge.right==80.0 && edge.bottom==50.0
+    let small=row_menu_pointer_pad(s,300.0,250.0,370.0,480.0)
+    assert small.left==8.0 && small.top==8.0
+}
+
+fn row_identity(m:Letter) -> RowIdentity {
+    RowIdentity {account:m.account.clone(),id:m.id.clone()}
+}
+
+fn same_row_identity(a:RowIdentity,b:RowIdentity) -> bool {
+    a.account==b.account && a.id==b.id && !a.id.is_empty()
+}
+
+fn row_menu_capture_at(s:State,pos:u64) -> RowMenuTarget {
+    let target=RowMenuTarget {}
+    if pos>=s.rows.len() || s.rows[pos]>=s.mail.messages.len() {return target}
+    target.current=row_identity(s.mail.messages[s.rows[pos]])
+    let indices=if !s.checked.contains(s.rows[pos]) {let one=Vec.new<u64>();one.push(s.rows[pos]);one} else {s.checked.clone()}
+    for index in indices {
+        if index>=s.mail.messages.len() {return RowMenuTarget {}}
+        target.members.push(row_identity(s.mail.messages[index]))
+    }
+    target
+}
+
+fn row_menu_capture(s:State) -> RowMenuTarget {row_menu_capture_at(s,s.selected)}
+
+fn same_row_target(actual:RowMenuTarget,expected:RowMenuTarget) -> bool {
+    if !same_row_identity(actual.current,expected.current) || actual.members.len()!=expected.members.len() {return false}
+    for i in 0..actual.members.len() {
+        if !same_row_identity(actual.members[i],expected.members[i]) {return false}
+    }
+    true
+}
+
+fn row_menu_valid(s:State) -> bool {
+    // A selected set that no longer includes the target is never a valid menu.
+    if s.selected>=s.rows.len() || (!s.checked.is_empty() && !s.checked.contains(s.rows[s.selected])) {return false}
+    same_row_target(row_menu_capture(s),s.row_menu_target)
+}
+
+// Desktop quick actions are shown while the pointer is over a row.
+fn row_quick_actions(s:State,pos:u64,mut v:ui.View<Msg>,style:ui.StyleId) {
+    if pos>=s.rows.len() || !s.checked.is_empty() {return}
+    let m=s.mail.messages[s.rows[pos]]
+    if m.folder=="Drafts" || !m.sendToken.is_empty() || s.offline.contains(m.account) {return}
+    let flags=row_flags(s,m)
+    if m.account!="hey" {
+        v.button_box("quick-archive",if m.folder=="Archive" {"Inbox"} else {"Archive"},.Hug,.Fixed {pt:19.0},style,.RowQuick(pos,"Archive"))
+    }
+    v.button_box("quick-trash",if m.folder=="Trash" {"Restore"} else {"Trash"},.Hug,.Fixed {pt:19.0},style,.RowQuick(pos,"Trash"))
+    if m.account!="hey" {
+        v.button_box("quick-star",if flags.starred {"Unstar"} else {"Star"},.Hug,.Fixed {pt:19.0},style,.RowQuick(pos,"Star"))
+    }
+}
+
+fn row_quick_handle(mut s:State,pos:u64,op:str) needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Env} {
+    if !s.panel.is_empty() || !s.checked.is_empty() || pos>=s.rows.len() {return}
+    let m=s.mail.messages[s.rows[pos]]
+    if m.folder=="Drafts" || !m.sendToken.is_empty() || s.offline.contains(m.account) {return}
+    if op!="Trash" && (m.account=="hey" || (op!="Archive" && op!="Star")) {return}
+    s.selected=pos
+    s.anchor=.None
+    s.focused_member=.None
+    s.searching=false
+    act(mut s,op)
+}
+
 struct MenuSelection {
     count:u64=0, allUnread:bool=true, allStarred:bool=true, allTrash:bool=true,
     allArchive:bool=true,allSpam:bool=true,archive:bool=true,star:bool=true,
@@ -8,6 +110,7 @@ struct MenuSelection {
 
 fn menu_selection(s:State) -> MenuSelection {
     let out=MenuSelection {}
+    if s.panel=="Message actions" && !row_menu_valid(s) {return out}
     if s.selected>=s.rows.len() {return out}
     let chosen=if s.checked.is_empty() {let one=Vec.new<u64>();one.push(s.rows[s.selected]);one} else {s.checked.clone()}
     for index in chosen {
@@ -88,6 +191,7 @@ fn row_menu_keys(s:State,mut v:ui.View<Msg>) {
         v.key(.Char {ch:114},plain,.Act("Reply"))
         v.key(.Char {ch:97},plain,.Act("Reply all"))
         v.key(.Char {ch:102},plain,.Act("Forward"))
+        v.key(.Char {ch:105},plain,.Parts(.Open))
         if !web_message(m).is_empty() {v.key(.Char {ch:98},plain,.WebMessage)}
     }
     if selection.offline || selection.drafts {return}
@@ -99,6 +203,23 @@ fn row_menu_keys(s:State,mut v:ui.View<Msg>) {
     v.key(.Char {ch:100},plain,.Act("Trash"))
     for ch in [105u32,73u32] {v.key(.Char {ch},ui.Mods {shift:true},.Act("Read"))}
     for ch in [117u32,85u32] {v.key(.Char {ch},ui.Mods {shift:true},.Act("Unread"))}
+}
+
+test "a recycled row or changed selection cannot retarget an open menu" {
+    let one=Letter {id:"1",account:"first",sender:"",subject:"",body:""}
+    let two=Letter {id:"2",account:"second",sender:"",subject:"",body:""}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[one.clone(),two.clone()]},rows:[0,1],panel:"Message actions"}
+    s.row_menu_target=row_menu_capture(s)
+    assert row_menu_valid(s)
+    s.mail.messages[0]=Letter {id:"1",account:"other",..one.clone()}
+    assert !row_menu_valid(s) && menu_selection(s).count==0
+    s.mail.messages[0]=one.clone()
+    s.checked=[0,1]
+    assert !row_menu_valid(s)
+    s.row_menu_target=row_menu_capture(s)
+    assert row_menu_valid(s)
+    s.rows=[1,0]
+    assert !row_menu_valid(s)
 }
 
 test "one unsupported mailbox prevents a partial spam report" {

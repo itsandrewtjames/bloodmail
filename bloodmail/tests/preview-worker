@@ -54,6 +54,21 @@ class PreviewWorkerTest(unittest.TestCase):
         self.assertEqual((self.state / "reader-preview-1.thumb-0").stat().st_size, 16)
         self.assertFalse((self.state / "reader-preview-1.thumb-1").exists())
 
+    def test_gallery_metadata_survives_the_thumbnail_limit(self):
+        message = EmailMessage()
+        message["From"] = "sender@example.test"
+        message.set_content("Synthetic message")
+        for index in range(12):
+            message.add_attachment(b"unsupported", maintype="image", subtype="heic", filename=f"{index}.heic")
+        message.add_attachment(png(), maintype="image", subtype="png", filename="last.png")
+        self.source.write_bytes(message.as_bytes())
+        self.assertEqual(self.run_worker(2, self.source).returncode, 0)
+        result = json.loads((self.state / "reader-preview-2.ready").read_text())["entries"]
+        self.assertEqual(len(result), 13)
+        self.assertEqual(result[-1]["part"]["name"], "last.png")
+        self.assertEqual(result[-1]["width"], 0)
+        self.assertFalse((self.state / "reader-preview-2.thumb-12").exists())
+
     def test_rejects_untrusted_paths_accounts_and_size(self):
         link = self.root / "link"
         link.symlink_to(self.source)

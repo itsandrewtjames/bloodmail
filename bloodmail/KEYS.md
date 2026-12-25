@@ -11,6 +11,7 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 | `Enter`, `O`, `Right`, `Ctrl+O`, `Ctrl+Down` | Open the selected message |
 | `U`, `Left`, `Ctrl+Up` in the reader | Return to the list |
 | `Alt+D` in a Gmail conversation | Continue editing the first saved thread draft |
+| `Alt+H`, `Alt+R` in the reader | Toggle address details, cycle Reader / Original / Plain text |
 | `N` / `P` in the reader | Older or newer conversation member |
 | `Shift+J` / `Shift+K` | Scroll the reader |
 | `Space` / `X`, `Ctrl+A`, `Shift+Up` / `Shift+Down` | Toggle a row, select all loaded rows, extend the selection |
@@ -22,7 +23,7 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 | `R`, `A`, `F`, `C`, `Alt+G` | Reply, reply all, forward, compose, ask assistant |
 | `/`, `Ctrl+Enter` | Search cached mail, submit a server search |
 | `Ctrl+1` through `Ctrl+9` | Open the corresponding mailbox slot |
-| `Alt+1` through `Alt+9`, `Alt+0` | Switch to a numbered account or all accounts |
+| `Alt+1` through `Alt+0`, `Ctrl+Alt+0` | Switch to a numbered account or all accounts |
 | `Alt+A` | Search and switch accounts |
 | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Adjust or reset reader text size |
 | `Ctrl+A` in the reader | Open selectable message text |
@@ -30,8 +31,9 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 | `Alt+C`, `Ctrl+Shift+C`, `Alt+M` | Open calendar agenda or month view |
 | `[`, `?`, `F1` | Toggle sidebar, show shortcuts |
 | `Ctrl+R`, `F5`, `Ctrl+,` | Refresh mail, open preferences |
+| `Ctrl+Shift+,`, `Alt+P` in Accounts | Open account management, then Contacts |
 
-The native account picker filters by account name or address. Use `Up` and `Down`, or `Ctrl+K` / `Ctrl+P` and `Ctrl+J` / `Ctrl+N`, to move through matches. `Enter` selects and `Escape` closes. Account slot `0` opens all accounts in the native app. Upstream assigns `Alt+0` to the tenth account. The native picker includes accounts beyond the nine numbered shortcuts.
+The native account picker filters by account name or address. Use `Up` and `Down`, or `Ctrl+K` / `Ctrl+P` and `Ctrl+J` / `Ctrl+N`, to move through matches. `Enter` selects and `Escape` closes. `Alt+0` opens the tenth account. Use the picker for additional accounts.
 
 The reader’s Select text action opens a plain-text selection view. Use the mouse or arrow keys to select, `Ctrl+A` to select the displayed text, and `Ctrl+C` to copy. Copy all includes text beyond the selection view’s 65,536-byte or 2,048-line limit. Rich messages retain their formatting and links in the normal reader.
 
@@ -47,9 +49,12 @@ The reader’s Select text action opens a plain-text selection view. Use the mou
 | `Alt+P`, `Alt+S`, `Alt+F` | Pick a contact, edit sender, open formatting |
 | `Alt+G`, `Alt+Q`, `Alt+D` | Ask about the draft, toggle quoted text, detach composer |
 | `Up` / `Down`, `Enter` in a suggestion list | Navigate or accept a suggestion |
+| `Up` / `Down`, `Enter`, `Alt+1/2/3` in Contacts | Select contacts, add to the current field, choose To/Cc/Bcc |
 | `Escape` | Close the current layer and offer draft choices when needed |
 
 Some shortcuts depend on the provider, the current field, or the presence of a quote. Text entry owns ordinary characters and editing shortcuts. Recipient suggestions are scoped to the selected sending account.
+
+In Contacts Books, `Alt+L` discovers or refreshes local address books and `Alt+Shift+L` stops using them. `Ctrl+Enter` confirms local discovery. Google and CardDAV discovery use the visible consent controls.
 
 In the assistant question field, `Enter` sends or chooses a command. `Shift+Enter` inserts a newline. Arrow keys move between lines when the command picker is closed.
 
@@ -60,7 +65,7 @@ In the assistant question field, `Enter` sends or chooses a command. `Shift+Ente
 | `J` / `K`, `Down` / `Up` | Select an event |
 | `Enter` / `O` | Open the selected event |
 | `D` / `W` / `M` / `A` | Day, week, month, agenda |
-| `H` / `L`, `Left` / `Right` | Previous or next period in the grid |
+| `H` / `L`, `Left` / `Right` | Previous or next period in the grid or agenda |
 | `T`, `C`, `U` | Today, create event, undo an eligible local change |
 | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Adjust or reset hour height in day and week |
 | `Alt+C`, `Ctrl+Shift+M` | Return to mail |
@@ -71,12 +76,12 @@ The agenda shows today through the next six days. Its day, week, month, create, 
 
 | Area | Status |
 | --- | --- |
-| Account navigation | Searchable picker and numbered jumps are available. `Alt+0` selects all accounts. |
-| Settings | `Ctrl+,` opens preferences and `Ctrl+Shift+,` opens account management. |
+| Account navigation | Searchable picker and numbered jumps are available. `Ctrl+Alt+0` selects all accounts. |
+| Settings | `Ctrl+,` opens preferences. Use `Ctrl+1` through `Ctrl+4` for Reading, Mail, Assistant and About. Use `Ctrl+Shift+,` opens account management. |
 | Shortcut sheet | The native guide is maintained separately from the key handlers. Upstream generates its sheet and status hints from one binding table. |
-| Calendar agenda | The native agenda has a fixed seven-day range. Upstream supports period movement in the calendar context. |
+| Calendar agenda | Move through seven-day periods with H and L. T returns to today. |
 | Overlay navigation | Native dialogs close one layer at a time. Upstream maintains a broader navigation history and gives the shortcut sheet its own scrolling bindings. |
 | Reader selection | Upstream selects text directly in the formatted body. Native selection uses a separate plain-text view. |
 | Platform input | Linux Alt chords and IME composition use the Blood UI input patch. Automated input tests cover routing and composition suppression. Physical IME behavior depends on the desktop input method. |
 
-Native keyboard routing has focused tests in `keyboard.blood` and `account_picker.blood`. Desktop behavior is exercised by the synthetic screen tests in `tests/screen` and the regression runner.
+Native keyboard routing has focused tests in `keyboard.blood`, `account_picker.blood` and `contacts.blood`. The synthetic screen tests exercise contact selection, local discovery and removal alongside the regression runner.

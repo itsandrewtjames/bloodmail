@@ -218,12 +218,16 @@ test "only verified native paragraph drafts reopen with exact signature and quot
     s.styles=["Heading","Bold"]
     s.signature="One & two"
     s.include_quote=true
-    s.body_quote="Earlier\n> Message"
+    s.body_quote=quoted_history(Letter {id:"previous",sender:"Ada",date:"Today",subject:"Review",body:"Message"})
     let m=Letter {id:"draftmsg",account:"imap",folder:"Drafts",draftId:"saved",draftUnsafe:true,draftRichCandidate:true,sender:"Me",subject:"Review",body:message_text(s),html:message_html(s)}
     s.panel=""
     compose_from(mut s,"Edit",.Some(m.clone()))
     assert s.panel=="Compose" && message_html(s)==m.html && message_text(s)==m.body
-    for bad in [Letter {hasAttachments:true,..m.clone()},Letter {draftRichCandidate:false,..m.clone()},Letter {body:"different",..m.clone()},Letter {draftId:"",..m.clone()}] {
+    s.panel=""
+    compose_from(mut s,"Edit",.Some(Letter {hasAttachments:true,draftNeedsFiles:true,..m.clone()}))
+    assert s.draft_files.phase is .Pending
+    assert message_html(s)==m.html && message_text(s)==m.body
+    for bad in [Letter {draftNeedsFiles:true,..m.clone()},Letter {hasAttachments:true,..m.clone()},Letter {draftRichCandidate:false,..m.clone()},Letter {body:"different",..m.clone()},Letter {draftId:"",..m.clone()}] {
         s.panel=""
         compose_from(mut s,"Edit",.Some(bad.clone()))
         assert s.panel.is_empty()

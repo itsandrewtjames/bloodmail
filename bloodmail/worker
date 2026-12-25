@@ -45,7 +45,7 @@ fi
 case "$account" in
     calendar) [[ $2 == calendar-enable || $2 == calendar-accounts || $2 == calendar-login || $2 == calendar-logout ]] || exit 2 ;;
     public) [[ $2 == unsubscribe ]] || exit 2 ;;
-    application) [[ $2 == check-release ]] || exit 2 ;;
+    application) [[ $2 == check-release || $2 == stage-release ]] || exit 2 ;;
     gmail) [[ $2 == login ]] || exit 2; provider=(./run-linux gmail) ;;
     imap|imap:*|outlook|outlook:*|jmap|jmap:*|graph|graph:*|hey) provider=(./run-linux "$account") ;;
     gmail:*@*) provider=(./run-linux gmail --account "${account#gmail:}") ;;
@@ -80,16 +80,24 @@ case "$2" in
         ./gcal/bloodmail-gcal accounts | jq -sce --argjson revoked "$revoked" '
             select(length==1) | .[0] | select(.accounts|type=="array" and all(.[];type=="string")) |
             {accounts:[.accounts[]|ascii_downcase],revoked:$revoked}' >"$path.tmp" ;;
+    stage-release)
+        [[ $account == application && -f update.pem && -f VERSION ]] || exit 2
+        ./desktop/update stage <"$path.request" >"$path.tmp"
+        rm -f "$path.request" ;;
     check-release)
+        signed=false
+        if [[ -f update.pem && -x desktop/update && -f VERSION ]]; then signed=true; fi
         [[ $account == application ]] || exit 2
         curl -q --proto '=https' --fail --silent --max-time 8 --max-filesize 2097152 \
             'https://api.github.com/repos/itsandrewtjames/bloodmail/releases?per_page=30' |
-            jq -erj --arg current 0.1.0 '
+            jq -erj --arg current 0.1.0 --argjson signed "$signed" '
               if type!="array" then error("invalid response") else . end |
               [.[] | select(.draft==false and .prerelease==false) | .tag_name |
                 select(test("^v?[0-9]{1,8}[.][0-9]{1,8}[.][0-9]{1,8}$")) |
-                ltrimstr("v") | split(".") | map(tonumber)] |
-              if length==0 then "none" elif max > ($current|split(".")|map(tonumber)) then "newer" else "current" end' > "$path.tmp" ;;
+                {tag:.,version:(ltrimstr("v") | split(".") | map(tonumber))}] | max_by(.version) |
+              if .==null then "none" elif .version > ($current|split(".")|map(tonumber)) then
+                if $signed then "offer:" + .tag else "newer" end
+              else "current" end' > "$path.tmp" ;;
     logout)
         case "$account" in
             gmail:*@*)
@@ -410,6 +418,13 @@ case "$2" in
         fi
         rm -f "$path.request" ;;
     send)
+        confirm_submission() {
+            jq -es --arg kind "$kind" '
+                length == 1 and (.[0] |
+                    if $kind == "gmail" then (.id | strings | test("^[A-Za-z0-9_-]{1,256}$"))
+                    elif $kind == "imap" or $kind == "outlook" then .ok == true
+                    else .accepted == true end)' >/dev/null
+        }
         if [[ $account == hey && -n ${BLOODMAIL_CLI_HEY_ACCOUNT:-} ]]; then
             jq -e --arg address "$BLOODMAIL_CLI_HEY_ACCOUNT" '
                 .disabled!=true and (.account|ascii_downcase)==($address|ascii_downcase)' "$dir/hey.profile" >/dev/null
@@ -419,10 +434,11 @@ case "$2" in
         if [[ -n $draft && $kind != imap && $kind != outlook && $account != hey ]]; then
             [[ $account == gmail:* || $kind == graph || $kind == jmap ]] || exit 2
             receipt=$(jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" draft-send "$draft")
+            confirm_submission <<<"$receipt"
             if jq -e '.warning=="older-copy"' <<<"$receipt" >/dev/null 2>&1; then warning=older-copy; fi
         elif [[ $kind == imap || $kind == outlook ]]; then
             receipt=$(jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" send)
-            jq -e '(.ok==true or .accepted==true)' <<<"$receipt" >/dev/null || exit 1
+            confirm_submission <<<"$receipt"
             if jq -e '.ok==true and .warning=="sent-copy-failed"' <<<"$receipt" >/dev/null 2>&1; then
                 warning=sent-copy-failed
             fi
@@ -438,7 +454,7 @@ case "$2" in
                 fi
             fi
         else
-            jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" send >/dev/null
+            jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" send | confirm_submission
         fi
         rm -f "$path.request"
         if [[ -n $warning ]]; then printf '{"messages":[],"warning":"%s"}\n' "$warning" >"$path.tmp"

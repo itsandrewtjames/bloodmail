@@ -1,7 +1,8 @@
 namespace bloodmail
 
 enum Msg {
-    ContinueThread(u64), ReaderSelection(ReaderSelectionMsg), OutlookHelp, WebMailbox, CancelSignIn, FocusDetached, RetryDraftFiles, SubjectExpand(str), ExitRoot, SignatureBreak(u64), SignatureImport, SignaturePlain, Recipient(RecipientMsg), CalendarDavEdit(u64,ui.FieldChange), InlineLink(str,u64), CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), ReviewAssistantEvent(u64), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), LinkStep(i64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftTenant(ui.FieldChange), MicrosoftWork, MicrosoftMethod, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Tick, Pick(u64), PreviewRow(u64), DraftChoice(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
+    RowMenuAt(u64,f32,f32),
+    SettingsSection(str), RowQuick(u64,str), RowDrag(u64,ui.DragEvent,str), AssistantPage(bool), AssistantCopy, ContinueThread(u64), ReaderSelection(ReaderSelectionMsg), OutlookHelp, HeyGuide, WebMailbox, CancelSignIn, FocusDetached, RetryDraftFiles, SubjectExpand(str), ExitRoot, SignatureBreak(u64), SignatureImport, SignaturePlain, Recipient(RecipientMsg), CalendarDavEdit(u64,ui.FieldChange), InlineLink(str,u64), CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), ReviewAssistantEvent(u64), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaPeriod(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), LinkStep(i64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftTenant(ui.FieldChange), MicrosoftWork, MicrosoftMethod, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Tick, Pick(u64), PreviewRow(u64), DraftChoice(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
     Paragraph(u64,u64,ui.FieldChange), HeaderDetails, CopyHeader(str,str), RenderHeavy, ExpandBody(str), CloudSave, Save, Send, Confirm, AccountPicker(AccountPickerMsg), Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Interval(i64), PageSize(i64), Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), GoogleReminderEdit(ui.FieldChange), OAuthPortEdit(ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str), CalendarDrag(CalendarDragInput), CalendarSlotDrag(CalendarSlotInput)
 }
 
@@ -32,6 +33,8 @@ struct State {
     scroll_y:f32=0.0
     free_scroll:bool=false
     receive_only:Set<str> = Set.new<str>()
+    hey_missing:bool=false
+    settings_section:str="Reading"
     settings_return:str=""
     appearance:str="Omarchy"
     theme_due:i64=0
@@ -54,6 +57,9 @@ struct State {
     checkpoint_delay:i64=1
     window_id: str = ""
     month: MonthState = MonthState {}
+    middle_pressed:RowIdentity=RowIdentity {}
+    row_drag:RowDrag=RowDrag {}
+    row_menu_target:RowMenuTarget=RowMenuTarget {}
     thread_lookup:ThreadLookup=ThreadLookup {}
     remote_images:RemoteImageState = RemoteImageState {}
     reader_preview:ReaderPreviewState = ReaderPreviewState {}
@@ -230,7 +236,7 @@ fn compose_from(mut s: State,kind:str,restored:Option<Letter>) {
             if !m.sendToken.is_empty() {s.notice="Message is queued for delivery.";return}
             if !s.detached && m.id==s.window_id {s.notice="This draft is open in another window.";return}
             let rich:Option<RichDraft>=.None
-            if m.draftRichCandidate && !m.localEdits && !m.hasAttachments && !m.draftNeedsFiles && !m.draftId.is_empty() {
+            if m.draftRichCandidate && !m.localEdits && m.hasAttachments==m.draftNeedsFiles && !m.draftId.is_empty() {
                 rich=rich_draft(m.html,m.body,is_graph(m.account))
             }
             if (m.draftUnsafe || m.draftRichCandidate) && rich.is_none() { s.notice="Open this draft with your provider to preserve its content and attachments."; return }
@@ -363,10 +369,10 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
         return
     }
     if op=="Mark these read" {mark_loaded_read(mut s);return}
-    if op=="Preferences" {s.panel="Preferences";s.notice="";oauth_settings_open(mut s);let _=load_assistant_preferences(mut s);return}
+    if op=="Preferences" {s.settings_section="Reading";s.panel="Preferences";s.notice="";oauth_settings_open(mut s);let _=load_assistant_preferences(mut s);return}
     if op=="Notification settings" {s.panel=op.clone();s.notice="";return}
-    if op=="Toggle notification preview" {if s.panel=="Notification settings" {notification_toggle_preview(mut s)};return}
-    if op=="Toggle notifications" {if s.panel=="Notification settings" {notification_toggle(mut s)};return}
+    if op=="Toggle notification preview" {if s.panel=="Notification settings" || (s.panel=="Preferences" && s.settings_section=="Mail") {notification_toggle_preview(mut s)};return}
+    if op=="Toggle notifications" {if s.panel=="Notification settings" || (s.panel=="Preferences" && s.settings_section=="Mail") {notification_toggle(mut s)};return}
     if op=="Connect IMAP" || op=="Connect JMAP" {open_setup(mut s,if op=="Connect IMAP" {"imap"} else {"jmap"});s.notice=setup_tools(op);return}
     if op=="Connect Microsoft" || op=="Connect Outlook" {
         microsoft_form(mut s,if op=="Connect Microsoft" {"graph"} else {"outlook"})
@@ -374,7 +380,14 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
         s.notice=setup_tools(op)
         return
     }
-    if op=="Connect Gmail" || op=="Connect HEY" {s.panel=op.clone();s.notice=setup_tools(op);return}
+    if op=="Connect Gmail" || op=="Connect HEY" {
+        s.panel=op.clone()
+        s.notice=setup_tools(op)
+        s.hey_missing=op=="Connect HEY" && s.notice==setup_hint("hey")
+        if s.hey_missing {s.notice=""}
+        return
+    }
+    if op=="Message actions" {s.row_menu_target=row_menu_capture(s)}
     if op == "Mailboxes" || op == "Accounts" || op == "Help" || op == "Commands" || op=="Message actions" { s.panel = op.clone(); return }
     if op == "Server actions" && !s.rows.is_empty() {
         let m=s.mail.messages[s.rows[s.selected]]
@@ -504,6 +517,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .SuggestEvent(review) => suggest_event(mut s,review)
         .AssistantCancel => cancel_assistant(mut s)
         .AssistantHistory(index) => assistant_select_history(mut s,index)
+        .AssistantPage(older) => assistant_page(mut s.assistant,older)
+        .AssistantCopy => {
+            if s.panel=="Assistant" && s.assistant.page=="diagnose" && !s.assistant.diagnostic.is_empty() {
+                s.notice=if ui.engine.host_clipboard_write(s.image_host,s.assistant.diagnostic.clone()) {"Report copied."} else {"Clipboard unavailable."}
+            }
+        }
         .AssistantResume => assistant_resume_history(mut s)
         .AdditionalProfile => additional_profile(mut s)
         .NewFolder(action) => {
@@ -512,6 +531,15 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if opening && s.panel=="New folder" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("folder-name"))}
         }
         .Folder(action) => folder_action(mut s,action)
+        .SettingsSection(name) => {
+            if s.panel=="Preferences" && (name=="Reading" || name=="Mail" || name=="Assistant" || name=="About") {
+                s.settings_section=name.clone()
+                s.notice=""
+                let dialog=ui.key("window").child("shade").child("center").child("dialog")
+                cmds.focus(dialog.child("sections").child(name.clone()))
+                let _=keyboard_surface_scroll(mut cmds,"Preferences",-10000.0)
+            }
+        }
         .About(action) => about_action(mut s,action)
         .FocusDetached => {
             if s.detached && s.panel=="Compose" && !s.dirty {
@@ -570,13 +598,16 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             cmds.after(std.time.millis(1000), .Tick)
         }
         .Switch(i) => {
-            s.pages=ServerPages {}
-            if i==0 || i<=s.accounts.len() {
+            if i<=s.accounts.len() {
+                s.pages=ServerPages {}
                 s.account=if i==0 {""} else {s.accounts[i-1].clone()}
                 remember_account(mut s)
                 if !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
                 s.online=false
                 reload_rows(mut s)
+                let day=s.month.day
+                if s.panel=="Calendar" {show_agenda(mut s,day)}
+                else if s.panel=="Month" {let mode=s.month.mode.clone();calendar_open(mut s,day,mode)}
             }
         }
         .OnlineSearch => begin_search(mut s)
@@ -681,6 +712,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if client {let _=s.ms_client.apply_change(c)} else {let _=s.ms_address.apply_change(c)}
         }
         .GraphSending(enable) => graph_sending(mut s,enable)
+        .HeyGuide => {
+            if s.panel=="Connect HEY" {let _=open_suite("https://github.com/basecamp/hey-cli")}
+        }
         .OutlookHelp => {
             if s.panel=="Connect Outlook" && !open_suite("https://support.microsoft.com/en-us/outlook/pop-imap-and-smtp-settings-for-outlook-com") {s.notice="Could not open Microsoft support."}
         }
@@ -690,11 +724,28 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .MicrosoftWork => {s.ms_work= !s.ms_work}
         .ClientPath(c) => {let _=s.client_path.apply_change(c)}
         .Login(provider) => start_login(mut s,provider)
+        .RowQuick(pos,op) => row_quick_handle(mut s,pos,op)
+        .RowDrag(pos,ev,hover) => row_drag_handle(mut s,pos,ev,hover)
+        .RowMenuAt(pos,x,y) => {
+            if !s.panel.is_empty() || pos>=s.rows.len() {return move cmds}
+            s.searching=false
+            row_action(mut s,pos,"menu")
+            if s.panel=="Message actions" {
+                s.row_menu_target.pointer=true
+                s.row_menu_target.x=x
+                s.row_menu_target.y=y
+            }
+        }
         .RowAction(pos,action) => {
             s.searching=false
-            if action=="archive" && pos<s.rows.len() {
+            let pressed=s.middle_pressed.clone()
+            s.middle_pressed=RowIdentity {}
+            if action=="cancel-archive" || pos>=s.rows.len() || !s.panel.is_empty() {return move cmds}
+            if action=="arm-archive" {
+                s.middle_pressed=row_identity(s.mail.messages[s.rows[pos]])
+            } else if action=="archive" {
                 let m=s.mail.messages[s.rows[pos]]
-                if m.account!="hey" && m.folder!="Drafts" && m.folder!="Trash" {
+                if same_row_identity(pressed,row_identity(m)) && m.account!="hey" && m.folder!="Drafts" && m.folder!="Trash" {
                     s.checked=[]
                     s.anchor=.None
                     s.selected=pos
@@ -846,10 +897,14 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .CalendarMove(d) => calendar_move(mut s,d)
         .AgendaEvent(i) => {s.agenda_index=i;calendar_move(mut s,0)}
         .Calendar => {
-            s.month.day=local_day()
-            s.agenda_index=0
-            s.panel = "Calendar"
-            s.agenda = load_agenda()
+            let first=if s.panel=="Month" {s.month.day} else {local_day()}
+            show_agenda(mut s,first)
+        }
+        .AgendaPeriod(step) => {
+            if s.panel=="Calendar" {
+                let day=if step==0 {local_day()} else {agenda_period(s.month.day,step)}
+                show_agenda(mut s,day)
+            }
         }
         .Month(n) => {let day=if n==0 {local_day()} else {std.time.add_months(s.month.day,n)}; month_open(mut s,day)}
         .Day(day) => {s.month.day=day;s.month.cursor=.None}
@@ -913,6 +968,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .OAuthPortEdit(c) => {let _=s.oauth_port.apply_change(c)}
         .Act(op) => {
+            if s.panel=="Message actions" && !row_menu_valid(s) {s.panel="";s.notice="The list changed. Choose the message again.";return move cmds}
             if op=="Save OAuth port" || op=="Default OAuth port" || op=="Automatic OAuth port" {
                 if s.panel=="Preferences" {oauth_settings_option(mut s,op)}
                 return move cmds

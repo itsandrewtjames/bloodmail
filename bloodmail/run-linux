@@ -87,6 +87,16 @@ if ! flock -n 9; then
     echo 'Mailbox is open. Close the window before updating the cache.' >&2
     exit 1
 fi
+# A signed update is queued only after approval in About. Activate it before
+# starting any UI, while both the main and detached windows are closed.
+if [[ $# == 0 && $file == "$dir/mail.json" && -f $root/update.pem && -d $root/../.bloodmail-update ]]; then
+    exec 8>"$file.window.lock"
+    if flock -n 8 && "$root/desktop/update" apply; then
+        exec 8>&- 9>&-
+        exec "$root/run-linux"
+    fi
+    exec 8>&-
+fi
 if [[ ! -e $file ]]; then printf '{"messages":[]}\n' >"$file"; fi
 # Recover a draft left behind when both processes were interrupted.
 if [[ $# == 0 && -f $file.window && ! -e $file.returned ]]; then

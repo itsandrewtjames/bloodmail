@@ -32,10 +32,51 @@ fn desktop_setting(key:str) -> str needs {std.sys.Process} {
     reply.stdout.clone()
 }
 
-fn system_light() -> bool needs {std.sys.Env,std.sys.Process} {
+fn kde_light_hint(contents:str) -> Option<bool> {
+    let section=""
+    let scheme=""
+    for line in contents.lines() {
+        let row=line.trim()
+        if row.starts_with("[") {section=row.clone();continue}
+        let pair=row.split("=")
+        if pair.len()!=2 {continue}
+        if section=="[General]" && pair[0].trim()=="ColorScheme" {scheme=lower(pair[1].trim())}
+        if section!="[Colors:Window]" || pair[0].trim()!="BackgroundNormal" {continue}
+        let rgb=pair[1].split(",")
+        if rgb.len()!=3 {continue}
+        let channels:Vec<u64>=[]
+        for item in rgb {
+            let value=try {std.num.parse_u64(item.trim())?} catch {_=>256u64}
+            if value<256 {channels.push(value)}
+        }
+        if channels.len()==3 {
+            return .Some(299*channels[0]+587*channels[1]+114*channels[2]>=128000)
+        }
+    }
+    if scheme.contains("dark") {return .Some(false)}
+    if scheme=="breeze" || scheme.contains("light") {return .Some(true)}
+    .None
+}
+
+test "KDE uses the window background before named themes and ignores malformed values" {
+    assert kde_light_hint("[General]\nColorScheme=BreezeDark\n[Colors:Window]\nBackgroundNormal=232,237,242")==.Some(true)
+    assert kde_light_hint("[Colors:View]\nBackgroundNormal=244,244,244\n[General]\nColorScheme=BreezeDark")==.Some(false)
+    assert kde_light_hint("[Colors:Window]\nBackgroundNormal=23,32,36")==.Some(false)
+    assert kde_light_hint("[Colors:Window]\nBackgroundNormal=-1,999,red").is_none()
+}
+
+fn system_light() -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs} {
     let override_theme=std.sys.Env.var("GTK_THEME") ?? ""
     let background=std.sys.Env.var("COLORFGBG") ?? ""
     if !override_theme.is_empty() {return appearance_light_hint(override_theme,"","",background)}
+    let desktop=lower(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "")
+    if desktop.split(":").contains("kde") || desktop=="plasma" {
+        let home=std.sys.Env.var("HOME") ?? ""
+        let config=std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        let dir=if config.starts_with("/") {config.clone()} else {"${home}/.config"}
+        let source=try {std.sys.Fs.read_text("${dir}/kdeglobals")?} catch {_=>""}
+        if kde_light_hint(source) is .Some(light) {return light}
+    }
     let scheme=desktop_setting("color-scheme")
     let gtk=if scheme.contains("prefer-dark") || scheme.contains("prefer-light") {""} else {desktop_setting("gtk-theme")}
     appearance_light_hint("",scheme,gtk,background)
@@ -70,64 +111,121 @@ test "desktop appearance honors explicit GTK and system preferences" {
     assert !appearance_light_hint("","","","")
 }
 
+test "appearance defaults follow an installed Omarchy palette and refresh its colors" {
+    provide {std.sys.Host} {
+        let dir=std.r#test.TempDir.with_prefix("bloodmail_appearance")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {std.sys.Env.Test} {
+            std.sys.Env.Test.set("HOME",dir.path())
+            std.sys.Env.Test.set("XDG_STATE_HOME",dir.path())
+            std.sys.Env.Test.set("GTK_THEME","Adwaita:light")
+            assert default_appearance()=="System"
+            let path=dir.path()
+            for part in [".local","state","omarchy","current","theme"] {
+                path=std.path.join(path,part)
+                try {std.sys.Fs.create_dir_mode(path,448)?} catch {_=>{assert false;return}}
+            }
+            let colors=std.path.join(path,"colors.toml")
+            try {std.sys.Fs.write_atomic(colors,std.bytes.of_str("background = '#102030'\n"))?} catch {_=>{assert false;return}}
+            assert default_appearance()=="Omarchy"
+            let s=State {theme:dark_palette(),path:"unused",mail:Mailbox {},appearance:"Omarchy"}
+            refresh_appearance(mut s)
+            let first=s.theme.bg
+            try {std.sys.Fs.write_atomic(colors,std.bytes.of_str("background = '#405060'\n"))?} catch {_=>{assert false;return}}
+            refresh_appearance(mut s)
+            assert s.theme.bg==first
+            s.theme_due=0
+            refresh_appearance(mut s)
+            assert s.theme.bg!=first
+            s.appearance="System"
+            s.theme_due=0
+            refresh_appearance(mut s)
+            assert s.theme.bg==day_palette().bg
+        }
+    }
+}
+
 fn preferences_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId,field:ui.StyleId,hint:ui.StyleId) {
     let heading=ink(mut v,s.theme.text,15.0,true)
-    v.scroll("preferences",ui.Box {w:.Fill,h:.Fill,gap:9.0}) {mut v =>
-        v.text_box("theme","Appearance",.Fill,.Hug,heading)
-        let modes=appearance_modes()
-        for i in 0..2u64 {
-            v.row("modes-${i}",ui.Box {w:.Fill,gap:6.0}) {mut v =>
-                for j in 0..2u64 {
-                    let mode=modes[i*2+j]
-                    v.button_box(mode,mode,.Fill,.Hug,if s.appearance==mode {primary} else {btn},.Appearance(mode.clone()))
+    v.row("sections",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+        for section in ["Reading","Mail","Assistant","About"] {
+            let name=if v.width()<440.0 && section=="Assistant" {"AI"} else {section.clone()}
+            v.button_box(section,name,.Fill,.Hug,if s.settings_section==section {primary} else {btn},.SettingsSection(section.clone()))
+        }
+    }
+    if s.settings_section=="About" {about_view(s,mut v,btn,primary,hint);return}
+    v.scroll("preferences",ui.Box {w:.Fill,h:.Fill,gap:10.0}) {mut v =>
+        if s.settings_section=="Reading" {
+            v.text_box("theme","Appearance",.Fill,.Hug,heading)
+            let modes=appearance_modes()
+            for i in 0..2u64 {
+                v.row("modes-${i}",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                    for j in 0..2u64 {
+                        let mode=modes[i*2+j]
+                        v.button_box(mode,mode,.Fill,.Hug,if s.appearance==mode {primary} else {btn},.Appearance(mode.clone()))
+                    }
                 }
             }
-        }
-        v.button_box("sidebar",if s.sidebar {"Mailbox sidebar    On"} else {"Mailbox sidebar    Off"},.Fill,.Hug,field,.Sidebar)
-        v.text_box("reader","Reading",.Fill,.Hug,heading)
-        reading_modes(mut v,s.body_mode,btn,primary)
-        v.text_box("direction-heading","Message direction",.Fill,.Hug,hint)
-        v.row("direction",ui.Box {w:.Fill,gap:5.0}) {mut v =>
-            for mode in ["Auto","Left to right","Right to left"] {
-                let label=if v.width()>480.0 || mode=="Auto" {mode.clone()} else if mode=="Right to left" {"RTL"} else {"LTR"}
-                v.button_box(mode,label,.Fill,.Hug,if s.direction==mode {primary} else {btn},.TextDirection(mode.clone()))
+            v.button_box("sidebar",if s.sidebar {"Mailbox sidebar    On"} else {"Mailbox sidebar    Off"},.Fill,.Hug,field,.Sidebar)
+            v.text_box("reader","Reading",.Fill,.Hug,heading)
+            reading_modes(mut v,s.body_mode,btn,primary)
+            v.text_box("direction-heading","Message direction",.Fill,.Hug,hint)
+            v.row("direction",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+                for mode in ["Auto","Left to right","Right to left"] {
+                    let label=if v.width()>480.0 || mode=="Auto" {mode.clone()} else if mode=="Right to left" {"RTL"} else {"LTR"}
+                    v.button_box(mode,label,.Fill,.Hug,if s.direction==mode {primary} else {btn},.TextDirection(mode.clone()))
+                }
             }
-        }
-        v.button_box("large",if s.render_heavy {"Large messages    Always format"} else {"Large messages    Plain text first"},.Fill,.Hug,field,.RenderHeavy)
-        v.row("size",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
-            v.text_box("zoom","Message text    ${s.zoom}%",.Fill,.Hug,hint)
-            v.button_box("smaller","−",.Hug,.Hug,btn,.Zoom(-1))
-            v.button_box("reset","Reset",.Hug,.Hug,btn,.Zoom(0))
-            v.button_box("bigger","+",.Hug,.Hug,btn,.Zoom(1))
-        }
-        v.text_box("writing","Sending",.Fill,.Hug,heading)
-        v.row("delay",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
-            v.text_box("time",if s.delay==0 {"Undo send    Off"} else {"Undo send    ${s.delay} seconds"},.Fill,.Hug,hint)
-            v.button_box("less","−",.Hug,.Hug,btn,.Delay(-1))
-            v.button_box("more","+",.Hug,.Hug,btn,.Delay(1))
-        }
-        mailbox_preferences(s,mut v,btn,heading,hint)
-        v.text_box("sign-in","Browser sign-in",.Fill,.Hug,heading)
-        v.text_box("port-label","Loopback port",.Fill,.Hug,hint)
-        v.text_field("oauth-port","Automatic",s.oauth_port,ui.FieldSpec {style:field},{move c => Msg.OAuthPortEdit(move c)})
-        v.text_box("port-help","Used for Google and Microsoft sign-in. Leave blank to choose an available port.",.Fill,.Hug,hint)
-        v.row("port-actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
-            v.button_box("default","Use 9481",.Fill,.Hug,btn,.Act("Default OAuth port"))
-            v.button_box("auto","Automatic",.Fill,.Hug,btn,.Act("Automatic OAuth port"))
-            v.button_box("save","Save port",.Fill,.Hug,primary,.Act("Save OAuth port"))
-        }
-        v.text_box("events","Calendar suggestions",.Fill,.Hug,heading)
-        if s.scans.agent.is_empty() {
-            v.text_box("scope","When you open a recent personal message that mentions a date or time, share its sender, subject and body once with the selected assistant. This may cost tokens. You review events before saving.",.Fill,.Hug,hint)
-            if s.assistant.settings_loaded && s.assistant.agent!="system" {
-                v.button_box("enable","Allow sharing with ${s.assistant.agent}",.Fill,.Hug,field,.EventScan("enable"))
-            } else {v.text_box("choose","Choose a specific agent in the assistant first.",.Fill,.Hug,hint)}
+            v.button_box("large",if s.render_heavy {"Large messages    Always format"} else {"Large messages    Plain text first"},.Fill,.Hug,field,.RenderHeavy)
+            v.row("size",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+                v.text_box("zoom","Message text    ${s.zoom}%",.Fill,.Hug,hint)
+                v.button_box("smaller","−",.Hug,.Hug,btn,.Zoom(-1))
+                v.button_box("reset","Reset",.Hug,.Hug,btn,.Zoom(0))
+                v.button_box("bigger","+",.Hug,.Hug,btn,.Zoom(1))
+            }
+        } else if s.settings_section=="Mail" {
+            v.text_box("writing","Sending",.Fill,.Hug,heading)
+            v.row("delay",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+                v.text_box("time",if s.delay==0 {"Undo send    Off"} else {"Undo send    ${s.delay} seconds"},.Fill,.Hug,hint)
+                v.button_box("less","−",.Hug,.Hug,btn,.Delay(-1))
+                v.button_box("more","+",.Hug,.Hug,btn,.Delay(1))
+            }
+            mailbox_preferences(s,mut v,btn,heading,hint)
+            if !s.accounts.contains("Demo") {
+                v.button_box("defaults","Default mail app and hotkeys",.Fill,.Hug,btn,.DefaultMail("status"))
+            }
+            v.text_box("sign-in","Browser sign-in",.Fill,.Hug,heading)
+            v.text_box("port-label","Loopback port",.Fill,.Hug,hint)
+            v.text_field("oauth-port","Automatic",s.oauth_port,ui.FieldSpec {style:field},{move c => Msg.OAuthPortEdit(move c)})
+            v.text_box("port-help","Used for Google and Microsoft sign-in. Leave blank to choose an available port.",.Fill,.Hug,hint)
+            v.row("port-actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                v.button_box("default","Use 9481",.Fill,.Hug,btn,.Act("Default OAuth port"))
+                v.button_box("auto","Automatic",.Fill,.Hug,btn,.Act("Automatic OAuth port"))
+                v.button_box("save","Save port",.Fill,.Hug,primary,.Act("Save OAuth port"))
+            }
+            if !s.accounts.contains("Demo") {
+                v.text_box("notifications","Notifications",.Fill,.Hug,heading)
+                v.col("alerts",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                    notification_settings_view(s,mut v,btn,primary,hint,hint)
+                }
+            }
         } else {
-            v.button_box("disable","Stop sharing with ${s.scans.agent}",.Fill,.Hug,field,.EventScan("disable"))
+            v.text_box("agent","Assistant",.Fill,.Hug,heading)
+            v.text_box("agent-note","Changing agent or model starts a new chat. Your earlier chats stay in History.",.Fill,.Hug,hint)
+            agent_settings(s,mut v,field,btn)
+            v.text_box("events","Calendar suggestions",.Fill,.Hug,heading)
+            if s.scans.agent.is_empty() {
+                v.text_box("scope","When you open a recent personal message that mentions a date or time, share its sender, subject and body once with the selected assistant. This may cost tokens. You review events before saving.",.Fill,.Hug,hint)
+                if s.assistant.settings_loaded && s.assistant.agent!="system" {
+                    v.button_box("enable","Allow sharing with ${s.assistant.agent}",.Fill,.Hug,field,.EventScan("enable"))
+                } else {v.text_box("choose","Choose a specific agent in the assistant first.",.Fill,.Hug,hint)}
+            } else {
+                v.button_box("disable","Stop sharing with ${s.scans.agent}",.Fill,.Hug,field,.EventScan("disable"))
+            }
+            v.text_box("privacy","BloodMail collects no usage analytics. External images require approval.",.Fill,.Hug,hint)
         }
-        v.text_box("privacy","BloodMail collects no usage analytics. External images require approval.",.Fill,.Hug,hint)
-        if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
     }
+    if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
 }
 
 

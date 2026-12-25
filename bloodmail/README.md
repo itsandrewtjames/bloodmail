@@ -111,7 +111,7 @@ Select a connected Google primary calendar when creating a one-off or recurring 
 
 Shift+F5 refreshes available folders for supported accounts. Choose a folder and press F5 to fetch its messages. In Gmail, V opens the label browser and N starts a new label. In IMAP and Outlook, Ctrl+Shift+N creates a folder. Press M twice to review move destinations for the current message.
 
-Use Accounts → Notification settings to turn off alerts or opt into previews. Accounts → About shows a diagnostic report you can review before copying. Checking for updates contacts the public GitHub releases endpoint. Automatic checks start disabled. Install updates manually.
+Use Accounts → Notification settings to turn off alerts or opt into previews. Accounts → About shows a diagnostic report you can review before copying. Checking for updates contacts the public GitHub releases endpoint. Automatic checks start disabled. Source installs link to the release page. Linux installations with a pinned update key can download a verified package after approval and apply it on the next launch with both windows closed. See [signed releases](RELEASES.md).
 
 Use `bloodmail cli --help` for cache commands. For example, `bloodmail cli accounts list --json` lists accounts found in local mail. Close the main app before accessing its locked cache.
 

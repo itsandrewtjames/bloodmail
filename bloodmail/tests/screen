@@ -6,6 +6,7 @@ trap 'kill ${pid:-} ${sw:-} 2>/dev/null || true; wait || true; rm -rf "$tmp"' EX
 export BLOODMAIL_NOTIFICATIONS=0
 export HOME=$tmp XDG_RUNTIME_DIR=$tmp XDG_DATA_HOME=$tmp/data XDG_CONFIG_HOME=$tmp/config XDG_STATE_HOME=$tmp/state
 unset DISPLAY SWAYSOCK WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS HYPRLAND_INSTANCE_SIGNATURE
+unset GTK_THEME COLORFGBG
 export WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_LIBINPUT_NO_DEVICES=1
 if [[ -r /dev/dri/renderD128 ]]; then export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128; fi
 printf 'output * mode %s scale %s\ndefault_border none\n' "${MODE:-1280x800}" "${SCALE:-1}" > "$tmp/sway.conf"
@@ -14,10 +15,19 @@ sw=$!
 for _ in {1..60}; do [[ -S $tmp/wayland-1 ]] && break; sleep .1; done
 export WAYLAND_DISPLAY=wayland-1
 mkdir -p "$tmp/bin"
-printf '#!/bin/sh\necho "[]"\n' > "$tmp/bin/bloodcal"
+printf '#!/bin/sh\nif [ "$1 $2" = "events list" ]; then echo "$4 $6" >>"$HOME/date-ranges"; fi\necho "[]"\n' > "$tmp/bin/bloodcal"
 chmod +x "$tmp/bin/bloodcal"
 printf '#!/bin/sh\necho "$1" > "$HOME/opened-url"\n' > "$tmp/bin/xdg-open"
 chmod +x "$tmp/bin/xdg-open"
+cat > "$tmp/bin/gsettings" <<'MOCK'
+#!/bin/sh
+case "$*" in
+    'get org.gnome.desktop.interface color-scheme') printf "'%s'\n" "${BLOODMAIL_TEST_SCHEME:-prefer-dark}" ;;
+    'get org.gnome.desktop.interface gtk-theme') printf "'%s'\n" "${BLOODMAIL_TEST_GTK_THEME:-Adwaita-dark}" ;;
+    *) exit 1 ;;
+esac
+MOCK
+chmod +x "$tmp/bin/gsettings"
 if [[ -n ${LOCAL_CALENDAR:-} ]]; then
     [[ $LOCAL_CALENDAR = /* ]] || exit 2
     printf '#!/bin/bash\nexec env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_DATA_HOME="$XDG_DATA_HOME" "$LOCAL_CALENDAR" "$@"\n' > "$tmp/bin/bloodcal"
@@ -44,6 +54,8 @@ case ${DATA:-demo} in
         export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_DIR"
         cp tests/demo.json "$tmp/mail.json" ;;
+    ten-accounts)
+        jq '.messages=[range(1;11) as $n | .messages[0] | .account=("gmail:user"+($n|tostring)+"@example.test") | .id=($n|tostring)]' tests/demo.json >"$tmp/mail.json" ;;
     demo) cp tests/demo.json "$tmp/mail.json" ;;
     inline-picture)
         export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
@@ -89,6 +101,29 @@ exit 1
 MS
         chmod +x "$BLOODMAIL_ROOT/providers/bloodmail-provider"
         echo '{"messages":[]}' >"$tmp/mail.json" ;;
+    hey-login|hey-missing)
+        export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_ROOT/providers" "$BLOODMAIL_DIR"
+        cp worker "$BLOODMAIL_ROOT/"
+        echo '{"messages":[]}' > "$tmp/mail.json"
+        ln -s "$(command -v setsid)" "$tmp/bin/setsid"
+        if [[ $DATA == hey-login ]]; then
+            cat >"$tmp/bin/hey" <<'MOCK'
+#!/bin/bash
+set -eu
+case "$*" in
+    'auth login') touch "$HOME/cli-consent" ;;
+    'auth status --json') [[ -f $HOME/cli-consent ]] || exit 1; echo '{"data":{"authenticated":true}}' ;;
+    *) exit 2 ;;
+esac
+MOCK
+            cat >"$BLOODMAIL_ROOT/providers/bloodmail-provider" <<'MOCK'
+#!/bin/bash
+[[ "$*" == "hey profile" && -f $HOME/cli-consent ]] || exit 1
+echo '{"email":"reader@example.test"}'
+MOCK
+            chmod +x "$tmp/bin/hey" "$BLOODMAIL_ROOT/providers/bloodmail-provider"
+        fi ;;
     empty) echo '{"messages":[]}' >"$tmp/mail.json" ;;
     headers)
         jq '.messages[0] |= (.recipient="Alex <alex@example.test>, Lee <lee@example.test>" | .cc="team@example.test" | .replyTo="studio@example.test")' tests/demo.json > "$tmp/mail.json" ;;
@@ -361,8 +396,24 @@ if [[ ${READER_COPY:-} == 1 ]]; then
     jq '.messages[0] |= (.body="First line\nSecond line" | .html="")' "$tmp/mail.json" > "$tmp/input"
     mv "$tmp/input" "$tmp/mail.json"
 fi
+if [[ ${CONTACT_LOCAL_TEST:-0} == 1 ]]; then
+    [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+    mkdir -p "$BLOODMAIL_ROOT/contacts"
+    cp contacts/{carddav,google,discover} "$BLOODMAIL_ROOT/contacts/"
+    python3 -B - <<'PY'
+import sqlite3
+from pathlib import Path
+path=Path.home()/".thunderbird"/"Profiles"/"fixture"
+path.mkdir(parents=True)
+with sqlite3.connect(path/"abook.sqlite") as db:
+    db.execute("CREATE TABLE properties (card TEXT, name TEXT, value TEXT)")
+    db.executemany("INSERT INTO properties VALUES (?,?,?)", [("1","DisplayName","Local Ada"),("1","PrimaryEmail","local@example.test")])
+PY
+fi
 if [[ ${DATA:-} == mailto ]]; then
     "$PREFIX/bin/bloodmail" 'mailto:reader@example.test?subject=Review&body=First%0ASecond' &
+elif [[ ${DATA:-} == hey-missing ]]; then
+    PATH="$tmp/bin" ./bloodmail "$tmp/mail.json" &
 else
     ./bloodmail "$tmp/mail.json" &
 fi
@@ -415,7 +466,7 @@ for k in "${@:2}"; do
         empty-review) wtype -s 180 -k c -s 300 -d 65 "mail@example.test" -k Tab -s 160 "Empty" -k Tab -s 150 -M ctrl -k Return -m ctrl -s 350 -M ctrl -k s -m ctrl -s 450 ;;
         all-refresh)
             [[ $DATA == profiles ]]
-            wtype -s 180 -M alt -k 0 -m alt -s 200 -k F5
+            wtype -s 180 -M ctrl -M alt -k 0 -m alt -m ctrl -s 200 -k F5
             for i in {1..60}; do
                 if jq -e '[.messages[].subject]|sort==["Only mailbox one","Only mailbox two"]' "$tmp/mail.json" >/dev/null; then break; fi
                 sleep .2
@@ -436,8 +487,38 @@ for k in "${@:2}"; do
         account-choose)
             wtype -s 180 -k Return -s 600
             jq -e '.selectedAccount=="imap:2222222222222222"' "$tmp/mail.json.settings" ;;
+        tenth-account)
+            wtype -s 250 -M alt -k 0 -m alt -s 500
+            jq -e '.selectedAccount=="gmail:user10@example.test"' "$tmp/mail.json.settings"
+            wtype -M ctrl -M alt -k 0 -m alt -m ctrl -s 450
+            jq -e '.selectedAccount==""' "$tmp/mail.json.settings" ;;
+        agenda-period)
+            wtype -s 350 -M alt -k c -m alt -s 850 -k Right -s 850 -k h -s 850
+            python3 - "$HOME/date-ranges" <<'DATES'
+import datetime, sys
+with open(sys.argv[1]) as ranges:
+    first, following, previous = [tuple(map(datetime.date.fromisoformat, row.split())) for row in ranges][-3:]
+week = datetime.timedelta(days=7)
+assert previous == first
+assert following == tuple(d + week for d in first)
+assert first[1] - first[0] == datetime.timedelta(days=6)
+DATES
+            ;;
         agenda-day) wtype -s 250 -M alt -k c -m alt -s 400 -k d -s 900 ;;
         second-profile) wtype -s 200 -M alt -k 2 -m alt -s 400 ;;
+        reader-cycle)
+            for choice in Original "Plain text" Reader; do
+                wtype -s 200 -M alt -k r -m alt -s 350
+                jq -e --arg mode "$choice" '.bodyMode==$mode' "$tmp/mail.json.settings"
+            done
+            wtype -s 200 -M ctrl -k minus -m ctrl -s 350
+            jq -e '.bodyPercent==90' "$tmp/mail.json.settings"
+            wtype -s 200 -M ctrl -k 0 -m ctrl -s 350
+            jq -e '.bodyPercent==100' "$tmp/mail.json.settings" ;;
+        reader-details)
+            wtype -s 200 -M alt -k h -m alt -s 350
+            jq -e '.headerDetails==true' "$tmp/mail.json.settings" ;;
+        reader-smaller) wtype -s 200 -M ctrl -k minus -m ctrl -s 350 ;;
         zoom-restart)
             wtype -s 200 -M ctrl -k equal -m ctrl -s 450
             jq -e ".bodyPercent == 110" "$tmp/mail.json.settings"
@@ -448,6 +529,28 @@ for k in "${@:2}"; do
             wtype -s 200 -M ctrl -k equal -m ctrl -s 450
             jq -e ".bodyPercent == 120" "$tmp/mail.json.settings" ;;
         preferences) wtype -s 200 -M ctrl -k comma -m ctrl -s 300 ;;
+        prefs-mail) wtype -s 200 -M ctrl -k 2 -m ctrl -s 450 ;;
+        prefs-agent) wtype -s 200 -M ctrl -k 3 -m ctrl -s 450 ;;
+        prefs-about) wtype -s 200 -M ctrl -k 4 -m ctrl -s 450 ;;
+        appearance-cycle)
+            for choice in '2:System' '3:Light' '4:Dark' '1:Omarchy'; do
+                wtype -k "${choice%%:*}" -s 350
+                for attempt in {1..40}; do
+                    jq -e --arg mode "${choice#*:}" '.appearance==$mode' "$tmp/mail.json.settings" >/dev/null 2>&1 && break
+                    sleep .05
+                done
+                jq -e --arg mode "${choice#*:}" '.appearance==$mode' "$tmp/mail.json.settings"
+            done ;;
+        help-scroll)
+            wtype -s 300 -k Home -s 650
+            grim "$tmp/help-top.png"
+            wtype -k End -s 650
+            grim "$tmp/help-bottom.png"
+            ! cmp -s "$tmp/help-top.png" "$tmp/help-bottom.png"
+            wtype -k Home -s 650
+            grim "$tmp/help-return.png"
+            ! cmp -s "$tmp/help-return.png" "$tmp/help-bottom.png"
+            ;;
         light) wtype -s 150 -k 3 -s 300; jq -e ' .appearance=="Light"' "$tmp/mail.json.settings" ;;
         suggest-servers) wtype -s 150 -d 45 "alex@icloud.com" -s 180 -M alt -k s -m alt -s 400 ;;
         disable-notices) wtype -s 180 -k space -s 400; jq -e ".newMail==false" "$BLOODMAIL_DIR/notification-settings.json" ;;
@@ -598,6 +701,15 @@ SIGNATURE
         open-mail)
             wtype -s 250 -k l -s 300 -k Return -s 300 -M ctrl -k Return -m ctrl -s 500
             test ! -e "$tmp/opened-url" ;;
+        verify-hey)
+            [[ ( $DATA == hey-login || $DATA == hey-missing ) && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 500 -M ctrl -k Return -m ctrl -s 1600
+            if [[ $DATA == hey-login ]]; then
+                jq -e '.account=="reader@example.test"' "$BLOODMAIL_DIR/hey.profile"
+            else
+                grep -Fx 'https://github.com/basecamp/hey-cli' "$HOME/opened-url"
+                test ! -e "$BLOODMAIL_DIR/hey.profile"
+            fi ;;
         thread-edit)
             [[ $DATA == cloud && ${THREAD_CARD:-0} == 1 && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 1900 -M alt -k d -m alt -s 2000 ;;
@@ -626,6 +738,13 @@ SIGNATURE
         settings-return) wtype -s 180 -M ctrl -k comma -m ctrl -s 350 -k Escape -s 320 ;;
         read-down) wtype -s 250 -M shift -k j -m shift -s 400 ;;
         read-up) wtype -s 250 -M shift -k k -m shift -s 400 ;;
+        assistant-copy)
+            [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 300 -d 70 "/diagnose" -s 250 -k Return -s 500 -M ctrl -M shift -k c -m shift -m ctrl -s 500
+            timeout 3 wl-paste -n >"$tmp/diagnosis"
+            grep -Fq 'No provider request was made' "$tmp/diagnosis"
+            grep -Fq 'Cached messages:' "$tmp/diagnosis"
+            ! grep -Eqi '(@|Lakefront|Maya|studio review)' "$tmp/diagnosis" ;;
         slash-command) wtype -s 150 -k slash -s 200 -k Down -s 220 -k Return -s 300 ;;
         move-dialog)
             wtype -s 200 -k m -s 300 -k m -s 2200 -M alt -k 1 -m alt -s 350
@@ -760,6 +879,35 @@ MOCK
             jq -e '.messages[0] | .fromAddress=="writer@example.test" and .replyTo=="replies@example.test" and .recipient=="maya@example.test" and .cc=="team@example.test" and (.body | startswith("Edited"))' "$tmp/mail.json" ;;
         alias) wtype -s 200 -M ctrl -k r -m ctrl -s 1800 -M alt -k 1 -m alt -s 300 -M ctrl -k Return -m ctrl -s 250 ;;
         sender) wtype -s 200 -M alt -k s -m alt -s 300 ;;
+        contact-local)
+            [[ ${CONTACT_LOCAL_TEST:-0} == 1 && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 250 -M alt -k p -m alt -s 400 -M alt -k l -m alt -s 400
+            [[ ! -e $BLOODMAIL_DIR/local-contacts.json ]]
+            wtype -M ctrl -k Return -m ctrl -s 600
+            for attempt in {1..36}; do
+                jq -e '.accounts.imap.enabled and .accounts.imap.contacts[0].email=="local@example.test" and (.accounts|keys==["imap"])' "$BLOODMAIL_DIR/local-contacts.json" >/dev/null 2>&1 && break
+                sleep .1
+            done
+            jq -e '.accounts.imap.enabled and .accounts.imap.contacts[0].email=="local@example.test" and (.accounts|keys==["imap"])' "$BLOODMAIL_DIR/local-contacts.json"
+            python3 -B - <<'PY'
+import sqlite3
+from pathlib import Path
+with sqlite3.connect(Path.home()/".thunderbird/Profiles/fixture/abook.sqlite") as db:
+    db.execute("INSERT INTO properties VALUES ('2','PrimaryEmail','second@example.test')")
+PY
+            wtype -M alt -k l -m alt -s 600
+            for attempt in {1..36}; do
+                jq -e '.accounts.imap.contacts|length==2' "$BLOODMAIL_DIR/local-contacts.json" >/dev/null 2>&1 && break
+                sleep .1
+            done
+            jq -e '.accounts.imap.contacts|length==2' "$BLOODMAIL_DIR/local-contacts.json"
+            wtype -M alt -M shift -k l -m shift -m alt -s 600
+            for attempt in {1..36}; do
+                jq -e '(.accounts|has("imap")|not)' "$BLOODMAIL_DIR/local-contacts.json" >/dev/null 2>&1 && break
+                sleep .1
+            done
+            jq -e '(.accounts|has("imap")|not)' "$BLOODMAIL_DIR/local-contacts.json"
+            ;;
         contacts) wtype -s 200 -M alt -k p -m alt -s 300 ;;
         contact-bcc) wtype -s 200 -M alt -k 3 -m alt -s 250 ;;
         contact-cc) wtype -s 200 -M alt -k 2 -m alt -s 250 ;;
@@ -824,7 +972,7 @@ MOCK
             jq -e '[.messages[]|select(.id|startswith("batch"))]|length==5' "$tmp/mail.json" ;;
         unified-search)
             [[ $DATA == profiles ]]
-            wtype -s 250 -M alt -k 0 -m alt -s 250 -k slash -s 350 -d 90 forest -s 350 -M ctrl -k Return -m ctrl
+            wtype -s 250 -M ctrl -M alt -k 0 -m alt -m ctrl -s 250 -k slash -s 350 -d 90 forest -s 350 -M ctrl -k Return -m ctrl
             count=2
             if [[ ${FAIL_SEARCH:-} == once ]]; then count=1; fi
             for round in 1 2 3; do

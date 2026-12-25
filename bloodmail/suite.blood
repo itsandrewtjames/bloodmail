@@ -21,17 +21,47 @@ fn load_widget_agenda() -> Option<Agenda> needs { std.sys.Process } {
     } catch { _ => .None }
 }
 
-fn load_agenda() -> Option<Agenda> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+fn show_agenda(mut s:State,first:std.time.Date) needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Env} {
+    calendar_open(mut s,first,"agenda")
+    s.agenda_index=0
+    s.panel="Calendar"
+    s.agenda=.None
+    refresh_agenda(mut s)
+}
+
+fn refresh_agenda(mut s:State) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    let feed=load_agenda(s.month.day,s.month.rows.clone())
+    let index=0u64
+    if s.agenda is .Some(previous) && s.agenda_index<previous.events.len() {
+        let old=previous.events[s.agenda_index]
+        for i in 0..feed.events.len() {
+            let row=feed.events[i]
+            if row.eventId==old.eventId && row.sourceId==old.sourceId && row.date==old.date && row.time==old.time {index=i;break}
+        }
+    }
+    s.agenda_index=index
+    s.agenda=if feed.events.is_empty() && feed.tasks.is_empty() && !s.month.error.is_empty() {.None} else {.Some(feed)}
+}
+
+fn agenda_period(first:std.time.Date,step:i64) -> std.time.Date {
+    std.time.add_days(first,7*step)
+}
+
+test "agenda navigation retains a full week over the year boundary" {
+    let first=std.time.Date {year:2026,month:12,day:30}
+    let next=agenda_period(first,1)
+    let (from,to)=google_calendar_range(first,"agenda")
+    assert from=="2026-12-30" && to=="2027-01-05"
+    assert std.time.format_date(next)=="2027-01-06"
+    assert std.time.format_date(agenda_period(next,-1))=="2026-12-30"
+}
+
+fn load_agenda(first:std.time.Date,events:Vec<MonthEvent>) -> Agenda needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
     let today=local_day()
-    let raw=calendar_call(["events","list","--from",std.time.format_date(today),"--to",std.time.format_date(std.time.add_days(today,6))])
-    let .Some(data)=raw else {return .None}
-    let events=try {std.json.decode<Vec<MonthEvent>>(data)?} catch { _ => return .None }
     let widget=load_widget_agenda()
-    let prefs=calendar_preferences_read()
     let now=std.time.days_from_civil(today)*1440+calendar_now_minute()
     let appointments=Vec.new<Appointment>()
     for e in events {
-        if calendar_source_hidden(prefs,calendar_source_id(e)) {continue}
         let date=try {std.time.parse_date(e.date)?} catch { _ => continue }
         let start=std.time.days_from_civil(date)*1440+(if e.allDay {0i64} else {calendar_minute(e.time)})
         let last=if e.endDate.is_empty() {date} else {try {std.time.parse_date(e.endDate)?} catch { _ => date }}
@@ -40,8 +70,8 @@ fn load_agenda() -> Option<Agenda> needs { std.sys.Process, std.sys.Clock, std.s
             let finish=std.time.days_from_civil(last)*1440+n
             if n>=0 && finish>start {finish} else {start+60}
         }
-        let meeting=""
-        if widget is .Some(feed) {
+        let meeting=if google_calendar_meet_url(e.conferenceUrl) {e.conferenceUrl.clone()} else {""}
+        if meeting.is_empty() && !e.sourceId.starts_with("gcal:") && ms_calendar_event_id(e.sourceId).is_none() && widget is .Some(feed) {
             let matches=0u64
             for other in events {
                 if other.title==e.title && other.date==e.date && other.time==e.time && other.calendar==e.calendar {matches+=1}
@@ -62,11 +92,31 @@ fn load_agenda() -> Option<Agenda> needs { std.sys.Process, std.sys.Clock, std.s
             location:e.location.clone(),recurring:e.recurring,inProgress: !e.allDay && start<=now && now<end,
             finished:end<=now,meeting})
     }
-    let tasks=if widget is .Some(feed) {feed.tasks.clone()} else {[]}
-    .Some(Agenda {events:appointments,tasks})
+    let tasks=Vec.new<Appointment>()
+    if widget is .Some(feed) {
+        let start=std.time.format_date(first)
+        let last=std.time.format_date(std.time.add_days(first,6))
+        for task in feed.tasks {
+            if task.date>=start && task.date<=last {tasks.push(task.clone())}
+        }
+    }
+    appointments.sort_by(|a,b| {
+        if a.date!=b.date {return std.text.cmp(a.date,b.date)}
+        if a.allDay!=b.allDay {return if a.allDay {.Less} else {.Greater}}
+        std.text.cmp(a.time,b.time)
+    })
+    Agenda {events:appointments,tasks}
 }
 
 fn draw_agenda(s: State, mut v: ui.View<Msg>, label: ui.StyleId, btn: ui.StyleId) {
+    let first=std.time.format_date(s.month.day)
+    let last=std.time.format_date(std.time.add_days(s.month.day,6))
+    v.row("period",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+        v.button_box("previous","‹",.Hug,.Hug,btn,.AgendaPeriod(-1))
+        v.text_box("range","${first} – ${last}",.Fill,.Hug,label)
+        v.button_box("today","Today",.Hug,.Hug,btn,.AgendaPeriod(0))
+        v.button_box("next","›",.Hug,.Hug,btn,.AgendaPeriod(1))
+    }
     if s.agenda is .Some(feed) {
         v.scroll("week",ui.Box {w:.Fill,h:.Fill,gap:10.0}) { mut v =>
             if feed.events.is_empty() && feed.tasks.is_empty() { v.text("empty","No events or tasks due this week",label) }
@@ -91,7 +141,7 @@ fn draw_agenda(s: State, mut v: ui.View<Msg>, label: ui.StyleId, btn: ui.StyleId
             }
         }
     } else { v.text_box("error","BloodCal agenda unavailable. Install BloodCal to connect your calendars.",.Fill,.Hug,label) }
-    v.button_box("month","Month view",.Fill,.Hug,btn,.Month(0))
+    v.button_box("month","Month view",.Fill,.Hug,btn,.CalendarOption("view|month"))
     v.button_box("full","Open BloodCal",.Fill,.Hug,btn,.OpenCalendar)
 }
 

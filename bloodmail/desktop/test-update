@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Only disposable keys, a fake curl, a fake app and a temporary installation."""
+import fcntl
+import io
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+SOURCE = Path(__file__).resolve().parents[1]
+
+
+class UpdateTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.app = self.base / "lib/bloodmail"
+        (self.app / "desktop").mkdir(parents=True)
+        self.data = self.base / "data/bloodmail"
+        self.data.mkdir(parents=True)
+        self.env = dict(PATH=str(self.base) + ":" + os.environ["PATH"],
+                        HOME=str(self.base), XDG_DATA_HOME=str(self.data.parent))
+        for name in ("run-linux", "worker", "desktop/update", "VERSION"):
+            shutil.copy2(SOURCE / name, self.app / name)
+        (self.app / "ARCH").write_text(platform.machine())
+        (self.app / "bloodmail").write_text('#!/bin/sh\necho original\n')
+        (self.app / "bloodmail").chmod(0o755)
+        curl = self.base / "curl"
+        curl.write_text("""#!/usr/bin/env bash
+set -eu
+case "${!#}" in
+  https://api.github.com/repos/itsandrewtjames/bloodmail/releases*)
+    echo '[{"draft":false,"prerelease":false,"tag_name":"v9.0.0"}]'; exit ;;
+  https://github.com/itsandrewtjames/bloodmail/releases/download/v9.0.0/bloodmail-linux-*.tar.gz.sig) file=signature ;;
+  https://github.com/itsandrewtjames/bloodmail/releases/download/v9.0.0/bloodmail-linux-*.tar.gz) file=package ;;
+  *) exit 2 ;;
+esac
+while [[ $1 != --output ]]; do shift; done
+cp "$HOME/$file" "$2"
+""")
+        curl.chmod(0o755)
+        self.invoke("openssl","genpkey","-algorithm","EC","-pkeyopt","ec_paramgen_curve:P-256","-out","key")
+        self.invoke("openssl","pkey","-in","key","-pubout","-out",str(self.app/"update.pem"))
+
+    def invoke(self, *args, ok=True):
+        result = subprocess.run(args, env=self.env, cwd=self.base, capture_output=True, text=True, timeout=12)
+        self.assertEqual(result.returncode == 0, ok, result.stderr)
+        return result.stdout.strip()
+
+    def package(self, bad=None):
+        with tarfile.open(self.base / "package","w:gz") as out:
+            for item in self.app.rglob("*"):
+                if not item.is_file() or item.name=="update.pem":
+                    continue
+                path = item.relative_to(self.app).as_posix()
+                content = {"VERSION": b"9.0.0", "bloodmail":b"#!/bin/sh\necho updated\n"}.get(path,item.read_bytes())
+                if bad=="wrong-arch" and path=="ARCH":
+                    content = b"wrong"
+                if bad=="path" and path=="worker":
+                    path = "../outside"
+                info = tarfile.TarInfo(path)
+                info.mode = item.stat().st_mode & 0o777
+                info.size = len(content)
+                out.addfile(info,io.BytesIO(content))
+        self.invoke("openssl","dgst","-sha256","-sign","key","-out","signature","package")
+
+    def stage(self,ok=True):
+        (self.data / "job-2.request").write_text("v9.0.0")
+        self.invoke(self.app/"worker","2","stage-release","application",ok=ok)
+
+    def test_requires_consent_and_closed_windows(self):
+        self.invoke(self.app/"worker","1","check-release","application")
+        self.assertEqual((self.data/"job-1.ready").read_text(),"offer:v9.0.0")
+        self.assertFalse((self.app.parent/".bloodmail-update").exists())
+        self.package()
+        self.stage()
+        with (self.data/"mail.json.window.lock").open("w") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            self.assertEqual(self.invoke(self.app/"run-linux"),"original")
+        self.assertEqual(self.invoke(self.app/"run-linux"),"updated")
+        self.assertEqual((self.app/"VERSION").read_text(),"9.0.0")
+        self.stage(ok=False)
+
+    def test_tamper_before_and_after_stage(self):
+        self.package()
+        (self.base/"signature").write_bytes(b"invalid")
+        self.stage(ok=False)
+        self.package()
+        self.stage()
+        (self.app.parent/".bloodmail-update/package.tar.gz").write_bytes(b"invalid")
+        self.assertEqual(self.invoke(self.app/"run-linux"),"original")
+        self.stage()
+        self.assertEqual(self.invoke(self.app/"run-linux"),"updated")
+
+    def test_reject_path(self):
+        self.package("path")
+        self.stage(ok=False)
+        self.assertEqual(self.invoke(self.app/"run-linux"),"original")
+        self.assertFalse((self.app.parent/"outside").exists())
+
+    def test_reject_architecture(self):
+        self.package("wrong-arch")
+        self.stage(ok=False)
+        self.assertEqual(self.invoke(self.app/"run-linux"),"original")
+
+
+if __name__=="__main__":
+    unittest.main()

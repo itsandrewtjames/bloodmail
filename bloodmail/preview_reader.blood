@@ -113,7 +113,7 @@ fn reader_preview_launch(mut s: State, m: Letter) -> bool needs {std.sys.Env,std
 
 fn reader_preview_record(mut s: State, items: Vec<AttachmentPart>) {
     for part in items {
-        if s.reader_preview.entries.len()>=12 {break}
+        if s.reader_preview.entries.len()>=256 {break}
         if reader_picture(part) {s.reader_preview.entries.push(ReaderThumbnail {part:part.clone()})}
     }
 }
@@ -175,7 +175,7 @@ fn poll_reader_preview(mut s: State) needs {std.sys.Fs,std.sys.Clock,std.sys.Env
             let result=try {std.json.decode<ReaderThumbnailResults>(std.sys.Fs.read_regular_bounded_nofollow(ready,65536)?.to_str()?)?}
                 catch {_=>ReaderThumbnailResults {}}
             for item in result.entries {
-                if item.index>=12 || item.index!=s.reader_preview.entries.len() || !reader_picture(item.part) {continue}
+                if item.index>=256 || item.index!=s.reader_preview.entries.len() || !reader_picture(item.part) {continue}
                 let cache=if item.width>0 && item.height>0 && item.width<=384 && item.height<=384 {"${job}.thumb-${item.index}"} else {""}
                 s.reader_preview.entries.push(ReaderThumbnail {part:item.part.clone(),cache,width:item.width,height:item.height})
             }
@@ -225,7 +225,7 @@ fn poll_reader_preview(mut s: State) needs {std.sys.Fs,std.sys.Clock,std.sys.Env
 }
 
 fn reader_preview_open(mut s: State, index: u64) {
-    if !s.reader_preview.job.is_empty() || index>=s.reader_preview.entries.len() || s.rows.is_empty() || s.selected>=s.rows.len() {return}
+    if !s.reader_preview.job.is_empty() || !s.attachments.job.is_empty() || index>=s.reader_preview.entries.len() || s.rows.is_empty() || s.selected>=s.rows.len() {return}
     let m=s.mail.messages[reader_index(s)]
     if !reader_preview_matches(s,m) {return}
     let items=Vec.new<AttachmentPart>()
@@ -285,7 +285,10 @@ fn reader_thumbnails(s: State, mut v: ui.View<Msg>, m: Letter,embedded:Vec<u64>)
     }
     let per_row=std.num.max(1u64,((v.width()+6.0)/70.0).to_u64())
     let gallery=Vec.new<u64>()
-    for i in 0..s.reader_preview.entries.len() {if !embedded.contains(i) {gallery.push(i)}}
+    for i in 0..s.reader_preview.entries.len() {
+        if gallery.len()>=12 {break}
+        if !embedded.contains(i) {gallery.push(i)}
+    }
     let count=gallery.len()
     let line=0u64
     while line<count {
@@ -306,7 +309,7 @@ fn reader_thumbnails(s: State, mut v: ui.View<Msg>, m: Letter,embedded:Vec<u64>)
     }
 }
 
-test "reader thumbnails cap pictures, retain type tiles and isolate identities" {
+test "reader thumbnails retain gallery metadata beyond the strip and isolate identities" {
     provide {std.sys.Host} {
         let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
         let m=Letter {id:"one",account:"graph",sender:"A",subject:"S",body:""}
@@ -318,7 +321,7 @@ test "reader thumbnails cap pictures, retain type tiles and isolate identities" 
         parts.push(AttachmentPart {part:"3",name:"notes.pdf",contentType:"application/pdf",size:10})
         for i in 0..20u64 {parts.push(AttachmentPart {part:"${i}",name:"photo.png",contentType:"image/png",size:10})}
         reader_preview_record(mut s,parts)
-        assert s.reader_preview.entries.len()==12
+        assert s.reader_preview.entries.len()==22
         assert reader_type_label(s.reader_preview.entries[0].part)=="JPG"
         assert reader_type_label(s.reader_preview.entries[1].part)=="HEIC"
         assert reader_preview_matches(s,m)
