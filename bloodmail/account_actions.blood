@@ -71,6 +71,7 @@ fn finish_disconnect(mut s:State,ok:bool,path:str) needs {std.sys.Fs,std.sys.Env
 }
 
 fn account_settings(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let destructive=destructive_control(mut v,s.theme)
     let provider=account_title(s,s.managed)
     v.text_box("name",provider,.Fill,.Hug,hint)
     if s.panel=="Disconnect mailbox?" {
@@ -81,15 +82,17 @@ fn account_settings(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.Style
             v.text_box("cli","This signs out the shared HEY CLI, including other apps using that session.",.Fill,.Hug,hint)
         }
         v.button_box("cancel","Keep connected",.Fill,.Hug,primary,.AccountAction(.Cancel))
-        v.button_box("disconnect","Disconnect mailbox",.Fill,.Hug,field,.AccountAction(.Confirm))
+        v.button_box("disconnect","Disconnect mailbox",.Fill,.Hug,destructive,.AccountAction(.Confirm))
     } else {
-        v.button_box("names","Customize mailbox names…",.Fill,.Hug,primary,.AccountAction(.Customize))
-        v.button_box("edit","Sign in or edit settings",.Fill,.Hug,primary,.AccountAction(.Edit))
-        if !s.offline.contains(s.managed) {
-            v.button_box("sync","Refresh this mailbox",.Fill,.Hug,field,.Sync(s.managed.clone()))
-            v.button_box("disconnect","Disconnect…",.Fill,.Hug,field,.AccountAction(.Disconnect))
+        let online= !s.offline.contains(s.managed)
+        let names=if mailbox_identity_names_sender(s.managed) {"Mailbox and sender names…"} else {"Mailbox name…"}
+        managed_option(mut v,"names",names,"N",field,hint,.AccountAction(.Customize))
+        managed_option(mut v,"edit",if online {"Connection settings…"} else {"Reconnect…"},"E",if online {field} else {primary},hint,.AccountAction(.Edit))
+        if online {
+            managed_option(mut v,"sync","Refresh mailbox","R",field,hint,.Sync(s.managed.clone()))
+            managed_option(mut v,"disconnect","Disconnect…","D",destructive,hint,.AccountAction(.Disconnect))
         } else if s.cleanup.contains(s.managed) {
-            v.button_box("retry","Retry credential cleanup…",.Fill,.Hug,field,.AccountAction(.Disconnect))
+            managed_option(mut v,"retry","Retry credential cleanup…","D",destructive,hint,.AccountAction(.Disconnect))
         }
     }
     v.text_box("status",s.notice,.Fill,.Hug,hint)

@@ -1,0 +1,224 @@
+namespace bloodmail
+
+extern service MailTransfer {
+    fn transfer(host:u64,op:u64,mut out:[u8]) -> u64 = "blood_ui_mail_transfer"
+    fn save(path:[u8],data:[u8]) -> i64 = "blood_ui_mail_save"
+    fn local(path:[u8]) -> u64 = "blood_ui_mail_local"
+    fn identity(path:[u8]) -> u64 = "blood_ui_mail_identity"
+    fn remove(path:[u8],ino:u64) -> u64 = "blood_ui_mail_remove"
+}
+
+struct TransferFile {
+    path:str
+    inode:u64
+}
+
+fn transfer_uri(raw:str) -> Option<str> {
+    if raw.len()>4096 || !lower(raw).starts_with("file://") {return .None}
+    let start=7u64
+    if lower(raw).starts_with("file://localhost/") {start=16}
+    if start>=raw.len() || raw.byte(start)!=47 {return .None}
+    let bytes=std.bytes.Bytes.new()
+    let i=start
+    while i<raw.len() {
+        let c=raw.byte(i)
+        if c==37 {
+            if i+2>=raw.len() {return .None}
+            let .Some(a)=hex_digit(raw.byte(i+1)) else {return .None}
+            let .Some(b)=hex_digit(raw.byte(i+2)) else {return .None}
+            let decoded=a*16u8+b
+            if decoded<32 || decoded==127 || decoded==47 || decoded==92 {return .None}
+            bytes.push_byte(decoded)
+            i+=3
+        } else {
+            if c<32 || c==127 || c==35 || c==63 || c==92 {return .None}
+            bytes.push_byte(c)
+            i+=1
+        }
+    }
+    let path=try {bytes.to_str()?.clone()} catch {_=>return .None}
+    if path.len()>4095 {return .None}
+    let tail=path[1..].clone()
+    for part in tail.split("/") {
+        if part.is_empty() || part=="." || part==".." {return .None}
+    }
+    .Some(path)
+}
+
+fn transfer_paths(raw:str) -> Option<Vec<str>> {
+    if raw.len()>65536 {return .None}
+    let paths=Vec.new<str>()
+    for line in raw.replace("\r\n","\n").split("\n") {
+        if line.is_empty() || line.starts_with("#") {continue}
+        let .Some(path)=transfer_uri(line) else {return .None}
+        if !paths.contains(path) {paths.push(path)}
+        if paths.len()>32 {return .None}
+    }
+    if paths.is_empty() {.None} else {.Some(move paths)}
+}
+
+fn transfer_add(mut s:State,raw:str) needs {MailTransfer,std.sys.Fs} {
+    let .Some(paths)=transfer_paths(raw) else {
+        s.notice="Only local file links can be attached."
+        return
+    }
+    let combined=s.picker.files.clone()
+    for path in paths {
+        if MailTransfer.local(std.bytes.of_str(path))!=1 {
+            s.notice="A dropped file is unavailable or is a link."
+            return
+        }
+        if !combined.contains(path) {combined.push(path.clone())}
+    }
+    let error=attachment_problem(combined,0,0)
+    if !error.is_empty() {s.notice=error;return}
+    s.picker.files=move combined
+    s.dirty=true
+    s.notice="Files attached."
+}
+
+fn transfer_image_valid(kind:u64,bytes:[u8]) -> bool {
+    if kind==2 && bytes.len()>=8 {
+        return bytes[0]==137 && bytes[1]==80 && bytes[2]==78 && bytes[3]==71 &&
+            bytes[4]==13 && bytes[5]==10 && bytes[6]==26 && bytes[7]==10
+    }
+    if kind==3 && bytes.len()>=3 {return bytes[0]==255 && bytes[1]==216 && bytes[2]==255}
+    if kind==4 && bytes.len()>=12 {
+        return bytes[0]==82 && bytes[1]==73 && bytes[2]==70 && bytes[3]==70 &&
+            bytes[8]==87 && bytes[9]==69 && bytes[10]==66 && bytes[11]==80
+    }
+    false
+}
+
+fn transfer_save_image(mut s:State,kind:u64,bytes:[u8]) needs {MailTransfer,std.sys.Env,std.sys.Fs,std.sys.Random} {
+    if !transfer_image_valid(kind,bytes) {s.notice="The clipboard image is invalid.";return}
+    let error=attachment_problem(s.picker.files,1,bytes.len())
+    if !error.is_empty() {s.notice=error;return}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {s.notice="Cannot save the clipboard image.";return}
+    let ext=if kind==2 {"png"} else if kind==3 {"jpg"} else {"webp"}
+    let token=""
+    let digits="0123456789abcdef"
+    for _ in 0..32u64 {
+        let n=try {std.rand.below(16u64)?} catch {_=>{s.notice="Cannot save the clipboard image.";return}}
+        token.push(digits[n..n+1])
+    }
+    let path=std.path.join(dir,"clipboard-${token}.${ext}")
+    if MailTransfer.save(std.bytes.of_str(path),bytes)!=1 {s.notice="Cannot save the clipboard image privately.";return}
+    let inode=MailTransfer.identity(std.bytes.of_str(path))
+    if inode!=0 {s.transfer_owned.push(TransferFile {path:path.clone(),inode})}
+    s.picker.files.push(path)
+    s.dirty=true
+    s.notice="Clipboard image attached."
+}
+
+// Retain a file whenever a saved draft or recovery file may reference it.
+fn transfer_box_uses(path:str,file:str) -> bool needs {std.sys.Fs} {
+    let exists=try {std.sys.Fs.exists(path)?} catch {_=>return true}
+    if !exists {return false}
+    let .Some(boxed)=read_box(path) else {return true}
+    for message in boxed.messages {
+        if message.localFiles.contains(file) {return true}
+    }
+    false
+}
+
+fn transfer_release(mut s:State,file:str) needs {MailTransfer,std.sys.Fs} {
+    let kept=Vec.new<TransferFile>()
+    for item in s.transfer_owned {
+        if item.path!=file {kept.push(item.clone());continue}
+        let used=transfer_box_uses(s.path,file) || transfer_box_uses("${s.path}.recover",file) ||
+            transfer_box_uses("${s.path}.window",file) || transfer_box_uses("${s.path}.returned",file)
+        if used || MailTransfer.remove(std.bytes.of_str(file),item.inode)!=1 {kept.push(item.clone())}
+    }
+    s.transfer_owned=move kept
+}
+
+fn transfer_discard(mut s:State) needs {MailTransfer,std.sys.Fs} {
+    let owned=s.transfer_owned.clone()
+    for item in owned {transfer_release(mut s,item.path)}
+    s.transfer_owned=[]
+}
+
+// This is called only by an explicit paste command in the body.
+fn compose_transfer_paste(mut s:State) -> bool needs {MailTransfer,ui.WindowHost,std.sys.Env,std.sys.Fs,std.sys.Random} {
+    if s.panel!="Compose" || s.compose_focus<5 || !s.placed_focus.is_empty() || s.line>=s.lines.len() {return false}
+    provide {std.mem.Arena} {
+        let empty:[u8]=std.slice.new<u8>(0,0)
+        let kind=MailTransfer.transfer(s.image_host,0,mut empty)
+        if kind>=1 && kind<=4 {
+            let cap=if kind==1 {65536u64} else {compose_file_cap()}
+            let data:[u8]=std.slice.new<u8>(cap,0)
+            let got=MailTransfer.transfer(s.image_host,kind,mut data)
+            if got==0 || got>cap {s.notice="Cannot read the clipboard attachment.";return false}
+            if kind==1 {
+                let raw=try {std.bytes.to_str(data[0..got])?.clone()} catch {_=>""}
+                transfer_add(mut s,raw)
+            } else {transfer_save_image(mut s,kind,data[0..got])}
+            return false
+        }
+        let .Some(text)=ui.engine.host_clipboard_read(s.image_host) else {return false}
+        let current=s.lines[s.line].clone()
+        let c=ui.FieldChange {operation:.Paste,text,selection:current.selection}
+        if !paste_paragraphs(mut s,s.line,0,c) {
+            let prior=current.value.clone()
+            paragraph_change(mut s.lines[s.line],0,c)
+            if prior!=s.lines[s.line].value {s.dirty=true}
+        }
+        true
+    }
+}
+
+// Only completed drops are polled. Selection contents are never read here.
+fn compose_transfer_drop(mut s:State) needs {MailTransfer,std.sys.Fs} {
+    provide {std.mem.Arena} {
+        let empty:[u8]=std.slice.new<u8>(0,0)
+        let n=MailTransfer.transfer(s.image_host,5,mut empty)
+        if n==0 || n>65536 {return}
+        let data:[u8]=std.slice.new<u8>(n,0)
+        let got=MailTransfer.transfer(s.image_host,6,mut data)
+        if got!=n || s.panel!="Compose" {return}
+        let raw=try {std.bytes.to_str(data)?.clone()} catch {_=>""}
+        transfer_add(mut s,raw)
+    }
+}
+
+test "local transfer URI lists reject remote, ambiguous, and unsafe paths" {
+    assert transfer_uri("file:///tmp/hello%20world.txt") is .Some("/tmp/hello world.txt")
+    assert transfer_uri("file://localhost/tmp/%E6%97%A5.txt") is .Some("/tmp/日.txt")
+    for uri in ["https://example.org/file","file://server/tmp/a","file:///tmp/../a","file:///tmp/%2e%2e/a","file:///tmp/a%2fb","file:///tmp/%00a","file:///tmp/a?x","file:///tmp/a#x","file:///tmp//a","file:///tmp/%FF"] {
+        assert transfer_uri(uri) is .None
+    }
+    let .Some(paths)=transfer_paths("# comment\r\nfile:///tmp/a\r\nfile:///tmp/a\r\nfile:///tmp/b\r\n") else {return}
+    assert paths.len()==2
+    assert transfer_paths("file:///tmp/a\nhttps://example.org/b") is .None
+}
+
+test "clipboard raster types require matching signatures" {
+    assert transfer_image_valid(2,[137u8,80,78,71,13,10,26,10])
+    assert transfer_image_valid(3,[255u8,216,255])
+    assert transfer_image_valid(4,[82u8,73,70,70,0,0,0,0,87,69,66,80])
+    assert !transfer_image_valid(2,[255u8,216,255])
+}
+
+test "clipboard cleanup keeps saved references and removes only its owned file" {
+    provide {std.sys.Host,MailTransfer} {
+        let tmp=std.r#test.TempDir.with_prefix("bloodmail_transfer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"clipboard.png")
+        let box=std.path.join(tmp.path(),"mail.json")
+        assert MailTransfer.save(std.bytes.of_str(file),std.bytes.of_str("synthetic"))==1
+        let inode=MailTransfer.identity(std.bytes.of_str(file))
+        assert inode!=0
+        let s=State {path:box.clone(),theme:dark_palette(),mail:Mailbox {},
+            transfer_owned:[TransferFile {path:file.clone(),inode}]}
+        let message=Letter {id:"draft",sender:"Me",subject:"Test",body:"",folder:"Drafts",localFiles:[file.clone()]}
+        assert write_box(box,Mailbox {messages:[message]})
+        transfer_release(mut s,file)
+        assert s.transfer_owned.len()==1
+        assert MailTransfer.identity(std.bytes.of_str(file))==inode
+        assert write_box(box,Mailbox {})
+        transfer_release(mut s,file)
+        assert s.transfer_owned.is_empty()
+        assert MailTransfer.identity(std.bytes.of_str(file))==0
+    }
+}

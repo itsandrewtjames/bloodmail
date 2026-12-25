@@ -23,6 +23,10 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
     let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
     let token = "${std.time.wall_ns()}"
     let path = "${dir}/job-${token}"
+    if op=="watch-inbox" {
+        let limit=std.num.clamp(s.page_size,10i64,100i64)
+        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str("${limit}"))?} catch {_=>return false}
+    }
     if calendar && op!="calendar-accounts" {
         let data=CalendarAccessRequest {email:if op=="calendar-enable" {s.access.additional.clone()} else if op=="calendar-logout" {s.access.disconnect.clone()} else {lower(s.access.email.value.trim())},
             client:if op=="calendar-login" {s.access.client.value.trim().clone()} else {""}}
@@ -138,7 +142,7 @@ fn merge_at(old:Mailbox,fresh:Mailbox,now:i64) -> Mailbox {
 
 fn merge_snapshot(old:Mailbox,fresh:Mailbox,now:i64,account:str,operation:str) -> Mailbox {
     let scope=verified_scope(fresh,account,operation)
-    let result = Mailbox {indexes:old.indexes.clone(),heyLabels:old.heyLabels.clone(),reverse:old.reverse.clone()}
+    let result = Mailbox {proposalReceipts:old.proposalReceipts.clone(),indexes:old.indexes.clone(),heyLabels:old.heyLabels.clone(),reverse:old.reverse.clone()}
     let seen = Set.new<str>()
     let prior_index=std.Map.new<str,u64>()
     for i in 0..old.messages.len() {prior_index.insert(merge_key(old.messages[i]),i)}

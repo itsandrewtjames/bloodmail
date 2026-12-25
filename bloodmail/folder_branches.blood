@@ -5,6 +5,7 @@ fn folder_branches(s:State,mut v:ui.View<Msg>,dialog:bool) {
     let gmail=search_source(s).starts_with("gmail:")
     let tree=if gmail {gmail_branches(s)} else {mailbox_rail_tree(s)}
     if tree.is_empty() {return}
+    let hints=rail_hint_slots(s)
     let p=s.theme
     let hint=ink(mut v,blend(p.text,p.bg,0.26),12.0,false)
     v.text("folder-title",if gmail {"  LABELS"} else {"  FOLDERS"},hint)
@@ -17,7 +18,7 @@ fn folder_branches(s:State,mut v:ui.View<Msg>,dialog:bool) {
         let style=v.style(ui.Style {bg:.Some(if active {blend(p.bg,p.accent,0.18)} else {if dialog {p.bg} else {blend(p.bg,p.surface,0.55)}}),
             color:.Some(if active {p.accent} else {p.text}),font:ui.Font {size_pt:14.0},
             pad:ui.Insets.xy(8.0,6.0),text_align:.Some(.Left),radius:6.0,hover_bg:.Some(p.surface)})
-        let label=clipped(item.name,if dialog {28u64} else if item.hasChildren {12u64} else {16u64})
+        let label=rail_hint_label(hints,item.folder,item.name,if dialog {28u64} else if item.hasChildren {12u64} else {16u64})
         v.row("folder-${i}",ui.Box {w:.Fill,align:.Center,gap:3.0}) {mut v =>
             if indent>0.0 {v.spacer("indent",.Fixed {pt:indent},.Hug)}
             if item.hasChildren {
@@ -33,4 +34,29 @@ fn folder_branches(s:State,mut v:ui.View<Msg>,dialog:bool) {
             }
         }
     }
+}
+
+fn rail_hint_slots(s:State) -> Vec<str> {
+    if !s.rail_hints || s.searching || !s.panel.is_empty() {return []}
+    mailbox_slots(s)
+}
+
+fn rail_hint_label(slots:Vec<str>,folder:str,name:str,width:u64) -> str {
+    for i in 0..slots.len() {
+        if i>=9 {break}
+        if slots[i]==folder {let title=clipped(name,width-8);return "Ctrl+${i+1}  ${title}"}
+    }
+    clipped(name,width)
+}
+
+test "Mailbox hints match the nine Ctrl slots and stay hidden in dialogs" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    assert rail_hint_slots(s).is_empty()
+    s.rail_hints=true
+    let slots=rail_hint_slots(s)
+    assert !slots.is_empty()
+    assert rail_hint_label(slots,slots[0],"Inbox",18)=="Ctrl+1  Inbox"
+    assert rail_hint_label(["1","2","3","4","5","6","7","8","9","10"],"10","Trash",18)=="Trash"
+    s.panel="Help"
+    assert rail_hint_slots(s).is_empty()
 }

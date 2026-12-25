@@ -127,15 +127,17 @@ fn mailbox_identity_action(mut s:State,action:MailboxIdentityAction) needs {std.
 fn mailbox_identity_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
     v.text_box("title-label","Mailbox name",.Fill,.Hug,hint)
     v.text_field("mailbox-title",mailbox_name(s.managed),s.mailbox_identity.title,ui.FieldSpec {style:field},{move c => Msg.MailboxIdentity(.Title(move c))})
-    v.text_box("title-help","Shown in the account switcher and combined mail. Leave blank to use the default. This name stays in BloodMail.",.Fill,.Hug,hint)
+    v.text_box("title-help","Only you see this name in BloodMail. Clear it to restore the default.",.Fill,.Hug,hint)
     if mailbox_identity_names_sender(s.managed) {
         v.text_box("sender-label","Your name",.Fill,.Hug,hint)
         v.text_field("sender-name","Your name",s.mailbox_identity.sender,ui.FieldSpec {style:field},{move c => Msg.MailboxIdentity(.Sender(move c))})
-        v.text_box("sender-help","Shown beside your email address to recipients. Leave blank to send the address alone.",.Fill,.Hug,hint)
+        v.text_box("sender-help","Recipients see this beside your email address. Leave blank to show only your address.",.Fill,.Hug,hint)
     }
-    v.button_box("save","Save names",.Fill,.Hug,primary,.MailboxIdentity(.Save))
-    v.button_box("cancel","Cancel",.Fill,.Hug,field,.MailboxIdentity(.Cancel))
-    v.text_box("status",s.notice,.Fill,.Hug,hint)
+    v.row("controls",ui.Box {w:.Fill,gap:8.0}) {mut v =>
+        v.button_box("cancel","Cancel",.Fill,.Hug,field,.MailboxIdentity(.Cancel))
+        v.button_box("save","Save",.Fill,.Hug,primary,.MailboxIdentity(.Save))
+    }
+    if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
 }
 
 test "mailbox names persist separately by account and clear to defaults" {
@@ -153,6 +155,9 @@ test "mailbox names persist separately by account and clear to defaults" {
             mailbox_identity_action(mut s,.Save)
             assert s.panel=="Mailbox settings" && account_title(s,first)=="Work"
             assert sender_name_for(s,first)=="Ada Lovelace" && sender_name_for(s,second).is_empty()
+            s.source=first.clone()
+            s.profile_names=[ProfileName {id:first.clone(),title:"IMAP",address:"ada@example.test"}]
+            assert sender_name(s)=="Ada Lovelace <ada@example.test>"
             assert mailbox_identity_write(mut s,MailboxIdentity {account:second.clone(),title:"Other",sender:"Élodie"})
             s.mailbox_identities=[]
             load_mailbox_identities(mut s)

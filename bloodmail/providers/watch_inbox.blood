@@ -9,12 +9,19 @@ struct WatchGraphMessage {
 @derive(std.Json)
 struct WatchGraphPage {value:Vec<WatchGraphMessage>}
 
+fn inbox_watch_limit() -> u64 needs {std.sys.Env} {
+    let value=std.sys.Env.var("BLOODMAIL_WATCH_LIMIT") ?? ""
+    let n=try {std.num.parse_u64(value)?} catch {_=>return 50}
+    if n<10 || n>100 {50} else {n}
+}
+
 fn graph_watch_inbox() -> Option<Messages> needs {std.sys.Env,std.sys.Process} {
+    let limit=inbox_watch_limit()
     let .Some(token)=graph_token() else {return .None}
-    let url="https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$$top=50&$$filter=receivedDateTime%20ge%200001-01-01T00:00:00Z%20and%20isRead%20eq%20false&$$orderby=receivedDateTime%20desc&$$select=id,conversationId,subject,from,receivedDateTime,isRead,isDraft,bodyPreview"
+    let url="https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$$top=${limit}&$$filter=receivedDateTime%20ge%200001-01-01T00:00:00Z%20and%20isRead%20eq%20false&$$orderby=receivedDateTime%20desc&$$select=id,conversationId,subject,from,receivedDateTime,isRead,isDraft,bodyPreview"
     let .Some(raw)=request("GET",url,token,"","IdType=\"ImmutableId\"") else {return .None}
     let page=try {std.json.decode<WatchGraphPage>(raw)?} catch {_=>return .None}
-    if page.value.len()>50 {return .None}
+    if page.value.len()>limit {return .None}
     let ids=Set.new<str>()
     let messages=Vec.new<Message>()
     for row in page.value {
@@ -34,14 +41,15 @@ struct WatchJmapPreview {preview:str=""}
 struct WatchJmapPreviews {list:Vec<WatchJmapPreview>}
 
 fn jmap_watch_inbox() -> Option<Messages> needs {std.sys.Env,std.sys.Process} {
+    let limit=inbox_watch_limit()
     let .Some(ctx)=jmap_context() else {return .None}
     let .Some(inbox)=mailbox_role(ctx.boxes,"inbox") else {return .None}
     let args=std.text.join(["{\"accountId\":",std.json.encode(ctx.account),
-        ",\"position\":0,\"limit\":50,\"sort\":[{\"property\":\"receivedAt\",\"isAscending\":false}],\"filter\":{\"inMailbox\":",
+        ",\"position\":0,\"limit\":${limit},\"sort\":[{\"property\":\"receivedAt\",\"isAscending\":false}],\"filter\":{\"inMailbox\":",
         std.json.encode(inbox),",\"notKeyword\":\"$$seen\"}}"],"")
     let .Some(raw)=jmap_call(ctx.api,ctx.token,"Email/query",args) else {return .None}
     let .Some(query)=jmap_response<Query>(raw,"Email/query") else {return .None}
-    if query.ids.len()>50 {return .None}
+    if query.ids.len()>limit {return .None}
     let ids=Set.new<str>()
     for id in query.ids {if !valid_message_id(id) || !ids.insert(id.clone()) {return .None}}
     let messages=Vec.new<Message>()
@@ -67,6 +75,7 @@ fn jmap_watch_inbox() -> Option<Messages> needs {std.sys.Env,std.sys.Process} {
 }
 
 fn hey_watch_inbox() -> Option<Messages> needs {std.sys.Env,std.sys.Process} {
+    let limit=inbox_watch_limit()
     let .Some(raw)=hey_read(["box","imbox","--json","--limit","100"]) else {return .None}
     let root=std.json.Cursor.new(std.bytes.of_str(raw))
     let data=try {root.field("data")?} catch {_=>return .None}
@@ -107,7 +116,7 @@ fn hey_watch_inbox() -> Option<Messages> needs {std.sys.Env,std.sys.Process} {
         let date=if hey_field(row,"active_at").is_empty() {hey_field(newest,"created_at")} else {hey_field(row,"active_at")}
         let preview=hey_field(newest,"summary")
         messages.push(Message {id,thread:topic,sender,subject,body:preview,date,unread:true,starred:false,folder:"Inbox"})
-        if messages.len()>=50 {break}
+        if messages.len()>=limit {break}
     }
     .Some(Messages {messages})
 }

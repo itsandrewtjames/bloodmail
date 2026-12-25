@@ -1,0 +1,201 @@
+--- linux/wayland_linux.c
++++ linux/wayland_linux.c
+@@ -22,6 +22,7 @@
+     struct wl_data_offer *offer;
+     char                  mime[WL_CLIP_MIME_CAP];
+     int                   rank;
++    int                   file_kind;
+ } WlClipOffer;
+
+ typedef struct WlClipState {
+@@ -33,6 +34,10 @@
+     struct wl_data_offer          *sel_offer;
+     char                           sel_mime[WL_CLIP_MIME_CAP];
+     int                            sel_rank;
++    int                            sel_file_kind;
++    int                            dnd_file_kind;
++    uint8_t                       *drop_data;
++    size_t                         drop_len;
+     struct wl_data_offer          *dnd_offer;
+     WlClipOffer                    pending_offers[WL_CLIP_PENDING_CAP];
+     uint32_t                       last_serial;
+@@ -88,6 +93,7 @@
+     if (cs->mgr) { wl_data_device_manager_destroy(cs->mgr); cs->mgr = NULL; }
+     free(cs->buf);
+     free(cs->pend);
++    free(cs->drop_data);
+     memset(cs, 0, sizeof(*cs));
+ }
+
+@@ -152,11 +158,24 @@
+     *rank_io = rk;
+ }
+
++/* Only these exact types are accepted for mail attachments. */
++static int wl_mail_kind(const char *mime) {
++    if (!mime) return 0;
++    if (!strcmp(mime, "text/uri-list")) return 1;
++    if (!strcmp(mime, "image/png")) return 2;
++    if (!strcmp(mime, "image/jpeg")) return 3;
++    if (!strcmp(mime, "image/webp")) return 4;
++    return 0;
++}
++
+ static void wl_clip_offer_ev(void *d, struct wl_data_offer *offer, const char *mime) {
+     WlClipState *cs = (WlClipState *)d;
+     if (!cs || !offer || !mime) return;
+     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
+         if (cs->pending_offers[i].offer == offer) {
++            int kind = wl_mail_kind(mime);
++            if (kind && (!cs->pending_offers[i].file_kind || kind < cs->pending_offers[i].file_kind))
++                cs->pending_offers[i].file_kind = kind;
+             wl_clip_record_mime(cs->pending_offers[i].mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].rank, mime);
+             return;
+         }
+@@ -173,11 +192,12 @@
+     .action = wl_clip_offer_action,
+ };
+
+-static bool wl_clip_take_pending(WlClipState *cs, struct wl_data_offer *id, char *mime_out, int *rank_out) {
++static bool wl_clip_take_pending(WlClipState *cs, struct wl_data_offer *id, char *mime_out, int *rank_out, int *kind_out) {
+     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
+         if (cs->pending_offers[i].offer == id) {
+             if (mime_out) memcpy(mime_out, cs->pending_offers[i].mime, WL_CLIP_MIME_CAP);
+             if (rank_out) *rank_out = cs->pending_offers[i].rank;
++            if (kind_out) *kind_out = cs->pending_offers[i].file_kind;
+             memset(&cs->pending_offers[i], 0, sizeof(cs->pending_offers[i]));
+             return true;
+         }
+@@ -205,14 +225,19 @@
+ }
+
+ static void wl_clip_dd_enter(void *d, struct wl_data_device *dev, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *id) {
+-    (void)dev; (void)sf; (void)x; (void)y;
++    (void)dev; (void)x; (void)y;
+     WlClipState *cs = (WlClipState *)d;
+     if (!cs) { if (id) wl_data_offer_destroy(id); return; }
+     if (cs->dnd_offer && cs->dnd_offer != id) wl_data_offer_destroy(cs->dnd_offer);
+     cs->dnd_offer = id;
++    cs->dnd_file_kind = 0;
+     if (id) {
+-        (void)wl_clip_take_pending(cs, id, NULL, NULL);
+-        wl_data_offer_accept(id, ser, NULL);
++        int kind = 0;
++        (void)wl_clip_take_pending(cs, id, NULL, NULL, &kind);
++        if (cs->owner && sf == cs->owner->wl_surf && kind == 1) cs->dnd_file_kind = kind;
++        wl_data_offer_accept(id, ser, cs->dnd_file_kind ? "text/uri-list" : NULL);
++        if (cs->dnd_file_kind && wl_proxy_get_version((struct wl_proxy *)id) >= 3)
++            wl_data_offer_set_actions(id, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+     }
+ }
+
+@@ -227,7 +252,52 @@
+ static void wl_clip_dd_motion(void *d, struct wl_data_device *dev, uint32_t tm, wl_fixed_t x, wl_fixed_t y) {
+     (void)d; (void)dev; (void)tm; (void)x; (void)y;
+ }
+-static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) { (void)d; (void)dev; }
++/* Read an explicitly requested offer into a caller-bounded buffer. Require EOF. */
++static size_t wl_mail_receive(LinuxShell *s, struct wl_data_offer *offer, const char *mime, uint8_t *out, size_t cap) {
++    if (!s || !s->wl_dpy || !offer || !mime || !out || !cap) return 0;
++    int fds[2];
++    if (pipe(fds) != 0) return 0;
++    int flags = fcntl(fds[0], F_GETFL, 0);
++    if (flags < 0 || fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) < 0) {
++        close(fds[0]); close(fds[1]); return 0;
++    }
++    for (int i = 0; i < 2; ++i) (void)fcntl(fds[i], F_SETFD, FD_CLOEXEC);
++    wl_data_offer_receive(offer, mime, fds[1]);
++    close(fds[1]);
++    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { close(fds[0]); return 0; }
++    size_t n = 0;
++    uint64_t end = mono_ns() + 2000000000uLL;
++    while (mono_ns() < end) {
++        struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
++        int pr = poll(&pfd, 1, 100);
++        if (pr < 0 && errno == EINTR) continue;
++        if (pr < 0 || (pr > 0 && (pfd.revents & (POLLERR | POLLNVAL)))) break;
++        if (!pr) continue;
++        uint8_t extra;
++        ssize_t r = n < cap ? read(fds[0], out + n, cap - n) : read(fds[0], &extra, 1);
++        if (r == 0) { close(fds[0]); return n; }
++        if (r > 0) { if (n == cap) break; n += (size_t)r; continue; }
++        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
++    }
++    close(fds[0]);
++    return 0;
++}
++
++static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) {
++    (void)dev;
++    WlClipState *cs = (WlClipState *)d;
++    if (!cs || !cs->dnd_offer) return;
++    if (cs->dnd_file_kind == 1) {
++        free(cs->drop_data);
++        cs->drop_data = malloc(65536);
++        cs->drop_len = cs->drop_data ? wl_mail_receive((LinuxShell *)cs->owner, cs->dnd_offer, "text/uri-list", cs->drop_data, 65536) : 0;
++        if (!cs->drop_len) { free(cs->drop_data); cs->drop_data = NULL; }
++        else if (wl_proxy_get_version((struct wl_proxy *)cs->dnd_offer) >= 3) wl_data_offer_finish(cs->dnd_offer);
++    }
++    wl_data_offer_destroy(cs->dnd_offer);
++    cs->dnd_offer = NULL;
++    cs->dnd_file_kind = 0;
++}
+
+ static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *id) {
+     (void)dev;
+@@ -237,10 +307,11 @@
+     cs->sel_offer = NULL;
+     cs->sel_mime[0] = '\0';
+     cs->sel_rank = 0;
++    cs->sel_file_kind = 0;
+     wl_clip_clear_pend(cs);
+     if (id) {
+         cs->sel_offer = id;
+-        (void)wl_clip_take_pending(cs, id, cs->sel_mime, &cs->sel_rank);
++        (void)wl_clip_take_pending(cs, id, cs->sel_mime, &cs->sel_rank, &cs->sel_file_kind);
+     }
+     if (!cs->owns_sel) {
+         cs->has_local = false;
+@@ -1252,6 +1323,26 @@
+         }
+     }
+     return 1uLL;
++}
++
++/* Operation 0 probes MIME only; 1..4 read the matching selection; 5 probes
++   a completed drop; 6 consumes that drop. Nothing reads the clipboard on a timer. */
++UI_LINUX_INTERNAL uint64_t wayland_mail_transfer(LinuxShell *s, uint64_t op, uint8_t *out, uint64_t cap) {
++    WlClipState *cs = wl_clip_find(s);
++    if (!cs || !s->wl_dpy || wl_display_get_error(s->wl_dpy)) return 0;
++    if (op == 5) return cs->drop_len;
++    if (op == 6) {
++        if (!cs->drop_data || !out || cap < cs->drop_len) return 0;
++        size_t n = cs->drop_len;
++        memcpy(out, cs->drop_data, n);
++        free(cs->drop_data); cs->drop_data = NULL; cs->drop_len = 0;
++        return n;
++    }
++    if (cs->owns_sel || cs->has_local || !cs->sel_offer) return 0;
++    if (op == 0) return (uint64_t)cs->sel_file_kind;
++    static const char *types[] = { "", "text/uri-list", "image/png", "image/jpeg", "image/webp" };
++    if (op > 4 || op != (uint64_t)cs->sel_file_kind) return 0;
++    return wl_mail_receive(s, cs->sel_offer, types[op], out, cap);
+ }
+
+ UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap) {
+--- linux/shell_linux.c
++++ linux/shell_linux.c
+@@ -1656,6 +1656,13 @@
+ // Windowed hosts delegate to Wayland wl_data_device or X11 CLIPBOARD (with a per-window local
+ // buffer while owning the selection or when the protocol is unavailable). Headless shells return 0
+ // to match macOS (!s->window) and Windows (s->headless) data-loss guards.
++uint64_t blood_ui_mail_transfer(uint64_t host, uint64_t op, uint8_t *out, uint64_t cap) {
++    BORROW_SHELL(s, host);
++    if (!s || s->dead) return 0;
++    if (s->kind == UI_SURFACE_WAYLAND) return wayland_mail_transfer(s, op, out, cap);
++    return 0;
++}
++
+ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
+     BORROW_SHELL(s, host);
+     if (!s || s->dead) return 0uLL;

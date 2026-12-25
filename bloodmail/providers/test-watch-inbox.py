@@ -23,9 +23,12 @@ root = Path(__file__).resolve().parent
 with (root / "calls").open("a") as log:
     log.write(json.dumps([method, url, config.get("data-binary", "")]) + "\n")
 bad = (root / "bad").exists()
+configured = (root / "limit").read_text() if (root / "limit").exists() else "50"
+limit = int(configured) if configured.isdigit() and 10 <= int(configured) <= 100 else 50
 if "graph.microsoft.com" in url:
     assert method == "GET" and "/mailFolders/inbox/messages?" in url
     assert "isRead%20eq%20false" in url
+    assert "$top=" + str(limit) + "&" in url
     row = {"id":"g1", "conversationId":"thread", "subject":"Graph",
            "from":{"emailAddress":{"address":"ada@example.test"}},
            "receivedDateTime":"2026-12-25T12:00:00Z", "isRead":False, "bodyPreview":"Preview"}
@@ -39,7 +42,7 @@ else:
         answer = {"list":[{"id":"in", "name":"Inbox", "role":"inbox"}]}
     elif method_name == "Email/query":
         assert args["filter"] == {"inMailbox":"in", "notKeyword":"$seen"}
-        assert args["limit"] == 50
+        assert args["limit"] == limit
         answer = {"ids":["j1"], "queryState":"state"}
     elif method_name == "Email/get":
         assert args["fetchTextBodyValues"] is False and args["fetchHTMLBodyValues"] is False
@@ -77,8 +80,11 @@ class WatchTests(unittest.TestCase):
                     "BLOODMAIL_GRAPH_TOKEN":"synthetic", "BLOODMAIL_JMAP_TOKEN":"synthetic",
                     "BLOODMAIL_JMAP_URL":"https://jmap.example.test/.well-known/jmap"}
 
-    def run_watch(self, provider, bad=False):
+    def run_watch(self, provider, bad=False, limit=None):
         env = dict(self.env)
+        if limit is not None:
+            env["BLOODMAIL_WATCH_LIMIT"] = str(limit)
+            (self.root / "limit").write_text(str(limit))
         if bad:
             (self.root / "bad").touch()
         try:
@@ -86,6 +92,7 @@ class WatchTests(unittest.TestCase):
                                   capture_output=True, timeout=20)
         finally:
             (self.root / "bad").unlink(missing_ok=True)
+            (self.root / "limit").unlink(missing_ok=True)
 
     def test_bounded_unread_metadata(self):
         for provider, identity in [("graph","g1"), ("jmap","j1"), ("hey","12:34")]:
@@ -103,6 +110,13 @@ class WatchTests(unittest.TestCase):
         for provider in ["graph", "jmap", "hey"]:
             with self.subTest(provider=provider):
                 self.assertNotEqual(self.run_watch(provider, bad=True).returncode, 0)
+
+    def test_configured_watch_limit_and_invalid_fallback(self):
+        for limit in (10, 75, 100, 101, "invalid"):
+            for provider in ("graph", "jmap"):
+                with self.subTest(provider=provider, limit=limit):
+                    result = self.run_watch(provider, limit=limit)
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

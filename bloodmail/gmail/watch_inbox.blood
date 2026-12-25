@@ -1,10 +1,17 @@
 namespace gmail
 
-fn watch_inbox(store:Store) -> Option<Inbox> needs {std.sys.Process} {
-    let url="https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=50&labelIds=INBOX&labelIds=UNREAD"
+fn inbox_watch_limit() -> u64 needs {std.sys.Env} {
+    let value=std.sys.Env.var("BLOODMAIL_WATCH_LIMIT") ?? ""
+    let n=try {std.num.parse_u64(value)?} catch {_=>return 50}
+    if n<10 || n>100 {50} else {n}
+}
+
+fn watch_inbox(store:Store) -> Option<Inbox> needs {std.sys.Process,std.sys.Env} {
+    let limit=inbox_watch_limit()
+    let url="https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${limit}&labelIds=INBOX&labelIds=UNREAD"
     let .Some(raw)=http("GET",url,store.access_token,"",false) else {return .None}
     let page=try {std.json.decode<MessagePage>(raw)?} catch {_=>return .None}
-    if page.messages.len()>50 {return .None}
+    if page.messages.len()>limit {return .None}
     let seen=Set.new<str>()
     let messages=Vec.new<View>()
     for item in page.messages {

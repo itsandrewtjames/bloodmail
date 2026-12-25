@@ -1,0 +1,24 @@
+--- linux/wayland_linux.c
++++ linux/wayland_linux.c
+@@ -400,6 +400,8 @@
+ static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *sf) {
+     (void)k; (void)ser; (void)sf;
+     ((LinuxShell *)d)->rep_active = false;
++    // Clear mailbox hints even when Control is released in a different window.
++    ui_linux_push(d, (HostEvent){ .kind = UI_EV_HOTKEY, .a = 8100, .t_ns = mono_ns() });
+     set_focus((LinuxShell *)d, false);
+ }
+ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, uint32_t key, uint32_t state) {
+@@ -424,7 +426,12 @@
+     LinuxShell *s = d;
+     if (s->no_key) return;
+     if (s->xkb_st) {
++        uint32_t before = xkb_mods(s->xkb_st);
+         xkb_state_update_mask(s->xkb_st, dep, lat, lock, 0, 0, grp);
++        uint32_t after = xkb_mods(s->xkb_st);
++        // Keep EV_MODS intact for editors. These two IDs are local to this window.
++        if ((before ^ after) & MOD_PRIMARY)
++            ui_linux_push(s, (HostEvent){ .kind = UI_EV_HOTKEY, .a = (after & MOD_PRIMARY) ? 8101 : 8100, .t_ns = mono_ns() });
+         ui_linux_push(s, (HostEvent){ .kind = EV_MODS, .mods = xkb_mods(s->xkb_st), .t_ns = mono_ns() });
+     }
+ }

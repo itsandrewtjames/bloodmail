@@ -26,36 +26,6 @@ fn close_assistant(mut s:State) {
     s.notice=""
 }
 
-fn replace_draft_text(mut s:State) {
-    let .Some(item)=s.editor_context else {return}
-    let .Some(record)=s.assistant.record else {return}
-    let .Some(draft)=s.assistant.draft.clone() else {return}
-    if s.panel!="Review suggestion" || !assistant_matches(record,item) || s.draft.is_empty() || item.id!="compose-${s.draft}" || s.source!=item.account {return}
-    s.fields[1].set(draft.subject)
-    body_set(mut s,draft.body)
-    s.dirty=true
-    close_assistant(mut s)
-    s.notice="Suggestion applied. Review before sending."
-}
-
-fn review_suggestion(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
-    let .Some(draft)=s.assistant.draft else {return}
-    let text=ink(mut v,s.theme.text,15.0,false)
-    v.scroll("suggestion",ui.Box {w:.Fill,h:.Fill,gap:8.0}) {mut v =>
-        v.text_box("new-label","Proposed text",.Fill,.Hug,hint)
-        v.text_box("subject",draft.subject,.Fill,.Hug,text)
-        v.text_box("body",draft.body,.Fill,.Hug,text)
-        v.text_box("was","Current draft",.Fill,.Hug,hint)
-        v.text_box("old-subject",s.fields[1].value,.Fill,.Hug,text)
-        v.text_box("old-body",body_text(s),.Fill,.Hug,text)
-    }
-    v.text_box("scope","Replace the subject and body with plain text. Recipients, files, signature and quoted history stay unchanged.",.Fill,.Hug,hint)
-    v.row("actions",ui.Box {w:.Fill,gap:7.0}) {mut v =>
-        v.button_box("cancel","Keep draft",.Fill,.Hug,btn,.AssistantClose)
-        v.button_box("apply","Replace text",.Fill,.Hug,primary,.ReplaceDraftText)
-    }
-}
-
 test "draft suggestions require review and preserve the envelope" {
     provide {std.sys.Host} {
         let tmp=std.r#test.TempDir.with_prefix("bloodmail_draft_suggestion")?
@@ -72,11 +42,23 @@ test "draft suggestions require review and preserve the envelope" {
             s.body_quote="Quoted history"
             s.include_quote=true
             ask_about_draft(mut s)
-            s.assistant.draft=.Some(AssistantDraft {subject:"Proposed",body:"Proposed body"})
-            apply_assistant_draft(mut s)
-            assert s.panel=="Review suggestion"
+            let .Some(m)=assistant_target(s) else {assert false; return}
+            let turn=AssistantTurn {role:"assistant",text:"Reply",proposalId:"12345",routeKey:proposal_route(s,m),
+                draft:.Some(AssistantDraft {subject:"Proposed",body:"Proposed body"})}
+            s.assistant.record=.Some(AssistantRecord {account:s.source.clone(),message_id:m.id.clone(),
+                chats:[AssistantChat {agent:"opencode",turns:[turn]}]})
+            review_proposal(mut s,0,0)
+            assert s.panel=="Proposed reply" && proposal_matches(s)
+            s.proposal.to.set("edited@example.test")
+            proposal_action(mut s,.Quote)
+            proposal_action(mut s,.Back)
+            assert s.panel=="Assistant" && s.include_quote && s.fields[0].value=="to@example.test"
             assert s.fields[1].value=="Original" && body_text(s)=="Original body"
-            replace_draft_text(mut s)
+            review_proposal(mut s,0,0)
+            s.fields[4].set("someone@example.test")
+            assert !proposal_matches(s)
+            s.fields[4].set("bcc@example.test")
+            proposal_action(mut s,.Edit)
             assert s.panel=="Compose"
             assert s.fields[1].value=="Proposed" && body_text(s)=="Proposed body"
             assert s.fields[0].value=="to@example.test" && s.fields[3].value=="cc@example.test"

@@ -75,6 +75,7 @@ fn cancel_latest(mut s:State) -> bool needs {std.sys.Fs,std.sys.Env,std.sys.Cloc
             s.mail.messages[i].sendDue=0
         }
     }
+    proposal_mark(mut s.mail,m.account,m.proposalId,"Send undone · saved in Drafts")
     s.pending=.None
     s.undo=.None
     if !write_box(s.path,s.mail) {s.notice="Canceled. Cache update failed.";return false}
@@ -125,6 +126,8 @@ fn poll_outbox(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env} {
         let cancelled=try {std.sys.Fs.remove("${path}.queued")?;true} catch {_=>false}
         if ready {receipts.push("${path}.ready")}
         if failed {receipts.push("${path}.failed")}
+        let proposal_account=m.account.clone()
+        let proposal_id=m.proposalId.clone()
         if receipt is .Some(ack) {
             let separate= !m.draftId.is_empty() && (is_imap(m.account) || is_outlook(m.account))
             if separate {s.mail.messages[i].id="local-sent-${m.sendToken}"}
@@ -140,6 +143,8 @@ fn poll_outbox(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env} {
             s.mail.messages[i].deliveryUncertain= !cancelled || m.deliveryUncertain
             s.notice=if cancelled {"Queued delivery expired. Draft saved."} else {"Delivery unconfirmed. Check Sent before retrying. Draft saved."}
         }
+        let status=if receipt.is_some() {"Sent"} else if cancelled {"Delivery expired · saved in Drafts"} else {"Check Sent · delivery unknown"}
+        proposal_mark(mut s.mail,proposal_account,proposal_id,status)
         s.mail.messages[i].sendToken=""
         s.mail.messages[i].sendDue=0
     }

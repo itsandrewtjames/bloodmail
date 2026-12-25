@@ -1,5 +1,52 @@
 namespace bloodmail
 
+struct RowSwipeReturn {
+    target:RowMenuTarget=RowMenuTarget {},pos:u64=0,selected:u64=0,token:i64=0,
+    initial:f32=0.0,offset:f32=0.0,width:f32=0.0
+}
+
+fn row_swipe_spring(initial:f32,elapsed:i64) -> f32 {
+    if elapsed<0 || elapsed>=450000000 {return 0.0}
+    let z=elapsed.to_f32()*0.000000020
+    let decay=1.0/(1.0+z+0.48*z*z+0.235*z*z*z)
+    let offset=initial*(1.0+z)*decay
+    if row_swipe_abs(offset)<0.4 {0.0} else {offset}
+}
+
+fn row_swipe_return_live(s:State,r:RowSwipeReturn) -> bool {
+    !s.row_drag.active && s.selected==r.selected && !s.detached && s.panel.is_empty() &&
+        s.checked.is_empty() && same_row_target(row_menu_capture_at(s,r.pos),r.target) &&
+        !row_swipe_verb(s,r.pos,r.initial>0.0).is_empty()
+}
+
+fn row_swipe_return_start(mut s:State,drag:RowDrag,dx:f32) needs {std.sys.Clock} {
+    if !drag.active || !drag.touch || !drag.moved || !std.f32.is_finite(dx) || dx==0.0 ||
+        !same_row_target(row_menu_capture_at(s,drag.pos),drag.target) ||
+        row_swipe_verb(s,drag.pos,dx>0.0).is_empty() {return}
+    let width=std.num.max(0.0,drag.width-32.0)
+    let amount=std.num.min(row_swipe_abs(dx),width)
+    if amount<=0.0 {return}
+    let offset=if dx>0.0 {amount} else {-amount}
+    s.row_swipe_return=.Some(RowSwipeReturn {target:drag.target.clone(),pos:drag.pos,selected:s.selected,
+        token:std.time.wall_ns(),initial:offset,offset,width})
+}
+
+fn row_swipe_frame_at(mut s:State,token:i64,now:i64) -> bool {
+    let .Some(r)=s.row_swipe_return else {return false}
+    if token!=r.token {return false}
+    if !row_swipe_return_live(s,r.clone()) {s.row_swipe_return=.None;return false}
+    let offset=row_swipe_spring(r.initial,now-r.token)
+    if offset==0.0 {s.row_swipe_return=.None;return false}
+    let next=r.clone()
+    next.offset=offset
+    s.row_swipe_return=.Some(next)
+    true
+}
+
+fn row_swipe_frame(mut s:State,token:i64) -> bool needs {std.sys.Clock} {
+    row_swipe_frame_at(mut s,token,std.time.wall_ns())
+}
+
 fn row_swipe_abs(n:f32) -> f32 {if n<0.0 {-n} else {n}}
 
 // Return the side only after the same distance or fling threshold as the touch UI.
@@ -24,13 +71,19 @@ fn row_swipe_verb(s:State,pos:u64,leading:bool) -> str {
 
 fn row_swipe_reveal(s:State,pos:u64) -> (f32,str,bool) {
     let drag=s.row_drag
-    if !drag.active || !drag.touch || !drag.moved || drag.pos!=pos ||
-        !same_row_target(row_menu_capture_at(s,pos),drag.target) {return (0.0,"",false)}
-    let leading=drag.dx>0.0
+    let dx=if drag.active && drag.touch && drag.moved && drag.pos==pos &&
+        same_row_target(row_menu_capture_at(s,pos),drag.target) {
+        drag.dx
+    } else if s.row_swipe_return is .Some(r) && r.pos==pos && row_swipe_return_live(s,r.clone()) {
+        r.offset
+    } else {0.0}
+    if dx==0.0 {return (0.0,"",false)}
+    let leading=dx>0.0
     let op=row_swipe_verb(s,pos,leading)
     if op.is_empty() {return (0.0,"",false)}
     let label=if op=="Trash" && s.mail.messages[s.rows[pos]].folder=="Trash" {"Restore"} else {op.clone()}
-    (std.num.min(row_swipe_abs(drag.dx),std.num.max(0.0,drag.width-32.0)),label,leading)
+    let width=if drag.active {drag.width} else if s.row_swipe_return is .Some(r) {r.width+32.0} else {0.0}
+    (std.num.min(row_swipe_abs(dx),std.num.max(0.0,width-32.0)),label,leading)
 }
 
 fn row_swipe_hint(mut v:ui.View<Msg>,amount:f32,label:str,theme:ui.Theme) {
@@ -54,7 +107,12 @@ fn row_swipe_hold(mut s:State,pos:u64,started:u64) {
 }
 
 fn row_swipe_handle(mut s:State,pos:u64,ev:ui.DragEvent) needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Env} {
-    if ev.kind is .Cancel {s.row_drag=RowDrag {};return}
+    if ev.kind is .Cancel {
+        let drag=s.row_drag.clone()
+        s.row_drag=RowDrag {}
+        row_swipe_return_start(mut s,drag,drag.dx)
+        return
+    }
     if ev.kind is .Start {
         s.row_drag=RowDrag {}
         if !row_event_touch(ev) || !s.panel.is_empty() || s.detached || pos>=s.rows.len() || ev.rect.w<=0.0 {return}
@@ -94,14 +152,16 @@ fn row_swipe_handle(mut s:State,pos:u64,ev:ui.DragEvent) needs {std.sys.Process,
             row_action(mut s,pos,"toggle")
         } else {
             s.searching=false
-            if s.mail.messages[s.rows[pos]].folder!="Drafts" {consider_event(mut s,pos)}
             open_row(mut s,pos)
         }
         return
     }
     let velocity=if row_event_time(ev)>=drag.sampled && row_event_time(ev)-drag.sampled<=120000000u64 {drag.velocity} else {0.0}
     let side=row_swipe_outcome(ev.dx,velocity,drag.width)
-    if side.is_empty() || !s.job.is_empty() || s.pending.is_some() {return}
+    if side.is_empty() || !s.job.is_empty() || s.pending.is_some() {
+        row_swipe_return_start(mut s,drag,ev.dx)
+        return
+    }
     let op=row_swipe_verb(s,pos,side=="leading")
     if op.is_empty() {return}
     s.selected=pos
@@ -160,4 +220,39 @@ test "touch hold selects only the live row and ignores cancelled or moved gestur
     s.checked=[]
     row_swipe_hold(mut s,0,123u64)
     assert s.checked.is_empty()
+}
+
+test "Touch row return follows a damped time curve and stops at rest" {
+    let start=80.0
+    let early=row_swipe_spring(start,16000000)
+    let middle=row_swipe_spring(start,100000000)
+    let late=row_swipe_spring(start,250000000)
+    assert row_swipe_spring(start,0)==start
+    assert start>early && early>middle && middle>late && late>0.0
+    assert row_swipe_spring(-start,100000000)==-middle
+    assert row_swipe_spring(start,-1)==0.0 && row_swipe_spring(start,450000000)==0.0
+}
+
+test "Touch row return stops on stale frames, new interactions and recycled rows" {
+    let m=Letter {id:"one",account:"Demo",sender:"Ada",subject:"",body:""}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[m.clone()]},rows:[0]}
+    let r=RowSwipeReturn {target:row_menu_capture_at(s,0),pos:0,selected:s.selected,token:1000,
+        initial:60.0,offset:60.0,width:168.0}
+    s.row_swipe_return=.Some(r.clone())
+    assert !row_swipe_frame_at(mut s,999,1000000)
+    assert s.row_swipe_return is .Some(_)
+    assert row_swipe_frame_at(mut s,1000,16001000)
+    let (amount,label,leading)=row_swipe_reveal(s,0)
+    assert amount>0.0 && amount<60.0 && label=="Read" && leading
+    s.mail.messages[0]=Letter {id:"other",..m.clone()}
+    assert !row_swipe_frame_at(mut s,1000,32001000)
+    assert s.row_swipe_return is .None
+    s.mail.messages[0]=m.clone()
+    s.row_swipe_return=.Some(r.clone())
+    s.row_drag.active=true
+    assert !row_swipe_frame_at(mut s,1000,32001000)
+    s.row_drag=RowDrag {}
+    s.row_swipe_return=.Some(r)
+    assert !row_swipe_frame_at(mut s,1000,450001000)
+    assert s.row_swipe_return is .None
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ ${QUEUE_EDIT:-0} == 1 || " $* " == *" placed-"* || " $* " == *" picture-open "* ]]; then
+if [[ " $* " == *" proposal-queue "* || ${QUEUE_EDIT:-0} == 1 || " $* " == *" placed-"* || " $* " == *" picture-open "* ]]; then
     tmp=$(mktemp -d /tmp/bm-placed-screen-XXXXXXXX)
 elif [[ " $* " == *" ime-search "* || " $* " == *" ime-compose "* ]]; then
     tmp=$(mktemp -d /tmp/bm-ime-XXXXXXXX)
@@ -538,6 +538,21 @@ kill -0 "$pid"
 export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
+        mailbox-hints)
+            [[ $DATA == mock && $SWAYSOCK == "$tmp"/sway-ipc* ]]
+            grim -g "12,120 145x220" "$tmp/before.png"
+            wtype -s 300 -M ctrl -s 2100 -m ctrl &
+            held=$!
+            sleep 1
+            grim "${1%.png}-held.png"
+            grim -g "12,120 145x220" "$tmp/held.png"
+            ! cmp -s "$tmp/before.png" "$tmp/held.png" || exit 1
+            swaymsg workspace number 2 >/dev/null
+            wait "$held"
+            swaymsg workspace number 1 >/dev/null
+            sleep .6
+            grim -g "12,120 145x220" "$tmp/after.png"
+            cmp "$tmp/before.png" "$tmp/after.png" ;;
         phone-bars|phone-search|phone-dock|phone-undock|desktop-bars)
             [[ $DATA == mock && $SWAYSOCK == "$tmp"/sway-ipc* && $WAYLAND_DISPLAY == wayland-1 ]]
             case "${k}" in
@@ -1197,6 +1212,45 @@ SIGNATURE
                 fi
                 test "$(find "$BLOODMAIL_DIR/assistant" -name event.json | wc -l)" == 1
             else test ! -e "$HOME/scans"; fi ;;
+        proposal-queue)
+            [[ $DATA == cloud && $CLOUD_ACCOUNT == imap && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            grep -Fq 'queued-proposal' "$BLOODMAIL_ROOT/worker"
+            "$POINTER" 484 326
+            wtype -s 200 -d 55 "cc@example.test" -s 400 -M alt -k q -m alt -s 500
+            test ! -e "$HOME/queued-proposal"
+            grim "${1%.png}-review.png"
+            "$POINTER" 785 629
+            for i in {1..50}; do [[ ! -s "$HOME/queued-proposal" ]] || break; sleep .1; done
+            jq -e '.recipient=="maya@example.test" and .cc=="cc@example.test" and .bcc=="" and .subject=="Studio proofs" and .body=="Thank you for sending the proofs."' "$HOME/queued-proposal" || { grim "$1"; exit 1; }
+            jq -e '.proposalReceipts[0].status=="Queued for sending"' "$tmp/mail.json"
+            wtype -s 250 -M alt -k z -m alt -s 700
+            jq -e '.proposalReceipts[0].status=="Send undone · saved in Drafts"' "$tmp/mail.json" ;;
+        proposal-reopen)
+            [[ $DATA == cloud && $CLOUD_ACCOUNT == imap && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            mkdir -p "$BLOODMAIL_ROOT/assistant"
+            cat >"$BLOODMAIL_ROOT/assistant/worker" <<'MOCK'
+#!/bin/bash
+set -eu
+jq -e '.consent and .question=="Reply"' "$1.request" >"$HOME/proposal-called"
+echo '{"answer":"Here is a suggestion.","draft":{"subject":"Studio proofs","body":"Thank you for sending the proofs.","recipient":"ignored@example.test"}}' > "$1.ready"
+MOCK
+            cat >"$BLOODMAIL_ROOT/worker" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $2 == queue && $3 == imap ]] || exit 2
+cp "$BLOODMAIL_DIR/job-$1.queued" "$HOME/queued-proposal"
+MOCK
+            chmod +x "$BLOODMAIL_ROOT/assistant/worker" "$BLOODMAIL_ROOT/worker"
+            wtype -s 300 -M alt -k g -m alt -s 480 -d 55 Reply -s 250 -k Return -s 2200
+            grep -Fxq true "$HOME/proposal-called"
+            kill -TERM "$pid"
+            wait "$pid" || true
+            ./bloodmail "$tmp/mail.json" &
+            pid=$!
+            sleep 1
+            kill -0 "$pid"
+            wtype -s 300 -M alt -k g -m alt -s 640 -M alt -k d -m alt -s 800
+            test ! -e "$HOME/queued-proposal" ;;
         assistant-queue)
             [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             mkdir -p "$BLOODMAIL_ROOT/assistant"
@@ -1213,7 +1267,7 @@ MOCK
             chmod +x "$BLOODMAIL_ROOT/assistant/worker"
             wtype -s 220 -M alt -k g -m alt -s 400 -d 60 First -s 250 -k Return -s 650
             if [[ ${QUEUE_EDIT:-0} == 1 ]]; then
-                wtype -d 60 Revise -s 250 -k Return -s 440 -d 60 Remove -s 250 -k Return -s 550
+                wtype -s 300 -d 60 Revise -s 250 -k Return -s 440 -d 60 Remove -s 250 -k Return -s 550
                 "$POINTER" 912 516
                 sleep .6
                 "$POINTER" 847 521
@@ -1221,7 +1275,7 @@ MOCK
                 [[ $(timeout 3 wl-paste -n) == Revise ]] || { grim "$1";exit 1; }
                 wtype -s 200 -k BackSpace -s 200
             fi
-            wtype -d 60 Second -s 250 -k Return -s 450 -d 60 Third -s 240 -k Return -s 480 -d 50 Unsent -s 300
+            wtype -s 300 -d 60 Second -s 250 -k Return -s 450 -d 60 Third -s 240 -k Return -s 480 -d 50 Unsent -s 300
             [[ $(wc -l < "$HOME/questions") == 1 ]]
             grim "${1%.png}-waiting.png"
             touch "$HOME/release"

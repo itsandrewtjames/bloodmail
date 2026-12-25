@@ -8,6 +8,8 @@ Press Enter during a request to queue a follow-up. Up to 20 follow-ups can wait 
 
 The Ask panel keeps separate chats for each account and message. Completed exchanges are saved under `BLOODMAIL_DIR/assistant` in private files. The file name is a hash of the account and message identifiers. The message body is supplied again when the owner sends a question.
 
+Saved replies and event suggestions stay with the turn that produced them. Choose a proposed reply to review it. The agent provides a subject and body. BloodMail obtains the addresses from the original message or draft. Check To and Cc, switch quoted history on or off, and use Edit draft for other changes. Direct delivery requires a matching original context. The app retains up to 1,024 local status records to guard against sending a proposal twice. Undo preserves a draft.
+
 Enter `/history` to read saved chats for the selected message. Enter `/clear` to start a fresh chat while keeping earlier chats in History. Changing the agent or model also starts a fresh chat. Enter `/diagnose` to see the selected agent and whether private storage is available. These commands run locally and do not contact an agent.
 
 History files contain the chat text in plaintext. Keep the data directory private and include it in your backup and deletion decisions. The app limits each chat to 100 turns and each message history file to 1 MiB. If a chat is full, use `/clear` to start another.

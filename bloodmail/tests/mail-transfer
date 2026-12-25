@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Offline file validation and isolated headless Wayland clipboard integration."""
+import base64
+import ctypes
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def wait_for(predicate, description, seconds=12):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            if predicate():
+                return
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass
+        time.sleep(.1)
+    raise AssertionError("Timed out: " + description)
+
+
+def main():
+    binary = Path(os.environ["BLOODMAIL_TEST_BINARY"]).resolve()
+    assert binary.is_file()
+    with tempfile.TemporaryDirectory(prefix="bloodmail-transfer-", dir="/tmp") as tmp:
+        home = Path(tmp)
+        home.chmod(0o700)
+        lib = home / "mail-files.so"
+        run("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+            str(ROOT / "graphics/mail-files.c"), "-o", str(lib))
+        native = ctypes.CDLL(str(lib))
+        native.blood_ui_mail_local.argtypes = [ctypes.c_char_p, ctypes.c_uint64]
+        native.blood_ui_mail_local.restype = ctypes.c_uint64
+        native.blood_ui_mail_save.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_uint64]
+        native.blood_ui_mail_save.restype = ctypes.c_int64
+        native.blood_ui_mail_identity.argtypes = [ctypes.c_char_p, ctypes.c_uint64]
+        native.blood_ui_mail_identity.restype = ctypes.c_uint64
+        native.blood_ui_mail_remove.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64]
+        native.blood_ui_mail_remove.restype = ctypes.c_uint64
+
+        def local(path):
+            value = os.fsencode(path)
+            return native.blood_ui_mail_local(value, len(value))
+
+        def save(path, data):
+            value = os.fsencode(path)
+            return native.blood_ui_mail_save(value, len(value), data, len(data))
+
+        fixture = home / "hello world.txt"
+        fixture.write_text("synthetic attachment")
+        (home / "link").symlink_to(fixture)
+        (home / "dirlink").symlink_to(home, target_is_directory=True)
+        assert local(fixture) == 1
+        assert local(home / "link") == 0
+        assert local(home / "dirlink" / fixture.name) == 0
+        assert local(home) == 0
+        assert local(str(home) + "/../" + fixture.name) == 0
+        copied = home / "private.png"
+        assert save(copied, b"synthetic") == 1
+        assert copied.stat().st_mode & 0o077 == 0
+        assert save(copied, b"replacement") == 0
+        assert copied.read_bytes() == b"synthetic"
+        encoded = os.fsencode(copied)
+        inode = native.blood_ui_mail_identity(encoded, len(encoded))
+        assert inode
+        assert not native.blood_ui_mail_remove(encoded, len(encoded), inode + 1)
+        assert native.blood_ui_mail_remove(encoded, len(encoded), inode)
+        assert not copied.exists()
+        link = os.fsencode(home / "link")
+        assert not native.blood_ui_mail_remove(link, len(link), inode)
+        assert fixture.exists()
+        assert save(home / "dirlink" / "other", b"x") == 0
+        unsafe = home / "public"
+        unsafe.mkdir(mode=0o755)
+        assert save(unsafe / "bad", b"x") == 0
+
+        env = dict(os.environ)
+        for key in ("DISPLAY", "SWAYSOCK", "WAYLAND_DISPLAY", "WAYLAND_SOCKET",
+                    "DBUS_SESSION_BUS_ADDRESS", "HYPRLAND_INSTANCE_SIGNATURE"):
+            env.pop(key, None)
+        env.update(HOME=tmp, XDG_RUNTIME_DIR=tmp, XDG_CACHE_HOME=tmp + "/cache",
+                   XDG_DATA_HOME=tmp + "/data", XDG_CONFIG_HOME=tmp + "/config",
+                   XDG_STATE_HOME=tmp + "/state", WLR_BACKENDS="headless",
+                   WLR_RENDERER="gles2", WLR_LIBINPUT_NO_DEVICES="1",
+                   BLOODMAIL_ROOT=str(ROOT), BLOODMAIL_DIR=tmp + "/private",
+                   BLOODMAIL_NOTIFICATIONS="0")
+        data = Path(env["BLOODMAIL_DIR"])
+        data.mkdir(mode=0o700)
+        mailbox = home / "mail.json"
+        shutil.copy(ROOT / "tests/demo.json", mailbox)
+        config = home / "sway.conf"
+        config.write_text('output * mode 1280x800\ndefault_border none\nfor_window [app_id="bloodmail-test-drag"] floating enable, resize set 240 180, move position 850 260\n')
+        processes = []
+        with (home / "sway.log").open("wb") as log:
+            try:
+                sway = subprocess.Popen(["sway", "-c", str(config)], env=env, stdout=log, stderr=log)
+                processes.append(sway)
+                wait_for(lambda: (home / "wayland-1").exists(), "Wayland socket")
+                env["WAYLAND_DISPLAY"] = "wayland-1"
+                app = subprocess.Popen([str(binary), str(mailbox)], env=env, stdout=log, stderr=log)
+                processes.append(app)
+                time.sleep(4)
+
+                def keys(*args):
+                    run("wtype", "-s", "300", *args, env=env)
+
+                def clipboard(mime, content):
+                    proc = subprocess.Popen(["wl-copy", "--foreground", "--type", mime],
+                                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                            stderr=log, env=env)
+                    processes.append(proc)
+                    proc.stdin.write(content)
+                    proc.stdin.close()
+                    time.sleep(.5)
+
+                keys("-k", "c")
+                time.sleep(.4)
+                keys("-d", "20", "reader@example.test", "-s", "350", "-k", "Tab", "-s", "350", "-d", "20", "Transfer",
+                     "-s", "350", "-k", "Tab", "-s", "350", "-d", "20", "Body")
+                clipboard("text/uri-list", (fixture.as_uri() + "\r\n").encode())
+                keys("-M", "ctrl", "-k", "v", "-m", "ctrl")
+                time.sleep(.4)
+                png = base64.b64decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR7sAAAAASUVORK5CYII=")
+                clipboard("image/png", png)
+                keys("-M", "ctrl", "-k", "v", "-m", "ctrl")
+                time.sleep(.5)
+                clipboard("text/plain;charset=utf-8", b" text paste")
+                keys("-M", "ctrl", "-k", "v", "-m", "ctrl")
+                time.sleep(.4)
+                keys("-M", "ctrl", "-k", "s", "-m", "ctrl")
+
+                def draft():
+                    messages = json.loads(mailbox.read_text())["messages"]
+                    return next((m for m in messages if m.get("subject") == "Transfer" and
+                                 m.get("folder") == "Drafts" and len(m.get("localFiles", [])) == 2), None)
+
+                wait_for(draft, "saved draft with two attachments")
+                result = draft()
+                assert result["body"] == "Body text paste", result["body"]
+                paths = [Path(p) for p in result["localFiles"]]
+                assert paths[0] == fixture
+                assert paths[1].parent == data and paths[1].read_bytes() == png
+                assert paths[1].stat().st_mode & 0o077 == 0
+
+                # A separate Wayland client offers a local URI via a real drag.
+                protocol = subprocess.check_output(
+                    ["pkg-config", "--variable=pkgdatadir", "wayland-protocols"], text=True).strip()
+                xml = protocol + "/stable/xdg-shell/xdg-shell.xml"
+                run("wayland-scanner", "client-header", xml, str(home / "xdg-shell-client-protocol.h"))
+                run("wayland-scanner", "private-code", xml, str(home / "xdg-shell.c"))
+                run("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(home),
+                    str(ROOT / "tests/mail-transfer-source.c"), str(home / "xdg-shell.c"),
+                    "-lwayland-client", "-o", str(home / "drag-source"))
+                pointer_source = (ROOT / "tests/row-pointer.c").read_text().replace(
+                    "/bm-row-screen-", "/bloodmail-transfer-")
+                pointer_source = pointer_source.replace(
+                    "    wl_display_disconnect(d);",
+                    '    if (getenv("BLOODMAIL_TEST_KEEP_POINTER")) sleep(60);\n    wl_display_disconnect(d);')
+                (home / "pointer.c").write_text(pointer_source)
+                run("cc", "-D_DEFAULT_SOURCE", "-O2", str(home / "pointer.c"),
+                    "-lwayland-client", "-o", str(home / "pointer"))
+                keys("-k", "c")
+                time.sleep(.5)
+                keys("-d", "20", "reader@example.test", "-k", "Tab", "-d", "20", "Drag",
+                     "-k", "Tab", "-d", "20", "Dragged body")
+                env["BLOODMAIL_TRANSFER_TEST"] = "1"
+                env["BLOODMAIL_ROW_TEST_POINTER"] = "1"
+                holder = subprocess.Popen([str(home / "pointer"), "--move", "400", "400"],
+                                          env={**env, "BLOODMAIL_TEST_KEEP_POINTER":"1"}, stdout=log, stderr=log)
+                processes.append(holder)
+                time.sleep(.6)
+                source = subprocess.Popen([str(home / "drag-source"), fixture.as_uri()],
+                                          env=env, stdout=log, stderr=log)
+                processes.append(source)
+                wait_for(lambda: bool(list(home.glob("sway-ipc.*.sock"))), "private Sway IPC")
+                socket = str(next(home.glob("sway-ipc.*.sock")))
+
+                def windows():
+                    tree = json.loads(subprocess.check_output(
+                        ["swaymsg", "-s", socket, "-t", "get_tree"], env=env))
+                    found = {}
+                    def visit(node):
+                        if node.get("app_id"):
+                            found[node["app_id"]] = node["rect"]
+                        for child in node.get("nodes", []) + node.get("floating_nodes", []):
+                            visit(child)
+                    visit(tree)
+                    return found
+
+                wait_for(lambda: "bloodmail-test-drag" in windows(), "synthetic drag window")
+                rects = windows()
+                src = rects["bloodmail-test-drag"]
+                dest = next(rect for name, rect in rects.items() if name != "bloodmail-test-drag")
+                sx, sy = src["x"] + src["width"] // 2, src["y"] + src["height"] // 2
+                dx, dy = dest["x"] + dest["width"] // 2, dest["y"] + dest["height"] // 2
+                run(str(home / "pointer"), "--drag", str(sx), str(sy), str(dx), str(dy), env=env)
+                time.sleep(.6)
+                run(str(home / "pointer"), str(dx), str(dy), env=env)
+                keys("-M", "ctrl", "-k", "s", "-m", "ctrl")
+
+                def dragged_draft():
+                    messages = json.loads(mailbox.read_text())["messages"]
+                    return next((m for m in messages if m.get("subject") == "Drag" and
+                                 m.get("folder") == "Drafts" and
+                                 m.get("localFiles") == [str(fixture)]), None)
+
+                wait_for(dragged_draft, "saved draft with dragged file")
+
+                # Discarding an unsaved image removes only this compose's copy.
+                source.terminate()
+                source.wait(timeout=3)
+                time.sleep(.7)
+                keys("-k", "c")
+                time.sleep(.7)
+                keys("-d", "20", "reader@example.test", "-s", "350", "-k", "Tab",
+                     "-s", "350", "-d", "20", "Discard", "-s", "350", "-k", "Tab",
+                     "-s", "350", "-d", "20", "Body")
+                clipboard("image/png", png)
+                keys("-M", "ctrl", "-k", "v", "-m", "ctrl")
+                wait_for(lambda: len(list(data.glob("clipboard-*.png"))) == 2,
+                         "second private clipboard image")
+                time.sleep(1.5)  # allow the draft recovery checkpoint to be written
+                keys("-M", "ctrl", "-k", "o", "-m", "ctrl")
+                time.sleep(.7)
+                run(str(home / "pointer"), "415", "258", env=env)
+                wait_for(lambda: len(list(data.glob("clipboard-*.png"))) == 1,
+                         "removed image cleanup")
+                keys("-k", "Escape", "-s", "500", "-M", "ctrl", "-k", "v", "-m", "ctrl")
+                wait_for(lambda: len(list(data.glob("clipboard-*.png"))) == 2,
+                         "replacement private clipboard image")
+                time.sleep(1.5)
+                keys("-k", "Escape", "-s", "500", "-k", "Tab", "-s", "350", "-k", "Return")
+                wait_for(lambda: len(list(data.glob("clipboard-*.png"))) == 1,
+                         "discarded image cleanup")
+                assert paths[1].read_bytes() == png
+                assert fixture.read_text() == "synthetic attachment"
+            except BaseException:
+                log.flush()
+                print((home / "sway.log").read_text(errors="replace")[-3000:])
+                print("process return codes", [p.poll() for p in processes])
+                print("drafts", [(m.get("subject"), m.get("localFiles")) for m in json.loads(mailbox.read_text())["messages"] if m.get("folder")=="Drafts"])
+                raise
+            finally:
+                for proc in reversed(processes):
+                    if proc.poll() is None:
+                        proc.terminate()
+                for proc in reversed(processes):
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+    print("Private file, Wayland clipboard, and drag-and-drop checks passed.")
+
+
+if __name__ == "__main__":
+    main()

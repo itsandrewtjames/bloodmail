@@ -24,10 +24,20 @@ account=$1
 epoch='null'
 [[ ${account%%:*} =~ ^(imap|outlook)$ ]] && epoch='"42"'
 row='{"id":"message1","folder":"Inbox","unread":true,"date":"1793513400987","localEdits":true}'
+if [[ -n ${WATCH_EXPECT_LIMIT:-} ]]; then
+    [[ $BLOODMAIL_WATCH_LIMIT == "$WATCH_EXPECT_LIMIT" ]] || exit 2
+fi
 case ${WATCH_BAD:-} in
     duplicate) printf '{"watchEpoch":%s,"messages":[%s,%s]}' "$epoch" "$row" "$row" ;;
     folder) printf '{"watchEpoch":%s,"messages":[%s]}' "$epoch" "${row/Inbox/Trash}" ;;
     epoch) printf '{"messages":[%s]}' "$row" ;;
+    many)
+        printf '{"watchEpoch":%s,"messages":[' "$epoch"
+        for i in $(seq 1 75); do
+            [[ $i == 1 ]] || printf ','
+            printf '{"id":"message%s","folder":"Inbox","unread":true}' "$i"
+        done
+        printf ']}' ;;
     *) printf '{"watchEpoch":%s,"messages":[%s]}' "$epoch" "$row" ;;
 esac
 MOCK
@@ -43,6 +53,13 @@ for account in gmail:reader@example.test graph jmap hey imap outlook graph:abcde
         jq -e '.watchEpoch=="42"' "$dir/job-$index.ready" >/dev/null
     fi
 done
+printf 75 >"$dir/job-224.request"
+WATCH_EXPECT_LIMIT=75 WATCH_BAD=many "$tmp/worker" 224 watch-inbox graph
+jq -e '.messages|length==75' "$dir/job-224.ready" >/dev/null
+printf 50 >"$dir/job-225.request"
+if WATCH_EXPECT_LIMIT=50 WATCH_BAD=many "$tmp/worker" 225 watch-inbox graph; then exit 1; fi
+printf 101 >"$dir/job-226.request"
+if "$tmp/worker" 226 watch-inbox graph; then exit 1; fi
 for bad in duplicate folder epoch; do
     ((index+=1))
     if WATCH_BAD=$bad "$tmp/worker" "$index" watch-inbox imap; then exit 1; fi

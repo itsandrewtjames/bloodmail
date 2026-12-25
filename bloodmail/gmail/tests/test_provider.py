@@ -512,6 +512,15 @@ class ProviderTest(unittest.TestCase):
         calls = self.requests()[start:]
         self.assertTrue(any("format=metadata" in call["url"] for call in calls))
         self.assertFalse(any("format=full" in call["url"] for call in calls))
+        self.assertTrue(any("maxResults=50" in call["url"] for call in calls))
+        self.env["BLOODMAIL_WATCH_LIMIT"] = "100"
+        start = len(self.requests())
+        self.cli("watch-inbox")
+        self.assertTrue(any("maxResults=100" in call["url"] for call in self.requests()[start:]))
+        self.env["BLOODMAIL_WATCH_LIMIT"] = "101"
+        start = len(self.requests())
+        self.cli("watch-inbox")
+        self.assertTrue(any("maxResults=50" in call["url"] for call in self.requests()[start:]))
         self.env["MOCK_WATCH_DUPLICATE"] = "1"
         self.cli("watch-inbox", ok=False)
 

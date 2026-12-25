@@ -1472,3 +1472,5 @@ uint64_t ui_gpu_render(
     return ui_gpu_render_scene(g, NULL, 0, quads, quad_count, runs, run_count, text_bytes, text_len,
                                strokes, stroke_count, images, image_count, clips, clip_count, sidebar_w_pt);
 }
+
+#include "mail-files.c"

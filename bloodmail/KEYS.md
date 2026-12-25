@@ -30,7 +30,7 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 | `Alt+U`, `Shift+B` | Review unsubscribe options, open the current Gmail search in the browser |
 | `R`, `A`, `F`, `C`, `Alt+G` | Reply, reply all, forward, compose, ask assistant |
 | `/`, `Enter`, `Ctrl+Enter` | Filter cached mail, submit a connected search, load more results or retry |
-| `Ctrl+1` through `Ctrl+9` | Open the corresponding mailbox slot |
+| `Ctrl+1` through `Ctrl+9` | Open the corresponding mailbox slot. Hold Ctrl to see the numbers in the sidebar |
 | `Alt+1` through `Alt+0`, `Ctrl+Alt+0` | Switch to a numbered account or all accounts |
 | `Alt+A` | Search and switch accounts |
 | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Adjust or reset reader text size |
@@ -58,6 +58,8 @@ Drag across formatted text or paragraphs in the reader and press `Ctrl+C` to cop
 | `Alt+G`, `Alt+Q`, `Alt+D` | Ask about the draft, toggle quoted text, detach composer |
 | `Up` / `Down`, `Enter` in a suggestion list | Navigate or accept a suggestion |
 | `Up` / `Down`, `Enter`, `Alt+1/2/3` in Contacts | Select contacts, add to the current field, choose To/Cc/Bcc |
+| `Alt+D` in a message chat | Review the latest reply when the last response contains a draft |
+| `Alt+Q`, `Alt+E` in a proposed reply | Toggle quoted history or open the full draft editor |
 | `Escape` | Close the current layer and offer draft choices when needed |
 
 Some shortcuts depend on the provider, the current field, or the presence of a quote. Text entry owns ordinary characters and editing shortcuts. Recipient suggestions are scoped to the selected sending account.

@@ -118,8 +118,14 @@ test "calendar suggestions retain multiple valid occasions and support old recor
 }
 // Automatic checks never include chat history, draft text or attachments.
 // Pin consent to a particular provider and model, including across restarts.
+struct EventScanTarget {account:str,id:str,key:str}
+
+struct EventScanJob {target:EventScanTarget,path:str,result:str,mark:str,stopped:bool=false}
+
 struct EventScans {
-    agent:str="",model:str="",key:str="",result:str="",job:str="",pending_key:str="",pending_path:str=""
+    agent:str="",model:str="",key:str="",result:str=""
+    jobs:Vec<EventScanJob>=[]
+    waiting:Vec<EventScanTarget>=[]
     event:Option<EventCandidate> = .None
     events:Vec<EventCandidate> = []
 }
@@ -154,9 +160,14 @@ fn event_scan_action(mut s:State,action:str) needs {std.sys.Process,std.sys.Cloc
         } else {
             s.scans.agent=""
             s.scans.model=""
+            s.scans.key=""
+            s.scans.result=""
             set_scan_events(mut s,[])
-            if !s.scans.job.is_empty() {
-                try {std.sys.Fs.write_atomic("${s.scans.job}.cancel",std.bytes.of_str(""))?} catch {_=>s.notice="Could not stop the current check."}
+            s.scans.waiting=[]
+            for i in 0..s.scans.jobs.len() {
+                s.scans.jobs[i].stopped=true
+                let path=s.scans.jobs[i].path.clone()
+                try {std.sys.Fs.write_atomic("${path}.cancel",std.bytes.of_str(""))?} catch {_=>s.notice="Could not stop the current check."}
             }
         }
         save_preferences(mut s)
@@ -175,47 +186,160 @@ fn event_scan_action(mut s:State,action:str) needs {std.sys.Process,std.sys.Cloc
     }
 }
 
-fn consider_event(mut s:State,pos:u64) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
-    if s.scans.agent.is_empty() || s.detached {return}
-    let m=s.mail.messages[s.rows[pos]]
-    s.scans.key=merge_key(m)
-    set_scan_events(mut s,[])
-    if s.offline.contains(m.account) || !event_eligible(m,std.time.days_from_civil(local_day())) {return}
-    let .Some(dir)=assistant_dir() else {return}
+fn event_scan_has_target(s:State,key:str) -> bool {
+    for job in s.scans.jobs {if job.target.key==key {return true}}
+    for target in s.scans.waiting {if target.key==key {return true}}
+    false
+}
+
+fn event_scan_message(s:State,target:EventScanTarget) -> Option<Letter> {
+    let found=Option<Letter>.None
+    for m in s.mail.messages {
+        if m.account!=target.account || m.id!=target.id || merge_key(m)!=target.key {continue}
+        if found is .Some(_) {return .None}
+        found=.Some(m.clone())
+    }
+    found
+}
+
+fn event_scan_start(mut s:State,target:EventScanTarget) -> bool needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if s.scans.agent.is_empty() || s.detached || s.offline.contains(target.account) {return false}
+    let .Some(m)=event_scan_message(s,target) else {return false}
+    if !event_eligible(m,std.time.days_from_civil(local_day())) {return false}
+    let .Some(dir)=assistant_dir() else {return false}
     let mark="${assistant_record_path(dir,m.account,m.id)}.look"
     let result="${mark}/event.json"
-    s.scans.result=result.clone()
-    if try {std.sys.Fs.exists(mark)?} catch {_=>true} {
-        set_scan_events(mut s,read_scan_events(result))
-        return
-    }
-    if !s.scans.job.is_empty() || !s.assistant.job.is_empty() {return}
-    let .Some(prefs)=read_assistant_preferences(dir) else {return}
-    if prefs.agent!=s.scans.agent || prefs.model!=s.scans.model {return}
+    if try {std.sys.Fs.exists(mark)?} catch {_=>true} {return false}
+    let .Some(prefs)=read_assistant_preferences(dir) else {return false}
+    if prefs.agent!=s.scans.agent || prefs.model!=s.scans.model {return false}
     let request=AssistantRequest {agent:prefs.agent.clone(),model:prefs.model.clone(),consent:true,history:[],
         sender:m.sender.clone(),subject:m.subject.clone(),body:m.body.clone(),
         question:"Find a calendar event or events only if the dates and local times are clear. Today is ${std.time.format_date(local_day())}."}
-    try {std.sys.Fs.create_dir_mode(mark,448)?} catch {_=>return}
-    let .Some(path)=start_assistant_job(mut s,request) else {return}
-    s.scans.pending_key=s.scans.key.clone()
-    s.scans.pending_path=result.clone()
-    s.scans.job=path
+    try {std.sys.Fs.create_dir_mode(mark,448)?} catch {_=>return false}
+    let .Some(path)=start_assistant_job(mut s,request) else {
+        try {std.sys.Fs.remove_tree(mark)?} catch {_=>{}}
+        return false
+    }
+    s.scans.jobs.push(EventScanJob {target:target.clone(),path,result,mark})
+    true
 }
 
-fn poll_event_scan(mut s:State) needs {std.sys.Fs} {
-    if s.scans.job.is_empty() {return}
-    let path=s.scans.job.clone()
-    for suffix in ["ready","failed","cancelled","unconfirmed"] {
-        let file="${path}.${suffix}"
-        if !(try {std.sys.Fs.exists(file)?} catch {_=>false}) {continue}
-        s.scans.job=""
-        let answer:Option<AssistantAnswer> = try { .Some(std.json.decode<AssistantAnswer>(std.sys.Fs.read_regular_bounded_nofollow(file,1048576)?.to_str()?)?) } catch {_=>.None}
-        try {std.sys.Fs.remove(file)?} catch {_=>{}}
-        if s.scans.agent.is_empty() || suffix!="ready" {return}
-        let .Some(reply)=answer else {return}
-        let events=valid_event_candidates(reply.events,reply.event)
-        try {std.sys.Fs.write_atomic(s.scans.pending_path,std.bytes.of_str(std.json.encode(events)))?} catch {_=>return}
-        if s.scans.pending_key==s.scans.key {set_scan_events(mut s,events)}
-        return
+fn event_scan_drain(mut s:State) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if s.scans.agent.is_empty() || s.detached || !s.assistant.job.is_empty() {return}
+    while s.scans.jobs.len()<2 && !s.scans.waiting.is_empty() {
+        let target=s.scans.waiting[0].clone()
+        let rest=Vec.new<EventScanTarget>()
+        for i in 1..s.scans.waiting.len() {rest.push(s.scans.waiting[i].clone())}
+        s.scans.waiting=rest
+        let _=event_scan_start(mut s,target)
+    }
+}
+
+fn consider_event(mut s:State,pos:u64) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if s.scans.agent.is_empty() || s.detached || pos>=s.rows.len() || s.rows[pos]>=s.mail.messages.len() {return}
+    consider_event_index(mut s,s.rows[pos])
+}
+
+fn consider_event_index(mut s:State,index:u64) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if s.scans.agent.is_empty() || s.detached || index>=s.mail.messages.len() {return}
+    let m=s.mail.messages[index]
+    let key=merge_key(m)
+    if s.scans.key==key {return}
+    s.scans.key=key.clone()
+    s.scans.result=""
+    set_scan_events(mut s,[])
+    if s.offline.contains(m.account) || !event_eligible(m,std.time.days_from_civil(local_day())) {return}
+    let .Some(dir)=assistant_dir() else {return}
+    let result="${assistant_record_path(dir,m.account,m.id)}.look/event.json"
+    s.scans.result=result.clone()
+    let cached=try {std.sys.Fs.exists(result)?} catch {_=>false}
+    if cached {set_scan_events(mut s,read_scan_events(result));return}
+    if event_scan_has_target(s,key) || s.scans.waiting.len()>=100 {return}
+    s.scans.waiting.push(EventScanTarget {account:m.account.clone(),id:m.id.clone(),key})
+    event_scan_drain(mut s)
+}
+
+fn poll_event_scan(mut s:State) needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    let active=Vec.new<EventScanJob>()
+    for job in s.scans.jobs {
+        let status=""
+        for suffix in ["ready","failed","cancelled","unconfirmed"] {
+            if try {std.sys.Fs.exists("${job.path}.${suffix}")?} catch {_=>false} {status=suffix.clone();break}
+        }
+        if status.is_empty() {active.push(job.clone());continue}
+        let saved=false
+        if status=="ready" && !job.stopped && !s.scans.agent.is_empty() {
+            let answer:Option<AssistantAnswer>=try {.Some(std.json.decode<AssistantAnswer>(std.sys.Fs.read_regular_bounded_nofollow("${job.path}.ready",1048576)?.to_str()?)?)} catch {_=>.None}
+            if answer is .Some(reply) {
+                let events=valid_event_candidates(reply.events,reply.event)
+                saved=try {std.sys.Fs.write_atomic(job.result,std.bytes.of_str(std.json.encode(events)))?;true} catch {_=>false}
+                if saved && job.target.key==s.scans.key {set_scan_events(mut s,events)}
+            }
+        }
+        for suffix in ["ready","failed","cancelled","unconfirmed",".cancel"] {
+            let file=if suffix==".cancel" {"${job.path}.cancel"} else {"${job.path}.${suffix}"}
+            try {std.sys.Fs.remove(file)?} catch {_=>{}}
+        }
+        if !saved && status!="unconfirmed" {
+            try {std.sys.Fs.remove_tree(job.mark)?} catch {_=>{}}
+        }
+    }
+    s.scans.jobs=active
+    event_scan_drain(mut s)
+    if !s.scans.agent.is_empty() && s.scans.key.is_empty() && s.panel.is_empty() &&
+        s.reading && !s.rows.is_empty() && s.selected<s.rows.len() {
+        consider_event_index(mut s,reader_index(s))
+    }
+}
+
+test "Event scan targets are account scoped and ambiguous cache identities are rejected" {
+    let first=Letter {id:"a",account:"gmail:one@example.test",sender:"Ada",subject:"Meeting",body:"Tomorrow"}
+    let other=Letter {id:"a",account:"gmail:two@example.test",sender:"Ada",subject:"Meeting",body:"Tomorrow"}
+    let target=EventScanTarget {account:first.account.clone(),id:first.id.clone(),key:merge_key(first)}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[first.clone(),other]}}
+    assert event_scan_message(s,target).is_some()
+    let duplicated=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[first.clone(),first]}}
+    assert event_scan_message(duplicated,target).is_none()
+    let queued=State {theme:dark_palette(),path:"",mail:Mailbox {},
+        scans:EventScans {waiting:[target.clone()]}}
+    assert event_scan_has_target(queued,target.key)
+    assert !event_scan_has_target(queued,"other")
+}
+
+test "Event scans queue at two jobs and resume after a result" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bloodmail_scan_test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide {std.sys.Env.Test} {
+            std.sys.Env.Test.set("BLOODMAIL_DIR",tmp.path())
+            std.sys.Env.Test.set("BLOODMAIL_ROOT",tmp.path())
+            let .Some(dir)=assistant_dir() else {assert false;return}
+            assert write_assistant_preferences(dir,AssistantPreferences {})
+            let worker=std.path.join(dir,"worker")
+            std.sys.Fs.write_atomic(worker,std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+            let chmod=std.sys.command("/usr/bin/chmod")
+            std.sys.arg(mut chmod,"700")
+            std.sys.arg(mut chmod,worker)
+            let mode=std.sys.Process.run(chmod)?
+            assert !mode.timed_out && (mode.status is .Code {code:0})
+            let date=std.time.format_date(local_day())
+            let base=Letter {id:"one",account:"gmail:reader@example.test",sender:"Ada <ada@example.test>",
+                subject:"Meeting next Monday at 13:00",body:"Please join the meeting.",date:date.clone()}
+            let s=State {theme:dark_palette(),path:"unused",scans:EventScans {agent:"opencode"},
+                mail:Mailbox {messages:[base.clone(),Letter {id:"two",..base.clone()},Letter {id:"three",..base}]}}
+            consider_event_index(mut s,0)
+            consider_event_index(mut s,1)
+            consider_event_index(mut s,2)
+            assert s.scans.jobs.len()==2 && s.scans.waiting.len()==1
+            consider_event_index(mut s,0)
+            assert s.scans.jobs.len()==2 && s.scans.waiting.len()==1
+            let job=s.scans.jobs[0].clone()
+            let answer=AssistantAnswer {answer:"",events:[EventCandidate {title:"Meeting",date,start:"13:00",end:"14:00"}]}
+            std.sys.Fs.write_atomic("${job.path}.ready",std.bytes.of_str(std.json.encode(answer)))?
+            poll_event_scan(mut s)
+            assert s.scans.jobs.len()==2 && s.scans.waiting.is_empty()
+            assert std.sys.Fs.exists(job.result)?
+            assert read_scan_events(job.result).len()==1
+        }
     }
 }

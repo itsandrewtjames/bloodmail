@@ -307,9 +307,15 @@ case "$2" in
         printf %s "$change" >"$path.tmp" ;;
     watch-inbox)
         [[ $kind =~ ^(gmail|graph|jmap|imap|outlook|hey)$ ]] || exit 2
-        "${provider[@]}" watch-inbox | jq -sce --arg account "$account" --arg kind "$kind" '
+        limit=50
+        if [[ -f $path.request ]]; then
+            limit=$(cat "$path.request")
+            [[ $limit =~ ^([1-9][0-9]|100)$ ]] || exit 2
+        fi
+        export BLOODMAIL_WATCH_LIMIT="$limit"
+        "${provider[@]}" watch-inbox | jq -sce --arg account "$account" --arg kind "$kind" --arg limit "$limit" '
             select(length==1) | .[0] |
-            select((.messages|type)=="array" and (.messages|length)<=50) |
+            select((.messages|type)=="array" and (.messages|length)<=($limit|tonumber)) |
             select(if $kind=="imap" or $kind=="outlook"
                 then (.watchEpoch|type)=="string" and (.watchEpoch|test("^[1-9][0-9]{0,9}$"))
                 else (.watchEpoch // "")=="" end) |

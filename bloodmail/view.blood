@@ -32,6 +32,8 @@ fn control(mut v: ui.View<Msg>, p: ui.Theme, chosen: bool) -> ui.StyleId {
 fn keys(s: State, mut v: ui.View<Msg>) {
     let plain = ui.Mods {}
     v.key(.Char {ch:122},ui.Mods {opt:true},.UndoSend)
+    v.key(.Hotkey {id:8100},plain,.RailHints(false))
+    v.key(.Hotkey {id:8101},plain,.RailHints(true))
     v.key(.Escape,plain,if at_mail_root(s) {Msg.ExitRoot} else {Msg.Close})
     v.key(.Escape,ui.Mods {opt:true},.Close)
     if date_picker_active(s) {
@@ -68,6 +70,10 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="Contacts" || s.panel=="Accounts" {contacts_keys(s,mut v)}
     if s.panel=="Message actions" {row_menu_keys(s,mut v)}
     if s.panel=="Review draft copy" {v.key(.Enter,ui.Mods {cmd:true},.Act("Edit plain-text copy"))}
+    if s.panel=="Proposed reply" {
+        v.key(.Char {ch:113},ui.Mods {opt:true},.Proposal(.Quote))
+        v.key(.Char {ch:101},ui.Mods {opt:true},.Proposal(.Edit))
+    }
     if s.panel=="Confirm" { v.key(.Enter,ui.Mods {cmd:true},.Confirm) }
     if s.panel=="Add a mailbox" {v.key(.Char {ch:44},ui.Mods {cmd:true,shift:true},.Act("Accounts"))}
     if !s.panel.is_empty() && s.panel!="Preferences" {
@@ -91,6 +97,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     }
     if s.panel=="Restore attachments" && (s.draft_files.phase is .Failed) {v.key(.Enter,ui.Mods {},.RetryDraftFiles)}
     if s.panel == "Compose" {
+        if s.compose_focus>=5 && s.placed_focus.is_empty() {v.key(.Char {ch:118},ui.Mods {cmd:true},.ComposeTransfer)}
         if s.compose_focus!=2 {v.key(.Tab,ui.Mods {},.ComposeTraverse(s.compose_focus,false))}
         if s.compose_focus!=0 && s.compose_focus!=2 {v.key(.Tab,ui.Mods {shift:true},.ComposeTraverse(s.compose_focus,true))}
         if s.compose_focus==1 {v.key(.Enter,ui.Mods {},.ComposeBody)}
@@ -167,9 +174,13 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         }
     }
     if s.panel=="Open link?" {v.key(.Enter,ui.Mods {cmd:true},.OpenLink)}
-    if s.panel=="Mailbox settings" {v.key(.Char {ch:110},plain,.AccountAction(.Customize))}
     if s.panel=="Mailbox identity" {v.key(.Enter,ui.Mods {cmd:true},.MailboxIdentity(.Save))}
-    if s.panel=="Mailbox settings" && !s.offline.contains(s.managed) {v.key(.Char {ch:100},plain,.AccountAction(.Disconnect))}
+    if s.panel=="Mailbox settings" {
+        v.key(.Char {ch:110},plain,.AccountAction(.Customize))
+        v.key(.Char {ch:101},plain,.AccountAction(.Edit))
+        if !s.offline.contains(s.managed) {v.key(.Char {ch:114},plain,.Sync(s.managed.clone()))}
+        if !s.offline.contains(s.managed) || s.cleanup.contains(s.managed) {v.key(.Char {ch:100},plain,.AccountAction(.Disconnect))}
+    }
     if s.panel=="Disconnect mailbox?" {v.key(.Enter,ui.Mods {cmd:true},.AccountAction(.Confirm))}
     if s.panel=="Server actions" {v.key(.Char {ch:109},plain,.Folder(.Browse))}
     if s.panel=="New folder" {v.key(.Enter,ui.Mods {cmd:true},.NewFolder(.Save))}
@@ -282,6 +293,13 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="Assistant" {
         if s.assistant.page=="diagnose" {
             for ch in [67u32,99u32] {v.key(.Char {ch},ui.Mods {shift:true,cmd:true},.AssistantCopy)}
+        }
+        if s.assistant.job.is_empty() && s.assistant.page.is_empty() && s.assistant.record is .Some(record) && !record.chats.is_empty() {
+            let chat=record.chats.len()-1
+            let turns=record.chats[chat].turns
+            if !turns.is_empty() && turns[turns.len()-1].draft.is_some() {
+                v.key(.Char {ch:100},ui.Mods {opt:true},.ReviewProposal(chat,turns.len()-1))
+            }
         }
         if !assistant_choices(s.assistant).is_empty() && s.assistant.job.is_empty() {
             v.key(.Down,plain,.CommandStep(1))
@@ -397,6 +415,7 @@ fn folders() -> Vec<str> { ["Inbox","Unread","Starred","Snoozed","Drafts","Sent"
 
 fn rail(s: State, mut v: ui.View<Msg>) {
     let p = s.theme
+    let hints=rail_hint_slots(s)
     let surface = v.style(ui.Style {bg:.Some(blend(p.bg,p.surface,0.55)),pad:ui.Insets.xy(12.0,16.0)})
     let btn = control(mut v,p,true)
     let small = ink(mut v,blend(p.text,p.bg,0.26),12.0,false)
@@ -413,7 +432,7 @@ fn rail(s: State, mut v: ui.View<Msg>) {
                 let style = v.style(ui.Style {bg:.Some(if selected {blend(p.bg,p.accent,0.18)} else {blend(p.bg,p.surface,0.55)}),
                     color:.Some(if selected {p.accent} else {p.text}),font:ui.Font {size_pt:14.0},pad:ui.Insets.xy(12.0,8.0),
                     text_align:.Some(.Left),radius:6.0,hover_bg:.Some(p.surface)})
-                v.button_box(box,clipped(folder_title(s,box),18),.Fill,.Fixed {pt:36.0},style,.Box(box.clone()))
+                v.button_box(box,rail_hint_label(hints,box,folder_title(s,box),18),.Fill,.Fixed {pt:36.0},style,.Box(box.clone()))
             }
             folder_branches(s,mut v,false)
 
@@ -660,10 +679,17 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
     let inset=if compact && editing {14.0f32} else {22.0f32}
     let bg = v.style(ui.Style {bg:.Some(p.surface),border:.Some(p.border),border_w:1.0,radius:14.0,pad:ui.Insets.all(inset),blocks_input:true})
     let calendar=s.panel=="Month"
-    let width=if s.panel.starts_with("Manage label") {442.0f32} else if s.panel=="Help" {900.0f32} else if date_picker_active(s) {380.0f32} else if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {if gallery_has_image(s) {820.0f32} else {550.0f32}} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
-    let height=if s.panel=="Mailbox identity" {
-        let extra=if compact {60.0f32} else {0.0f32}
-        (if mailbox_identity_names_sender(s.managed) {380.0f32} else {266.0f32})+extra
+    let width=if s.panel.starts_with("Manage label") || s.panel=="Mailbox settings" || s.panel=="Disconnect mailbox?" {442.0f32} else if s.panel=="Help" {900.0f32} else if date_picker_active(s) {380.0f32} else if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {if gallery_has_image(s) {820.0f32} else {550.0f32}} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
+    let height=if s.panel=="Mailbox settings" {
+        let rows=if !s.offline.contains(s.managed) {4.0f32} else if s.cleanup.contains(s.managed) {3.0f32} else {2.0f32}
+        154.0f32+rows*50.0f32+if compact {24.0f32} else {0.0f32}
+    } else if s.panel=="Disconnect mailbox?" {
+        let base=if s.managed.starts_with("gmail:") {364.0f32} else {292.0f32}
+        base+if compact {60.0f32} else {0.0f32}
+    } else if s.panel=="Mailbox identity" {
+        let extra=if compact {46.0f32} else {0.0f32}
+        let notice=if s.notice.is_empty() {0.0f32} else {48.0f32}
+        (if mailbox_identity_names_sender(s.managed) {310.0f32} else {220.0f32})+extra+notice
     } else if s.panel.starts_with("Manage label") {managed_dialog_height(s)} else if s.panel=="Calendar" && !date_picker_active(s) && agenda_empty(s) {if s.phone {420.0f32} else {378.0f32}} else if s.panel=="Mail menu" {338.0f32} else if s.panel=="Help" {730.0f32} else if date_picker_active(s) {426.0f32} else if s.panel=="Switch account" {
         200.0f32+std.num.min(8u64,s.accounts.len()+1).to_f32()*39.0
     } else if s.panel=="Unsubscribe" || s.panel=="Review unsubscribe" {380.0f32} else if s.panel=="Connect Outlook" {if s.ms_work {610.0f32} else {550.0f32}} else if s.panel=="Restore attachments" {180.0f32} else if s.panel=="Connect Microsoft" {400.0f32} else if s.panel=="Connect HEY" {if compact {280.0f32} else {230.0f32}} else if s.panel=="Preferences" {627.0f32} else if s.panel=="Connect Gmail" {375.0f32} else if s.panel=="Open link?" {
@@ -815,7 +841,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                 } else if s.panel=="Remote images" {remote_images_view(s,mut v)
                 } else if s.panel=="Image preview" {preview_view(s,mut v)
                 } else if s.panel=="Attachments" { render_attachments(s,mut v)
-                } else if s.panel=="Review suggestion" {review_suggestion(s,mut v,btn,primary,hint)
+                } else if s.panel=="Proposed reply" {proposal_view(s,mut v,field,btn,primary,hint)
                 } else if s.panel=="Assistant" { draw_assistant(s,mut v)
                 } else if s.panel=="Month" || s.panel=="Event" || s.panel=="New event" || s.panel=="Confirm RSVP" { month_view(s,mut v,btn,primary,field,hint)
                 } else if s.panel=="Calendar" {
@@ -1033,6 +1059,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 
 fn dialog_title(s:State) -> str {
     match s.panel {
+        "Proposed reply" => if s.proposal.draft.is_some() {"Proposed changes"} else {"Proposed reply"}
         "Month" => match s.month.mode {"day"=>"Day","week"=>"Week","agenda"=>"Agenda",_=>"Month"}
         "Help" => "Keyboard shortcuts"
         "Remote images" => "Message pictures"

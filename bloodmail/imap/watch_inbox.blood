@@ -3,6 +3,12 @@ namespace bloodmail_imap
 @derive(std.Json)
 struct InboxWatch {watchEpoch:str,messages:Vec<Mail>}
 
+fn inbox_watch_limit() -> u64 needs {std.sys.Env} {
+    let value=std.sys.Env.var("BLOODMAIL_WATCH_LIMIT") ?? ""
+    let n=try {std.num.parse_u64(value)?} catch {_=>return 50}
+    if n<10 || n>100 {50} else {n}
+}
+
 fn inbox_uid_next(lines:Vec<str>) -> Option<u64> {
     let result=0u64
     for line in lines {
@@ -67,7 +73,8 @@ fn inbox_watch_command() -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
         if ids.len()>4096 {return failure("IMAP inbox returned too many UIDs.")}
         for uid in ids {if uid<first || uid>last {return failure("IMAP inbox returned an unexpected UID.")}}
         ids.sort()
-        let count=if ids.len()>50 {50} else {ids.len()}
+        let limit=inbox_watch_limit()
+        let count=if ids.len()>limit {limit} else {ids.len()}
         for i in 0..count {
             let .Some(message)=inbox_watch_message(handle,ids[ids.len()-1-i],validity) else {
                 return failure("IMAP inbox metadata could not be verified.")

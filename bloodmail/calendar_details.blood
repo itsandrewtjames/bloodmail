@@ -114,3 +114,23 @@ test "Calendar detail validates links and restricts provider destinations" {
         providerUrl:"https://calendar.google.com/calendar/event?eid=123"}
     assert calendar_detail_provider(e).is_empty()
 }
+
+test "Calendar detail limits provider links to the event provider" {
+    let base=MonthEvent {eventId:0,sourceId:"gcal:reader%40example.test:event_1:%22rev1%22",
+        title:"Meeting",date:"2026-12-24",time:"09:00",endTime:"10:00",endDate:"",allDay:false,
+        location:"",description:"",calendar:"",recurring:false,startMs:.None,
+        providerUrl:"https://calendar.google.com/calendar/event?eid=abc",conferenceUrl:"https://zoom.us/j/123"}
+    assert calendar_detail_provider(base.clone())==base.providerUrl
+    assert calendar_detail_meeting(base.clone())
+    let wrong=MonthEvent {providerUrl:"https://outlook.office.com/calendar/item/abc",..base.clone()}
+    assert calendar_detail_provider(wrong).is_empty()
+    let ms=MonthEvent {sourceId:"mscal:graph%3A0123456789abcdef:cal:evt:rev",
+        providerUrl:"https://outlook.office.com/calendar/item/abc",conferenceUrl:"https://teams.microsoft.com/meet/abc",..base.clone()}
+    assert calendar_detail_provider(ms.clone())==ms.providerUrl
+    assert calendar_detail_meeting(ms)
+    let forged=MonthEvent {providerUrl:"https://calendar.google.com.evil.example/calendar/event",..base.clone()}
+    assert calendar_detail_provider(forged).is_empty()
+    let local=MonthEvent {sourceId:"",..base}
+    assert calendar_detail_provider(local.clone()).is_empty()
+    assert !calendar_detail_meeting(local)
+}

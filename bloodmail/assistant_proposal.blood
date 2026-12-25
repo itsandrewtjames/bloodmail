@@ -1,0 +1,211 @@
+namespace bloodmail
+
+// A proposal supplies text only. Route data is derived by the same reply
+// composer as a manually written message and stays under the owner's control.
+struct ProposalReview {
+    id:str=""
+    original:Option<Letter>=.None
+    route:str=""
+    draft:Option<AssistantDraft>=.None
+    to:ui.TextField=ui.TextField {}
+    cc:ui.TextField=ui.TextField {}
+    quoted:bool=false
+}
+
+enum ProposalAction {To(ui.FieldChange),Cc(ui.FieldChange),Quote,Edit,Send,Back}
+
+// Store the routing context separately from the assistant's output. Never
+// send the original addresses, attachments or this key in a follow-up.
+fn proposal_route(s:State,m:Letter) -> str {
+    let fields:Vec<str>=[m.account.clone(),m.id.clone(),m.sender.clone(),m.recipient.clone(),m.cc.clone(),
+        m.replyTo.clone(),m.thread.clone(),m.messageId.clone(),m.subject.clone(),m.body.clone()]
+    if s.editor_context.is_some() && s.fields.len()>=5 {
+        for value in [s.source.clone(),s.draft.clone(),s.fields[0].value.clone(),s.fields[3].value.clone(),
+            s.fields[4].value.clone(),s.sender.alias.clone(),s.sender.reply.value.clone(),s.body_quote.clone(),
+            std.json.encode(s.include_quote),std.json.encode(s.picker.files)] {fields.push(value.clone())}
+    }
+    let digest=std.crypto.sha256(std.bytes.of_str(std.json.encode(fields)))
+    let key=""
+    for byte in digest {std.text.push_hex_u64(mut key,byte.to_u64(),2)}
+    key
+}
+
+fn proposal_matches(s:State) -> bool {
+    let .Some(original)=s.proposal.original else {return false}
+    let .Some(m)=assistant_target(s) else {return false}
+    s.proposal.route==proposal_route(s,m) && !s.proposal.id.is_empty() && s.source==m.account && original.id==m.id &&
+        original.account==m.account && original.thread==m.thread && original.messageId==m.messageId &&
+        original.sender==m.sender && original.recipient==m.recipient && original.replyTo==m.replyTo &&
+        original.cc==m.cc && original.subject==m.subject && original.body==m.body
+}
+
+fn proposal_status(mail:Mailbox,account:str,id:str) -> str {
+    if id.is_empty() {return ""}
+    for stamp in mail.proposalReceipts {
+        if stamp.account==account && stamp.id==id {return stamp.status.clone()}
+    }
+    ""
+}
+
+@derive(std.Json)
+struct ProposalReceipt {account:str,id:str,status:str}
+
+fn proposal_mark(mut mail:Mailbox,account:str,id:str,status:str) {
+    if id.is_empty() {return}
+    let next=Vec.new<ProposalReceipt>()
+    next.push(ProposalReceipt {account:account.clone(),id:id.clone(),status:status.clone()})
+    for item in mail.proposalReceipts {
+        if next.len()>=1024 {break}
+        if item.account!=account || item.id!=id {next.push(item.clone())}
+    }
+    mail.proposalReceipts=next
+}
+
+fn review_proposal(mut s:State,chat:u64,turn:u64) {
+    if s.panel!="Assistant" || !s.assistant.job.is_empty() || !s.assistant.selection.is_empty() {return}
+    let .Some(record)=s.assistant.record else {return}
+    let .Some(m)=assistant_target(s) else {return}
+    if !assistant_matches(record,m) || chat>=record.chats.len() || turn>=record.chats[chat].turns.len() {return}
+    let entry=record.chats[chat].turns[turn]
+    if entry.role!="assistant" || !assistant_proposal_id_valid(entry.proposalId) {return}
+    let .Some(draft)=entry.draft else {return}
+    if s.editor_context.is_some() {
+        if s.fields.len()<5 || s.draft.is_empty() || m.id!="compose-${s.draft}" || s.source!=m.account {return}
+        s.proposal=ProposalReview {id:entry.proposalId.clone(),original:.Some(m.clone()),route:entry.routeKey.clone(),
+            draft:.Some(draft.clone()),to:s.fields[0].clone(),cc:s.fields[3].clone(),quoted:s.include_quote}
+        s.panel="Proposed reply"
+        s.notice=""
+        return
+    }
+    if m.folder=="Drafts" {s.notice="Open the draft to review suggested changes.";return}
+    compose(mut s,"Reply")
+    if s.panel!="Compose" || s.source!=m.account {return}
+    s.proposal=ProposalReview {id:entry.proposalId.clone(),original:.Some(m.clone()),route:entry.routeKey.clone()}
+    s.fields[1].set(draft.subject)
+    body_set(mut s,draft.body)
+    s.panel="Proposed reply"
+    s.notice=""
+}
+
+fn proposal_apply(mut s:State) {
+    if s.proposal.draft is .Some(draft) {
+        s.fields[0]=s.proposal.to.clone()
+        s.fields[3]=s.proposal.cc.clone()
+        s.fields[1].set(draft.subject)
+        s.include_quote=s.proposal.quoted
+        body_set(mut s,draft.body)
+        s.editor_context=.None
+    }
+    recipient_chips_load(mut s)
+    s.dirty=true
+    s.panel="Compose"
+    s.notice=""
+}
+
+fn proposal_action(mut s:State,action:ProposalAction) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    if s.panel!="Proposed reply" || s.fields.len()<5 {return}
+    if action is .Back {s.proposal=ProposalReview {};s.panel="Assistant";s.notice="";return}
+    if !proposal_status(s.mail,s.source,s.proposal.id).is_empty() {return}
+    match action {
+        .To(change) => {
+            if s.proposal.draft.is_some() {let _=s.proposal.to.apply_change(change)}
+            else if !hey_thread_reply(s) {let _=s.fields[0].apply_change(change)}
+        }
+        .Cc(change) => {
+            if s.proposal.draft.is_some() {let _=s.proposal.cc.apply_change(change)}
+            else if !hey_thread_reply(s) {let _=s.fields[3].apply_change(change)}
+        }
+        .Quote => {
+            if s.proposal.draft.is_some() {s.proposal.quoted= !s.proposal.quoted}
+            else {s.include_quote= !s.include_quote}
+        }
+        .Edit => proposal_apply(mut s)
+        .Send => {
+            if !proposal_matches(s) || s.delivery_uncertain {
+                s.notice="The original message changed. Open the editor to check the recipients."
+                return
+            }
+            proposal_apply(mut s)
+            prepare_delivery(mut s)
+            if s.panel=="Confirm" {
+                queue_delivery(mut s)
+                if s.panel=="Confirm" {s.panel="Compose"}
+            }
+        }
+        .Back => {}
+    }
+}
+
+fn proposal_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let text=ink(mut v,s.theme.text,15.0,false)
+    let title=ink(mut v,s.theme.text,17.0,true)
+    let status=proposal_status(s.mail,s.source,s.proposal.id)
+    let from_draft=s.proposal.draft.is_some()
+    let quoted=if from_draft {s.proposal.quoted} else {s.include_quote}
+    let draft=s.proposal.draft ?? AssistantDraft {subject:s.fields[1].value.clone(),body:body_text(s)}
+    v.scroll("proposal",ui.Box {w:.Fill,h:.Fill,gap:8.0}) {mut v =>
+        v.text_box("from","From    ${sender_name(s)}",.Fill,.Hug,hint)
+        if !s.sender.reply.value.is_empty() {v.text_box("reply","Reply-To    ${s.sender.reply.value}",.Fill,.Hug,hint)}
+        if !status.is_empty() {v.text_box("status",status,.Fill,.Hug,title)}
+        else if hey_thread_reply(s) {v.text_box("topic","Original HEY conversation · ${s.reply_thread}",.Fill,.Hug,text)}
+        else {
+            v.text_box("to-label","To",.Fill,.Hug,hint)
+            v.text_field("to","Recipient",if from_draft {s.proposal.to.clone()} else {s.fields[0].clone()},ui.FieldSpec {style:field},{move c => Msg.Proposal(.To(move c))})
+            v.text_box("cc-label","Cc",.Fill,.Hug,hint)
+            v.text_field("cc","Optional",if from_draft {s.proposal.cc.clone()} else {s.fields[3].clone()},ui.FieldSpec {style:field},{move c => Msg.Proposal(.Cc(move c))})
+        }
+        if !s.fields[4].value.is_empty() {v.text_box("bcc","Bcc    ${s.fields[4].value}",.Fill,.Hug,hint)}
+        for i in 0..s.picker.files.len() {
+            v.text_box("file-${i}","Attachment    ${forward_display_path(s.picker.files[i])}",.Fill,.Hug,hint)
+        }
+        v.text_box("subject",draft.subject,.Fill,.Hug,title)
+        v.text_box("body",draft.body,.Fill,.Hug,text)
+        if !s.signature.is_empty() {v.text_box("signature",s.signature,.Fill,.Hug,text)}
+        if !s.body_quote.is_empty() && status.is_empty() {
+            v.button_box("quote",if quoted {"Remove quoted history"} else {"Include quoted history"},.Hug,.Hug,btn,.Proposal(.Quote))
+            if quoted {v.text_box("history",s.body_quote,.Fill,.Hug,hint)}
+        }
+    }
+    if !s.notice.is_empty() {v.text_box("error",s.notice,.Fill,.Hug,hint)}
+    if status.is_empty() {
+        v.text_box("delay",if s.delay==0 {"Sends immediately"} else {"Undo send · ${s.delay} seconds"},.Fill,.Hug,hint)
+    }
+    v.row("actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+        if !s.phone {v.button_box("back","Back",.Hug,.Hug,btn,.Proposal(.Back))}
+        if status.is_empty() {
+            v.button_box("edit","Edit draft",.Fill,.Hug,btn,.Proposal(.Edit))
+            if can_send(s.source) && !s.receive_only.contains(s.source) && !sender_blocked(s) {
+                v.button_box("send","Send email",.Fill,.Hug,primary,.Proposal(.Send))
+            }
+        }
+    }
+}
+
+fn review_turn_event(mut s:State,chat:u64,turn:u64,index:u64) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if s.panel!="Assistant" || !s.assistant.job.is_empty() || !s.assistant.selection.is_empty() || s.editor_context.is_some() {return}
+    let .Some(record)=s.assistant.record else {return}
+    let .Some(m)=assistant_target(s) else {return}
+    if !assistant_matches(record,m) || chat>=record.chats.len() || turn>=record.chats[chat].turns.len() {return}
+    let entry=record.chats[chat].turns[turn]
+    if entry.role!="assistant" || index>=entry.events.len() {return}
+    review_candidate(mut s,entry.events[index].clone())
+}
+
+test "reply proposals derive routing from mail and refuse a changed source or duplicate receipt" {
+    provide {std.sys.Host} {
+        let m=Letter {account:"imap",id:"42.1:INBOX",sender:"A <a@example.test>",subject:"Original",body:"Hello"}
+        let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[m.clone()]},rows:[0],panel:"Assistant"}
+        let turn=AssistantTurn {role:"assistant",text:"Suggestion",draft:.Some(AssistantDraft {subject:"Reply",body:"From the assistant"}),proposalId:"123",routeKey:proposal_route(s,m)}
+        s.assistant.record=.Some(AssistantRecord {account:"imap",message_id:m.id.clone(),chats:[AssistantChat {agent:"codex",turns:[turn]}]})
+        review_proposal(mut s,0,0)
+        assert s.panel=="Proposed reply" && s.fields[0].value.contains("a@example.test")
+        assert proposal_matches(s) && s.fields[1].value=="Reply" && body_text(s)=="From the assistant"
+        s.mail.messages[0].replyTo="other@example.test"
+        assert !proposal_matches(s)
+        proposal_mark(mut s.mail,"imap","123","Sent")
+        assert proposal_status(s.mail,"imap","123")=="Sent"
+        assert proposal_status(s.mail,"graph","123").is_empty()
+        proposal_action(mut s,.Edit)
+        assert s.panel=="Proposed reply"
+    }
+}
