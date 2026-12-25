@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/bm-row-screen-XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 mkdir -p "$scratch/tests" "$scratch/home"
+cp worker "$scratch/"
 cp tests/screen tests/demo.json "$scratch/tests/"
 ln -s "$BLOODMAIL_READER_TEST_BINARY" "$scratch/bloodmail"
 cc -Wall -Wextra -O2 tests/row-pointer.c -lwayland-client -o "$scratch/pointer"
@@ -19,7 +20,30 @@ s = s.replace('    many) jq ', '''    reader-inline)
         jq '.messages[0].html="<p>Alpha <strong>bold</strong> words.</p><p>Second line here.</p><p><a href=\\\"https://example.org/review\\\">Review link</a></p>"' tests/demo.json >"$tmp/mail.json" ;;
     many) jq ''')
 actions = '''
-        drag:*) "$POINTER" --drag ${k#drag:} ;;
+        drag:*)
+            grim -t ppm "$tmp/before.ppm"
+            coproc DRAG { BLOODMAIL_TEST_HOLD_DRAG=1 "$POINTER" --drag ${k#drag:}; }
+            pid=$DRAG_PID
+            read -r -t 5 held <&"${DRAG[0]}"
+            [[ $held == held ]]
+            grim -t ppm "$tmp/holding.ppm"
+            echo release >&"${DRAG[1]}"
+            wait "$pid"
+            python3 - "$tmp" "$DATA" <<'CHECK_SELECTION'
+from pathlib import Path
+import sys
+def image(name):
+    magic, w, h, depth, rgb = (Path(sys.argv[1]) / name).read_bytes().split(None, 4)
+    assert (magic, w, h, depth) == (b"P6", b"1280", b"800", b"255")
+    return rgb
+before, holding = image("before.ppm"), image("holding.ppm")
+rows, left, right = ((306,331),352,377) if sys.argv[2]=="mock" else ((315,338),535,620)
+for y in rows:
+    offsets = [(1280 * row + x)*3 for row in range(y-5, y+6) for x in range(left,right)]
+    changed = sum(holding[i+2] > before[i+2]+12 for i in offsets)
+    assert changed > len(offsets)//4, (y, changed)
+CHECK_SELECTION
+            ;;
         inline-copy)
             wtype -s 200 -M ctrl -k c -m ctrl -s 400
             timeout 3 wl-paste -n >"$tmp/copied"
@@ -41,10 +65,12 @@ run_screen() {
     shift 2
     env -i HOME="$scratch/home" PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
         TMPDIR="$scratch" BLOODMAIL_ROW_TEST_POINTER=1 POINTER="$scratch/pointer" \
-        DATA=reader-inline MODE=1280x800 SCALE=1 READER_EXPECT="$expected" \
+        DATA="${SCENE:-reader-inline}" MODE=1280x800 SCALE=1 READER_EXPECT="$expected" \
         ./tests/screen "$scratch/$name.png" "$@"
 }
 cd "$scratch"
+SCENE=mock run_screen compose-forward $'First\nSecond' paragraphs 'drag:349 306 420 331' inline-copy
+SCENE=mock run_screen compose-reverse $'First\nSecond' paragraphs 'drag:420 331 349 306' inline-copy
 run_screen forward $'Alpha bold words.\nSecond line here.' 'drag:531 315 650 338' inline-copy
 run_screen reverse $'Alpha bold words.\nSecond line here.' 'drag:650 338 531 315' inline-copy
 run_screen all $'Alpha bold words.\nSecond line here.\nReview link' 'click:550 315' inline-all inline-copy

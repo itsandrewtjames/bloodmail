@@ -144,6 +144,21 @@ class JmapIdentityTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual([method for method, _ in self.calls()], ["session"])
 
+    def test_forwarded_reply_rejects_matching_or_nonprimary_identities_before_write(self):
+        reply = {"recipient":"host@example.org", "fromAddress":"owner@example.org",
+                 "calendar":{"method":"REPLY","text":"BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nEND:VCALENDAR\r\n"},
+                 "rsvpForwarded":True, "rsvpOrganizer":"host@example.org", "rsvpAttendees":["other@example.org"]}
+        for changes in ({"rsvpAttendees":["alias@example.org"]},
+                        {"rsvpAttendees":["owner@example.org"]},
+                        {"rsvpAttendees":["other@example.org","OTHER@example.org"]},
+                        {"recipient":"alias@example.org","rsvpOrganizer":"alias@example.org"},
+                        {"fromAddress":"alias@example.org"}):
+            with self.subTest(changes=changes):
+                result = self.run_provider("send", {**reply, **changes})
+                self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(method in ("Email/set", "Email/import", "EmailSubmission/set")
+                             for method, _ in self.calls()))
+
     def test_default_requires_a_matching_configured_identity(self):
         result = self.run_provider("draft", {"recipient":"to@example.org"})
         self.assertEqual(result.returncode, 0, result.stderr)

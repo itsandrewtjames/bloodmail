@@ -89,6 +89,10 @@ fn google_invite_zone(raw: str, zone: str) -> Option<str> {
 }
 
 fn google_invite_base(event: AttachmentEvent, mailbox: str, address: str, answer: str) -> Option<GoogleInviteImport> {
+    google_invite_base_for(event,mailbox,address,answer,false)
+}
+
+fn google_invite_base_for(event: AttachmentEvent, mailbox: str, address: str, answer: str, forwarded:bool) -> Option<GoogleInviteImport> {
     if !calendar_invitation_mailbox(mailbox) || !contact_email_valid(address) ||
         event.uid.is_empty() || event.uid.len()>1024 || event.uid.trim()!=event.uid ||
         event.exclusionsInvalid || event.exclusions.len()>256 ||
@@ -103,7 +107,17 @@ fn google_invite_base(event: AttachmentEvent, mailbox: str, address: str, answer
     if !invited {
         for guest in event.guests {if invite_address(guest.address)==lower(address) {invited=true}}
     }
-    if !invited {return .None}
+    if forwarded {
+        if invited || !(is_imap(mailbox) || is_jmap(mailbox) || microsoft_profile(mailbox)) ||
+            lower(event.method)!="request" || lower(event.status)=="cancelled" || event.attendees.len()>200 {
+            return .None
+        }
+        let seen=Set.new<str>()
+        for raw in event.attendees {
+            let candidate=invite_address(raw)
+            if !contact_email_valid(candidate) || !seen.insert(candidate.clone()) {return .None}
+        }
+    } else if !invited {return .None}
     let cancelled=lower(event.method)=="cancel" || lower(event.status)=="cancelled"
     if (cancelled && answer!="cancel") || (!cancelled && (lower(event.method)!="request" ||
         (answer!="yes" && answer!="maybe" && answer!="no"))) {return .None}
@@ -120,8 +134,8 @@ fn google_invite_base(event: AttachmentEvent, mailbox: str, address: str, answer
         title:event.summary.clone(),description:event.description.clone(),location:event.location.clone()})
 }
 
-fn google_invite_import(event: AttachmentEvent, mailbox: str, address: str, answer: str) -> Option<GoogleInviteImport> needs {std.sys.Process} {
-    let .Some(payload)=google_invite_base(event,mailbox,address,answer) else {return .None}
+fn google_invite_import(event: AttachmentEvent, mailbox: str, address: str, answer: str, forwarded:bool) -> Option<GoogleInviteImport> needs {std.sys.Process} {
+    let .Some(payload)=google_invite_base_for(event,mailbox,address,answer,forwarded) else {return .None}
     if payload.scope=="occurrence" {
         let .Some(original)=google_invite_time(event.recurrenceId,event.recurrenceIdZone) else {return .None}
         payload.originalStart=original
@@ -154,14 +168,14 @@ fn google_invite_import(event: AttachmentEvent, mailbox: str, address: str, answ
 }
 
 fn google_invite_save_start(mut s: State, event: AttachmentEvent, mailbox: str, invitedAddress: str,
-    answer: str, identity: str, target: str) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    answer: str, identity: str, target: str, forwarded:bool) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
     if !s.inviteSave.token.is_empty() || s.detached || s.accounts.contains("Demo") ||
         s.attachments.account!=mailbox || s.attachments.identity!=identity ||
         !s.accounts.contains(mailbox) || !target.starts_with("gcal:") ||
         calendar_invitation_target_read(mailbox)!=.Some(target.clone()) {return false}
     let .Some((account,calendarId))=google_calendar_target(target) else {return false}
     if !contact_email_valid(account) || !google_calendar_accounts().contains(account) {return false}
-    let .Some(invitation)=google_invite_import(event,mailbox,invitedAddress,answer) else {return false}
+    let .Some(invitation)=google_invite_import(event,mailbox,invitedAddress,answer,forwarded) else {return false}
     let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
     if !root.starts_with("/") {return false}
     let token="${std.time.wall_ns()}"
@@ -218,6 +232,11 @@ test "private invitation copies require a unique invited address and resolved ti
     assert google_invite_utc_literal("20261228T140060Z").is_none()
     assert google_invite_utc_literal("20261228T140000").is_none()
     assert google_invite_base(event,"imap:0123456789abcdef","other@example.test","yes").is_none()
+    let forwarded=AttachmentEvent {attendees:["mailto:other@example.test"],..event.clone()}
+    assert google_invite_base_for(forwarded,"imap","reader@example.test","yes",true).is_some()
+    assert google_invite_base_for(forwarded,"gmail:reader@example.test","reader@example.test","yes",true).is_none()
+    assert google_invite_base_for(event,"imap","reader@example.test","yes",true).is_none()
+    assert google_invite_base_for(AttachmentEvent {attendees:["invalid"],..forwarded.clone()},"imap","reader@example.test","yes",true).is_none()
     let series=google_invite_base(AttachmentEvent {recurrence:"FREQ=DAILY",..event.clone()},"imap","reader@example.test","yes")
     assert (series ?? payload).scope=="series"
     let occurrence=google_invite_base(AttachmentEvent {recurrenceId:"20261228T140000Z",..event.clone()},"imap","reader@example.test","yes")

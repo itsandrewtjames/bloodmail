@@ -675,6 +675,22 @@ fn jmap_calendar_submit(session: Session, account: str, token: str, selected: Id
     emit("{\"accepted\":true}")
 }
 
+// Forwarded responses use only the server's configured primary identity.
+// Check the full current identity list again before creating the submission.
+fn jmap_forwarded_rsvp(identities:Identities,selected:Identity,configured:str,input:SendInput) -> bool {
+    let .Some(primary)=jmap_select_identity(identities,"",configured) else {return false}
+    if primary.id!=selected.id || !jmap_identity_email(input.rsvpOrganizer) ||
+        input.rsvpAttendees.len()>200 {return false}
+    let own=Set.new<str>()
+    for identity in identities.list {own.insert(ascii_lower(identity.email))}
+    if own.contains(ascii_lower(input.rsvpOrganizer)) || ascii_lower(input.recipient)!=ascii_lower(input.rsvpOrganizer) {return false}
+    let seen=Set.new<str>()
+    for address in input.rsvpAttendees {
+        if !jmap_identity_email(address) || !seen.insert(ascii_lower(address)) || own.contains(ascii_lower(address)) {return false}
+    }
+    true
+}
+
 fn jmap_compose(action: str, input: SendInput, files: Vec<Attachment>, stamp: Option<DraftStamp>) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
     let .Some(reply_to) = jmap_reply_addresses(input.replyTo) else { return 2 }
@@ -711,6 +727,7 @@ fn jmap_compose(action: str, input: SendInput, files: Vec<Attachment>, stamp: Op
         return 2
     }
     if input.calendar.is_some() {
+        if input.rsvpForwarded && !jmap_forwarded_rsvp(identities,selected,configured,input) {return 2}
         if action != "send" || input.fromAddress.is_empty() || !files.is_empty() || stamp.is_some() { return 2 }
         return jmap_calendar_submit(session, account, token, selected, drafts, sent, input)
     }
@@ -781,4 +798,16 @@ fn jmap_compose(action: str, input: SendInput, files: Vec<Attachment>, stamp: Op
     } else {
         emit(std.text.join(["{\"id\":", std.json.encode(receipt), ",\"warning\":", std.json.encode(warning), "}"], ""))
     }
+}
+
+test "Forwarded JMAP replies require the current primary and no invited identity" {
+    let identities=Identities {list:[Identity {id:"id1",email:"reader@example.test"},Identity {id:"id2",email:"alias@example.test"}]}
+    let selected=identities.list[0].clone()
+    let input=SendInput {fromAddress:"reader@example.test",recipient:"host@example.test",rsvpOrganizer:"host@example.test",
+        rsvpAttendees:["other@example.test"],rsvpForwarded:true}
+    assert jmap_forwarded_rsvp(identities,selected,"reader@example.test",input)
+    assert !jmap_forwarded_rsvp(identities,selected,"reader@example.test",SendInput {rsvpAttendees:["alias@example.test"],..input.clone()})
+    assert !jmap_forwarded_rsvp(identities,selected,"reader@example.test",SendInput {rsvpOrganizer:"alias@example.test",recipient:"alias@example.test",..input.clone()})
+    assert !jmap_forwarded_rsvp(identities,identities.list[1],"reader@example.test",input)
+    assert !jmap_forwarded_rsvp(identities,selected,"",input)
 }

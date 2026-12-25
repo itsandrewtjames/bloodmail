@@ -1,16 +1,34 @@
 --- view.blood
 +++ view.blood
-@@ -1646,2 +1646,3 @@
+@@ -1645,4 +1645,5 @@
+     paragraph_len: u32 = 0
      paragraph_offset: u64 = 0
 +    body_offset: u64 = 0
      paragraph_selection: ui.FieldSelection = ui.FieldSelection {}
-@@ -2219,2 +2220,3 @@
+ }
+@@ -2218,4 +2219,5 @@
+         v.fields[index].paragraph = true
          v.fields[index].paragraph_offset = f.clause.anchor
 +        v.fields[index].body_offset = f.clause.caret
          v.fields[index].paragraph_selection = f.marked
+         v.fields[index].paragraph_at = v.decl.bytes.len().to_u32()
+--- routing/ephemera.blood
++++ routing/ephemera.blood
+@@ -128,2 +128,3 @@
+ pub struct Ephemera {
++    paragraph_preview: Option<(u64,u64,u32,u32)> = .None
+     hover: ui.Id
+@@ -228,4 +229,5 @@
+     if id.is_none() {
+         e.grip = .None
++        e.paragraph_preview = .None
+         e.grip_serial = 0
+         e.drag = .None
 --- slab/field.blood
 +++ slab/field.blood
-@@ -243,5 +243,5 @@
+@@ -241,11 +241,21 @@
+             .None => field_clamp_u32(f.selection.caret.to_u32(), value_len)
+         }
 -        let anchor: u32 = match eph.selection {
 +        let anchor: u32 = if !focused && f.paragraph {field_clamp_u32(f.selection.anchor.to_u32(),value_len)} else {match eph.selection {
              .Some(s) => if s.field == f.id { field_clamp_u32(s.anchor, value_len) } else { fallback }
@@ -18,12 +36,27 @@
 -        }
 +        }}
          let head: u32 = match eph.selection {
-@@ -1034 +1034,32 @@
+             .Some(s) => if s.field == f.id { field_clamp_u32(s.head, value_len) } else { fallback }
+             .None => fallback
++        }
++        // Preview only the rows between the two glyph hits. No draft changes
++        // or focus moves are emitted while the button is held.
++        if f.paragraph && eph.paragraph_preview is .Some((a,b,first,last)) {
++            if (first<=f.node && f.node<=last) || (last<=f.node && f.node<=first) {
++                let start=f.body_offset
++                let end=start+value_len.to_u64()
++                anchor=(std.num.clamp(a,start,end)-start).to_u32()
++                head=(std.num.clamp(b,start,end)-start).to_u32()
++            }
+         }
+         let sel_lo = clamp_field_offset(bytes, text_at, value_len, (if anchor < head { anchor } else { head }).to_u64())
+@@ -1033,2 +1043,38 @@
+     if w.eph.caret_to(value.field, sel.head) { .Paint } else { .Idle }
  }
 +
 +// Resolve the endpoint with the renderer's own glyph stops. Ignore a stale
 +// route or a release outside the composer instead of guessing a byte offset.
-+fn paragraph_release<Msg>(mut w: ui.Scene<Msg>, origin: ui.Id, target: ui.Id, up: ui.authority.Pick, x: f32) -> Option<PendingField> {
++fn paragraph_span<Msg>(w: ui.Scene<Msg>, origin: ui.Id, target: ui.Id, up: ui.authority.Pick, x: f32) -> Option<(u64,u64,u32,u32)> {
 +    if w.eph.focus != origin || w.eph.preedit.is_some() {return .None}
 +    let .Some(first)=current_field(w,origin) else {return .None}
 +    let .Some(last)=current_field(w,target) else {return .None}
@@ -49,11 +82,17 @@
 +    let sel=input_selection(w,origin,first)
 +    let anchor=first.body_offset+sel.anchor
 +    let caret=last.body_offset+hit.to_u64()
++    .Some((anchor,caret,first.node,last.node))
++}
++
++fn paragraph_release<Msg>(mut w: ui.Scene<Msg>, origin: ui.Id, target: ui.Id, up: ui.authority.Pick, x: f32) -> Option<PendingField> {
++    let .Some((anchor,caret,_,_))=paragraph_span(w,origin,target,up,x) else {return .None}
 +    field_change(mut w,origin,ui.FieldOperation.Select,"paragraph-hit:${anchor}:${caret}")
 +}
 --- step.blood
 +++ step.blood
-@@ -3796,2 +3796,9 @@
+@@ -3795,4 +3795,11 @@
+                 return .Ready { need: up_need, action: .Done }
              }
 +            if held is .Some(down) && w.pick(.Control,x,y) is .Some(up) {
 +                let origin=ui.Id {bits:down.target.owner.key}
@@ -63,3 +102,23 @@
 +                }
 +            }
              if held is .Some(down) && w.pick(.Control, x, y) is .Some(up) && down.target == up.target {
+                 if take_pick_msg(mut w, up) is .Some(msg) {
+@@ -3844,4 +3851,18 @@
+                 (hover_need.join(paint_if(rel)), .Done)
+             } else {
++                if w.eph.grip is .Some(down) {
++                    let prev=w.eph.paragraph_preview
++                    let span:Option<(u64,u64,u32,u32)>=.None
++                    if w.pick(.Control,x,y) is .Some(up) {
++                        let origin=ui.Id {bits:down.target.owner.key}
++                        let target=ui.Id {bits:up.target.owner.key}
++                        span=ui.engine.paragraph_span(w,origin,target,up,x)
++                    }
++                    w.eph.paragraph_preview=span
++                    if prev.is_some() || span.is_some() {
++                        w.hover_only_paint=false
++                        return .Ready {need:hover_need.join(paint_if(true)),action:.Done}
++                    }
++                }
+                 (hover_need, .Done)
+             }

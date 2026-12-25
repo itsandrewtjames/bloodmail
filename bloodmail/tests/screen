@@ -415,7 +415,9 @@ if [[ -n ${RSVP_CASE:-} ]]; then
 #!/bin/bash
 set -eu
 [[ $2 == imap:1111111111111111 && $3 == inspect ]]
-echo '{"events":[{"summary":"Studio review","organizer":"mailto:other@example.test","method":"REQUEST","start":"20261228T140000Z","end":"20261228T150000Z","uid":"fixture","attendees":["mailto:inbox1@example.test"]}]}' > "$BLOODMAIL_DIR/parts-$1.ready"
+attendee=inbox1@example.test
+if [[ $RSVP_CASE == forwarded ]]; then attendee=original@example.test;fi
+echo '{"events":[{"summary":"Studio review","organizer":"mailto:other@example.test","method":"REQUEST","start":"20261228T140000Z","end":"20261228T150000Z","uid":"fixture","attendees":["mailto:inbox1@example.test"]}]}' | jq --arg who "mailto:$attendee" '.events[0].attendees=[$who]' > "$BLOODMAIL_DIR/parts-$1.ready"
 printf "%s" "$1" > "$HOME/inspected"
 MOCK
     cat >"$BLOODMAIL_ROOT/worker" <<'MOCK'
@@ -423,8 +425,13 @@ MOCK
 set -eu
 [[ $2 == rsvp && $3 == imap:1111111111111111 ]]
 path="$BLOODMAIL_DIR/job-$1"
+if [[ $RSVP_CASE == forwarded ]]; then
+    jq -e '.forwarded and .invite.attendees==["mailto:original@example.test"]' "$path.request" >/dev/null
+fi
 jq -e '.accountAddress=="inbox1@example.test" and .answer=="maybe" and .invite.uid=="fixture" and .invite.organizer=="mailto:other@example.test"' "$path.request" >> "$HOME/rsvps"
-if [[ $RSVP_CASE == confirmed ]]; then echo '{"confirmed":true}' >"$path.ready";else echo '{}' >"$path.ready";fi
+if [[ $RSVP_CASE == confirmed || $RSVP_CASE == forwarded ]]; then echo '{"confirmed":true}' >"$path.tmp";else echo '{}' >"$path.tmp";fi
+mv "$path.tmp" "$path.ready"
+touch "$HOME/rsvp-published"
 MOCK
     chmod +x "$BLOODMAIL_ROOT/imap/parts-worker" "$BLOODMAIL_ROOT/worker"
 fi
@@ -535,7 +542,7 @@ CHECK_BARS
             cmp "$tmp/ime-expected" "$tmp/ime-clipboard" ;;
         review-rsvp)
             [[ $DATA == profiles && -n ${RSVP_CASE:-} && $BLOODMAIL_ROOT == "$tmp/mock" ]]
-            wtype -s 250 -M alt -k 1 -m alt -s 400 -k i
+            wtype -s 700 -M alt -k 1 -m alt -s 500 -k i
             for _ in {1..100}; do
                 if [[ -s $HOME/inspected && ! -e "$BLOODMAIL_DIR/parts-$(cat "$HOME/inspected").ready" ]]; then break; fi
                 sleep .1
@@ -544,17 +551,25 @@ CHECK_BARS
             test ! -e "$BLOODMAIL_DIR/parts-$(cat "$HOME/inspected").ready"
             wtype -s 350 -M alt -k r -m alt -s 450 -M alt -k 2 -m alt -s 400
             [[ ! -f $HOME/rsvps ]] ;;
+        authorize-forwarded)
+            [[ $DATA == profiles && $RSVP_CASE == forwarded ]]
+            wtype -s 500 -M ctrl -k Return -m ctrl -s 500
+            [[ ! -f $HOME/rsvps ]]
+            wtype -s 400 -M alt -k 2 -m alt -s 450
+            [[ ! -f $HOME/rsvps ]] ;;
         confirm-rsvp)
             [[ $DATA == profiles && -n ${RSVP_CASE:-} && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 320 -M ctrl -k Return -m ctrl
+            expected=pending
+            if [[ $RSVP_CASE == confirmed || $RSVP_CASE == forwarded ]]; then expected=maybe;fi
             for _ in {1..100}; do
-                if [[ -s $HOME/rsvps ]] && ! compgen -G "$BLOODMAIL_DIR/job-*.ready" >/dev/null; then break; fi
+                if [[ -f $HOME/rsvp-published ]] && ! compgen -G "$BLOODMAIL_DIR/job-*.ready" >/dev/null &&
+                    [[ $(cat "$BLOODMAIL_DIR"/rsvp-*.response 2>/dev/null) == "$expected" ]]; then break;fi
                 sleep .1
             done
-            if [[ ! -s "$HOME/rsvps" ]]; then grim "$1.failure.png"; exit 1; fi
+            if [[ ! -f $HOME/rsvp-published ]]; then grim "$1.failure.png"; exit 1; fi
+            ! compgen -G "$BLOODMAIL_DIR/job-*.ready" >/dev/null || exit 1
             [[ $(cat "$HOME/rsvps") == true ]]
-            expected=pending
-            if [[ $RSVP_CASE == confirmed ]]; then expected=maybe;fi
             [[ $(cat "$BLOODMAIL_DIR"/rsvp-*.response) == "$expected" ]]
             wtype -s 320 -M alt -k r -m alt -s 350 -M alt -k 2 -m alt -s 300 -M ctrl -k Return -m ctrl -s 500
             [[ $(cat "$HOME/rsvps") == true ]] ;;

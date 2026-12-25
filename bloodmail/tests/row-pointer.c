@@ -78,6 +78,11 @@ int main(int argc, char **argv) {
                 usleep(40000);
             }
             usleep(200000);
+            if (getenv("BLOODMAIL_TEST_HOLD_DRAG")) {
+                puts("held");
+                fflush(stdout);
+                if (getchar() == EOF) return 6;
+            }
         }
         button(d, p, 1000, code, 0);
         usleep(150000);

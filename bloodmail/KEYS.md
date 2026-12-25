@@ -11,6 +11,8 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 | `Enter`, `O`, `Right`, `Ctrl+O`, `Ctrl+Down` | Open the selected message |
 | `U`, `Left`, `Ctrl+Up` in the reader | Return to the list |
 | `Alt+D` in a Gmail conversation | Continue editing the first saved thread draft |
+| `Alt+R` on a single invitation in Attachments | Review an email reply. For a forwarded invitation, check the mailbox and organizer, then press Ctrl+Enter to continue. |
+| `Alt+1`, `Alt+2`, `Alt+3` in invitation review | Choose Yes, Maybe or No. Ctrl+Enter confirms the response. |
 | `Alt+H`, `Alt+R` in the reader | Toggle address details, cycle Reader / Original / Plain text |
 | `N` / `P` in the reader | Older or newer conversation member |
 | `Shift+J` / `Shift+K` | Scroll the reader |

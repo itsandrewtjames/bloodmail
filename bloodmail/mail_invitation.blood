@@ -2,17 +2,17 @@ namespace bloodmail
 
 @derive(std.Json)
 struct MailRsvpRequest {
-    accountAddress:str,answer:str,invite:AttachmentEvent,threadId:str="",inReplyTo:str="",references:str=""
+    accountAddress:str,answer:str,invite:AttachmentEvent,threadId:str="",inReplyTo:str="",references:str="",forwarded:bool=false
 }
 
 @derive(std.Json)
 struct MailRsvpReceipt {confirmed:bool=false}
 
-struct MailRsvpLookup {index:u64,account:str,message:str}
+struct MailRsvpLookup {index:u64,account:str,message:str,forwarded:bool=false}
 
 struct MailRsvp {
     index:u64, account:str, message:str, request:MailRsvpRequest,
-    target:str="", previous:str=""
+    target:str="", previous:str="",forwardConfirmed:bool=false
 }
 
 fn mail_invited_address(s:State,event:AttachmentEvent) -> Option<str> {
@@ -46,6 +46,51 @@ fn mail_invited_address(s:State,event:AttachmentEvent) -> Option<str> {
         chosen=address
     }
     if chosen.is_empty() {.None} else {.Some(chosen)}
+}
+
+// A forwarded invitation can be answered only from the bound account's own
+// sending address, and only when no verified identity appears among guests.
+fn mail_forwardable_event(s:State,event:AttachmentEvent) -> bool {
+    let account=s.attachments.account
+    (is_imap(account) || is_outlook(account) || is_graph(account) || is_jmap(account)) &&
+        s.accounts.contains(account) && !s.offline.contains(account) && !s.receive_only.contains(account) &&
+        lower(event.method)=="request" && lower(event.status)!="cancelled" &&
+        contact_email_valid(invite_address(event.organizer)) && !event.uid.trim().is_empty() && event.uid.len()<=1024 &&
+        !event.uid.contains("\n") && !event.uid.contains("\r") && !event.uid.contains("\0") &&
+        invite_wall(event.start).is_some() && event.attendees.len()<=200
+}
+
+fn mail_forwarded_address(s:State,event:AttachmentEvent) -> Option<str> {
+    if !mail_forwardable_event(s,event) {return .None}
+    let account=s.attachments.account
+    let own=Set.new<str>()
+    let primary=""
+    if is_jmap(account) {
+        let aliases=s.known_senders.get_cloned(account) ?? []
+        for alias in aliases {
+            let address=lower(alias.email)
+            if !contact_email_valid(address) || !own.insert(address.clone()) {return .None}
+            if alias.isPrimary {
+                if !primary.is_empty() {return .None}
+                primary=address.clone()
+            }
+        }
+    } else {
+        for profile in s.profile_names {
+            if profile.id!=account {continue}
+            let address=lower(profile.address)
+            if !primary.is_empty() || !contact_email_valid(address) {return .None}
+            primary=address.clone()
+            own.insert(address.clone())
+        }
+    }
+    if primary.is_empty() || own.contains(invite_address(event.organizer)) {return .None}
+    let seen=Set.new<str>()
+    for raw in event.attendees {
+        let address=invite_address(raw)
+        if !contact_email_valid(address) || !seen.insert(address.clone()) || own.contains(address) {return .None}
+    }
+    .Some(primary.clone())
 }
 
 fn mail_rsvp_target(account:str) -> str needs {std.sys.Env,std.sys.Fs} {
@@ -109,11 +154,37 @@ fn mail_rsvp_begin(mut s:State,i:u64) needs {std.sys.Env,std.sys.Fs,std.sys.Cloc
     else {s.attachments.notice="Could not verify Gmail sender addresses."}
 }
 
+fn mail_rsvp_forward_begin(mut s:State,i:u64) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    if i>=s.attachments.events.len() || !s.job.is_empty() || s.detached ||
+        !mail_forwardable_event(s,s.attachments.events[i]) {return}
+    let account=s.attachments.account.clone()
+    if is_jmap(account) {
+        let lookup=MailRsvpLookup {index:i,account:account.clone(),message:s.attachments.identity.clone(),forwarded:true}
+        if launch(mut s,"send-as",account) {s.attachments.mailLookup=.Some(lookup)}
+        else {s.attachments.notice="Could not verify the mailbox sending identities."}
+    } else if mail_forwarded_address(s,s.attachments.events[i]) is .Some(_) {
+        mail_rsvp_open(mut s,i,true)
+    }
+}
+
 fn mail_rsvp_lookup_finish(mut s:State,values:Vec<SenderAlias>) needs {std.sys.Env,std.sys.Fs} {
     let .Some(lookup)=s.attachments.mailLookup.clone() else {return}
     s.attachments.mailLookup=.None
     if s.panel!="Attachments" || s.detached || s.attachments.account!=lookup.account ||
         s.attachments.identity!=lookup.message || s.job_account!=lookup.account || lookup.index>=s.attachments.events.len() {return}
+    if lookup.forwarded {
+        if !is_jmap(lookup.account) || values.is_empty() {
+            s.attachments.notice="Could not verify the mailbox sending identities."
+            return
+        }
+        s.known_senders.insert(lookup.account.clone(),values.clone())
+        if mail_invited_address(s,s.attachments.events[lookup.index]) is .Some(_) {
+            mail_rsvp_review(mut s,lookup.index)
+        } else if mail_forwarded_address(s,s.attachments.events[lookup.index]) is .Some(_) {
+            mail_rsvp_open(mut s,lookup.index,true)
+        } else {s.attachments.notice="No unique sending identity is available for this invitation."}
+        return
+    }
     let primary=invite_account(lookup.account)
     let found=false
     for alias in values {if lower(alias.email)==primary {found=true}}
@@ -127,17 +198,22 @@ fn mail_rsvp_lookup_finish(mut s:State,values:Vec<SenderAlias>) needs {std.sys.E
 }
 
 fn mail_rsvp_review(mut s:State,i:u64) needs {std.sys.Env,std.sys.Fs} {
+    mail_rsvp_open(mut s,i,false)
+}
+
+fn mail_rsvp_open(mut s:State,i:u64,forwarded:bool) needs {std.sys.Env,std.sys.Fs} {
     if i>=s.attachments.events.len() || !s.job.is_empty() || s.detached {return}
     let event=s.attachments.events[i]
     if s.attachments.account.starts_with("gmail:") && invite_eligible(event,s.attachments.account) &&
         s.attachments.googleMailFallback!=.Some(i) {return}
-    let .Some(address)=mail_invited_address(s,event) else {return}
+    let candidate=if forwarded {mail_forwarded_address(s,event)} else {mail_invited_address(s,event)}
+    let .Some(address)=candidate else {return}
     let account=s.attachments.account.clone()
     let cancelled=lower(event.method)=="cancel" || lower(event.status)=="cancelled"
     let target=mail_rsvp_target(account)
     let (threadId,inReplyTo,references)=mail_rsvp_headers(s)
     let review=MailRsvp {index:i,account,message:s.attachments.identity.clone(),target,
-        request:MailRsvpRequest {accountAddress:address,answer:if cancelled {"cancel"} else {""},invite:event.clone(),threadId,inReplyTo,references}}
+        request:MailRsvpRequest {accountAddress:address,answer:if cancelled {"cancel"} else {""},invite:event.clone(),threadId,inReplyTo,references,forwarded}}
     review.previous=mail_rsvp_prior(review)
     s.attachments.mailReview=.Some(move review)
     s.attachments.notice=""
@@ -151,12 +227,12 @@ fn mail_rsvp_current(s:State,review:MailRsvp) -> bool {
     let (threadId,inReplyTo,references)=mail_rsvp_headers(s)
     threadId==review.request.threadId && inReplyTo==review.request.inReplyTo && references==review.request.references &&
         std.json.encode(event)==std.json.encode(review.request.invite) &&
-        mail_invited_address(s,event)==.Some(review.request.accountAddress.clone())
+        (if review.request.forwarded {mail_forwarded_address(s,event)} else {mail_invited_address(s,event)})==.Some(review.request.accountAddress.clone())
 }
 
 fn mail_rsvp_copy(mut s:State,review:MailRsvp,answer:str) needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} {
     if review.target.is_empty() {return}
-    if google_invite_save_start(mut s,review.request.invite,review.account,review.request.accountAddress,answer,review.message,review.target) {
+    if google_invite_save_start(mut s,review.request.invite,review.account,review.request.accountAddress,answer,review.message,review.target,review.request.forwarded && review.forwardConfirmed) {
         s.attachments.responseNote="Updating the private calendar copy…"
     } else {
         s.attachments.responseNote="Calendar copy unavailable. Check the destination and event time."
@@ -172,6 +248,7 @@ fn mail_rsvp_confirm(mut s:State,copyOnly:bool) needs {std.sys.Env,std.sys.Fs,st
         s.attachments.mailReview=.None
         return
     }
+    if review.request.forwarded && !review.forwardConfirmed {return}
     let answer=review.request.answer
     let event=review.request.invite
     let cancelled=lower(event.method)=="cancel" || lower(event.status)=="cancelled"
@@ -219,6 +296,14 @@ fn finish_mail_rsvp(mut s:State,path:str,ok:bool) needs {std.sys.Env,std.sys.Pro
 
 fn mail_rsvp_view(reply:MailRsvp,mut v:ui.View<Msg>,text:ui.StyleId,hint:ui.StyleId,button:ui.StyleId,active:ui.StyleId) {
     let r=reply.request
+    if r.forwarded && !reply.forwardConfirmed {
+        v.text_box("forwarded-warning","This address isn’t on the guest list. Replying will share it with the organizer.",.Fill,.Hug,hint)
+        v.text_box("forwarded-from","Reply as    ${r.accountAddress}",.Fill,.Hug,text)
+        v.text_box("forwarded-to","Send to    ${invite_address(r.invite.organizer)}",.Fill,.Hug,text)
+        v.button_box("forwarded-continue","Continue with this address",.Fill,.Hug,active,.Parts(.MailForwardConfirm))
+        v.button_box("forwarded-back","Back",.Fill,.Hug,button,.Parts(.CancelInvite))
+        return
+    }
     let cancelled=lower(r.invite.method)=="cancel" || lower(r.invite.status)=="cancelled"
     if reply.account.starts_with("gmail:") {
         v.text_box("email-only","Email reply only. Calendar attendance will remain unconfirmed.",.Fill,.Hug,hint)
@@ -286,4 +371,43 @@ test "Gmail email fallback accepts only a verified invited sender and safe messa
     let (badThread,badReply,badRefs)=mail_rsvp_headers(s)
     assert badThread.is_empty() && badReply.is_empty() && badRefs.is_empty()
     assert mail_invited_address(s,AttachmentEvent {method:"CANCEL",..event}).is_none()
+}
+
+test "Forwarded replies require one bound identity and no matching attendee" {
+    let event=AttachmentEvent {uid:"forwarded",start:"20261225T130000Z",method:"REQUEST",
+        organizer:"mailto:host@example.test",attendees:["mailto:other@example.test"]}
+    for account in ["imap","outlook","graph"] {
+        let s=State {theme:dark_palette(),path:"",mail:Mailbox {},accounts:[account.clone()],
+            profile_names:[ProfileName {id:account.clone(),address:"reader@example.test",title:"Mailbox"}]}
+        s.attachments=AttachmentState {account:account.clone(),identity:"message",events:[event.clone()]}
+        assert mail_invited_address(s,event) is .None
+        assert mail_forwarded_address(s,event)==.Some("reader@example.test")
+        assert mail_forwarded_address(s,AttachmentEvent {attendees:["mailto:reader@example.test"],..event.clone()}) is .None
+        assert mail_forwarded_address(s,AttachmentEvent {organizer:"mailto:reader@example.test",..event.clone()}) is .None
+        assert mail_forwarded_address(s,AttachmentEvent {attendees:["mailto:other@example.test","OTHER@example.test"],..event.clone()}) is .None
+        assert mail_forwarded_address(s,AttachmentEvent {attendees:["invalid"],..event.clone()}) is .None
+        assert mail_forwarded_address(s,AttachmentEvent {method:"CANCEL",..event.clone()}) is .None
+        assert mail_forwarded_address(s,AttachmentEvent {attendees:[],..event.clone()})==.Some("reader@example.test")
+        let review=MailRsvp {index:0,account:account.clone(),message:"message",
+            request:MailRsvpRequest {accountAddress:"reader@example.test",answer:"",invite:event.clone(),forwarded:true}}
+        assert mail_rsvp_current(s,review)
+    }
+    let gmail=State {theme:dark_palette(),path:"",mail:Mailbox {},accounts:["gmail:reader@example.test"]}
+    gmail.attachments=AttachmentState {account:"gmail:reader@example.test"}
+    assert mail_forwarded_address(gmail,event) is .None
+}
+
+test "Forwarded JMAP replies use only a unique server primary and exclude all verified identities" {
+    let account="jmap"
+    let event=AttachmentEvent {uid:"forwarded",start:"20261225T130000Z",method:"REQUEST",
+        organizer:"mailto:host@example.test",attendees:["mailto:other@example.test"]}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},accounts:[account.clone()]}
+    s.attachments=AttachmentState {account:account.clone(),identity:"message"}
+    assert mail_forwarded_address(s,event) is .None
+    s.known_senders.insert(account.clone(),[SenderAlias {email:"reader@example.test",isPrimary:true},SenderAlias {email:"alias@example.test"}])
+    assert mail_forwarded_address(s,event)==.Some("reader@example.test")
+    assert mail_forwarded_address(s,AttachmentEvent {attendees:["mailto:alias@example.test"],..event.clone()}) is .None
+    assert mail_forwarded_address(s,AttachmentEvent {organizer:"mailto:alias@example.test",..event.clone()}) is .None
+    s.known_senders.insert(account.clone(),[SenderAlias {email:"reader@example.test",isPrimary:true},SenderAlias {email:"alias@example.test",isPrimary:true}])
+    assert mail_forwarded_address(s,event) is .None
 }

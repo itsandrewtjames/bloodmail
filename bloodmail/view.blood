@@ -135,11 +135,20 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Enter,plain,.ReviewLink(s.link_index))
     }
     if s.panel=="Attachments" {
-        if s.attachments.mailReview.is_some() {
-            for i in 0..3u64 {v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.Parts(.MailReply(["yes","maybe","no"][i].clone())))}
-            v.key(.Enter,ui.Mods {cmd:true},.Parts(.MailConfirm(false)))
-        } else if s.attachments.events.len()==1 && mail_invited_address(s,s.attachments.events[0]).is_some() {
-            v.key(.Char {ch:114},ui.Mods {opt:true},.Parts(.MailReview(0)))
+        if s.attachments.mailReview is .Some(review) {
+            if review.request.forwarded && !review.forwardConfirmed {
+                v.key(.Enter,ui.Mods {cmd:true},.Parts(.MailForwardConfirm))
+            } else {
+                for i in 0..3u64 {v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.Parts(.MailReply(["yes","maybe","no"][i].clone())))}
+                v.key(.Enter,ui.Mods {cmd:true},.Parts(.MailConfirm(false)))
+            }
+        } else if s.attachments.events.len()==1 {
+            let event=s.attachments.events[0]
+            if mail_invited_address(s,event).is_some() || s.attachments.googleMailFallback==.Some(0) {
+                v.key(.Char {ch:114},ui.Mods {opt:true},.Parts(.MailReview(0)))
+            } else if mail_forwarded_address(s,event).is_some() || (is_jmap(s.attachments.account) && mail_forwardable_event(s,event)) {
+                v.key(.Char {ch:114},ui.Mods {opt:true},.Parts(.MailForwardReview(0)))
+            }
         }
     }
     if s.panel=="Open link?" {v.key(.Enter,ui.Mods {cmd:true},.OpenLink)}

@@ -113,6 +113,8 @@ Press Alt+F in Compose to edit the sending account’s signature. Enter adds a l
 
 ## Invitation replies
 
+With one invitation open in Attachments, use Alt+R to review an email reply. For forwarded IMAP, Outlook, Microsoft 365 or JMAP invitations, first check the sending address and the organizer. Continuing with Ctrl+Enter opens the response choices. Alt+1, Alt+2 and Alt+3 choose Yes, Maybe and No. Ctrl+Enter confirms the selected response. Replying shares your address with the organizer.
+
 In a Gmail message, open Attachments and choose Find event in Google Calendar. BloodMail looks for the invitation in the matching primary calendar even when the event is outside the current view. Review the organizer, guest address and event time. For repeating meetings, check whether the review names one occurrence or the entire series. Confirming a response can notify the organizer. An email-only reply cannot confirm attendance in Google Calendar.
 
 For recognized conference links, Join opens a review of the destination before your browser opens.

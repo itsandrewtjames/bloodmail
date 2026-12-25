@@ -81,7 +81,7 @@ struct AttachmentState {
 
 enum AttachmentMsg {
     ConferenceReview(u64), ConferenceOpen(u64), ConferenceCancel,
-    MailReview(u64), MailReply(str), MailConfirm(bool), Open, InlineImages, Close, Select(u64), Destination(ui.FieldChange), Save, Download, OpenDesktop, ReviewInvite(u64), InviteAnswer(str), ConfirmInvite, CancelInvite
+    MailReview(u64), MailForwardReview(u64), MailForwardConfirm, MailReply(str), MailConfirm(bool), Open, InlineImages, Close, Select(u64), Destination(ui.FieldChange), Save, Download, OpenDesktop, ReviewInvite(u64), InviteAnswer(str), ConfirmInvite, CancelInvite
 }
 
 fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -159,9 +159,18 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
             }
         }
         .MailReview(i) => mail_rsvp_begin(mut s,i)
+        .MailForwardReview(i) => mail_rsvp_forward_begin(mut s,i)
+        .MailForwardConfirm => {
+            if s.attachments.mailReview is .Some(review) && review.request.forwarded && mail_rsvp_current(s,review) {
+                let next=review.clone()
+                next.forwardConfirmed=true
+                s.attachments.mailReview=.Some(move next)
+            }
+        }
         .MailReply(answer) => {
             if answer!="yes" && answer!="no" && answer!="maybe" {return}
             if s.attachments.mailReview is .Some(review) {
+                if review.request.forwarded && !review.forwardConfirmed {return}
                 let next=review.clone()
                 next.request.answer=answer.clone()
                 s.attachments.mailReview=.Some(move next)
@@ -380,14 +389,17 @@ fn render_attachments(s: State, mut v: ui.View<Msg>) {
             let gmail=s.attachments.account.starts_with("gmail:")
             let emailFallback=gmail && (s.attachments.googleMailFallback==.Some(i) || !invite_eligible(event,s.attachments.account))
             let canEmail=mail_invited_address(s,event).is_some() || (gmail && emailFallback && invite_eligible(event,s.attachments.account))
-            if canEmail && (!gmail || emailFallback) {
-                if s.attachments.mailReview is .Some(reply) {
-                    if reply.index==i {mail_rsvp_view(reply,mut v,text,hint,button,active)}
-                } else if s.rsvp.is_none() && s.inviteSave.token.is_empty() {
+            if s.attachments.mailReview is .Some(reply) {
+                if reply.index==i {mail_rsvp_view(reply,mut v,text,hint,button,active)}
+            } else if canEmail && (!gmail || emailFallback) {
+                if s.rsvp.is_none() && s.inviteSave.token.is_empty() {
                     let cancelled=lower(event.method)=="cancel" || lower(event.status)=="cancelled"
                     if gmail {v.text_box("email-fallback-${i}","Calendar attendance cannot be confirmed here. An email reply does not confirm Calendar attendance.",.Fill,.Hug,hint)}
                     v.button_box("mail-invite-${i}",if cancelled {"Review cancellation"} else {"Respond by email…"},.Hug,.Hug,button,.Parts(.MailReview(i)))
                 }
+            } else if !gmail && (mail_forwarded_address(s,event) is .Some(_) ||
+                (is_jmap(s.attachments.account) && mail_forwardable_event(s,event))) && s.rsvp.is_none() && s.inviteSave.token.is_empty() {
+                v.button_box("forwarded-invite-${i}","Review forwarded reply…",.Hug,.Hug,button,.Parts(.MailForwardReview(i)))
             } else if invite_eligible(event,s.attachments.account) && !s.attachments.uncertain && !(s.attachments.review is .Some(_)) {
                 v.button_box("find-invite-${i}",if gmail {"Find event in Google Calendar"} else {"Find event in BloodCal"},.Hug,.Hug,button,.Parts(.ReviewInvite(i)))
             } else if !invite_eligible(event,s.attachments.account) && lower(event.method)=="request" &&
