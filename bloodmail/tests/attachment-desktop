@@ -28,6 +28,24 @@ class DesktopTests(unittest.TestCase):
         self.item = {"part": "1", "name": "photo.png", "contentType": "image/png", "size": 12}
         self.data = b"\x89PNG\r\n\x1a\nDATA"
 
+    def test_approved_picture_round_trip(self):
+        data = bytes([11, 33, 55, 88, 255, 0, 255, 0]) * 2
+        request = self.base.with_suffix(".request")
+        request.write_bytes(data)
+        with patch.object(worker, "run", side_effect=AssertionError("unexpected provider request")):
+            result = worker.desktop_picture(self.base, 2, 2, self.env, False)
+            self.assertEqual(result["status"], "saved")
+            png = Path(result["path"]).read_bytes()
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(worker.zlib.decompress(png[41:-16]), b"\0" + data[:8] + b"\0" + data[8:])
+            for width in (0, 1, 3, 1025):
+                with self.assertRaises(ValueError):
+                    worker.desktop_picture(self.base, width, 2, self.env, False)
+            request.unlink()
+            request.symlink_to(result["path"])
+            with self.assertRaises(OSError):
+                worker.desktop_picture(self.base, 2, 2, self.env, False)
+
     def provider(self, *args, **kwargs):
         if args[0] == "parts":
             return {"attachments": [self.item]}

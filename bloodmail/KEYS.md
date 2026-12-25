@@ -18,8 +18,9 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 | `E`, `D`, `S` | Archive or restore, trash or restore, star or unstar |
 | `Ctrl+Backspace`, `Shift+I`, `Shift+U` | Trash or restore, mark read, mark unread |
 | `V`, `B`, `M`, `I`, `L` | Move, open web message, server actions, attachments, review links |
-| `Alt+I`, `Left` / `Right`, `Ctrl+Enter` | Review remote images, step between pictures, approve loading |
+| `Alt+I`, `Left` / `Right`, `Ctrl+Enter` | Review pictures, step between pictures, approve only the selected destination |
 | `+` / `-`, `0` | Zoom or fit the current picture |
+| `Ctrl+S`, `Ctrl+O` in Message pictures | Save or open a PNG of the loaded picture |
 | `Alt+U`, `Shift+B` | Review unsubscribe options, open the current Gmail search in the browser |
 | `R`, `A`, `F`, `C`, `Alt+G` | Reply, reply all, forward, compose, ask assistant |
 | `/`, `Ctrl+Enter` | Search cached mail, submit a server search |

@@ -2,7 +2,7 @@ namespace bloodmail
 
 enum Msg {
     ReaderInline(str,u64,u64,ui.FieldChange),
-    RowFolderConfirm,
+    RowFolderConfirm, RowSwipeHold(u64,u64),
     RowMenuAt(u64,f32,f32),
     OpenGrid(str,f32,bool), GridScroll(str,f32), RestartUpdated, SettingsSection(str), RevealPort, RowQuick(u64,str), RowDrag(u64,ui.DragEvent,str), AssistantPage(bool), AssistantCopy, ContinueThread(u64), ReaderSelection(ReaderSelectionMsg), OutlookHelp, HeyGuide, WebMailbox, CancelSignIn, FocusDetached, RetryDraftFiles, SubjectExpand(str), ExitRoot, SignatureBreak(u64), SignatureImport, SignaturePlain, Recipient(RecipientMsg), CalendarDavEdit(u64,ui.FieldChange), InlineLink(str,u64), CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), ReviewAssistantEvent(u64), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), PickDate(DateChoice), AgendaPeriod(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), LinkStep(i64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftTenant(ui.FieldChange), MicrosoftWork, MicrosoftMethod, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Tick, Pick(u64), PreviewRow(u64), DraftChoice(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
     Paragraph(u64,u64,ui.FieldChange), HeaderDetails, CopyHeader(str,str), RenderHeavy, ExpandBody(str), CloudSave, Save, Send, Confirm, AccountPicker(AccountPickerMsg), Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Interval(i64), PageSize(i64), Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), GoogleReminderEdit(ui.FieldChange), OAuthPortEdit(ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str), CalendarDrag(CalendarDragInput), CalendarSlotDrag(CalendarSlotInput)
@@ -72,6 +72,7 @@ struct State {
     reader_preview:ReaderPreviewState = ReaderPreviewState {}
     preview:PreviewState = PreviewState {}
     image_host:u64=0
+    shell_font:ShellFont=ShellFont {}
     picker: Picker = Picker {}
     oauth_port:ui.TextField=ui.TextField {}
     rsvp:Option<MailRsvp>=.None
@@ -527,7 +528,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 s.appearance=mode.clone()
                 s.theme_due=0
                 signature_preview_tick(mut s)
-            refresh_appearance(mut s)
+                refresh_appearance(mut s)
                 save_preferences(mut s)
             }
         }
@@ -591,6 +592,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if s.opening_detached {s.opening_detached=false;cmds.after(std.time.millis(35),.FocusDetached)}
             signature_preview_tick(mut s)
             refresh_appearance(mut s)
+            follow_shell_font(mut s)
             let now = std.time.wall_ns() / 1000000000
             checkpoint_draft(mut s,now)
             poll_outbox(mut s,now)
@@ -769,7 +771,13 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Login(provider) => start_login(mut s,provider)
         .RowQuick(pos,op) => row_quick_handle(mut s,pos,op)
         .RowFolderConfirm => row_folder_batch_confirm(mut s)
-        .RowDrag(pos,ev,hover) => row_drag_handle(mut s,pos,ev,hover)
+        .RowDrag(pos,ev,hover) => {
+            row_drag_handle(mut s,pos,ev,hover)
+            if ev.kind is .Start && s.row_drag.active && s.row_drag.touch && s.checked.is_empty() {
+                cmds.after(std.time.millis(500),.RowSwipeHold(pos,s.row_drag.started))
+            }
+        }
+        .RowSwipeHold(pos,started) => row_swipe_hold(mut s,pos,started)
         .RowMenuAt(pos,x,y) => {
             if !s.panel.is_empty() || pos>=s.rows.len() {return move cmds}
             let previous=row_focus_capture(s)

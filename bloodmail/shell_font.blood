@@ -1,0 +1,89 @@
+namespace bloodmail
+
+struct ShellFont {
+    family:str=""
+    scale:u64=1000
+    face:u8=ui.FACE_MONO
+}
+
+// Accept only a quoted family name. A slash makes the Linux font backend
+// interpret the spec as a file path, which the shell preference must never do.
+fn shell_family(value:str) -> str {
+    if value.len()<3 || (value.byte(0)!=34 && value.byte(0)!=39) {return ""}
+    for i in 1..value.len() {
+        let c=value.byte(i)
+        if c==value.byte(0) {
+            let rest=value[i+1..].trim()
+            if !rest.is_empty() && !rest.starts_with("#") {return ""}
+            return value[1..i].trim().clone()
+        }
+        if i>128 || c<32 || c==127 || c==47 || c==92 {return ""}
+    }
+    ""
+}
+
+fn shell_font_settings(contents:str) -> ShellFont {
+    let style=ShellFont {}
+    let active=false
+    for line in contents.lines() {
+        let text=line.trim()
+        if text.starts_with("[") {
+            active=text.split("#")[0].trim()=="[font]"
+            continue
+        }
+        if !active || text.is_empty() || text.starts_with("#") {continue}
+        let fields=text.split("=")
+        if fields.len()!=2 {continue}
+        let key=fields[0].trim()
+        if key=="family" {style.family=shell_family(fields[1].trim())}
+        if key=="base-size" {
+            let raw=fields[1].split("#")[0].trim()
+            let size=try {std.num.parse_f64(raw)?} catch {_=>continue}
+            if size>=8.0 && size<=32.0 {style.scale=(size*1000.0/14.0+0.5).to_u64()}
+        }
+    }
+    style
+}
+
+fn shell_font_read() -> ShellFont needs {std.sys.Env,std.sys.Fs} {
+    let dir=std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !dir.starts_with("/") {
+        let home=std.sys.Env.var("HOME") ?? ""
+        if !home.starts_with("/") {return ShellFont {}}
+        dir="${home}/.config"
+    }
+    try {
+        let contents=std.sys.Fs.read_regular_bounded_nofollow("${dir}/omarchy/shell.toml",262144)?.to_str()?
+        shell_font_settings(contents)
+    } catch {_=>ShellFont {}}
+}
+
+fn follow_shell_font(mut s:State) needs {std.sys.Env,std.sys.Fs,ui.WindowHost} {
+    if s.image_host==0 {return}
+    let font=shell_font_read()
+    if font.scale!=s.shell_font.scale && ui.WindowHost.set_ui_scale(s.image_host,font.scale)==1 {
+        s.shell_font.scale=font.scale
+    }
+    if font.family!=s.shell_font.family {
+        let face=ui.FACE_USER+4u8
+        s.shell_font.face=ui.FACE_MONO
+        if !font.family.is_empty() {
+            let bytes=ui.engine.shell_bytes(font.family.clone())
+            if ui.WindowHost.font(s.image_host,face.to_u64(),bytes.view_of(),0)==1 {s.shell_font.face=face}
+        }
+        s.shell_font.family=font.family.clone()
+    }
+}
+
+test "shell sizing uses Omarchy units and treats font names only as names" {
+    let style=shell_font_settings("[other]\nbase-size=28\n[font] # active\nfamily='JetBrains Mono' # name\nbase-size = 17.5 # points\n[bar]\nbase-size=31")
+    assert style.scale==1250 && style.family=="JetBrains Mono"
+    assert shell_font_settings("[font]\nbase-size=8").scale==571
+    assert shell_font_settings("[font]\nbase-size=32").scale==2286
+    for bad in ["0","33","-14","NaN","'18'",""] {
+        assert shell_font_settings("[font]\nbase-size=${bad}").scale==1000
+    }
+    assert shell_font_settings("[font]\nfamily='/tmp/name'").family.is_empty()
+    assert shell_font_settings("[font]\nfamily='Name' garbage").family.is_empty()
+    assert shell_font_settings("[other]\nbase-size=20").scale==1000
+}

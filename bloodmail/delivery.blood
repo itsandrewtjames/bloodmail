@@ -178,6 +178,15 @@ fn merge_snapshot(old:Mailbox,fresh:Mailbox,now:i64,account:str,operation:str) -
     result
 }
 
+fn google_keyring_job(account:str, op:str) -> bool {
+    (account=="gmail" && op=="login") ||
+        (account=="calendar" && (op=="calendar-login" || op=="calendar-enable"))
+}
+
+fn google_keyring_notice() -> str {
+    "Google sign-in needs Secret Service. Install secret-tool and unlock your desktop keyring, then try again."
+}
+
 fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if s.job.is_empty() {return}
     let ready = "${s.job}.ready"
@@ -196,6 +205,12 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
         let marker="${s.job}.imap-disabled"
         imap_disabled=try {std.sys.Fs.exists(marker)?} catch {_=>false}
         if imap_disabled {try {std.sys.Fs.remove(marker)?} catch {_=>{}}}
+    }
+    let google_keyring=false
+    if google_keyring_job(s.job_account,s.job_op) {
+        let marker="${s.job}.google-keyring"
+        google_keyring=try {std.sys.Fs.exists(marker)?} catch {_=>false}
+        if google_keyring {try {std.sys.Fs.remove(marker)?} catch {_=>{}}}
     }
     s.job = ""
     if s.job_op=="watch-inbox" {
@@ -291,8 +306,23 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
             for item in fresh.messages { if !s.accounts.contains(item.account) {s.accounts.push(item.account.clone())} }
         }
     } else { s.notice = "Sync failed. Your cached mail is unchanged." }
+    if !ok && google_keyring {
+        s.notice=google_keyring_notice()
+        if s.job_account=="calendar" {s.access.status=s.notice.clone()}
+    }
     try { std.sys.Fs.remove(if ok {ready} else {failed})? } catch { _ => {} }
     if !s.group.accounts.is_empty() {advance_refresh(mut s)}
+}
+
+test "Google keyring guidance is limited to Google sign-in" {
+    assert google_keyring_job("gmail","login")
+    assert google_keyring_job("calendar","calendar-login")
+    assert google_keyring_job("calendar","calendar-enable")
+    assert !google_keyring_job("calendar","calendar-logout")
+    assert !google_keyring_job("graph","login")
+    assert !google_keyring_job("gmail","sync")
+    assert google_keyring_notice().contains("Secret Service")
+    assert google_keyring_notice().contains("secret-tool")
 }
 
 test "offline sources cannot submit outgoing messages" {

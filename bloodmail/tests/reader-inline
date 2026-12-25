@@ -16,7 +16,7 @@ p = Path(sys.argv[1])
 s = p.read_text()
 assert s.count('    many) jq ') == 1 and s.count('        click:*) "$POINTER"') == 1
 s = s.replace('    many) jq ', '''    reader-inline)
-        jq '.messages[0].html="<p>Alpha <strong>bold</strong> words.</p><p>Second line here.</p><p><a href=\\\"https://example.test/review\\\">Review link</a></p>"' tests/demo.json >"$tmp/mail.json" ;;
+        jq '.messages[0].html="<p>Alpha <strong>bold</strong> words.</p><p>Second line here.</p><p><a href=\\\"https://example.org/review\\\">Review link</a></p>"' tests/demo.json >"$tmp/mail.json" ;;
     many) jq ''')
 actions = '''
         drag:*) "$POINTER" --drag ${k#drag:} ;;
@@ -27,6 +27,11 @@ actions = '''
             cmp "$tmp/copied" "$tmp/expected" ;;
         inline-all)
             wtype -s 200 -M ctrl -k a -m ctrl -s 250 ;;
+        inline-link-confirm)
+            [[ ! -e "$HOME/opened-url" ]]
+            "$POINTER" 640 486
+            for _ in {1..30}; do [[ -s "$HOME/opened-url" ]] && break; sleep .1; done
+            [[ $(cat "$HOME/opened-url") == "https://example.org/review" ]] ;;
 '''
 s = s.replace('        click:*) "$POINTER"', actions + '        click:*) "$POINTER"')
 p.write_text(s)
@@ -40,7 +45,8 @@ run_screen() {
         ./tests/screen "$scratch/$name.png" "$@"
 }
 cd "$scratch"
-run_screen forward $'Alpha bold words.\nSecond line here.' 'drag:531 276 650 299' inline-copy
-run_screen reverse $'Alpha bold words.\nSecond line here.' 'drag:650 299 531 276' inline-copy
-run_screen all $'Alpha bold words.\nSecond line here.\nReview link' 'click:550 276' inline-all inline-copy
+run_screen forward $'Alpha bold words.\nSecond line here.' 'drag:531 315 650 338' inline-copy
+run_screen reverse $'Alpha bold words.\nSecond line here.' 'drag:650 338 531 315' inline-copy
+run_screen all $'Alpha bold words.\nSecond line here.\nReview link' 'click:550 315' inline-all inline-copy
+run_screen link '' 'click:570 360' inline-link-confirm
 echo 'Reader inline tests passed.'

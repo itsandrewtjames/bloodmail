@@ -1,6 +1,6 @@
 # Gmail provider
 
-Build the Linux provider with Blood 0.0.19 and `curl`.
+Build the Linux provider with Blood 0.0.19 and `curl`. Saving Google credentials requires `secret-tool`, a desktop D-Bus session and an unlocked Secret Service keyring.
 
 ```sh
 ./build-linux
@@ -48,8 +48,8 @@ Run `attachments ID` to list attachment IDs, names, types, and sizes. Run `downl
 
 ## Secret Service
 
-When `secret-tool` and a D-Bus session are available, the provider stores OAuth secrets in Secret Service. The private account files retain only nonsecret metadata. Existing private-file accounts move to Secret Service on the next save.
+The provider stores OAuth secrets in Secret Service. The private account files retain only nonsecret metadata. Existing private-file accounts remain readable and move to Secret Service on the next successful save.
 
-If Secret Service is unavailable, new accounts use private files with mode 0600. Accounts already stored in Secret Service require it to unlock. A failed keyring operation does not fall back to writing secrets to disk. Check the session bus and unlock the keyring if the provider reports a Secret Service error.
+If Secret Service is unavailable or locked, credential saves fail. Check that `secret-tool` is installed, the session bus is available and the keyring is unlocked. No new plaintext credentials are written. A token refresh that needs a save also requires Secret Service.
 
 For `send` and `draft`, add an optional `attachments` array of absolute file paths to the JSON. Each file must be a regular file and cannot be a symlink. The provider accepts at most 10 files, 8 MiB per file, and 16 MiB of combined body and attachment data. Attachments use the file's basename and are sent as binary data.

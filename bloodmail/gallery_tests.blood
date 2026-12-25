@@ -31,3 +31,24 @@ test "gallery fit and zoom keys work for remote and attached pictures" {
     assert bound_letter(body,"-",ui.Mods {}) is .Some(.RemoteImages(.Zoom(-1)))
     assert bound_letter(body,"0",ui.Mods {}) is .Some(.RemoteImages(.Zoom(0)))
 }
+
+test "gallery consent covers only the selected URL unless all are approved" {
+    let remote=RemoteImageState {selected:1,entries:[
+        RemoteImageEntry {url:"https://example.test/first"},
+        RemoteImageEntry {url:"https://example.test/second"},
+        RemoteImageEntry {url:"https://example.test/third",cache:"loaded"}]}
+    let one=remote_targets(remote,false)
+    assert one.len()==1 && one[0]==1
+    let all=remote_targets(remote,true)
+    assert all.len()==2 && all[0]==0 && all[1]==1
+    remote.selected=2
+    assert remote_targets(remote,false).is_empty()
+}
+
+test "only bounded raster data pictures can use the local decoder" {
+    let m=Letter {id:"demo",sender:"Ada",subject:"Photo",body:"",html:"<img src='data:image/png;base64,YQ=='><img src='data:image/svg+xml;base64,YQ=='><img src='https://example.test/pic'>"}
+    let urls=remote_image_sources(m)
+    assert urls.len()==2 && embedded_picture(urls[0]) && !embedded_picture(urls[1])
+    assert picture_origin(urls[0])=="Embedded picture"
+    assert !embedded_picture("data:image/png;base64,")
+}

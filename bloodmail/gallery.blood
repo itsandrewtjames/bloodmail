@@ -57,3 +57,37 @@ fn gallery_canvas(mut v:ui.View<Msg>,w:u64,h:u64,zoom:u64,image:ui.ImageId,limit
         v.image("image",size,image)
     }
 }
+
+// Export the displayed raster, never the sender's original bytes. Reuse the
+// existing desktop worker and receipt handling without replacing the file list.
+fn gallery_export(mut s:State,opening:bool) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if s.panel!="Remote images" || !remote_images_current(s) || !s.remote_images.requested ||
+        s.remote_images.selected>=s.remote_images.entries.len() || !s.attachments.job.is_empty() {return false}
+    let entry=s.remote_images.entries[s.remote_images.selected]
+    if entry.width==0 || entry.height==0 || entry.width>1024 || entry.height>1024 ||
+        (entry.inline.is_none() && s.remote_images.image.is_none()) {return false}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return false}
+    let token="${std.time.wall_ns()}"
+    let job="${dir}/parts-${token}"
+    let request="${job}.request"
+    let wrote=try {
+        let pixels=entry.pixels.clone()
+        if pixels.len()!=entry.width*entry.height*4 {return false}
+        std.sys.Fs.write_atomic(request,pixels)?
+        true
+    } catch {_=>false}
+    if !wrote {return false}
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","${root}/imap/parts-worker",token,"Local",if opening {"picture-open"} else {"picture-save"},
+        "${entry.width}","${entry.height}",""] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let started=try {let result=std.sys.Process.run(cmd)?;!result.timed_out && (result.status is .Code {code:0})} catch {_=>false}
+    if !started {remote_images_remove(request);return false}
+    s.attachments.job=job
+    s.attachments.started=std.time.wall_ns()/1000000000
+    s.attachments.operation=if opening {"open-desktop"} else {"download"}
+    s.attachments.notice=if opening {"Opening PNG…"} else {"Saving PNG…"}
+    s.remote_images.export_index=.Some(s.remote_images.selected)
+    true
+}

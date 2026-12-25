@@ -31,7 +31,7 @@ fn reader_inline_key(source:str,start:u64,end:u64,selection:ui.FieldSelection,co
     .ReaderInline(source.clone(),start,end,ui.FieldChange {operation:.Select,selection,text:command.clone()})
 }
 
-fn reader_inline_piece(mut v:ui.View<Msg>,inline:ReaderInline,start:u64,end:u64,key:str,style:ui.StyleId,w:ui.Sizing,h:ui.Sizing) {
+fn reader_inline_piece(mut v:ui.View<Msg>,inline:ReaderInline,start:u64,end:u64,key:str,style:ui.StyleId,w:ui.Sizing,h:ui.Sizing,anchor:u64) {
     if start>=end || end>inline.text.value.len() ||
         !inline.text.value.is_char_boundary(start) || !inline.text.value.is_char_boundary(end) {return}
     let part=paragraph_row(inline.text,start,end)
@@ -39,6 +39,10 @@ fn reader_inline_piece(mut v:ui.View<Msg>,inline:ReaderInline,start:u64,end:u64,
     part.marked_line=if inline.focus_start is .Some(at) && at==start {inline.text.value.clone()} else {""}
     let source=inline.source.clone()
     v.text_field("line-${key}","",part,ui.FieldSpec {w,h,style},{move c =>
+        if anchor>0 && c.text.starts_with("paragraph-hit:") {
+            let hit=c.text.split(":")
+            if hit.len()==3 && hit[1]==hit[2] {return .InlineLink(source.clone(),anchor)}
+        }
         .ReaderInline(source.clone(),start,end,c)
     })
     let selection=inline.text.selection

@@ -58,16 +58,16 @@ class OAuthPortTests(unittest.TestCase):
         launcher.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " +
                             shlex.quote(str(HERE)) + ' --browser "$@"\n')
         launcher.chmod(0o700)
-        # No real HTTP or keyring tools are reachable during this test.
-        for name in ("curl", "secret-tool"):
-            script = tools / name
-            script.write_text("#!/bin/sh\nexit 1\n")
-            script.chmod(0o700)
+        script = tools / "curl"
+        script.write_text("#!/bin/sh\nexit 1\n")
+        script.chmod(0o700)
+        (tools / "secret-tool").symlink_to(ROOT / "tests" / "fake-google-secret-tool")
         self.env = {
             "HOME": str(self.root), "PATH": str(tools) + ":/usr/bin:/bin",
             "BLOODMAIL_DIR": str(self.data), "BLOODMAIL_GMAIL_DIR": str(self.root / "gmail"),
             "BLOODMAIL_GCAL_DIR": str(self.root / "gcal"),
             "OAUTH_OBSERVED": str(self.root / "observed"),
+            "DBUS_SESSION_BUS_ADDRESS": "synthetic", "MOCK_KEYRING": str(self.root / "keyring"),
         }
         self.client = self.root / "client.json"
         self.client.write_text(json.dumps({"installed": {

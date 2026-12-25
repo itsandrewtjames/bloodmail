@@ -21,12 +21,13 @@ cat >"$tmp/run-linux" <<'MOCK'
 set -euo pipefail
 case "$*" in
     "gmail replace-client /tmp/test client.json") echo configured >"$XDG_DATA_HOME/client" ;;
+    "gmail replace-client /tmp/keyring.json") printf 'private diagnostic\nBLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE\n' >&2; exit 1 ;;
     "imap draft") echo '{"saved":true,"id":"","warning":"No UID"}' ;;
     "outlook draft") echo '{"saved":true,"id":"44.83:Drafts","warning":"Could not remove old copy."}' ;;
     "hey draft") echo '{"id":"draft:77"}' ;;
     "hey send") jq -e '(.draftId|not) and .body=="Reviewed"' >/dev/null && echo '{"accepted":true}' ;;
     "imap send") jq -e '.body=="Reviewed"' >/dev/null && echo '{"ok":true,"warning":"sent-copy-failed"}' ;;
-    "gmail login") exit 2 ;;
+    "gmail login") echo 'private BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE detail' >&2; exit 2 ;;
     "graph login") echo 'Open https://microsoft.com/devicelogin and enter ABC-1234' >&2 ;;
     "gmail --account reader@example.test draft-send draft-7") jq -e '(.draftId|not) and .body=="Reviewed"' >"$XDG_DATA_HOME/accepted" && echo '{"id":"sent1"}' ;;
     "gmail --account reader@example.test sync Label_4") echo '{"messages":[{"id":"abc","readUntil":555,"starUntil":555,"localRead":true,"localStar":true,"localFolder":true,"due":33,"date":"2026-12-23","labelIds":["Label_4"]}]}' ;;
@@ -45,6 +46,22 @@ printf '/tmp/test client.json' >"$dir/job-4.request"
 [[ -e $dir/job-4.ready && -e $XDG_DATA_HOME/client && ! -e $dir/job-4.request ]]
 "$tmp/worker" 5 login graph
 [[ $(<"$dir/job-5.code") == ABC-1234 ]]
+printf '/tmp/keyring.json' >"$dir/job-809.request"
+if "$tmp/worker" 809 login gmail; then exit 1; fi
+[[ $(<"$dir/job-809.google-keyring") == unavailable && -e $dir/job-809.failed ]]
+printf '' >"$dir/job-810.request"
+if "$tmp/worker" 810 login gmail; then exit 1; fi
+[[ ! -e $dir/job-810.google-keyring && -e $dir/job-810.failed ]]
+mkdir -p "$tmp/gcal"
+cat >"$tmp/gcal/bloodmail-gcal" <<'MOCK'
+#!/bin/bash
+printf 'private diagnostic\nBLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE\n' >&2
+exit 1
+MOCK
+chmod +x "$tmp/gcal/bloodmail-gcal"
+jq -n '{email:"reader@example.test",client:""}' >"$dir/job-811.request"
+if "$tmp/worker" 811 calendar-login calendar; then exit 1; fi
+[[ $(<"$dir/job-811.google-keyring") == unavailable && -e $dir/job-811.failed ]]
 for target in imap outlook hey; do
     echo '{"body":"Reviewed"}' >"$dir/job-806.request"
     "$tmp/worker" 806 draft "$target"

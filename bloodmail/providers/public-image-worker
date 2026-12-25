@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,17 @@ MAX_IMAGES = 24
 MAX_RGBA = 16 * 1024 * 1024
 
 
+INLINE = re.compile(r"data:image/(png|jpeg|gif|webp|bmp);base64,([a-zA-Z0-9+/]+={0,2})")
+
+
+def valid_source(url):
+    if not isinstance(url, str):
+        return False
+    if url.startswith("data:"):
+        return len(url) <= 120000 and INLINE.fullmatch(url) is not None
+    return url.startswith("https://") and len(url) <= 8192 and all(32 < ord(c) < 127 for c in url)
+
+
 def read_request(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -26,8 +38,7 @@ def read_request(path):
         data = json.loads(stream.read(256 * 1024 + 1))
     urls = data["urls"]
     if (not isinstance(urls, list) or not 1 <= len(urls) <= MAX_IMAGES or
-            any(not isinstance(url, str) or not url.startswith("https://") or
-                len(url) > 8192 or any(ord(c) <= 32 or ord(c) >= 127 for c in url) for url in urls) or
+            not all(valid_source(url) for url in urls) or
             len(set(urls)) != len(urls)):
         raise ValueError("Invalid image sources.")
     return urls
@@ -89,9 +100,15 @@ def main():
                 try:
                     if total >= MAX_RGBA:
                         raise ValueError("Image budget exhausted.")
-                    result = json.loads(run([str(HERE / "bloodmail-provider"), "public-image", str(source)],
-                                            url.encode(), cancel, min(deadline, time.monotonic() + 35)))
-                    kind = result["kind"]
+                    embedded = INLINE.fullmatch(url)
+                    if embedded:
+                        kind = embedded.group(1)
+                        with source.open("xb") as output_file:
+                            output_file.write(base64.b64decode(embedded.group(2), validate=True))
+                    else:
+                        result = json.loads(run([str(HERE / "bloodmail-provider"), "public-image", str(source)],
+                                                url.encode(), cancel, min(deadline, time.monotonic() + 35)))
+                        kind = result["kind"]
                     if kind not in KINDS:
                         raise ValueError("Unsupported image.")
                     dimensions = json.loads(run([str(HERE.parent / "imap" / "preview-image"), kind, str(source), str(output)],

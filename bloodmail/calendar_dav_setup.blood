@@ -2,7 +2,7 @@ namespace bloodmail
 
 struct CalendarDavSetupState {
     open:bool=false,url:ui.TextField=ui.TextField {},username:ui.TextField=ui.TextField {},name:ui.TextField=ui.TextField {},
-    operation:str="connect",sourceId:str="",
+    operation:str="connect",sourceId:str="",sourceAccount:str="",
     token:str="",started:i64=0,status:str="",colorSource:Option<u64>=.None
 }
 
@@ -92,7 +92,9 @@ fn calendar_dav_setup_option(mut s: State, option: str) -> bool needs {std.sys.E
         let store=native_dav_store()
         for source in store.sources {
             if source.id!=p[1] {continue}
-            s.calendarDav=CalendarDavSetupState {open:true,operation:if p[0]=="calendar-dav-rotate" {"rotate"} else {"remove"},sourceId:source.id.clone()}
+            if p[0]=="calendar-dav-rotate" && !source.authAccount.is_empty() {return true}
+            s.calendarDav=CalendarDavSetupState {open:true,operation:if p[0]=="calendar-dav-rotate" {"rotate"} else {"remove"},
+                sourceId:source.id.clone(),sourceAccount:source.authAccount.clone()}
             s.calendarDav.url.set(source.url.clone())
             s.calendarDav.username.set(source.username.clone())
             s.calendarDav.name.set(source.name.clone())
@@ -116,8 +118,8 @@ fn calendar_dav_setup_option(mut s: State, option: str) -> bool needs {std.sys.E
     false
 }
 
-fn calendar_dav_forget_preferences(mut s:State,id:str) needs {std.sys.Fs,std.sys.Env} {
-    let target="ncd:${id}"
+fn calendar_dav_forget_preferences(mut s:State,id:str,account:str) needs {std.sys.Fs,std.sys.Env} {
+    let target=native_dav_scoped_id(id,account)
     let next=s.month.prefs.clone()
     let hidden=Vec.new<CalendarSource>()
     for entry in next.hidden {if entry.id!=target {hidden.push(entry.clone())}}
@@ -152,7 +154,11 @@ fn calendar_dav_setup_tick(mut s: State) needs {std.sys.Env,std.sys.Fs,std.sys.P
         s.calendarDav.url.set("")
         s.calendarDav.username.set("")
         s.calendarDav.name.set("")
-        if s.calendarDav.operation=="remove" {calendar_dav_forget_preferences(mut s,s.calendarDav.sourceId.clone())}
+        if s.calendarDav.operation=="remove" {
+            let id=s.calendarDav.sourceId.clone()
+            let account=s.calendarDav.sourceAccount.clone()
+            calendar_dav_forget_preferences(mut s,id,account)
+        }
         if s.panel=="Calendar settings" {
             let native=native_dav_store()
             s.month.nativeSources=native.sources.clone()
@@ -171,7 +177,9 @@ fn calendar_dav_setup_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, fi
             let source=s.month.nativeSources[i]
             v.text_box("dav-source-${i}","${source.name} · ${source.url}",.Fill,.Hug,hint)
             v.row("dav-actions-${i}",ui.Box {w:.Fill,gap:5.0}) {mut v =>
-                v.button_box("rotate","Change password",.Hug,.Hug,button,.CalendarOption("calendar-dav-rotate|${source.id}"))
+                if source.authAccount.is_empty() {
+                    v.button_box("rotate","Change password",.Hug,.Hug,button,.CalendarOption("calendar-dav-rotate|${source.id}"))
+                } else {v.text_box("managed","Uses ${account_title(s,source.authAccount)} credentials",.Hug,.Hug,hint)}
                 v.button_box("remove","Remove source...",.Hug,.Hug,button,.CalendarOption("calendar-dav-remove|${source.id}"))
             }
         }
@@ -179,10 +187,13 @@ fn calendar_dav_setup_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, fi
             v.button_box("cleanup-${id}","Retry keyring cleanup · ${id}",.Fill,.Hug,button,.CalendarOption("calendar-dav-cleanup|${id}"))
         }
         v.button_box("dav-open","Connect a CalDAV calendar",.Fill,.Hug,button,.CalendarOption("calendar-dav-open"))
+        native_dav_discovery_view(s,mut v,button,hint)
         return
     }
     if s.calendarDav.operation=="remove" {
-        v.text_box("dav-remove-warning","Remove this calendar and its saved password from BloodMail? The server calendar will remain unchanged.",.Fill,.Hug,hint)
+        let warning=if s.calendarDav.sourceAccount.is_empty() {"Remove this calendar and its saved password from BloodMail? The server calendar will remain unchanged."}
+            else {"Remove this calendar from BloodMail? The server calendar and mailbox credential will remain unchanged."}
+        v.text_box("dav-remove-warning",warning,.Fill,.Hug,hint)
         if !s.calendarDav.name.value.is_empty() {v.text_box("dav-remove-name",s.calendarDav.name.value,.Fill,.Hug,hint)}
     } else if s.calendarDav.operation=="rotate" {
         v.text_box("dav-rotate-help","Verify and replace the saved password for ${s.calendarDav.name.value}.",.Fill,.Hug,hint)

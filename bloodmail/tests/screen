@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-tmp=$(mktemp -d)
+if [[ " $* " == *" ime-search "* || " $* " == *" ime-compose "* ]]; then
+    tmp=$(mktemp -d /tmp/bm-ime-XXXXXXXX)
+else
+    tmp=$(mktemp -d)
+fi
 trap 'kill ${pid:-} ${sw:-} 2>/dev/null || true; wait || true; rm -rf "$tmp"' EXIT
 export BLOODMAIL_NOTIFICATIONS=0
 export HOME=$tmp XDG_RUNTIME_DIR=$tmp XDG_DATA_HOME=$tmp/data XDG_CONFIG_HOME=$tmp/config XDG_STATE_HOME=$tmp/state
@@ -73,7 +77,7 @@ case ${DATA:-demo} in
     hey-reply)
         printf '%s\n' '{"messages":[{"id":"23:456","account":"hey","sender":"Ada","subject":"Studio review","thread":"456","body":"Does Tuesday work?","folder":"Inbox","date":"2026-12-24"}]}' >"$tmp/mail.json" ;;
     demo) cp tests/demo.json "$tmp/mail.json" ;;
-    inline-picture|mixed-gallery)
+    inline-picture|mixed-gallery|embedded-gallery)
         export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_DIR"
         python3 - "$DATA" <<'PY'
@@ -96,13 +100,24 @@ mail.add_related(png,maintype="image",subtype="png",cid="<study>",filename="stud
 source.write_bytes(mail.as_bytes())
 m=json.loads(Path("tests/demo.json").read_text())["messages"][0]
 m.update(account="Local",id="local:"+str(source),hasAttachments=True,html=html,body="Color study")
+if sys.argv[1]=="embedded-gallery":
+    import base64
+    m["html"]='<img src="data:image/png;base64,'+base64.b64encode(png).decode()+'"><img src="https://example.test/not-approved">'
+    m["hasAttachments"]=False
 (home/"mail.json").write_text(json.dumps({"messages":[m]}))
 PY
-        if [[ $DATA == mixed-gallery ]]; then
+        if [[ $DATA == mixed-gallery || $DATA == embedded-gallery ]]; then
+            export XDG_DOWNLOAD_DIR="$HOME/Downloads"
             export BLOODMAIL_ROOT="$tmp/mock"
             mkdir -p "$BLOODMAIL_ROOT/providers"
             ln -s "$PWD/preview-worker" "$PWD/imap" "$BLOODMAIL_ROOT/"
-            mock_gallery_worker
+            if [[ $DATA == mixed-gallery ]]; then
+                mock_gallery_worker
+            else
+                cp providers/public-image-worker "$BLOODMAIL_ROOT/providers/"
+                printf '#!/bin/sh\ntouch "$HOME/requested"\nexit 1\n' > "$BLOODMAIL_ROOT/providers/bloodmail-provider"
+                chmod +x "$BLOODMAIL_ROOT/providers/bloodmail-provider"
+            fi
         fi
         ;;
     ms-login)
@@ -177,11 +192,15 @@ echo '{"accepted":true}'
 FIXTURE
         chmod +x "$BLOODMAIL_ROOT/providers/bloodmail-provider"
         jq '.messages|=map(.account="graph") | .messages[0].listUnsubscribe="<mailto:leave@example.test?subject=Stop&body=Remove%20me>, <https://example.org/unsubscribe>" | .messages[0].listUnsubscribePost="List-Unsubscribe=One-Click"' tests/demo.json > "$tmp/mail.json" ;;
-    remote-picture)
+    remote-picture|remote-select)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT/providers" "$BLOODMAIL_DIR"
         mock_gallery_worker
-        jq '.messages[0].html="<p>Before approval sample</p><img src=\"https://example.test/approved\"><img width=\"1\" src=\"https://example.test/pixel\"><p>After approval sample</p>"' tests/demo.json >"$tmp/mail.json" ;;
+        jq '.messages[0].html="<p>Before approval sample</p><img src=\"https://example.test/approved\"><img width=\"1\" src=\"https://example.test/pixel\"><p>After approval sample</p>"' tests/demo.json >"$tmp/mail.json"
+        if [[ $DATA == remote-select ]]; then
+            jq '.messages[0].html="<img src=\"https://example.test/blocked\">"+.messages[0].html' "$tmp/mail.json" > "$tmp/selected.json"
+            mv "$tmp/selected.json" "$tmp/mail.json"
+        fi ;;
     email-link)
         jq '.messages[0].html="<a href=\"mailto:studio@example.org?subject=Review&amp;body=Hello&amp;cc=team@example.org\">Write to us</a>"' tests/demo.json >"$tmp/mail.json" ;;
     links)
@@ -437,6 +456,26 @@ kill -0 "$pid"
 export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
+        ime-search|ime-compose)
+            [[ $DATA == mock && $tmp == /tmp/bm-ime-* ]]
+            cc -O2 -Wall -Wextra tests/ime-client.c -lwayland-client -o "$tmp/ime"
+            coproc INPUT { timeout 12 "$tmp/ime"; }
+            ime_pid=$INPUT_PID
+            read -rt 3 -u "${INPUT[0]}" phase && [[ $phase == listening ]] || exit 1
+            if [[ $k == ime-search ]]; then
+                wtype -s 240 -k slash -s 500
+            else
+                wtype -s 230 -k c -s 360 -d 40 "mail@example.test" -k Tab -s 200 "News" -k Tab -s 350
+            fi
+            printf g >&"${INPUT[1]}"
+            read -rt 6 -u "${INPUT[0]}" phase && [[ $phase == preedit ]] || exit 1
+            wtype -s 200 -k Return -s 400
+            echo y >&"${INPUT[1]}"
+            wait "$ime_pid"
+            wtype -s 450 -M ctrl -k a -s 160 -k c -m ctrl -s 450
+            timeout 3 wl-paste -n >"$tmp/ime-clipboard"
+            printf '仮名' >"$tmp/ime-expected"
+            cmp "$tmp/ime-expected" "$tmp/ime-clipboard" ;;
         review-rsvp)
             [[ $DATA == profiles && -n ${RSVP_CASE:-} && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 250 -M alt -k 1 -m alt -s 400 -k i
@@ -558,6 +597,29 @@ DATES
         prefs-mail) wtype -s 200 -M ctrl -k 2 -m ctrl -s 450 ;;
         prefs-agent) wtype -s 200 -M ctrl -k 3 -m ctrl -s 450 ;;
         prefs-about) wtype -s 200 -M ctrl -k 4 -m ctrl -s 450 ;;
+        scale:*)
+            [[ $XDG_CONFIG_HOME == "$tmp/config" ]]
+            mkdir -p "$XDG_CONFIG_HOME/omarchy"
+            printf '[font]\nfamily = "DejaVu Sans Mono"\nbase-size = %s\n' "${k#*:}" > "$XDG_CONFIG_HOME/omarchy/shell.toml"
+            sleep 2 ;;
+        check-scale:*)
+            # Capture the private compositor only. A scale change should move
+            # Compose and preserve the margins by the toolbar and status line.
+            [[ $DATA == mock && ${MODE:-1280x800} == 1280x800 ]]
+            grim -t ppm "$tmp/scale.ppm"
+            python3 - "$tmp/scale.ppm" "${k#*:}" <<'CHECK_SCALE'
+from pathlib import Path
+import sys
+magic, w, h, depth, pixels = Path(sys.argv[1]).read_bytes().split(None, 4)
+assert (magic,w,h,depth)==(b"P6",b"1280",b"800",b"255")
+def pixel(x,y):
+    start=(y*1280+x)*3
+    return pixels[start:start+3]
+top=next(y for y in range(60,160) if pixel(30,y)[2]-pixel(30,y)[0]>90)
+assert abs(top-75*float(sys.argv[2])/14)<4, top
+assert pixel(1268,36)==pixel(1,3)==pixel(10,790), "layout clipped by the viewport"
+CHECK_SCALE
+            ;;
         appearance-cycle)
             for choice in '2:System' '3:Light' '4:Dark' '1:Omarchy'; do
                 wtype -s 250 -k "${choice%%:*}" -s 350
@@ -642,10 +704,24 @@ DATES
             wtype -s 200 -k b -s 450
             grep -Fxq 'https://mail.google.com/mail/u/0/#all/a1' "$tmp/opened-url" ;;
         quote-off) wtype -s 150 -M alt -k q -m alt -s 200 ;;
+        embedded-gallery)
+            [[ $DATA == embedded-gallery && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 250 -M alt -k i -m alt -s 3100 -M ctrl -k s -m ctrl -s 1700
+            test -s "$HOME/Downloads/Picture.png"
+            test ! -e "$HOME/requested" ;;
         gallery-file)
             [[ $DATA == mixed-gallery && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 250 -M alt -k i -m alt -s 600 -k Right -s 700
             test ! -e "$HOME/requested" ;;
+        gallery-export)
+            [[ $DATA == mixed-gallery && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            export_file="$HOME/Downloads/Picture.png"
+            wtype -s 250 -M ctrl -k s -m ctrl -s 1500
+            test -s "$export_file"
+            [[ $(stat -c %a "$export_file") == 600 ]]
+            wtype -s 200 -k Escape -s 500 -M alt -k i -m alt -s 600 -M ctrl -k s -m ctrl -s 1600
+            cmp "$export_file" "$HOME/Downloads/Picture (2).png"
+            ! compgen -G "$BLOODMAIL_DIR/remote-*.rgba" >/dev/null ;;
         gallery-consent)
             [[ $DATA == mixed-gallery && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 250 -k Left -s 600
@@ -749,6 +825,12 @@ SIGNATURE
         thread-edit)
             [[ $DATA == cloud && ${THREAD_CARD:-0} == 1 && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 1900 -M alt -k d -m alt -s 2000 ;;
+        remote-select)
+            [[ $DATA == remote-select && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 240 -M alt -k i -m alt -s 500 -k Right -s 450
+            test ! -e "$HOME/requested"
+            wtype -s 250 -M ctrl -k Return -m ctrl -s 1800
+            test -e "$HOME/requested" ;;
         remote-review)
             [[ $DATA == remote-picture && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 200 -M alt -k i -m alt -s 450

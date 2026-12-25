@@ -2,6 +2,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -46,6 +47,8 @@ class CalDAVTest(unittest.TestCase):
         self.assertTrue(data["ok"])
 
     def job(self, operation, **fields):
+        if operation == "discover" and "source" not in fields:
+            fields["source"] = self.discovery_consent
         token = str(self.counter)
         self.counter += 1
         req = self.dir / ("native-caldav-job-" + token + ".request")
@@ -186,6 +189,140 @@ class CalDAVTest(unittest.TestCase):
         self.assertEqual(len(listing["rows"]), 3)
         self.assertTrue(all(not row["canEdit"] for row in listing["rows"]))
         self.assertEqual(sum(row["recurring"] for row in listing["rows"]), 2)
+
+    def setup_discovery(self, icloud=False):
+        root = self.dir / "app"
+        (root / "caldav").mkdir(parents=True)
+        (root / "caldav" / "bloodmail-caldav").symlink_to(BINARY)
+        (root / "account-helper").symlink_to(HERE / "fake_account_helper.py")
+        accounts = self.dir / "accounts.json"
+        user = "reader@icloud.com" if icloud else "reader"
+        host = "imap.mail.me.com" if icloud else "imap.example.test"
+        accounts.write_text(json.dumps({"imap:0123456789abcdef": {
+            "host": host, "user": user, "password": "one", "address": user}}))
+        self.env.update(BLOODMAIL_ROOT=str(root), CALDAV_ACCOUNTS=str(accounts))
+        base = "https://p37-caldav.icloud.com" if icloud else "https://imap.example.test"
+        principal, home, calendar, readonly = (base + suffix for suffix in
+                                               ("/principal/", "/home/", "/home/work/", "/home/shared/"))
+        start = "https://caldav.icloud.com/" if icloud else base + "/.well-known/caldav"
+        self.discovery_consent = "https://caldav.icloud.com/" if icloud else base + "/"
+        state = json.loads(self.fixture.read_text())
+        state["discoveryCredential"] = user + ":one"
+        state["discovery"] = {
+            start: {"body": '<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop>'
+                            '<d:current-user-principal><d:href>' + principal + '</d:href>'
+                            '</d:current-user-principal></d:prop></d:propstat></d:response></d:multistatus>'},
+            principal: {"body": '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                                '<d:response><d:propstat><d:prop><c:calendar-home-set><d:href>' + home +
+                                '</d:href></c:calendar-home-set></d:prop></d:propstat></d:response></d:multistatus>'},
+            home: {"body": '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">' +
+                   "".join('<d:response><d:href>' + url + '</d:href><d:propstat><d:prop>'
+                           '<d:displayname>' + name + '</d:displayname><d:resourcetype><c:calendar/>'
+                           '</d:resourcetype><c:supported-calendar-component-set><c:comp name="VEVENT"/>'
+                           '</c:supported-calendar-component-set><d:current-user-privilege-set>'
+                           '<d:privilege>' + privilege + '</d:privilege></d:current-user-privilege-set>'
+                           '</d:prop></d:propstat></d:response>'
+                           for url, name, privilege in ((calendar, "Work", "<d:write/>"),
+                                                        (readonly, "Shared", "<d:read/>"))) + '</d:multistatus>'},
+        }
+        for url, writable in ((calendar, True), (readonly, False)):
+            state["sources"][url] = {"user": user, "password": "one", "writable": writable, "events": {}}
+        self.fixture.write_text(json.dumps(state))
+        return accounts, start, calendar, readonly
+
+    def test_mailbox_discovery_adoption_and_disconnect(self):
+        accounts, _, calendar, _ = self.setup_discovery()
+        account = "imap:0123456789abcdef"
+        discovered = self.job("discover", id=account)
+        self.assertTrue(discovered["ok"], discovered)
+        self.assertEqual([s["writable"] for s in discovered["sources"]], [True, False])
+        self.assertTrue(all(s["authAccount"] == account for s in discovered["sources"]))
+        self.assertTrue(self.job("adopt", id=account, sources=discovered["sources"])["ok"])
+        self.assertFalse(self.keyring.exists())
+        source = discovered["sources"][0]
+        self.assertEqual(source["url"], calendar)
+        self.assertTrue(self.job("create", id=source["id"], title="Work", date="2026-12-25", allDay=True)["ok"])
+        listing = self.job("list", **{"from": "2026-12-01", "to": "2026-12-31"})
+        self.assertTrue(listing["ok"])
+        self.assertEqual(listing["rows"][0]["title"], "Work")
+        data = json.loads(accounts.read_text())
+        data[account]["disabled"] = True
+        accounts.write_text(json.dumps(data))
+        self.assertFalse(self.job("list", **{"from": "2026-12-01", "to": "2026-12-31"})["ok"])
+        self.assertEqual(self.run_cli("remove", source["id"])[0], 0)
+        self.assertFalse(self.keyring.exists())
+        self.assertIn(calendar, json.loads(self.fixture.read_text())["sources"])
+
+    def test_icloud_partition_redirect_and_origin_refusal(self):
+        _, start, _, _ = self.setup_discovery(icloud=True)
+        account = "imap:0123456789abcdef"
+        state = json.loads(self.fixture.read_text())
+        original = state["discovery"][start]
+        partition = "https://p37-caldav.icloud.com/root/"
+        state["discovery"][partition] = original
+        state["discovery"][start] = {"status": 307, "location": partition}
+        self.fixture.write_text(json.dumps(state))
+        self.assertTrue(self.job("discover", id=account)["ok"])
+        state = json.loads(self.fixture.read_text())
+        state["discovery"][start]["location"] = "https://p37-caldav.icloud.com.evil.example/stolen/"
+        self.fixture.write_text(json.dumps(state))
+        self.assertFalse(self.job("discover", id=account)["ok"])
+        self.assertNotIn("evil.example", self.log.read_text())
+
+    def test_discovered_sources_cannot_change_credential_origin(self):
+        _, _, _, _ = self.setup_discovery()
+        account = "imap:0123456789abcdef"
+        self.assertFalse(self.job("discover", id=account, source="https://other.example.test/")["ok"])
+        self.assertFalse(self.log.exists())
+        discovered = self.job("discover", id=account)["sources"]
+        stolen = dict(discovered[0], url="https://other.example.test/stolen/")
+        self.assertFalse(self.job("adopt", id=account, sources=[stolen])["ok"])
+        mismatched = dict(discovered[0], authAccount="imap:abcdef0123456789")
+        self.assertFalse(self.job("adopt", id=account, sources=[mismatched])["ok"])
+        self.assertNotIn("other.example.test", self.log.read_text())
+
+    def test_generic_discovery_fallback_and_mailbox_scope(self):
+        _, start, _, _ = self.setup_discovery()
+        state = json.loads(self.fixture.read_text())
+        principal = state["discovery"][start]
+        state["discovery"][start] = {"status": 404}
+        state["discovery"]["https://imap.example.test/"] = principal
+        self.fixture.write_text(json.dumps(state))
+        account = "imap:0123456789abcdef"
+        discovery = self.job("discover", id=account)
+        self.assertTrue(discovery["ok"])
+        self.assertTrue(self.job("adopt", id=account, sources=discovery["sources"])["ok"])
+        self.log.unlink()
+        self.assertTrue(self.job("list", id="gmail:other@example.test",
+                                 **{"from": "2026-12-01", "to": "2026-12-31"})["ok"])
+        self.assertFalse(self.log.exists())
+        self.assertTrue(self.job("list", id=account, **{"from": "2026-12-01", "to": "2026-12-31"})["ok"])
+        self.assertTrue(self.log.exists())
+
+    def test_real_account_helper_binds_discovery_to_the_saved_profile(self):
+        self.setup_discovery()
+        app = Path(self.env["BLOODMAIL_ROOT"])
+        (app / "account-helper").unlink()
+        helper = HERE.parents[1] / "account-helper"
+        (app / "account-helper").symlink_to(helper)
+        account = "imap:0123456789abcdef"
+        credential_id = "a" * 32
+        profile = {"host": "imap.example.test", "port": "993", "user": "reader",
+                   "smtpHost": "", "smtpPort": "465", "fromAddress": "reader",
+                   "url": "", "identity": "", "disabled": False, "credentialId": credential_id,
+                   "authScheme": "bearer", "canSend": False, "learnsJunk": False}
+        profile_file = self.dir / (account + ".profile")
+        profile_file.write_text(json.dumps(profile))
+        profile_file.chmod(0o600)
+        attrs = runpy.run_path(str(helper))["key_attrs"](account, credential_id, profile)
+        self.env["CALDAV_KEY_BINDING"] = attrs[attrs.index("account-binding") + 1]
+        self.keyring.write_text(json.dumps({credential_id: "one"}))
+        self.assertTrue(self.job("discover", id=account)["ok"])
+        self.log.unlink()
+        profile["host"] = "other.example.test"
+        profile_file.write_text(json.dumps(profile))
+        self.assertFalse(self.job("discover", id=account)["ok"])
+        self.assertFalse(self.log.exists())
 
 
 if __name__ == "__main__":

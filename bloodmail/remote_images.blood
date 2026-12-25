@@ -1,6 +1,7 @@
 namespace bloodmail
 
 struct RemoteImageEntry {
+    pixels:std.bytes.Bytes=std.bytes.Bytes.new()
     inline:ui.ImageId=ui.ImageId.none()
     url: str
     cache: str = ""
@@ -10,6 +11,8 @@ struct RemoteImageEntry {
 }
 
 struct RemoteImageState {
+    loading:Vec<u64> = []
+    export_index:Option<u64> = .None
     active: bool = false
     account: str = ""
     identity: str = ""
@@ -29,7 +32,7 @@ struct RemoteImageRequest { urls: Vec<str> }
 @derive(std.Json)
 struct RemoteImageDimensions { width: u64 = 0, height: u64 = 0 }
 
-enum RemoteImageMsg { Attachment(bool), Inline(u64), Select(u64), Load, Zoom(i64), Close }
+enum RemoteImageMsg { LoadAll, Export(bool), Attachment(bool), Inline(u64), Select(u64), Load, Zoom(i64), Close }
 
 fn remote_image_attr(tag: str, wanted: str) -> Option<str> {
     let i = 0u64
@@ -76,6 +79,19 @@ fn remote_image_hidden(tag: str) -> bool {
     let declarations = ";${style};"
     style.contains("display:none") || style.contains("visibility:hidden") || style.contains("visibility:collapse") ||
         declarations.contains(";opacity:0;") || declarations.contains(";opacity:0.0;")
+}
+
+fn embedded_picture(src:str) -> bool {
+    if !src.starts_with("data:image/") || src.len()>120000 {return false}
+    for kind in ["png","jpeg","gif","webp","bmp"] {
+        let prefix="data:image/${kind};base64,"
+        if src.starts_with(prefix) && src.len()>prefix.len() {return true}
+    }
+    false
+}
+
+fn picture_origin(src:str) -> str {
+    if embedded_picture(src) {"Embedded picture"} else {unsubscribe_https_host(src)}
 }
 
 fn remote_image_sources(m: Letter) -> Vec<str> {
@@ -126,7 +142,7 @@ fn remote_image_sources(m: Letter) -> Vec<str> {
         if style.contains("width:0px") || style.contains("width:1px") || style.contains("width:2px") ||
             style.contains("height:0px") || style.contains("height:1px") || style.contains("height:2px") { continue }
         let url = (remote_image_attr(tag, "src") ?? "").trim().clone()
-        if !unsubscribe_https_host(url).is_empty() && !urls.contains(url) { urls.push(move url) }
+        if (embedded_picture(url) || !unsubscribe_https_host(url).is_empty()) && !urls.contains(url) { urls.push(move url) }
     }
     urls
 }
@@ -148,11 +164,12 @@ fn remote_images_show(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
     if index >= s.remote_images.entries.len() || s.image_host == 0 { return }
     let entry = s.remote_images.entries[index]
     if entry.cache.is_empty() || entry.width == 0 || entry.height == 0 || entry.width > 1024 || entry.height > 1024 { return }
-    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(entry.cache, 4194304)?.into_vec() }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(entry.cache, 4194304)? }
         catch { _ => { s.remote_images.notice = "Cannot read the image."; return } }
     if bytes.len() != entry.width * entry.height * 4 { s.remote_images.notice = "Invalid image."; return }
     let raw = ui.WindowHost.image(s.image_host, 0, bytes.view_of(), entry.width, entry.height).to_u32()
     s.remote_images.image = ui.ImageId { raw }
+    if !s.remote_images.image.is_none() {s.remote_images.entries[index].pixels=move bytes}
     if s.remote_images.image.is_none() { s.remote_images.notice = "The image renderer is unavailable." }
 }
 
@@ -185,15 +202,26 @@ fn remote_images_current(s:State) -> bool {
     return remote_matches(s.remote_images,s.mail.messages[reader_index(s)])
 }
 
-fn remote_images_load(mut s: State) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    if !s.remote_images.active || s.remote_images.requested || !s.remote_images.job.is_empty() ||
+fn remote_targets(state:RemoteImageState,all:bool) -> Vec<u64> {
+    let out=Vec.new<u64>()
+    for i in 0..state.entries.len() {
+        let entry=state.entries[i]
+        if (all || state.selected==i) && entry.inline.is_none() && entry.cache.is_empty() {out.push(i)}
+    }
+    out
+}
+
+fn remote_images_load(mut s: State,all:bool) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if s.panel!="Remote images" || !s.remote_images.active || !s.remote_images.job.is_empty() ||
         !remote_images_current(s) || s.remote_images.entries.is_empty() { return false }
     let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
     let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
     let token = "${std.time.wall_ns()}"
     let job = "${dir}/remote-${token}"
     let urls = Vec.new<str>()
-    for entry in s.remote_images.entries { urls.push(entry.url.clone()) }
+    let targets=remote_targets(s.remote_images,all)
+    if targets.is_empty() {return false}
+    for i in targets {urls.push(s.remote_images.entries[i].url.clone())}
     let request = std.json.encode(RemoteImageRequest { urls })
     let wrote = try { std.sys.Fs.write_atomic("${job}.request", std.bytes.of_str(request))?; true } catch { _ => false }
     if !wrote { return false }
@@ -202,6 +230,7 @@ fn remote_images_load(mut s: State) -> bool needs { std.sys.Env, std.sys.Process
     std.sys.timeout(mut cmd, 2000000000)
     let started = try { let r = std.sys.Process.run(cmd)?; !r.timed_out && (r.status is .Code {code:0}) } catch { _ => false }
     if !started { remote_images_remove("${job}.request"); return false }
+    s.remote_images.loading=move targets
     s.remote_images.job = job
     s.remote_images.started = std.time.wall_ns() / 1000000000
     s.remote_images.requested = true
@@ -252,6 +281,9 @@ fn remote_images_clear(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
 
 fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
     match move msg {
+        .Export(opening) => {
+            if !gallery_export(mut s,opening) {s.remote_images.notice="Check that the picture is loaded and no file is being saved."}
+        }
         .Attachment(last) => gallery_to_file(mut s,last)
         .Inline(i) => {
             if !s.panel.is_empty() || !remote_images_current(s) || i>=s.remote_images.entries.len() {return}
@@ -266,14 +298,10 @@ fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.
             remote_images_show(mut s)
         }
         .Load => {
-            if s.remote_images.requested && s.remote_images.job.is_empty() && remote_images_current(s) {
-                let index=reader_index(s)
-                remote_images_clear(mut s)
-                remote_images_open(mut s,index)
-            }
-            if !remote_images_load(mut s) && !s.remote_images.requested {
-                s.remote_images.notice = "Could not start image loading. Reopen the gallery if the message changed."
-            }
+            if !remote_images_load(mut s,false) {s.remote_images.notice="Could not load the selected picture."}
+        }
+        .LoadAll => {
+            if !remote_images_load(mut s,true) {s.remote_images.notice="Could not load the remaining pictures."}
         }
         .Zoom(delta) => {
             if delta==0 {s.remote_images.zoom=100;return}
@@ -284,23 +312,38 @@ fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.
     }
 }
 
-fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, ui.WindowHost } {
     if s.remote_images.active && !remote_images_current(s) {
         remote_images_clear(mut s)
         if s.panel=="Remote images" {s.panel=""}
     }
     let job = s.remote_images.job.clone()
-    if job.is_empty() { return }
+    if job.is_empty() {
+        let i=s.remote_images.selected
+        if s.panel=="Remote images" && i<s.remote_images.entries.len() && !s.remote_images.entries[i].done &&
+            embedded_picture(s.remote_images.entries[i].url) {
+            // Only ever auto-decode a single embedded picture, never adjacent URLs.
+            if !remote_images_load(mut s,false) {s.remote_images.entries[i].done=true}
+        }
+        return
+    }
     let ready = try { std.sys.Fs.exists("${job}.ready")? } catch { _ => false }
-    for i in 0..s.remote_images.entries.len() {
-        let meta = "${job}.${i}.json"
+    let remaining=4194304u64
+    for item in s.remote_images.entries {
+        let used=item.width*item.height
+        remaining-=std.num.min(remaining,used)
+    }
+    for slot in 0..s.remote_images.loading.len() {
+        let i=s.remote_images.loading[slot]
+        let meta = "${job}.${slot}.json"
         let exists = try { std.sys.Fs.exists(meta)? } catch { _ => false }
         if !exists { continue }
         let dims = try { std.json.decode<RemoteImageDimensions>(std.sys.Fs.read_regular_bounded_nofollow(meta, 4096)?.to_str()?)? }
             catch { _ => RemoteImageDimensions {} }
         remote_images_remove(meta)
-        let cache = "${job}.${i}.rgba"
-        if s.remote_images.active && dims.width > 0 && dims.height > 0 && dims.width <= 1024 && dims.height <= 1024 {
+        let cache = "${job}.${slot}.rgba"
+        if s.remote_images.active && dims.width > 0 && dims.height > 0 && dims.width <= 1024 && dims.height <= 1024 && dims.width*dims.height<=remaining {
+            remaining-=dims.width*dims.height
             s.remote_images.entries[i].cache = cache
             s.remote_images.entries[i].width = dims.width
             s.remote_images.entries[i].height = dims.height
@@ -310,11 +353,11 @@ fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, ui.Window
     }
     let elapsed = std.time.wall_ns() / 1000000000 - s.remote_images.started
     if !ready && elapsed < 160 { return }
-    for i in 0..s.remote_images.entries.len() { s.remote_images.entries[i].done = true }
+    for i in s.remote_images.loading {s.remote_images.entries[i].done=true}
     for i in 0..24 {
         remote_images_remove("${job}.${i}.json")
         remote_images_remove("${job}.${i}.json.tmp")
-        if !s.remote_images.active || i >= s.remote_images.entries.len() || s.remote_images.entries[i].cache.is_empty() {
+        if !s.remote_images.active || i>=s.remote_images.loading.len() || s.remote_images.entries[s.remote_images.loading[i]].cache.is_empty() {
             remote_images_remove("${job}.${i}.rgba")
         }
     }
@@ -322,10 +365,11 @@ fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, ui.Window
     remote_images_remove("${job}.ready.tmp")
     remote_images_remove("${job}.request")
     remote_images_remove("${job}.cancel")
+    s.remote_images.loading=[]
     s.remote_images.job = ""
     if !s.remote_images.active { s.remote_images = RemoteImageState {}; return }
     let loaded = 0u64
-    for entry in s.remote_images.entries { if !entry.cache.is_empty() { loaded += 1 } }
+    for entry in s.remote_images.entries { if !entry.cache.is_empty() || !entry.inline.is_none() { loaded += 1 } }
     s.remote_images.notice = "${loaded} of ${s.remote_images.entries.len()} images loaded."
 }
 
@@ -345,30 +389,43 @@ fn remote_images_view(s: State, mut v: ui.View<Msg>) {
             v.button_box("next","Next",.Hug,.Hug,btn,if state.selected+1==state.entries.len() {Msg.RemoteImages(.Attachment(false))} else {Msg.RemoteImages(.Select(state.selected+1))})
         }
     }
-    v.text_box("privacy", "Remote images can tell senders when you read this message. Load only if you trust these destinations.", .Fill, .Hug, hint)
+    let external=false
+    for item in state.entries {if !embedded_picture(item.url) {external=true;break}}
+    if external {v.text_box("privacy", "Remote images can tell senders when you read this message. Load only if you trust these destinations.", .Fill, .Hug, hint)}
     let rows=std.num.min(3u64,state.entries.len()).to_f32()
     v.scroll("destinations", ui.Box {w:.Fill,h:.Fixed {pt:rows*38.0},gap:4.0}) { mut v =>
         for i in 0..state.entries.len() {
             let entry = state.entries[i]
             let status = if !entry.cache.is_empty() || !entry.inline.is_none() { "Loaded" } else if entry.done { "Unavailable" } else { "" }
-            v.button_box("remote-${i}", "${i+1}. ${unsubscribe_https_host(entry.url)}  ${status}", .Fill, .Hug,
+            v.button_box("remote-${i}", "${i+1}. ${picture_origin(entry.url)}  ${status}", .Fill, .Hug,
                 if i == state.selected { active } else { btn }, .RemoteImages(.Select(i)))
         }
     }
     let entry = state.entries[state.selected]
-    v.text_box("address", entry.url, .Fill, .Hug, label)
+    if !embedded_picture(entry.url) {v.text_box("address", entry.url, .Fill, .Hug, label)}
     if !state.notice.is_empty() { v.text_box("notice", state.notice, .Fill, .Hug, hint) }
-    if !state.requested { v.button_box("load", "Load images from these destinations    Ctrl+Enter", .Fill, .Hug, active, .RemoteImages(.Load)) }
-    else if state.job.is_empty() && entry.inline.is_none() && entry.cache.is_empty() {
-        v.button_box("retry","Reload images from these destinations    Ctrl+Enter",.Fill,.Hug,btn,.RemoteImages(.Load))
+    if state.job.is_empty() {
+        if entry.inline.is_none() && entry.cache.is_empty() {
+            v.button_box("load",if entry.done {"Retry picture    Ctrl+Enter"} else {"Load this picture    Ctrl+Enter"},.Fill,.Hug,active,.RemoteImages(.Load))
+        }
+        if remote_targets(state,true).len()>1 {
+            v.button_box("load-all","Load all listed pictures",.Fill,.Hug,btn,.RemoteImages(.LoadAll))
+        }
     }
     let image=if entry.inline.is_none() {state.image} else {entry.inline}
     if !image.is_none() && entry.width > 0 && entry.height > 0 {
         gallery_canvas(mut v,entry.width,entry.height,state.zoom,image,256.0)
+        if state.export_index is .Some(index) && index==state.selected && !s.attachments.notice.is_empty() {
+            v.text_box("receipt",s.attachments.notice,.Fill,.Hug,hint)
+        }
         v.row("zoom", ui.Box {w:.Fill,gap:6.0}) { mut v =>
             v.button_box("out", "−", .Hug, .Hug, btn, .RemoteImages(.Zoom(-1)))
             v.button_box("fit", "Fit", .Hug, .Hug, btn, .RemoteImages(.Zoom(0)))
             v.button_box("in", "+", .Hug, .Hug, btn, .RemoteImages(.Zoom(1)))
+            if s.attachments.job.is_empty() {
+                v.button_box("save","Save PNG",.Fill,.Hug,btn,.RemoteImages(.Export(false)))
+                v.button_box("open","Open…",.Fill,.Hug,btn,.RemoteImages(.Export(true)))
+            }
         }
     }
     v.button_box("back-gallery", "Back to message", .Fill, .Hug, btn, .RemoteImages(.Close))

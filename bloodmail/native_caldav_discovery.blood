@@ -1,0 +1,92 @@
+namespace bloodmail
+
+fn native_dav_discovery_option(mut s:State,option:str) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !option.starts_with("dav-discover") {return false}
+    if s.panel!="Calendar settings" || s.detached || s.accounts.contains("Demo") {return true}
+    if option.starts_with("dav-discover-account|") {
+        if s.nativeDav.pending is .Some(_) {return true}
+        let p=option.split("|")
+        if p.len()!=2 {return true}
+        let i=try {std.num.parse_u64(p[1])?} catch {_=>return true}
+        if i>=s.accounts.len() || !is_imap(s.accounts[i]) {return true}
+        let .Some(profile)=saved_profile(s.accounts[i]) else {s.notice="Reconnect this mailbox before discovering calendars.";return true}
+        let host=lower(profile.host)
+        let address=lower(profile.fromAddress)
+        let user=lower(profile.user)
+        let apple=host=="imap.mail.me.com" || address.ends_with("@icloud.com") || address.ends_with("@me.com") ||
+            address.ends_with("@mac.com") || user.ends_with("@icloud.com") || user.ends_with("@me.com") || user.ends_with("@mac.com")
+        if host.is_empty() {s.notice="Reconnect this mailbox before discovering calendars.";return true}
+        s.nativeDav.discoverAccount=s.accounts[i].clone()
+        s.nativeDav.discoverOrigin=if apple {"https://caldav.icloud.com/"} else {"https://${host}/"}
+        s.nativeDav.discovered=[]
+        s.nativeDav.selected=[]
+        return true
+    }
+    if option=="dav-discover-cancel" {
+        if s.nativeDav.pending is .Some(p) && p.job.operation=="adopt" {return true}
+        s.nativeDav.discoverAccount=""
+        s.nativeDav.discoverOrigin=""
+        s.nativeDav.discovered=[]
+        s.nativeDav.selected=[]
+        return true
+    }
+    let account=s.nativeDav.discoverAccount.clone()
+    if account.is_empty() || !s.accounts.contains(account) || !is_imap(account) || s.nativeDav.pending is .Some(_) {return true}
+    if option=="dav-discover-confirm" {
+        let origin=s.nativeDav.discoverOrigin.clone()
+        let _=native_dav_start(mut s,NativeDavJob {operation:"discover",id:account,source:origin})
+        return true
+    }
+    if option.starts_with("dav-discover-toggle|") {
+        let p=option.split("|")
+        if p.len()!=2 {return true}
+        let exists=false
+        for source in s.nativeDav.discovered {if source.id==p[1] && source.authAccount==account {exists=true}}
+        if !exists {return true}
+        if s.nativeDav.selected.contains(p[1]) {
+            let keep=Vec.new<str>()
+            for id in s.nativeDav.selected {if id!=p[1] {keep.push(id.clone())}}
+            s.nativeDav.selected=move keep
+        } else {s.nativeDav.selected.push(p[1].clone())}
+        return true
+    }
+    if option=="dav-discover-add" {
+        let sources=Vec.new<NativeDavSource>()
+        for source in s.nativeDav.discovered {
+            if source.authAccount==account && s.nativeDav.selected.contains(source.id) {sources.push(source.clone())}
+        }
+        if !sources.is_empty() {let _=native_dav_start(mut s,NativeDavJob {operation:"adopt",id:account,sources})}
+        return true
+    }
+    true
+}
+
+fn native_dav_discovery_view(s:State,mut v:ui.View<Msg>,button:ui.StyleId,hint:ui.StyleId) {
+    if s.detached || s.accounts.contains("Demo") {return}
+    let account=s.nativeDav.discoverAccount
+    if account.is_empty() {
+        for i in 0..s.accounts.len() {
+            let id=s.accounts[i]
+            if !is_imap(id) {continue}
+            v.button_box("dav-discover-account-${i}","Discover calendars · ${account_title(s,id)}",.Fill,.Hug,button,.CalendarOption("dav-discover-account|${i}"))
+        }
+        return
+    }
+    v.text_box("dav-discover-title","Calendar discovery · ${account_title(s,account)}",.Fill,.Hug,hint)
+    if s.nativeDav.pending is .Some(_) {
+        v.text_box("dav-discover-wait","Calendar discovery or verification is in progress.",.Fill,.Hug,hint)
+        return
+    }
+    if s.nativeDav.discovered.is_empty() {
+        v.text_box("dav-discover-consent","Use this mailbox password for HTTPS CalDAV discovery at ${s.nativeDav.discoverOrigin}? iCloud may redirect to another Apple CalDAV host.",.Fill,.Hug,hint)
+        v.button_box("dav-discover-confirm","Allow and discover",.Fill,.Hug,button,.CalendarOption("dav-discover-confirm"))
+    } else {
+        v.text_box("dav-discover-select","Choose calendars to connect using this mailbox.",.Fill,.Hug,hint)
+        for source in s.nativeDav.discovered {
+            let label="${if s.nativeDav.selected.contains(source.id) {"Selected"} else {"Skipped"}} · ${source.name}${if source.writable {""} else {" · Read-only"}}"
+            v.button_box("dav-discovered-${source.id}",label,.Fill,.Hug,button,.CalendarOption("dav-discover-toggle|${source.id}"))
+        }
+        v.button_box("dav-discover-add","Connect selected calendars",.Fill,.Hug,button,.CalendarOption("dav-discover-add"))
+    }
+    v.button_box("dav-discover-cancel","Cancel",.Fill,.Hug,button,.CalendarOption("dav-discover-cancel"))
+}

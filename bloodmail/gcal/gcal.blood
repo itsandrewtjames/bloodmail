@@ -192,6 +192,12 @@ fn unlock(path: str, store: Store) -> Option<Store> needs { std.sys.Process } {
     if store.keyring { keyring_read(path) } else { .Some(store.clone()) }
 }
 
+fn unlock_signin(path: str, store: Store) -> Option<Store> needs { std.sys.Process, std.sys.Stdio } {
+    let result=unlock(path,store)
+    if store.keyring && result is .None { std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE") }
+    result
+}
+
 fn private_file_mode(path: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("chmod")
     for arg in ["600", "--", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
@@ -200,20 +206,21 @@ fn private_file_mode(path: str) -> bool needs { std.sys.Process } {
     !result.timed_out && (result.status is .Code { code: 0 })
 }
 
-fn save_file(dir: str, path: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn save_file(dir: str, path: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !keyring_available() { std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE"); return false }
     if !private_dir(dir) { return false }
-    let disk = store.clone()
-    if store.keyring || keyring_available() {
-        if !keyring_available() || !keyring_write(path, Store { keyring: true, ..store.clone() }) { return false }
-        disk = Store { client_secret: "", access_token: "", refresh_token: "", keyring: true, ..store.clone() }
+    if !keyring_write(path, Store { keyring: true, ..store.clone() }) {
+        std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE")
+        return false
     }
+    let disk = Store { client_secret: "", access_token: "", refresh_token: "", keyring: true, ..store.clone() }
     let raw = std.json.encode(disk)
     let written = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(raw))?; true } catch { _ => false }
     if !written { return false }
     private_file_mode(path)
 }
 
-fn save(dir: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } { save_file(dir, store_path(dir), store) }
+fn save(dir: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env , std.sys.Stdio } { save_file(dir, store_path(dir), store) }
 
 fn lock(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
     if !private_dir(dir) { return .None }
@@ -318,7 +325,7 @@ fn query(url: str, key: str) -> Option<str> {
     .None
 }
 
-fn setup(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn setup(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env ,std.sys.Stdio} {
     let private_file = try {
         let st = std.sys.Fs.lstat(path)?
         st.mode / 4096 == 8 && st.mode % 64 == 0
@@ -330,7 +337,7 @@ fn setup(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.s
     let store = Store {}
     if (try { std.sys.Fs.exists(store_path(dir))? } catch { _ => true }) {
         let .Some(disk) = load(dir) else { return false }
-        let .Some(existing) = unlock(store_path(dir), disk) else { return false }
+        let .Some(existing) = unlock_signin(store_path(dir), disk) else { return false }
         if existing.client_id != client.installed.client_id || existing.client_secret != client.installed.client_secret {
             if !accounts(dir).accounts.is_empty() {return false}
         }
@@ -446,13 +453,14 @@ fn authorize(store: Store, expected: str, discovery:bool=false) -> Option<Store>
     .Some(Store {access_token:token.access_token,refresh_token:refresh,expires_at:now()+token.expires_in,email:lower(profile.email),calendar_list:discovery,..store.clone()})
 }
 
-fn active_store(dir: str, email: str) -> Option<Store> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+fn active_store(dir: str, email: str) -> Option<Store> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env, std.sys.Stdio } {
     if !safe_email(email) {return .None}
     let path=account_path(dir,email)
     let .Some(disk)=load_file(dir,path) else {return .None}
     let .Some(store)=unlock(path,disk) else {return .None}
     if store.disabled || lower(store.email)!=lower(email) {return .None}
     if store.expires_at>now()+60 && safe_token(store.access_token) {return .Some(store)}
+    if !keyring_available() {return .None}
     if !safe_token(store.client_id) || !safe_token(store.client_secret) || !safe_token(store.refresh_token) {return .None}
     let body="client_id=${escape(store.client_id)}&client_secret=${escape(store.client_secret)}&refresh_token=${escape(store.refresh_token)}&grant_type=refresh_token"
     let .Some(token)=token_request(body) else {return .None}
@@ -1885,7 +1893,7 @@ fn reminder_source_id(source:CalendarSourceInfo) -> str {
     if source.primary {"gcal:${lower(source.account)}"} else {"gcal:${lower(source.account)}:${escape(source.id)}"}
 }
 
-fn reminder_cache(dir: str, first: str, last: str, linked: Vec<str>,prefs:ReminderPreferences) -> Option<ReminderCache> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+fn reminder_cache(dir: str, first: str, last: str, linked: Vec<str>,prefs:ReminderPreferences) -> Option<ReminderCache> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Stdio} {
     let .Some(path)=app_path("google-reminder-events.json") else {return .None}
     let discovery=accounts(dir).discovery
     let signature=std.json.encode(prefs.reminderOverrides)
@@ -2048,7 +2056,7 @@ fn reminder_dispatch(cache: ReminderCache, prefs: ReminderPreferences, millis: i
     true
 }
 
-fn remind(dir: str) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+fn remind(dir: str) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Stdio} {
     let .Some(prefs)=reminder_preferences() else {return JobResult {error:"Reminder settings unavailable."}}
     if !prefs.reminders {return JobResult {ok:true}}
     let setting=std.sys.Env.var("BLOODMAIL_NOTIFICATIONS") ?? ""
@@ -2069,7 +2077,7 @@ fn remind(dir: str) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock
     JobResult {ok:true}
 }
 
-fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Stdio} {
     if job.operation!="create" && job.operation!="patch" && !job.timeZone.is_empty() {return JobResult {error:"Time zone changes require an event edit."}}
     if job.operation!="create" && job.operation!="patch" && !job.meetRequest.is_empty() {return JobResult {error:"Meet creation requires an event edit."}}
     if (job.operation!="create" && job.operation!="patch") && (!job.transparency.is_empty() || !job.visibility.is_empty()) {
@@ -2129,7 +2137,7 @@ fn job_path(token: str, suffix: str) -> Option<str> needs {std.sys.Env} {
     .Some(std.path.join(dir,"gcal-job-${token}.${suffix}"))
 }
 
-fn run_job(dir: str, token: str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+fn run_job(dir: str, token: str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Stdio} {
     let .Some(request)=job_path(token,"request") else {return 2}
     let .Some(result)=job_path(token,"result") else {return 2}
     let raw=try {std.sys.Fs.read_regular_bounded_nofollow(request,262144)?.to_str()?} catch { _ => return 1 }
@@ -2162,16 +2170,21 @@ fn main_run(args: Vec<str>) -> u8 needs {MailSocket,std.sys.Fs,std.sys.Process,s
         if print_json(std.json.encode(accounts(dir))) {return 0}
         return 1
     }
+    if args.len()==2 && (args[0]=="setup" || args[0]=="login" || args[0]=="enable-calendars") && !keyring_available() {
+        std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE")
+        std.sys.Stdio.eprintln("Secret Service is required to save Google Calendar credentials. Install secret-tool and unlock your keyring.")
+        return 1
+    }
     let .Some(fd)=lock(dir) else {std.sys.Stdio.eprintln("Google Calendar storage is busy or unavailable.");return 1}
     defer std.sys.Fs.close_quiet(move fd)
     if args.len()==2 && args[0]=="setup" {
         if setup(dir,args[1]) {return 0}
-        std.sys.Stdio.eprintln("Google Calendar client setup failed. Check the private client file and linked accounts.")
+        std.sys.Stdio.eprintln("Google Calendar client setup failed. Check the private client file, linked accounts and Secret Service.")
         return 1
     }
     if args.len()==2 && (args[0]=="login" || args[0]=="enable-calendars") {
         let .Some(disk)=load(dir) else {return 1}
-        let .Some(client)=unlock(store_path(dir),disk) else {return 1}
+        let .Some(client)=unlock_signin(store_path(dir),disk) else {return 1}
         let previously=if safe_email(args[1]) && read_store(dir,account_path(dir,args[1])) is .Some(old) {
             !old.disabled && old.calendar_list
         } else {false}
@@ -2180,6 +2193,7 @@ fn main_run(args: Vec<str>) -> u8 needs {MailSocket,std.sys.Fs,std.sys.Process,s
             return 1
         }
         if save_file(dir,account_path(dir,account.email),account) {return 0}
+        std.sys.Stdio.eprintln("Google Calendar credentials could not be saved. Check Secret Service and your keyring.")
         return 1
     }
     if args.len()==2 && args[0]=="logout" {

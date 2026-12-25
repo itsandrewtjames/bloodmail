@@ -161,7 +161,8 @@ fn row(source:Source,href:str,etag:str,raw:str) -> Option<Row> needs {std.sys.Pr
     let editable=source.writable && !complex && strong_etag(etag) && !end.is_empty()
     .Some(Row {sourceId:"ncd:${source.id}:${hex(href)}:${hex(etag)}",title,date:a.date.clone(),time:a.time.clone(),
         endTime:b.time.clone(),endDate:if last==a.date {""} else {last},allDay:a.allDay,location,description,
-        calendar:source.name.clone(),recurring:complex,startMs:a.ms,uid,canEdit:editable,canDelete:editable,canDrag:false,hasOtherGuests:invited})
+        calendar:source.name.clone(),recurring:complex,startMs:a.ms,uid,canEdit:editable,canDelete:editable,canDrag:false,
+        hasOtherGuests:invited,authAccount:source.authAccount.clone()})
 }
 fn range_stamp(date:str,finish:bool) -> Option<str> {
     if !day(date) {return .None}
@@ -198,30 +199,44 @@ fn expanded_rows(source:Source,href:str,etag:str,raw:str) -> Vec<Row> needs {std
     }
     out
 }
-fn list(data:Store,first:str,last:str) -> Result needs {std.sys.Process} {
+fn list_one(source:Source,pass:str,first:str,last:str) -> Result needs {std.sys.Process} {
     if !day(first) || !day(last) || first>last {return Result {message:"Invalid range."}}
     let start=try {std.time.parse_date(first)?} catch {_=>return Result {message:"Invalid range."}}
     let finish=try {std.time.parse_date(last)?} catch {_=>return Result {message:"Invalid range."}}
     let .Some(a)=range_stamp(std.time.format_date(std.time.add_days(start,-1)),false) else {return Result {message:"Invalid range."}}
     let .Some(b)=range_stamp(std.time.format_date(std.time.add_days(finish,1)),true) else {return Result {message:"Invalid range."}}
     let query=QUERY.replace("START",a).replace("END",b)
+    let .Some(r)=http(source,pass,"REPORT",source.url,query,"1","") else {return Result {message:"Calendar refresh failed."}}
+    if r.status!=207 {return Result {message:"Calendar refresh failed."}}
+    let responses=xml_blocks(r.body,"response")
+    if responses.len()>2000 {return Result {message:"Too many calendar events."}}
+    let rows=Vec.new<Row>()
+    let failed=false
+    for block in responses {
+        let .Some(href)=href_url(source,xml_first(block,"href")) else {failed=true;continue}
+        let etag=xml_first(block,"getetag")
+        let raw=xml_first(block,"calendar-data")
+        for item in expanded_rows(source,href,etag,raw) {
+            let end=if item.endDate.is_empty() {item.date.clone()} else {item.endDate.clone()}
+            if item.date<=last && end>=first {rows.push(item.clone())}
+        }
+    }
+    Result {ok:!failed,message:if failed {"Some calendar events could not be read."} else {""},rows}
+}
+fn list(data:Store,first:str,last:str,scope:str) -> Result needs {std.sys.Process,std.sys.Env} {
     let rows=Vec.new<Row>()
     let failed=false
     for source in data.sources {
-        let .Some(pass)=secret(source.id) else {failed=true;continue}
-        let .Some(r)=http(source,pass,"REPORT",source.url,query,"1","") else {failed=true;continue}
-        if r.status!=207 {failed=true;continue}
-        let responses=xml_blocks(r.body,"response")
-        if responses.len()>2000 {failed=true;continue}
-        for block in responses {
-            let .Some(href)=href_url(source,xml_first(block,"href")) else {failed=true;continue}
-            let etag=xml_first(block,"getetag")
-            let raw=xml_first(block,"calendar-data")
-            for item in expanded_rows(source,href,etag,raw) {
-                let end=if item.endDate.is_empty() {item.date.clone()} else {item.endDate.clone()}
-                if item.date<=last && end>=first {rows.push(item.clone())}
-            }
+        if !scope.is_empty() && !source.authAccount.is_empty() && source.authAccount!=scope {continue}
+        let result=if source.authAccount.is_empty() {
+            let .Some(pass)=secret(source.id) else {failed=true;continue}
+            list_one(source,pass,first,last)
+        } else {
+            let .Some(reply)=delegate(source.authAccount,["delegated-list",source.id.clone(),source.authAccount.clone(),first.clone(),last.clone()]) else {failed=true;continue}
+            reply
         }
+        if !result.ok {failed=true}
+        for row in result.rows {rows.push(row.clone())}
     }
     Result {ok:!failed,message:if failed {"Some CalDAV sources could not be refreshed."} else {""},rows}
 }
@@ -302,11 +317,11 @@ fn same_times(row:Row,req:Request) -> bool {
     row.date==req.date && a==b && row.allDay==req.allDay &&
         (row.allDay || (row.time==req.time && row.endTime==req.endTime))
 }
-fn mutate(data:Store,req:Request) -> Result needs {std.sys.Process,std.sys.Clock} {
+fn mutate(data:Store,req:Request,provided:Option<str>) -> Result needs {std.sys.Process,std.sys.Clock} {
     if req.operation=="create" {
         let .Some(source)=find(data,req.id) else {return Result {message:"Unknown calendar."}}
         if !source.writable {return Result {message:"Calendar is read-only."}}
-        let .Some(pass)=secret(source.id) else {return Result {message:"CalDAV password unavailable."}}
+        let .Some(pass)=event_password(source,provided) else {return Result {message:"CalDAV password unavailable."}}
         let .Some(fields)=event_fields(req) else {return Result {message:"Invalid event details."}}
         let uid="bloodmail-${std.time.wall_ns()}@bloodmail"
         let href="${source.url}${uid}.ics"
@@ -318,7 +333,7 @@ fn mutate(data:Store,req:Request) -> Result needs {std.sys.Process,std.sys.Clock
     }
     let .Some((source,href,etag))=identity(data,req.source) else {return Result {message:"Invalid event identity."}}
     if !source.writable {return Result {message:"Calendar is read-only."}}
-    let .Some(pass)=secret(source.id) else {return Result {message:"CalDAV password unavailable."}}
+    let .Some(pass)=event_password(source,provided) else {return Result {message:"CalDAV password unavailable."}}
     let .Some(current)=http(source,pass,"GET",href,"","","If-Match: ${etag}") else {return Result {message:"Cannot verify the event. Refresh before editing."}}
     if current.status!=200 {return Result {message:"Event changed or is unavailable. Refresh before editing."}}
     let .Some(item)=row(source,href,etag,current.body) else {return Result {message:"Unsupported event."}}

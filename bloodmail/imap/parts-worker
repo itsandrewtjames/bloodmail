@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
+import zlib
 import subprocess
 import tempfile
 import sys
@@ -333,6 +335,36 @@ def desktop_attachment(base, identity, part, env, opening, expected):
             data = stream.read(20 * 1024 * 1024 + 1)
         if len(data) > 20 * 1024 * 1024 or (item["size"] and len(data) != item["size"]):
             raise ValueError("Attachment size changed.")
+    return desktop_file(base, name, data, env, opening)
+
+
+def desktop_picture(base, width, height, env, opening):
+    # Only the already approved, decoded pixels enter this path. Never fetch
+    # another URL or trust a filename or file type supplied by a sender.
+    if not 1 <= width <= 1024 or not 1 <= height <= 1024:
+        raise ValueError("Invalid dimensions.")
+    size = width * height * 4
+    fd = os.open(str(base) + ".request", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError("Invalid picture.")
+        pixels = stream.read(size + 1)
+    if len(pixels) != size:
+        raise ValueError("Picture changed.")
+
+    def chunk(name, payload):
+        return struct.pack(">I", len(payload)) + name + payload + struct.pack(">I", zlib.crc32(name + payload))
+
+    stride = width * 4
+    rows = b"".join(b"\x00" + pixels[i:i+stride] for i in range(0, size, stride))
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
+           chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+    return desktop_file(base, "Picture.png", png, env, opening)
+
+
+def desktop_file(base, name, data, env, opening):
     if opening and not desktop_openable(name, data):
         return {"status": "refused"}
     private = tempfile.mkdtemp(prefix="opened-attachment-", dir=base.parent) if opening else None
@@ -393,6 +425,8 @@ def main():
             result = draft_fetch(base, token, identity, env)
         elif operation == "preview":
             result = preview(base, identity, env)
+        elif operation in ("picture-save", "picture-open"):
+            result = desktop_picture(base, int(identity), int(part), env, operation == "picture-open")
         elif operation == "download" or operation == "open-desktop":
             result = desktop_attachment(base, identity, part, env, operation == "open-desktop", json.loads(destination))
         else:
@@ -402,7 +436,7 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         raw = b"failed"
         suffix = ".failed"
-    if operation in ("forward-fetch", "preview"):
+    if operation in ("forward-fetch", "preview", "picture-save", "picture-open"):
         try:
             Path(str(base) + ".request").unlink()
         except FileNotFoundError:

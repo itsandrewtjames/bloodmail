@@ -4,7 +4,7 @@ BloodMail is a native Wayland mail reader and composer built with Blood 0.0.19. 
 
 ## Try the demo
 
-From this directory, use a Blood toolchain and a Linux environment with Wayland, EGL/GLES, Fontconfig, HarfBuzz, FreeType, OpenSSL and their development headers. The launcher and helpers use Bash, curl, jq, Python 3, iconv and util-linux. Noto Sans CJK helps display East Asian mail. The build scripts also check the toolchain location used by BloodCal.
+From this directory, use a Blood toolchain and a Linux environment with Wayland, `pkg-config`, `wayland-scanner`, `wayland-protocols` (including text-input-v3), EGL/GLES, Fontconfig, HarfBuzz, FreeType, OpenSSL and their development headers. The launcher and helpers use Bash, curl, jq, Python 3, iconv and util-linux. Noto Sans CJK helps display East Asian mail. The build scripts also check the toolchain location used by BloodCal.
 
 ```sh
 blood pkg fetch
@@ -53,6 +53,16 @@ Ctrl+O opens the attachment picker. Drafts store paths, so the file content at s
 
 The [optional assistant](assistant/README.md) supports Codex, Claude, OpenCode and a compatible Omarchy default. It shares selected message content and conversation with an external CLI only when you submit a question. Review any suggested reply yourself. Chat records are private plaintext files in the data directory. /history displays prior chats and /clear starts a new one while retaining old conversations.
 
+## Omarchy text size
+
+BloodMail follows `[font]` in `$XDG_CONFIG_HOME/omarchy/shell.toml` or `~/.config/omarchy/shell.toml`. Changes apply while the window is open. The desktop default is 14 points. Values from 8 through 32 scale the whole interface. The family applies to shortcut keys, times and conversation counts. The reader’s own zoom remains independent.
+
+```toml
+[font]
+base-size = 16
+family = "DejaVu Sans Mono"
+```
+
 ## Finding mail and changing preferences
 
 Select a Gmail account and press Shift+F5 to refresh its labels. Use the plus or minus button beside a parent label to hide or reveal its children. Selecting the name opens cached mail. F5 refreshes that label from Gmail. V opens Gmail labels. Add keeps the current labels, while Move removes Inbox and the current custom label after confirmation. Alt+1 through Alt+9 review the first nine destinations.
@@ -83,7 +93,7 @@ In a message assistant chat, Alt+E prepares an event request. Review the request
 
 See the [command-line guide](cli/README.md) for previews and confirmation requirements.
 
-In the attachment panel, Preview inline images lists matching image attachments in message order. Choose Load image for each preview. J and K open adjacent messages. Shift+J and Shift+K scroll the reader. N and P move through a conversation. S stars the open member. E and D act on the row in the original folder. Use L to review links before opening them and B to view a supported Gmail or HEY message on the web. Alt+I lists remote image destinations. Ctrl+Enter approves loading for this message. Escape returns to the reader with approved pictures in place. Changing messages clears those images. Loading can reveal your IP address and that you opened the email. Shift+B opens the current Gmail search in a browser. Alt+U shows unsubscribe options from the message headers. Email requests open a draft for review. A confirmed one-click request contacts the list directly.
+In the attachment panel, Preview inline images lists matching image attachments in message order. Choose Load image for each preview. J and K open adjacent messages. Shift+J and Shift+K scroll the reader. N and P move through a conversation. S stars the open member. E and D act on the row in the original folder. Use L to review links before opening them and B to view a supported Gmail or HEY message on the web. Alt+I shows message pictures. Embedded raster data is decoded locally. Ctrl+Enter approves just the selected remote picture. Load all listed pictures approves the remaining destinations. Ctrl+S saves the displayed pixels as a PNG and Ctrl+O opens a private PNG copy with the desktop viewer. Both work without another download. Previews are limited to 1024 pixels per edge. Escape returns to the reader with approved pictures in place. Changing messages clears those images. Loading can reveal your IP address and that you opened the email. Shift+B opens the current Gmail search in a browser. Alt+U shows unsubscribe options from the message headers. Email requests open a draft for review. A confirmed one-click request contacts the list directly.
 
 In Compose, Alt+S opens the sender and Reply-To fields. Ctrl+R there fetches Gmail aliases or JMAP sending identities. Replies use known identities for this mailbox to choose the receiving address and exclude your own addresses from Reply all. Review removes repeated recipients from To, Cc and Bcc in that order. Alt+Q toggles quoted history. Alt+G opens the draft assistant. Sharing sends the subject, typed body and chat to the chosen CLI. Review suggested edits before replacing the subject and body.
 
@@ -101,7 +111,7 @@ A connected Google primary calendar can be selected as the private copy destinat
 
 ## Google Calendar
 
-Choose Accounts → Google Calendar to connect a primary calendar. Enter the matching Google address and, if needed, a desktop OAuth client file. The browser asks separately for calendar access. Disconnecting removes the local grant. Check Google’s account permissions if revocation fails.
+Choose Accounts → Google Calendar to connect a primary calendar. Enter the matching Google address and, if needed, a desktop OAuth client file. The browser asks separately for calendar access. Gmail and Google Calendar require `secret-tool`, a desktop D-Bus session and an unlocked Secret Service keyring to save credentials or refresh tokens. If saving fails, check the session bus and unlock the keyring. Existing private-file credentials remain readable and migrate on the next successful save. Disconnecting removes the local grant. Check Google’s account permissions if revocation fails.
 
 In calendar settings, choose a default writable destination for new events. A Google event can use the calendar default reminders, no reminder, or a custom time up to four weeks in advance. When editing, Keep current preserves advanced policies.
 

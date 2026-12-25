@@ -25,8 +25,15 @@ with open(os.environ["CALDAV_LOG"], "a") as log:
     log.write(json.dumps({"url": url, "method": method, "headers": headers}) + "\n")
 collection = next((u for u in state["sources"] if url.startswith(u)), None)
 source = state["sources"].get(collection)
-status, body = 404, ""
-if source is not None:
+status, body, location = 404, "", ""
+discovery = state.get("discovery", {}).get(url)
+if discovery is not None and method == "PROPFIND":
+    expected = state["discoveryCredential"]
+    if config.get("user") == expected:
+        status, body, location = discovery.get("status", 207), discovery.get("body", ""), discovery.get("location", "")
+    else:
+        status = 401
+elif source is not None:
     if config.get("user") != source["user"] + ":" + source["password"]:
         status = 401
     elif method == "PROPFIND" and url == collection:
@@ -72,4 +79,4 @@ if source is not None:
             del events[url]
             status = 204
 file.write_text(json.dumps(state))
-sys.stdout.write(body + "\n%03d" % status)
+sys.stdout.write(body + "\n%03d\n%s\n" % (status, location))

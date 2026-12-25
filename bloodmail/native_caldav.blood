@@ -1,26 +1,41 @@
 namespace bloodmail
 
 @derive(std.Json)
-struct NativeDavSource {id:str,name:str,url:str,username:str,writable:bool}
+struct NativeDavSource {id:str,name:str,url:str,username:str,writable:bool,authAccount:str=""}
 @derive(std.Json)
 struct NativeDavStore {sources:Vec<NativeDavSource>=[],cleanup:Vec<str>=[]}
 @derive(std.Json)
 struct NativeDavJob {
     operation:str,id:str="",source:str="",from:str="",to:str="",title:str="",date:str="",time:str="",
     endTime:str="",endDate:str="",allDay:bool=false,location:str="",description:str="",
-    repeat:str="",interval:str="",days:str="",count:str="",until:str="",reviewed:bool=false
+    repeat:str="",interval:str="",days:str="",count:str="",until:str="",reviewed:bool=false,sources:Vec<NativeDavSource>=[]
 }
 @derive(std.Json)
-struct NativeDavResult {ok:bool=false,message:str="",rows:Vec<MonthEvent>=[]}
+struct NativeDavResult {ok:bool=false,message:str="",rows:Vec<MonthEvent>=[],sources:Vec<NativeDavSource>=[]}
 struct NativeDavPending {token:str,started:i64,job:NativeDavJob}
-struct NativeDavState {pending:Option<NativeDavPending>=.None}
+struct NativeDavState {
+    pending:Option<NativeDavPending>=.None,discoverAccount:str="",discoverOrigin:str="",discovered:Vec<NativeDavSource>=[],selected:Vec<str>=[]
+}
 
 fn native_dav_id(raw:str) -> Option<str> {
     let p=raw.split(":")
-    if p.len()!=2 && p.len()!=4 {return .None}
+    if p.len()!=2 && p.len()!=3 && p.len()!=4 {return .None}
     if p[0]!="ncd" || p[1].len()<5 || p[1].len()>64 || !p[1].starts_with("cd") {return .None}
     for i in 2..p[1].len() {if p[1].byte(i)<48 || p[1].byte(i)>57 {return .None}}
+    if p.len()==3 {
+        let .Some(account)=unsubscribe_unescape(p[2]) else {return .None}
+        if !is_imap(account) || invite_escape(account)!=p[2] {return .None}
+    }
     .Some(p[1].clone())
+}
+fn native_dav_scoped_id(id:str,account:str) -> str {
+    if account.is_empty() {return "ncd:${id}"}
+    "ncd:${id}:${invite_escape(account)}"
+}
+fn native_dav_scope_owner(raw:str) -> Option<str> {
+    let p=raw.split(":")
+    if p.len()!=3 || native_dav_id(raw) is .None {return .None}
+    unsubscribe_unescape(p[2])
 }
 fn native_dav_source_id(raw:str) -> str {
     if native_dav_id(raw) is .Some(id) {return "ncd:${id}"}
@@ -41,6 +56,13 @@ fn native_dav_source(raw:str) -> str {
     ""
 }
 fn native_dav_preferred_destination(s:State) -> u64 {
+    if is_imap(s.account) {
+        let owner="mailcal:${s.account}"
+        if calendar_choice_default(s.month.destinations,s.month.prefs,owner) is .Some(i) {return i}
+        for i in 0..s.month.destinations.len() {
+            if s.month.destinations[i].supports_events && calendar_choice_group(s.month.destinations[i])==owner {return i}
+        }
+    }
     let address=if s.account.starts_with("gmail:") && s.account.len()>6 {lower(s.account[6..])} else {
         let found=""
         for profile in s.profile_names {if profile.id==s.account {found=lower(profile.address)}}
@@ -78,7 +100,8 @@ fn native_dav_open(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,st
     if store.sources.is_empty() {return}
     if s.nativeDav.pending is .Some(_) {return}
     let (first,last)=google_calendar_range(s.month.day,s.month.mode)
-    let _=native_dav_start(mut s,NativeDavJob {operation:"list",from:first,to:last})
+    let scope=if s.month.prefs.unified {""} else {s.account.clone()}
+    let _=native_dav_start(mut s,NativeDavJob {operation:"list",id:scope,from:first,to:last})
 }
 fn native_dav_field(s:State,i:u64) -> str {s.month.fields[i].value.trim().clone()}
 fn native_dav_form_matches(s:State,job:NativeDavJob) -> bool {
@@ -128,13 +151,40 @@ fn native_dav_tick(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,st
     s.nativeDav.pending=.None
     let result=try {std.json.decode<NativeDavResult>(raw)?} catch {_=>NativeDavResult {message:"CalDAV operation unconfirmed. Refresh before retrying."}}
     if !raw.is_empty() {google_calendar_remove(path)}
+    if pending.job.operation=="discover" {
+        if s.panel=="Calendar settings" && s.nativeDav.discoverAccount==pending.job.id {
+            s.nativeDav.discovered=if result.ok {result.sources.clone()} else {[]}
+            s.nativeDav.selected=[]
+            for source in s.nativeDav.discovered {s.nativeDav.selected.push(source.id.clone())}
+            if !result.ok {s.notice=result.message.clone();s.nativeDav.discoverAccount=""}
+            else if result.sources.is_empty() {s.notice="No event calendars were found.";s.nativeDav.discoverAccount=""}
+        }
+        return
+    }
+    if pending.job.operation=="adopt" {
+        s.nativeDav.discoverAccount=""
+        s.nativeDav.discoverOrigin=""
+        s.nativeDav.discovered=[]
+        s.nativeDav.selected=[]
+        s.notice=result.message.clone()
+        if s.panel=="Calendar settings" {
+            let store=native_dav_store()
+            s.month.nativeSources=store.sources.clone()
+            s.month.nativeCleanup=store.cleanup.clone()
+            s.month.sources=calendar_sources(s)
+            s.month.destinations=calendar_destinations()
+        }
+        return
+    }
     if pending.job.operation=="list" {
         let (first,last)=google_calendar_range(s.month.day,s.month.mode)
-        if s.panel=="Month" && first==pending.job.from && last==pending.job.to {
+        let scope=if s.month.prefs.unified {""} else {s.account.clone()}
+        if s.panel=="Month" && first==pending.job.from && last==pending.job.to && scope==pending.job.id {
             let rows=Vec.new<MonthEvent>()
             for row in s.month.rows {if !row.sourceId.starts_with("ncd:") {rows.push(row.clone())}}
             for row in result.rows {
-                if row.sourceId.starts_with("ncd:") && !calendar_source_hidden(s.month.prefs,native_dav_source_id(row.sourceId)) {rows.push(row.clone())}
+                if row.sourceId.starts_with("ncd:") && !calendar_source_hidden(s.month.prefs,calendar_source_id(row)) &&
+                    calendar_source_in_scope(s.month.prefs,s.account,calendar_source_id(row)) {rows.push(row.clone())}
             }
             s.month.rows=move rows
             if !result.ok {s.month.error=result.message.clone()}
@@ -144,7 +194,7 @@ fn native_dav_tick(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,st
         let owns=false
         if pending.job.operation=="create" && s.panel=="New event" && s.month.fields.len()>=2 &&
             s.month.destination<s.month.destinations.len() {
-            owns=s.month.destinations[s.month.destination].id=="ncd:${pending.job.id}" && native_dav_form_matches(s,pending.job)
+            owns=native_dav_id(s.month.destinations[s.month.destination].id)==.Some(pending.job.id.clone()) && native_dav_form_matches(s,pending.job)
         } else if s.panel=="Event" && s.month.selected<s.month.rows.len() {
             owns=s.month.rows[s.month.selected].sourceId==pending.job.source &&
                 (if pending.job.operation=="delete" {s.month.deleting} else {native_dav_form_matches(s,pending.job)})
@@ -163,4 +213,12 @@ test "Native CalDAV source identifiers are bounded and scoped" {
     assert native_dav_source_id("ncd:cd12345:abcd:1234")=="ncd:cd12345"
     assert native_dav_id("ncd:../bad").is_none()
     assert native_dav_id("ncd:cd123:abc").is_none()
+    let account="imap:0123456789abcdef"
+    let source=native_dav_scoped_id("cd12345",account)
+    assert native_dav_id(source)==.Some("cd12345")
+    assert native_dav_scope_owner(source)==.Some(account.clone())
+    assert calendar_source_in_scope(CalendarPreferences {},account,source)
+    assert !calendar_source_in_scope(CalendarPreferences {},"imap:abcdef0123456789",source)
+    assert calendar_source_in_scope(CalendarPreferences {unified:true},"imap:abcdef0123456789",source)
+    assert native_dav_scope_owner("ncd:cd12345").is_none()
 }

@@ -15,7 +15,7 @@ from email.parser import BytesParser
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
-BINARY = HERE.parent.parent / "bloodmail-gmail"
+BINARY = Path(os.environ.get("GMAIL_BINARY", HERE.parent.parent / "bloodmail-gmail"))
 
 
 def b64(data):
@@ -267,9 +267,12 @@ def fake_secret():
     directory.mkdir(exist_ok=True)
     item = directory / hashlib.sha256(path.encode()).hexdigest()
     if args[0] == "store":
+        if os.environ.get("MOCK_KEYRING_FAIL_STORE"):
+            return 1
         item.write_text(sys.stdin.read())
+        item.chmod(0o600)
     elif args[0] == "lookup":
-        if not item.exists():
+        if os.environ.get("MOCK_KEYRING_FAIL_LOOKUP") or not item.exists():
             return 1
         sys.stdout.write(item.read_text())
     elif args[0] == "clear":
@@ -305,7 +308,8 @@ class ProviderTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for program, arg in [("curl", "--fake-curl"), ("xdg-open", "--fake-open")]:
+        for program, arg in [("curl", "--fake-curl"), ("xdg-open", "--fake-open"),
+                             ("secret-tool", "--fake-secret")]:
             script = self.bin / program
             script.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " +
                               shlex.quote(str(HERE)) + " " + arg + ' "$@"\n')
@@ -314,7 +318,7 @@ class ProviderTest(unittest.TestCase):
                         BLOODMAIL_GMAIL_DIR=str(self.root / "state"), MOCK_LOG=str(self.root / "requests"),
                         MOCK_CHALLENGE=str(self.root / "challenge"), MOCK_DRAFTS=str(self.root / "drafts"),
                         MOCK_LABELS=str(self.root / "labels"))
-        self.env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        self.env.update(DBUS_SESSION_BUS_ADDRESS="synthetic", MOCK_KEYRING=str(self.root / "keyring"))
         self.client = self.root / "client.json"
         self.client.write_text(json.dumps({"installed": {"client_id": "123456-synthetic.apps.googleusercontent.com", "client_secret": "synthetic-secret"}}))
         self.client.chmod(0o600)
@@ -326,6 +330,21 @@ class ProviderTest(unittest.TestCase):
         else:
             self.assertNotEqual(result.returncode, 0)
         return result
+
+    def store_state(self, path):
+        disk = json.loads(path.read_text())
+        if not disk["keyring"]:
+            return disk
+        item = Path(self.env["MOCK_KEYRING"]) / hashlib.sha256(str(path).encode()).hexdigest()
+        return json.loads(item.read_text())
+
+    def update_store(self, path, state):
+        disk = json.loads(path.read_text())
+        if disk["keyring"]:
+            item = Path(self.env["MOCK_KEYRING"]) / hashlib.sha256(str(path).encode()).hexdigest()
+            item.write_text(json.dumps(state))
+        else:
+            path.write_text(json.dumps(state))
 
     def connect(self):
         self.cli("setup", str(self.client))
@@ -369,11 +388,11 @@ class ProviderTest(unittest.TestCase):
         self.env["MOCK_EMAIL"] = "me@example.com"
         self.cli("replace-client", str(replacement))
         first = json.loads((state / "account-me@example.com.json").read_text())
-        second = json.loads((state / "account-second@example.com.json").read_text())
+        second = self.store_state(state / "account-second@example.com.json")
         self.assertEqual(first["client_id"], "654321-replacement.apps.googleusercontent.com")
         self.assertEqual(second["client_id"], "123456-synthetic.apps.googleusercontent.com")
         second["expires_at"] = 0
-        (state / "account-second@example.com.json").write_text(json.dumps(second))
+        self.update_store(state / "account-second@example.com.json", second)
         self.cli("--account", "second@example.com", "get", "m1")
         self.assertIn("client_id=123456-synthetic.apps.googleusercontent.com", self.requests()[-2]["body"])
 
@@ -381,10 +400,10 @@ class ProviderTest(unittest.TestCase):
         self.client.write_text(json.dumps({"installed": {"client_id": "123456-public.apps.googleusercontent.com"}}))
         self.cli("replace-client", str(self.client))
         state = self.root / "state" / "account-me@example.com.json"
-        saved = json.loads(state.read_text())
+        saved = self.store_state(state)
         self.assertEqual(saved["client_secret"], "")
         saved["expires_at"] = 0
-        state.write_text(json.dumps(saved))
+        self.update_store(state, saved)
         self.cli("--account", "me@example.com", "get", "m1")
         form = urllib.parse.parse_qs(self.requests()[-2]["body"], keep_blank_values=True)
         self.assertEqual(form["client_id"], ["123456-public.apps.googleusercontent.com"])
@@ -409,6 +428,48 @@ class ProviderTest(unittest.TestCase):
         self.cli("replace-client", str(replacement), ok=False)
         self.assertEqual({p.name: p.read_bytes() for p in state.glob("*.json")}, before)
         self.assertEqual({p.name: p.read_bytes() for p in keyring.iterdir()}, secrets)
+
+    def test_keyring_required_and_legacy_migration_is_safe(self):
+        self.connect()
+        state = self.root / "state" / "account.json"
+        original = state.read_bytes()
+        self.env["MOCK_KEYRING_FAIL_LOOKUP"] = "1"
+        result = self.cli("login", ok=False)
+        self.assertIn("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE", result.stderr.splitlines())
+        self.assertEqual(state.read_bytes(), original)
+        self.env.pop("MOCK_KEYRING_FAIL_LOOKUP")
+        legacy = self.store_state(state)
+        legacy["keyring"] = False
+        state.write_text(json.dumps(legacy))
+        original = state.read_bytes()
+        self.env.pop("DBUS_SESSION_BUS_ADDRESS")
+        result = self.cli("setup", str(self.client), ok=False)
+        self.assertIn("Secret Service", result.stderr)
+        self.assertIn("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE", result.stderr.splitlines())
+        self.assertEqual(state.read_bytes(), original)
+        self.env.update(DBUS_SESSION_BUS_ADDRESS="synthetic", MOCK_KEYRING_FAIL_STORE="1")
+        result = self.cli("setup", str(self.client), ok=False)
+        self.assertIn("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE", result.stderr.splitlines())
+        self.assertEqual(state.read_bytes(), original)
+        self.env.pop("MOCK_KEYRING_FAIL_STORE")
+        self.cli("setup", str(self.client))
+        disk = json.loads(state.read_text())
+        self.assertTrue(disk["keyring"])
+        self.assertFalse(disk["client_secret"] or disk["access_token"] or disk["refresh_token"])
+        self.assertEqual(self.store_state(state)["refresh_token"], legacy["refresh_token"])
+
+    def test_expired_legacy_token_never_refreshes_without_keyring(self):
+        self.connect()
+        path = self.root / "state" / "account-me@example.com.json"
+        legacy = self.store_state(path)
+        legacy.update(keyring=False, expires_at=0)
+        path.write_text(json.dumps(legacy))
+        original = path.read_bytes()
+        self.env.pop("DBUS_SESSION_BUS_ADDRESS")
+        count = len(self.requests())
+        self.cli("--account", "me@example.com", "get", "m1", ok=False)
+        self.assertEqual(len(self.requests()), count)
+        self.assertEqual(path.read_bytes(), original)
 
     def test_watch_inbox_uses_metadata_and_rejects_duplicates(self):
         self.connect()
@@ -442,12 +503,12 @@ class ProviderTest(unittest.TestCase):
         self.assertTrue(messages[1]["hasAttachments"])
         self.assertEqual(json.loads(self.cli("get", "m1").stdout), messages[0])
         store = self.root / "state" / "account-me@example.com.json"
-        state = json.loads(store.read_text())
+        state = self.store_state(store)
         state["expires_at"] = 0
-        store.write_text(json.dumps(state))
+        self.update_store(store, state)
         self.cli("get", "m2")
         self.assertIn("grant_type=refresh_token", self.requests()[-2]["body"])
-        self.assertGreater(json.loads(store.read_text())["expires_at"], 0)
+        self.assertGreater(self.store_state(store)["expires_at"], 0)
 
     def test_list_unsubscribe_headers_are_unfolded_and_optional(self):
         self.connect()
@@ -475,7 +536,7 @@ class ProviderTest(unittest.TestCase):
         (app / "contacts").mkdir(parents=True)
         (app / "gmail").mkdir()
         for name in ("carddav", "google"):
-            shutil.copy2(BINARY.parent.parent / "contacts" / name, app / "contacts" / name)
+            shutil.copy2(HERE.parents[2] / "contacts" / name, app / "contacts" / name)
         shutil.copy2(BINARY, app / "gmail" / BINARY.name)
         data = self.root / "contacts-state"
         data.mkdir(mode=0o700)
@@ -619,9 +680,9 @@ class ProviderTest(unittest.TestCase):
         self.cli("login")
         first = self.root / "state" / "account-me@example.com.json"
         second = self.root / "state" / "account-other@example.com.json"
-        data = json.loads(first.read_text())
+        data = self.store_state(first)
         data["refresh_token"] = "first-synthetic-refresh"
-        first.write_text(json.dumps(data))
+        self.update_store(first, data)
         before = len(self.requests())
         self.cli("--account", "me@example.com", "disconnect", ok=False)
         self.cli("--account", "me@example.com", "disconnect", "yes", ok=False)

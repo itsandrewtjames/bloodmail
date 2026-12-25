@@ -580,6 +580,12 @@ fn unlock(path: str, store: Store) -> Option<Store> needs { std.sys.Process } {
     if store.keyring { keyring_read(path) } else { .Some(store.clone()) }
 }
 
+fn unlock_signin(path: str, store: Store) -> Option<Store> needs { std.sys.Process, std.sys.Stdio } {
+    let result=unlock(path,store)
+    if store.keyring && result is .None { std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE") }
+    result
+}
+
 fn private_file_mode(path: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("chmod")
     for arg in ["600", "--", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
@@ -588,20 +594,21 @@ fn private_file_mode(path: str) -> bool needs { std.sys.Process } {
     !result.timed_out && (result.status is .Code { code: 0 })
 }
 
-fn save_file(dir: str, path: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn save_file(dir: str, path: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !keyring_available() { std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE"); return false }
     if !private_dir(dir) { return false }
-    let disk = store.clone()
-    if store.keyring || keyring_available() {
-        if !keyring_available() || !keyring_write(path, Store { keyring: true, ..store.clone() }) { return false }
-        disk = Store { client_secret: "", access_token: "", refresh_token: "", keyring: true, ..store.clone() }
+    if !keyring_write(path, Store { keyring: true, ..store.clone() }) {
+        std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE")
+        return false
     }
+    let disk = Store { client_secret: "", access_token: "", refresh_token: "", keyring: true, ..store.clone() }
     let raw = std.json.encode(disk)
     let written = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(raw))?; true } catch { _ => false }
     if !written { return false }
     private_file_mode(path)
 }
 
-fn save(dir: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } { save_file(dir, store_path(dir), store) }
+fn save(dir: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env , std.sys.Stdio } { save_file(dir, store_path(dir), store) }
 
 fn lock(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
     if !private_dir(dir) { return .None }
@@ -732,7 +739,7 @@ fn token_request(body: str) -> Option<Token> needs { std.sys.Process } {
     try { .Some(std.json.decode<Token>(raw)?) } catch { _ => .None }
 }
 
-fn active_store(dir: str, email: str) -> Option<Store> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn active_store(dir: str, email: str) -> Option<Store> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env , std.sys.Stdio } {
     if !email.is_empty() && !safe_email(email) { return .None }
     let selected = if email.is_empty() {
         let .Some(default) = load(dir) else { return .None }
@@ -744,6 +751,7 @@ fn active_store(dir: str, email: str) -> Option<Store> needs { std.sys.Fs, std.s
     let .Some(store) = unlock(path, disk) else { return .None }
     if lower(store.email) != lower(selected) { return .None }
     if store.expires_at > now() + 60 && safe_token(store.access_token) { return .Some(store) }
+    if !keyring_available() { return .None }
     if !safe_token(store.client_id) || (!store.client_secret.is_empty() && !safe_token(store.client_secret)) || !safe_token(store.refresh_token) { return .None }
     let secret=if store.client_secret.is_empty() {""} else {"&client_secret=${escape(store.client_secret)}"}
     let body = "client_id=${escape(store.client_id)}${secret}&refresh_token=${escape(store.refresh_token)}&grant_type=refresh_token"
@@ -1369,12 +1377,12 @@ fn read_client(path:str) -> Option<Client> needs {std.sys.Fs} {
     .Some(file.installed)
 }
 
-fn setup(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn setup(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env ,std.sys.Stdio} {
     let .Some(client)=read_client(path) else {return false}
     let store = Store {}
     if (try { std.sys.Fs.exists(store_path(dir))? } catch { _ => true }) {
         let .Some(disk) = load(dir) else { return false }
-        let .Some(existing) = unlock(store_path(dir), disk) else { return false }
+        let .Some(existing) = unlock_signin(store_path(dir), disk) else { return false }
         if !existing.refresh_token.is_empty() && (existing.client_id != client.client_id || existing.client_secret != client.client_secret) { return false }
         store = existing
     }
@@ -1436,7 +1444,7 @@ fn scope_has(scopes: str, scope: str) -> bool {
 
 fn login(dir: str) -> bool needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
     let .Some(disk)=load(dir) else {return false}
-    let .Some(store)=unlock(store_path(dir),disk) else {return false}
+    let .Some(store)=unlock_signin(store_path(dir),disk) else {return false}
     let .Some(updated)=authorize(store,"",false) else {return false}
     if !save_file(dir,account_path(dir,updated.email),updated) {return false}
     save(dir,updated)
@@ -1446,7 +1454,7 @@ fn replace_client(dir:str,path:str) -> bool needs {MailSocket,std.sys.Fs,std.sys
     let .Some(client)=read_client(path) else {return false}
     let previous:Option<Store> = if try {std.sys.Fs.exists(store_path(dir))?} catch {_=>true} {
         let .Some(disk)=load(dir) else {return false}
-        let .Some(current)=unlock(store_path(dir),disk) else {return false}
+        let .Some(current)=unlock_signin(store_path(dir),disk) else {return false}
         .Some(current)
     } else {.None}
     let candidate=Store {client_id:client.client_id,client_secret:client.client_secret}
@@ -1459,7 +1467,7 @@ fn replace_client(dir:str,path:str) -> bool needs {MailSocket,std.sys.Fs,std.sys
     let target=account_path(dir,updated.email)
     let prior:Option<Store> = if try {std.sys.Fs.exists(target)?} catch {_=>true} {
         let .Some(disk)=read_store(dir,target) else {return false}
-        let .Some(value)=unlock(target,disk) else {return false}
+        let .Some(value)=unlock_signin(target,disk) else {return false}
         .Some(value)
     } else {.None}
     if !save_file(dir,target,updated) {
@@ -1715,7 +1723,7 @@ fn disable_store(path: str, disk: Store) -> bool needs { std.sys.Fs, std.sys.Pro
 @derive(std.Json)
 struct DisconnectResult { disconnected: bool, revoked: bool, keyringCleared: bool }
 
-fn disconnect(dir: str, email: str) -> Option<DisconnectResult> needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileOutput } {
+fn disconnect(dir: str, email: str) -> Option<DisconnectResult> needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileOutput ,std.sys.Stdio} {
     if !safe_email(email) { return .None }
     let path = account_path(dir, email)
     let .Some(disk) = read_store(dir, path) else { return .None }
@@ -1793,6 +1801,11 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
     if (action == "get" || action == "archive" || action == "unarchive" || action=="spam" || action=="unspam" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && !safe_id(args[1]) {
         std.sys.Stdio.eprintln("Invalid message ID.")
         return 2
+    }
+    if (action == "setup" || action == "replace-client" || action == "login" || action == "contacts-login") && !keyring_available() {
+        std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE")
+        std.sys.Stdio.eprintln("Secret Service is required to save Gmail credentials. Install secret-tool and unlock your keyring.")
+        return 1
     }
     let compose: Option<Compose> = .None
     let page_request:Option<SearchPageRequest> = .None

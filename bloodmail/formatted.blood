@@ -552,10 +552,13 @@ fn mail_line_offsets(mut lines:Vec<MailLine>,text:str) -> bool {
     true
 }
 
-fn mail_run_text(mut v:ui.View<Msg>,inline:Option<ReaderInline>,offset:u64,run:MailRun,key:str,style:ui.StyleId,w:ui.Sizing) {
+fn mail_run_text(mut v:ui.View<Msg>,inline:Option<ReaderInline>,offset:u64,run:MailRun,key:str,style:ui.StyleId,w:ui.Sizing,source:str) {
     if inline is .Some(doc) {
-        reader_inline_piece(mut v,doc,offset+run.start,offset+run.start+run.text.len(),key,style,w,.Hug)
-    } else {v.text_box(key,run.text,w,.Hug,style)}
+        reader_inline_piece(mut v,doc,offset+run.start,offset+run.start+run.text.len(),key,style,w,.Hug,run.anchor)
+    } else {
+        v.text_box(key,run.text,w,.Hug,style)
+        if run.anchor>0 && !source.is_empty() {v.on_click(.InlineLink(source.clone(),run.anchor))}
+    }
 }
 
 fn mail_render_block(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool, root_rtl:bool,inline:Option<ReaderInline>,offset:u64) {
@@ -586,7 +589,7 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
                 for i in 0..rows.len() {
                     let row=rows[i]
                     if row.start==row.end {v.spacer("empty-${i}",.Fill,.Fixed {pt:size*1.3})}
-                    else {reader_inline_piece(mut v,doc,offset+row.start,offset+row.end,"row-${i}",style,.Fill,.Hug)}
+                    else {reader_inline_piece(mut v,doc,offset+row.start,offset+row.end,"row-${i}",style,.Fill,.Hug,0u64)}
                 }
             }
             return
@@ -611,8 +614,7 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
                     let w=run.width+1.5
                     if flags & 8 != 0 {
                         v.stack("run-${j}",ui.Box {w:.Fixed {pt:w},h:.Hug}) {mut v =>
-                            mail_run_text(mut v,selection,offset,run,"text",style,.Fill)
-                            if run.anchor>0 && !block.source.is_empty() {v.on_click(.InlineLink(block.source.clone(),run.anchor))}
+                            mail_run_text(mut v,selection,offset,run,"text",style,.Fill,block.source)
                             v.col("strike-layer",ui.Box {w:.Fill,h:.Hug}) {mut v =>
                                 v.spacer("offset",.Fill,.Fixed {pt:size*0.72})
                                 let rule=v.style(ui.Style {bg:.Some(theme.text)})
@@ -621,12 +623,11 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
                         }
                     } else if flags & 16 != 0 || flags & 128 != 0 {
                         v.col("run-${j}",ui.Box {w:.Fixed {pt:w},gap:0.0}) {mut v =>
-                            mail_run_text(mut v,selection,offset,run,"text",style,.Fill)
-                            if run.anchor>0 && !block.source.is_empty() {v.on_click(.InlineLink(block.source.clone(),run.anchor))}
+                            mail_run_text(mut v,selection,offset,run,"text",style,.Fill,block.source)
                             let rule=v.style(ui.Style {bg:.Some(if flags & 128 != 0 {theme.accent} else {theme.text})})
                             v.col("underline",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:rule}) {mut _v =>}
                         }
-                    } else {mail_run_text(mut v,selection,offset,run,"run-${j}",style,.Fixed {pt:w})}
+                    } else {mail_run_text(mut v,selection,offset,run,"run-${j}",style,.Fixed {pt:w},block.source)}
                 }
             }
         }

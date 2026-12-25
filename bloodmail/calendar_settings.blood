@@ -126,7 +126,7 @@ fn calendar_source_tone(prefs: CalendarPreferences, id: str, theme: ui.Theme) ->
 
 fn calendar_source_id(e: MonthEvent) -> str {
     if e.eventId!=0 && e.calendar=="Local" {return "local"}
-    if native_dav_source_id(e.sourceId)!="" {return native_dav_source_id(e.sourceId)}
+    if native_dav_id(e.sourceId) is .Some(id) {return native_dav_scoped_id(id,e.authAccount)}
     if google_calendar_id(e.sourceId) is .Some(id) {return google_calendar_source_id(id.account,id.calendarId)}
     if ms_calendar_event_id(e.sourceId) is .Some(id) {return ms_calendar_source_id(id.account,id.calendar)}
     let parts=e.sourceId.split(":")
@@ -139,6 +139,7 @@ fn calendar_source_id(e: MonthEvent) -> str {
 // Provider calendars belong to a mailbox. Local and manually connected
 // calendars remain available in every mailbox.
 fn calendar_scope_owner(source:str) -> Option<str> {
+    if native_dav_scope_owner(source) is .Some(account) {return .Some(account)}
     if google_calendar_target(source) is .Some((account,_)) {return .Some("gmail:${lower(account)}")}
     if ms_calendar_target(source) is .Some((account,_)) {return .Some(account)}
     let parts=source.split(":")
@@ -279,7 +280,7 @@ fn calendar_invitation_target_set(prefs: CalendarPreferences, mailbox: str, targ
 fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process,std.sys.Env,std.sys.Fs } {
     let sources=Vec.new<CalendarSource>()
     for source in native_dav_store().sources {
-        calendar_add_source(mut sources,"ncd:${source.id}",if source.writable {source.name.clone()} else {"${source.name} · Read-only"})
+        calendar_add_source(mut sources,native_dav_scoped_id(source.id,source.authAccount),if source.writable {source.name.clone()} else {"${source.name} · Read-only"})
     }
     let accounts=google_calendar_accounts()
     let catalog=google_calendar_catalog(accounts)
@@ -354,6 +355,7 @@ fn calendar_reminder_unique(rows: Vec<CalendarReminder>, index: u64) -> bool {
 
 fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     if ms_calendar_option(mut s,option) {return true}
+    if native_dav_discovery_option(mut s,option) {return true}
     if calendar_dav_setup_option(mut s,option) {return true}
     if calendar_google_reminder_settings_option(mut s,option) {return true}
     if calendar_google_reminder_option(mut s,option) {return true}

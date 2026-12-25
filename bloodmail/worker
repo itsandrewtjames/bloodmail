@@ -37,6 +37,14 @@ except (AttributeError, OSError):
     set -- "$1" send "$3"
 fi
 trap 'rm -f "$path.request" "$path.tmp"; printf failed >"$path.failed"' EXIT
+google_signin() {
+    local diagnostic status
+    if diagnostic=$("$@" 2>&1); then return 0; else status=$?; fi
+    if [[ $'\n'"$diagnostic"$'\n' == *$'\nBLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE\n'* ]]; then
+        printf 'unavailable' >"$path.google-keyring"
+    fi
+    return "$status"
+}
 account=$3
 kind=${account%%:*}
 if [[ $account == *:* && $kind != gmail ]]; then
@@ -64,12 +72,12 @@ case "$2" in
                 client=$(jq -er '.client|select(type=="string" and (test("[[:cntrl:]]")|not))' "$path.request")
                 if [[ -n $client ]]; then
                     [[ $client == /* && -f $client ]] || exit 2
-                    ./gcal/bloodmail-gcal setup "$client"
+                    google_signin ./gcal/bloodmail-gcal setup "$client"
                 fi
-                ./gcal/bloodmail-gcal login "$email"
+                google_signin ./gcal/bloodmail-gcal login "$email"
             elif [[ $2 == calendar-enable ]]; then
                 ./gcal/bloodmail-gcal accounts | jq -e --arg email "$email" '.accounts | index($email) != null' >/dev/null
-                ./gcal/bloodmail-gcal enable-calendars "$email"
+                google_signin ./gcal/bloodmail-gcal enable-calendars "$email"
             else
                 result=$(./gcal/bloodmail-gcal logout "$email")
                 jq -e '.disconnected==true' <<<"$result" >/dev/null
@@ -177,9 +185,9 @@ case "$2" in
             client=$(<"$path.request")
             if [[ -n $client ]]; then
                 [[ $client == /* ]] || exit 2
-                "${provider[@]}" replace-client "$client"
+                google_signin "${provider[@]}" replace-client "$client"
             else
-                "${provider[@]}" login
+                google_signin "${provider[@]}" login
             fi
             rm -f "$path.request"
         elif [[ $account == hey ]]; then

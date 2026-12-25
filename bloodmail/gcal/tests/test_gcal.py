@@ -199,6 +199,7 @@ class CalendarTests(unittest.TestCase):
             script = root / "bin" / name
             script.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{HERE}" {mode} "$@"\n')
             script.chmod(0o700)
+        (root / "bin" / "secret-tool").symlink_to(HERE.parents[2] / "tests" / "fake-google-secret-tool")
         notify = root / "bin" / "notify-send"
         notify.write_text(f'#!/bin/sh\n[ ! -e "{root}/notify-fail" ] || exit 1\n'
                           f'printf "%s\\n" "$*" >> "{root}/notify"\n'
@@ -219,6 +220,7 @@ class CalendarTests(unittest.TestCase):
                         MOCK_INVITES=str(root / "invites"))
         for name in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR"):
             self.env.pop(name, None)
+        self.env.update(DBUS_SESSION_BUS_ADDRESS="synthetic", MOCK_KEYRING=str(root / "keyring"))
         (root / "app").mkdir(mode=0o700)
         self.root = root
         self.event = {
@@ -268,6 +270,45 @@ class CalendarTests(unittest.TestCase):
             {"id": "busy@example.test", "summary": "Busy", "accessRole": "freeBusyReader"},
         ])
         (self.root / "event-secondary").write_text(json.dumps(self.event))
+
+    def test_keyring_required_and_legacy_migration_is_safe(self):
+        path = self.root / "gcal" / "account.json"
+        disk = json.loads(path.read_text())
+        self.assertTrue(disk["keyring"])
+        self.assertFalse(disk["client_secret"] or disk["access_token"] or disk["refresh_token"])
+        original = path.read_bytes()
+        result = self.call("login", "reader@example.test", ok=False,
+                           env=dict(self.env, MOCK_KEYRING_FAIL_LOOKUP="1"))
+        self.assertIn("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE", result.stderr.splitlines())
+        self.assertEqual(path.read_bytes(), original)
+        item = self.root / "keyring" / hashlib.sha256(str(path).encode()).hexdigest()
+        legacy = json.loads(item.read_text())
+        legacy["keyring"] = False
+        path.write_text(json.dumps(legacy))
+        original = path.read_bytes()
+        client = self.root / "client.json"
+        env = dict(self.env)
+        env.pop("DBUS_SESSION_BUS_ADDRESS")
+        result = self.call("setup", str(client), ok=False, env=env)
+        self.assertIn("Secret Service", result.stderr)
+        self.assertIn("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE", result.stderr.splitlines())
+        self.assertEqual(path.read_bytes(), original)
+        result = self.call("setup", str(client), ok=False, env=dict(self.env, MOCK_KEYRING_FAIL_STORE="1"))
+        self.assertIn("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE", result.stderr.splitlines())
+        self.assertEqual(path.read_bytes(), original)
+        self.call("setup", str(client))
+        disk = json.loads(path.read_text())
+        self.assertTrue(disk["keyring"])
+        self.assertFalse(disk["client_secret"] or disk["access_token"] or disk["refresh_token"])
+        self.assertEqual(json.loads(item.read_text())["client_secret"], legacy["client_secret"])
+
+    def test_login_requires_keyring_before_opening_browser(self):
+        env = dict(self.env)
+        env.pop("DBUS_SESSION_BUS_ADDRESS")
+        result = self.call("login", "reader@example.test", ok=False, env=env)
+        self.assertIn("Secret Service", result.stderr)
+        self.assertFalse((self.root / "challenge").exists())
+        self.assertFalse((self.root / "gcal" / "account-reader@example.test.json").exists())
 
     def test_discovery_requires_consent_and_preserves_login_on_failure(self):
         self.login()

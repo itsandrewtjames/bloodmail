@@ -309,6 +309,18 @@ print('{"kind":"png"}')
             self.assertEqual(json.loads((data / "remote-2.0.json").read_text()), {"width":1,"height":1})
             self.assertEqual((data / "remote-2.0.rgba").read_bytes(), bytes([255, 0, 0, 255]))
 
+            import base64, struct, zlib
+            def chunk(name, payload):
+                return struct.pack(">I",len(payload))+name+payload+struct.pack(">I",zlib.crc32(name+payload))
+            png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,6,0,0,0))
+            png += chunk(b"IDAT",zlib.compress(b"\x00\xff\x00\x00\xff")) + chunk(b"IEND",b"")
+            for index, src in enumerate(("data:image/png;base64,"+base64.b64encode(png).decode(),
+                                         "data:image/png;base64,ZmFrZQ==", "data:image/svg+xml;base64,ZmFrZQ=="), 3):
+                (data / f"remote-{index}.request").write_text(json.dumps({"urls":[src]}))
+                subprocess.run([str(worker), str(index)], env=env, check=True, timeout=30)
+                self.assertEqual((data / f"remote-{index}.0.rgba").exists(), index==3)
+            self.assertEqual((providers / "calls").read_text().splitlines(), ["https://news.example.org/image"])
+
     def test_unsubscribe_pins_public_dns_and_refuses_redirects(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

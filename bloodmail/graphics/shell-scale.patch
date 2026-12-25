@@ -1,0 +1,26 @@
+--- linux/shell_linux.c
++++ linux/shell_linux.c
+@@ -1456,11 +1456,21 @@
+ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
+     BORROW_SHELL(s, host);
+     if (!s || s->dead || scale_milli == 0uLL) return 0u;
+-    if (scale_milli < 750uLL) scale_milli = 750uLL;
+-    if (scale_milli > 1600uLL) scale_milli = 1600uLL;
++    // Map the Omarchy range of 8 to 32 points onto the base of 14.
++    if (scale_milli < 571uLL) scale_milli = 571uLL;
++    if (scale_milli > 2286uLL) scale_milli = 2286uLL;
+     float next_ui = (float)scale_milli / 1000.0f;
+     if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return 1u;
++    float previous = ui_scale_of(s);
+     s->ui_scale = next_ui;
++    // Tiled windows may never receive a fresh configure when the scale changes.
++    // Reflow inside the existing surface and notify the scene of its new bounds.
++    if (s->kind == UI_SURFACE_WAYLAND) {
++        float width = s->pending_w > 0 ? (float)s->pending_w : s->w_pt * previous;
++        float height = s->pending_h > 0 ? (float)s->pending_h : s->h_pt * previous;
++        set_size(s, (uint32_t)fmaxf(1.f, roundf(width / next_ui)),
++                    (uint32_t)fmaxf(1.f, roundf(height / next_ui)));
++    }
+     sync_wayland_min_size(s);
+     sync_x11_min_size(s);
+     configure_x11_window_size(s);

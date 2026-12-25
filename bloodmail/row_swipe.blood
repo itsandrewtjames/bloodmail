@@ -43,6 +43,16 @@ fn row_swipe_hint(mut v:ui.View<Msg>,amount:f32,label:str,theme:ui.Theme) {
     }
 }
 
+fn row_swipe_hold(mut s:State,pos:u64,started:u64) {
+    let drag=s.row_drag.clone()
+    if !drag.active || !drag.touch || drag.held || drag.moved || drag.rejected || drag.pos!=pos ||
+        drag.started!=started || !s.panel.is_empty() || !s.checked.is_empty() ||
+        !same_row_target(row_menu_capture_at(s,pos),drag.target) {return}
+    row_action(mut s,pos,"toggle")
+    drag.held=true
+    s.row_drag=move drag
+}
+
 fn row_swipe_handle(mut s:State,pos:u64,ev:ui.DragEvent) needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Env} {
     if ev.kind is .Cancel {s.row_drag=RowDrag {};return}
     if ev.kind is .Start {
@@ -77,7 +87,7 @@ fn row_swipe_handle(mut s:State,pos:u64,ev:ui.DragEvent) needs {std.sys.Process,
     }
     if !(ev.kind is .End) {return}
     s.row_drag=RowDrag {}
-    if drag.rejected {return}
+    if drag.rejected || drag.held {return}
     if !drag.moved {
         if row_swipe_abs(ev.dx)>=12.0 || row_swipe_abs(ev.dy)>10.0 {return}
         if !s.checked.is_empty() || (row_event_time(ev)>=drag.started && row_event_time(ev)-drag.started>=500000000u64) {
@@ -128,4 +138,26 @@ test "touch swipe rejects changed targets and selection mode" {
     s.mail.messages[0]=Letter {id:"replacement",..m.clone()}
     let (stale,_,_)=row_swipe_reveal(s,0)
     assert stale==0.0
+}
+
+test "touch hold selects only the live row and ignores cancelled or moved gestures" {
+    let m=Letter {id:"one",account:"Demo",sender:"Ada",subject:"",body:""}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[m.clone()]},rows:[0]}
+    s.row_drag=RowDrag {target:row_menu_capture_at(s,0),pos:0,active:true,touch:true,started:123u64}
+    row_swipe_hold(mut s,0,122u64)
+    assert s.checked.is_empty()
+    s.row_drag.moved=true
+    row_swipe_hold(mut s,0,123u64)
+    assert s.checked.is_empty()
+    s.row_drag.moved=false
+    s.mail.messages[0]=Letter {id:"other",..m.clone()}
+    row_swipe_hold(mut s,0,123u64)
+    assert s.checked.is_empty()
+    s.mail.messages[0]=m.clone()
+    row_swipe_hold(mut s,0,123u64)
+    assert s.checked.len()==1 && s.row_drag.held
+    s.row_drag=RowDrag {}
+    s.checked=[]
+    row_swipe_hold(mut s,0,123u64)
+    assert s.checked.is_empty()
 }

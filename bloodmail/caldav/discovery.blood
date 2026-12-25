@@ -1,0 +1,220 @@
+namespace caldav
+
+const PRINCIPAL:str="<d:propfind xmlns:d=\"DAV:\"><d:prop><d:current-user-principal/></d:prop></d:propfind>"
+const HOME:str="<d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><c:calendar-home-set/></d:prop></d:propfind>"
+const COLLECTIONS:str="<d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><d:displayname/><d:resourcetype/><c:supported-calendar-component-set/><d:current-user-privilege-set/></d:prop></d:propfind>"
+
+struct MailCredential {account:str,user:str,password:str,host:str,icloud:bool}
+fn lower_ascii(s:str) -> str {
+    let out=std.bytes.Bytes.new()
+    for i in 0..s.len() {let c=s.byte(i);out.push_byte(if c>=65 && c<=90 {c+32} else {c})}
+    try {out.to_str()?.clone()} catch {_=>s.clone()}
+}
+fn mail_credential(account:str) -> Option<MailCredential> needs {std.sys.Env} {
+    if !account_id(account) {return .None}
+    let .Some(user)=std.sys.Env.var("BLOODMAIL_IMAP_USER") else {return .None}
+    let .Some(password)=std.sys.Env.var("BLOODMAIL_IMAP_PASSWORD") else {return .None}
+    let .Some(rawhost)=std.sys.Env.var("BLOODMAIL_IMAP_HOST") else {return .None}
+    let host=lower_ascii(rawhost)
+    if !clean(user,254) || user.contains(":") || !clean(password,8192) || host.is_empty() || host.len()>253 ||
+        host=="localhost" || host.ends_with(".localhost") || host.starts_with(".") || host.ends_with(".") || host.contains("..") {return .None}
+    let numeric=true
+    for i in 0..host.len() {
+        let c=host.byte(i)
+        if !((c>=97 && c<=122) || (c>=48 && c<=57) || c==45 || c==46) {return .None}
+        if !((c>=48 && c<=57) || c==46) {numeric=false}
+    }
+    if numeric {return .None}
+    let address=lower_ascii(std.sys.Env.var("BLOODMAIL_IMAP_ADDRESS") ?? user)
+    let icloud=host=="imap.mail.me.com" || address.ends_with("@icloud.com") || address.ends_with("@me.com") ||
+        address.ends_with("@mac.com") || lower_ascii(user).ends_with("@icloud.com") ||
+        lower_ascii(user).ends_with("@me.com") || lower_ascii(user).ends_with("@mac.com")
+    .Some(MailCredential {account:account.clone(),user,password,host,icloud})
+}
+fn apple_origin(url:str) -> bool {
+    let base=origin(url)
+    if base=="https://caldav.icloud.com" {return true}
+    let host=base.replace("https://","")
+    if !host.starts_with("p") || !host.ends_with("-caldav.icloud.com") {return false}
+    let n=host.len()-18
+    if n<=1 {return false}
+    for i in 1..n {if host.byte(i)<48 || host.byte(i)>57 {return false}}
+    true
+}
+fn trusted(credential:MailCredential,url:str) -> bool {
+    valid_url(url) && (if credential.icloud {apple_origin(url)} else {origin(url)=="https://${credential.host}"})
+}
+fn resolve(credential:MailCredential,base:str,raw:str) -> Option<str> {
+    if raw.is_empty() || raw.len()>2048 || raw.contains("\\") {return .None}
+    let url=if raw.starts_with("https://") {raw.clone()}
+        else if raw.starts_with("/") && !raw.starts_with("//") {"${origin(base)}${raw}"}
+        else if !raw.starts_with("/") && !raw.contains(":") {
+            let slash=base.len()
+            while slash>0 && base.byte(slash-1)!=47 {slash-=1}
+            "${base[0..slash]}${raw}"
+        } else {return .None}
+    if !trusted(credential,url) {return .None}
+    .Some(url)
+}
+struct PropReply {status:i64=0,url:str="",body:str=""}
+fn propfind(credential:MailCredential,start:str,depth:str,body:str) -> PropReply needs {std.sys.Process} {
+    let url=start.clone()
+    for _ in 0..5u64 {
+        if !trusted(credential,url) {return PropReply {status:-1}}
+        let source=Source {id:"",name:"",url:url.clone(),username:credential.user.clone(),writable:false}
+        let .Some(reply)=http(source,credential.password,"PROPFIND",url,body,depth,"") else {return PropReply {}}
+        if reply.status>=300 && reply.status<400 {
+            let .Some(next)=resolve(credential,url,reply.location) else {return PropReply {status:-1}}
+            if next==url {return PropReply {status:-1}}
+            url=next
+            continue
+        }
+        if reply.status==401 || reply.status==403 {return PropReply {status:-1}}
+        return PropReply {status:reply.status,url,body:reply.body}
+    }
+    PropReply {status:-1}
+}
+fn nested_href(body:str,property:str) -> Option<str> {
+    let value=xml_first(xml_first(body,property),"href")
+    if value.is_empty() {return .None}
+    .Some(value)
+}
+fn discover(account:str,expected:str) -> Result needs {std.sys.Env,std.sys.Process,std.sys.Clock} {
+    let .Some(credential)=mail_credential(account) else {return Result {message:"Mailbox calendar discovery is unavailable."}}
+    let root=if credential.icloud {"https://caldav.icloud.com/"} else {"https://${credential.host}/.well-known/caldav"}
+    let consent=if credential.icloud {"https://caldav.icloud.com/"} else {"https://${credential.host}/"}
+    if expected!=consent {return Result {message:"Mailbox settings changed. Review calendar access again."}}
+    let principalReply=propfind(credential,root,"0",PRINCIPAL)
+    if principalReply.status==-1 {return Result {message:"Calendar authentication or origin was refused."}}
+    if principalReply.status<200 || principalReply.status>=300 || nested_href(principalReply.body,"current-user-principal") is .None {
+        if credential.icloud {return Result {message:"iCloud calendar discovery failed."}}
+        principalReply=propfind(credential,"https://${credential.host}/","0",PRINCIPAL)
+    }
+    if principalReply.status<200 || principalReply.status>=300 {return Result {message:"Calendar discovery failed."}}
+    let .Some(principalHref)=nested_href(principalReply.body,"current-user-principal") else {return Result {message:"Calendar principal not found."}}
+    let .Some(principal)=resolve(credential,principalReply.url,principalHref) else {return Result {message:"Calendar origin was refused."}}
+    let homeReply=propfind(credential,principal,"0",HOME)
+    if homeReply.status<200 || homeReply.status>=300 {return Result {message:"Calendar home not found."}}
+    let .Some(homeHref)=nested_href(homeReply.body,"calendar-home-set") else {return Result {message:"Calendar home not found."}}
+    let .Some(home)=resolve(credential,homeReply.url,homeHref) else {return Result {message:"Calendar origin was refused."}}
+    let collections=propfind(credential,home,"1",COLLECTIONS)
+    if collections.status<200 || collections.status>=300 {return Result {message:"Calendar collections could not be read."}}
+    let sources=Vec.new<Source>()
+    let seen=Set.new<str>()
+    let stamp=std.time.wall_ns()
+    for block in xml_blocks(collections.body,"response") {
+        if xml_blocks(xml_first(block,"resourcetype"),"calendar").is_empty() {continue}
+        let components=xml_first(block,"supported-calendar-component-set")
+        if !components.is_empty() && !components.contains("VEVENT") {continue}
+        let .Some(url)=resolve(credential,collections.url,xml_first(block,"href")) else {return Result {message:"Calendar origin was refused."}}
+        if !url.ends_with("/") || !seen.insert(url.clone()) {continue}
+        if sources.len()>=64 {return Result {message:"Too many calendar collections."}}
+        let name=xml_first(block,"displayname")
+        let privileges=xml_first(block,"current-user-privilege-set")
+        let writable=!xml_blocks(privileges,"write").is_empty() || !xml_blocks(privileges,"write-content").is_empty() || !xml_blocks(privileges,"all").is_empty()
+        sources.push(Source {id:"cd${stamp}${sources.len()}",name:if clean(name,256) {name} else {"Calendar"},
+            url,username:credential.user.clone(),writable,authAccount:account.clone()})
+    }
+    Result {ok:true,message:"Calendar discovery completed.",sources}
+}
+
+fn delegate(account:str,args:Vec<str>) -> Option<Result> needs {std.sys.Env,std.sys.Process} {
+    if !account_id(account) {return .None}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
+    if !root.starts_with("/") || root=="/" {return .None}
+    let cmd=std.sys.command("${root}/account-helper")
+    for a in ["run",account.clone(),"${root}/caldav/bloodmail-caldav"] {std.sys.arg(mut cmd,a.clone())}
+    for a in args {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,240000000000)
+    let r=try {std.sys.Process.run(cmd)?} catch {_=>return .None}
+    if r.timed_out || !(r.status is .Code {code:0}) || r.stdout.len()>16777216 {return .None}
+    try {.Some(std.json.decode<Result>(r.stdout)?)} catch {_=>.None}
+}
+fn bound_password(source:Source,credential:MailCredential) -> Option<str> {
+    if source.authAccount!=credential.account || source.username!=credential.user || !trusted(credential,source.url) {return .None}
+    .Some(credential.password.clone())
+}
+fn event_password(source:Source,provided:Option<str>) -> Option<str> needs {std.sys.Process} {
+    if source.authAccount.is_empty() {return secret(source.id)}
+    provided.clone()
+}
+fn request_source(data:Store,raw:str) -> Option<Source> {
+    if identity(data,raw) is .Some((source,_,_)) {return .Some(source.clone())}
+    .None
+}
+fn delegated_job(token:str,account:str) -> Result needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let .Some(credential)=mail_credential(account) else {return Result {message:"Mailbox credential unavailable."}}
+    if !token_valid(token) {return Result {message:"Invalid calendar request."}}
+    let .Some(path)=path("native-caldav-job-${token}.request") else {return Result {}}
+    let .Some(raw)=read_private(path,131072) else {return Result {}}
+    let req=try {std.json.decode<Request>(raw)?} catch {_=>return Result {}}
+    if req.operation=="adopt" {
+        if req.id!=account || req.sources.is_empty() || req.sources.len()>64 {return Result {message:"Invalid discovered sources."}}
+        let sources=Vec.new<Source>()
+        for source in req.sources {
+            let .Some(pass)=bound_password(source,credential) else {return Result {message:"Calendar origin was refused."}}
+            if !safe_id(source.id) || !clean(source.name,256) || !source.url.ends_with("/") {return Result {message:"Invalid discovered source."}}
+            let .Some(verified)=verify(source,pass) else {return Result {message:"A discovered calendar could not be verified."}}
+            sources.push(verified)
+        }
+        return Result {ok:true,message:"Calendars verified.",sources}
+    }
+    if req.operation!="create" && req.operation!="update" && req.operation!="delete" {return Result {message:"Unsupported operation."}}
+    let .Some(data)=load() else {return Result {}}
+    let source=if req.operation=="create" {find(data,req.id)} else {
+        request_source(data,req.source)
+    }
+    let .Some(source)=source else {return Result {message:"Calendar unavailable."}}
+    let .Some(pass)=bound_password(source,credential) else {return Result {message:"Calendar origin was refused."}}
+    mutate(data,req,.Some(pass))
+}
+fn delegated_list(id:str,account:str,first:str,last:str) -> Result needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let .Some(credential)=mail_credential(account) else {return Result {message:"Mailbox credential unavailable."}}
+    let .Some(data)=load() else {return Result {}}
+    let .Some(source)=find(data,id) else {return Result {message:"Calendar unavailable."}}
+    let .Some(pass)=bound_password(source,credential) else {return Result {message:"Calendar origin was refused."}}
+    list_one(source,pass,first,last)
+}
+fn handle_job(token:str,data:Store,req:Request) -> Result needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if req.operation=="list" {return list(data,req.from,req.to,req.id)}
+    if req.operation=="discover" {
+        let .Some(result)=delegate(req.id,["discover",req.id.clone(),req.source.clone()]) else {return Result {message:"Mailbox discovery could not start."}}
+        return result
+    }
+    if req.operation=="adopt" {
+        if !account_id(req.id) || req.sources.is_empty() || req.sources.len()>64 {return Result {message:"Invalid discovered sources."}}
+        let .Some(result)=delegate(req.id,["delegated-job",token.clone(),req.id.clone()]) else {return Result {message:"Calendar verification failed."}}
+        if !result.ok {return result}
+        let next=data.clone()
+        for source in result.sources {
+            let duplicate=false
+            for old in next.sources {
+                if old.id==source.id || (old.url==source.url && old.authAccount==source.authAccount) {duplicate=true}
+            }
+            if duplicate {continue}
+            if next.sources.len()>=64 {return Result {message:"Too many calendar sources."}}
+            next.sources.push(source.clone())
+        }
+        if !save(next) {return Result {message:"Could not save discovered calendars."}}
+        return Result {ok:true,message:"Mailbox calendars added."}
+    }
+    if req.operation=="create" || req.operation=="update" || req.operation=="delete" {
+        let source=if req.operation=="create" {find(data,req.id)} else {
+            request_source(data,req.source)
+        }
+        let .Some(source)=source else {return Result {message:"Calendar unavailable."}}
+        if source.authAccount.is_empty() {return mutate(data,req,.None)}
+        let .Some(result)=delegate(source.authAccount,["delegated-job",token.clone(),source.authAccount.clone()]) else {
+            return Result {message:"Mailbox calendar operation unconfirmed. Refresh before retrying."}
+        }
+        return result
+    }
+    Result {message:"Unsupported operation."}
+}
+fn token_valid(s:str) -> bool {token(s)}
+fn internal(args:Vec<str>) -> Option<Result> needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if args.len()==3 && args[0]=="discover" {return .Some(discover(args[1],args[2]))}
+    if args.len()==3 && args[0]=="delegated-job" {return .Some(delegated_job(args[1],args[2]))}
+    if args.len()==5 && args[0]=="delegated-list" {return .Some(delegated_list(args[1],args[2],args[3],args[4]))}
+    .None
+}
