@@ -46,7 +46,11 @@ else:
              "end": {"dateTime": "2026-12-25T10:00:00Z"}}
     state = root / "event"
     if state.exists(): event = json.loads(state.read_text())
-    if method == "PATCH":
+    if method == "POST" and u.path.endswith("/events/import"):
+        data = json.loads(values["data-binary"])
+        data.update(id="event1", etag='"v1"')
+        state.write_text(json.dumps(data))
+    elif method == "PATCH":
         body = json.loads(values["data-binary"])
         body.pop("attendeesOmitted", None)
         if "attendees" in body:
@@ -55,7 +59,7 @@ else:
         state.write_text(json.dumps(event))
         data = event
     elif method == "GET" and "iCalUID" in parse_qs(u.query):
-        data = {"items": [event]}
+        data = {"items": [event] if parse_qs(u.query)["iCalUID"] == [event["iCalUID"]] else []}
     elif method == "GET" and u.path.endswith("/event1"):
         data = event
     elif method == "GET":
@@ -207,6 +211,20 @@ class CalendarRpcTest(unittest.TestCase):
         ledger.write_text("invalid")
         self.assertEqual(self.rpc("calendar.reminders", poll)["error"]["message"], "calendar_reminders_invalid")
         self.assertEqual(ledger.read_text(), "invalid")
+
+    def test_google_invitation_import_and_sequence(self):
+        request = dict(source=dict(kind="google", accountId="me@example.org", calendarId="primary"),
+                       mailbox="mailbox1", uid="meeting2", organizer="host@example.org",
+                       response="accepted", sequence=2,
+                       event=dict(summary="Planning", start=dict(dateTime="2026-12-25T09:00:00Z"),
+                                  end=dict(dateTime="2026-12-25T10:00:00Z")))
+        result = self.rpc("calendar.saveInvitation", request)
+        self.assertEqual(result.get("result"), {"status": "saved"}, result)
+        saved = json.loads((self.root / "event").read_text())
+        self.assertEqual(saved["iCalUID"], "meeting2")
+        self.assertEqual(saved["attendees"][0]["responseStatus"], "accepted")
+        older = self.rpc("calendar.saveInvitation", dict(request, sequence=1))
+        self.assertEqual(older.get("result"), {"status": "newer"}, older)
 
     def test_google_read_attendance_and_discovery(self):
         source = {"kind": "google", "accountId": "me@example.org", "calendarId": "primary"}

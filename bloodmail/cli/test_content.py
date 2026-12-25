@@ -4,48 +4,13 @@ from email import policy
 from email.parser import BytesParser
 import json
 import os
-from pathlib import Path
 import shutil
+from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
-STUB = r'''
-namespace mailcli
-struct RpcSession {serving:bool=false,reader:McReaderStore=McReaderStore {}}
-fn ar_begin(mut session:RpcSession,value:std.json.Value) -> Option<RpcReply> {.None}
-fn ar_collect(mut session:RpcSession,eof:bool) -> bool {true}
-fn rpc_idle(mut session:RpcSession) -> bool {true}
-fn rpc_cleanup(session:RpcSession) {}
-fn rpc_drain(mut session:RpcSession) -> bool {true}
-fn rpc_child(method:str,data:Vec<u8>) -> RpcResult {
-    if method=="accounts.list" {return RpcResult {result:"{\"accounts\":[{\"id\":\"fixture@example.org\"},{\"id\":\"contract@example.org\"}]}"}}
-    if method=="reader.readRaw" {
-        let raw=std.text.from_utf8_lossy(data.view_of())
-        let params=rpc_parse(raw) ?? .Null
-        let account=mc_text(params,"account")
-        let id=mc_text(params,"id")
-        return RpcResult {result:"{\"accountId\":${std.json.encode(account)},\"html\":\"<p>Live fixture</p><script>bad()</script>\",\"message\":{\"id\":${std.json.encode(id)},\"summary\":{},\"nativeContent\":{\"body\":{\"text\":\"\",\"source\":\"html\"},\"attachments\":[]}}}"}
-    }
-    RpcResult {error:"unknown_method"}
-}
-fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Process} {
-    if method.starts_with("reader.") {return rpc_reader(mut session.reader,method,params)}
-    if method=="message.compose" || method=="message.signatureImport" || method=="message.signatureInline" {
-        return rpc_message_mime(method,params)
-    }
-    if method.starts_with("attachment.") {return rpc_attachment(method,params)}
-    if method.starts_with("cache.") {return rpc_cache(method,params)}
-    rpc_content(method,params)
-}
-pub fn main() -> u8 {
-    provide {std.sys.Host,OAuthSocket} {
-        let args=std.os.args()
-        if args.len()>0 && args[0]=="serve" {return rpc_serve(mut RpcSession {})}
-        rpc_call(mut RpcSession {},if args.len()>0 {args[0]} else {""},true)
-    }
-}
-'''
+CLI = Path(__file__).resolve().with_name("bloodmail-cli")
 
 
 def b64(value):
@@ -65,31 +30,34 @@ class ContentTest(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix="bloodmail-content-")
         cls.addClassCleanup(cls.temp.cleanup)
         root = Path(cls.temp.name)
-        here = Path(__file__).parent
-        for name in ("rpc.blood", "rpc_cache.blood", "direction.blood"):
-            shutil.copy2(here / name, root / name)
-        for p in here.glob("message_content*.blood"):
-            shutil.copy2(p, root / p.name)
-        chronology = (here / "chronology.blood").read_text().split("fn chronological_message_stamp")[0]
-        (root / "chronology.blood").write_text(chronology)
-        (root / "lower.blood").write_text('namespace mailcli\nfn lower(s:str) -> str {std.text.ascii_lower_str(s.clone())}\n')
-        for name in ("package.blood","auth_socket.blood"):
-            shutil.copy2(Path(__file__).with_name(name), root / name)
-        (root / "stub.blood").write_text(STUB)
-        subprocess.run(["blood","build","mailcli.main","-o","fixture"], cwd=root, check=True)
-        cls.binary = root / "fixture"
         cls.env = {"PATH":"", "HOME":str(root), "TZ":"UTC",
                    "XDG_CACHE_HOME":str(root / "cache"), "XDG_DOWNLOAD_DIR":str(root / "downloads"),
                    "XDG_RUNTIME_DIR":str(root / "runtime"),
                    "LD_LIBRARY_PATH":os.environ.get("LD_LIBRARY_PATH","")}
         (root / "runtime").mkdir(mode=0o700)
+        for name in ("mail","gmail","cli"):
+            (root/name).mkdir(mode=0o700)
+        for address in ("fixture@example.org","contract@example.org"):
+            profile=root/"gmail"/f"account-{address}.json"
+            profile.write_text(json.dumps({"email":address}))
+            profile.chmod(0o600)
+        shutil.copy2(CLI.with_name("remote-worker"),root/"cli"/"remote-worker")
+        runner=root/"run-linux"
+        runner.write_text("""#!/usr/bin/python3
+import json,sys
+assert sys.argv[1:]==["gmail","--account","fixture@example.org","get","reader-fixture"]
+print(json.dumps({"id":"reader-fixture","sender":"Ada","subject":"Reader","body":"Live fixture","html":"<p>Live fixture</p><script>bad()</script>"}))
+""")
+        runner.chmod(0o700)
+        cls.env.update(PATH="/usr/bin:/bin",BLOODMAIL_ROOT=str(root),BLOODMAIL_DIR=str(root/"mail"),
+                       BLOODMAIL_GMAIL_DIR=str(root/"gmail"),XDG_DATA_HOME=str(root))
         cls.root = root
 
     def call(self, method, params, error=None):
         return self.call_method("message." + method, params, error)
 
     def call_method(self, method, params, error=None):
-        p = subprocess.run([self.binary, method], input=json.dumps(params).encode(),
+        p = subprocess.run([CLI, "call", method, "--json"], input=json.dumps(params).encode(),
                            env=self.env, capture_output=True, timeout=20)
         data = json.loads(p.stdout)
         if error:
@@ -181,7 +149,7 @@ class ContentTest(unittest.TestCase):
             request("reader.open",**{**common,"accountId":"unknown@example.org"},requestId="unknown",cacheOnly=True),
             request("reader.open",**{**common,"id":"absent"},requestId="absent",cacheOnly=True),
         ]
-        p = subprocess.run([self.binary,"serve"],input=b"".join(json.dumps(f).encode()+b"\n" for f in frames),
+        p = subprocess.run([CLI,"serve"],input=b"".join(json.dumps(f).encode()+b"\n" for f in frames),
                            env=self.env,capture_output=True,timeout=30)
         self.assertEqual(p.returncode,0,p.stderr)
         rows = [json.loads(line) for line in p.stdout.splitlines()]

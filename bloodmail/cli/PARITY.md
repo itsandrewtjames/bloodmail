@@ -23,6 +23,12 @@ Run `python3 cli/test_cli.py`, `python3 cli/test_worker_batch.py`, `python3 cli/
 
 After building the CLI and IMAP parser, run `python3 cli/test_contract.py`. It compares the entire `system.info` inventory against the fork's `core/backend-api.json` and executes the reference cases in a temporary home with a synthetic registry and fake keyring. All 207 names match. All 97 examples passed, including 61 expected errors. The examples exercise 49 distinct methods. An inventory match and these examples leave other inputs and provider behavior unverified.
 
+### Dispatch coverage
+
+From the BloodMail directory in a Git checkout, run `tests/rpc-coverage` with the build dependencies on PATH and enough temporary space for a second build. It copies tracked working files and local Blood packages, instruments only the disposable CLI, then runs the RPC suites from `tests/regression`. The test records registered method names in two sets according to whether the handler returned an RPC error. It also checks the server's separate shutdown path. Missing successful calls fail the run. No instrumented binary is installed.
+
+On Linux ARM64, all 207 registered methods accepted a synthetic call. A queued request can succeed at dispatch and fail later. Separate tests inspect settlement notifications, provider calls, state changes, saved bytes and refusal paths. The count measures reachability and successful dispatch. It cannot establish full input coverage or production service behavior.
+
 ## Persistent connections
 
 Use `bloodmail cli serve` with trusted local input. Each line contains a JSON-RPC frame. Match responses by ID and route notifications separately. An individual read with a request token can finish after a later frame. Cancellation stops the supervised process for eligible IMAP, JMAP and Microsoft 365 reads. Batched calls and writes run serially. Gmail settlements drain after each frame. A queued receipt confirms admission only.

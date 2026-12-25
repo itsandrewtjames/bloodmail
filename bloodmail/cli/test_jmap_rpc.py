@@ -31,6 +31,7 @@ class Peer(ThreadingHTTPServer):
         self.bad = []
         self.fail_submit = False
         self.fail_implicit = False
+        self.membership = {}
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
         self.thread.start()
 
@@ -113,7 +114,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif method == "Email/get":
                     wanted = args.get("ids") or []
                     result = {"accountId": "A", "state": "e1", "list": [
-                        {"id": i, "threadId": "T1", "mailboxIds": {"D": True} if i == "D1" else {"I": True},
+                        {"id": i, "threadId": "T1", "mailboxIds": p.membership.get(i, {"D": True} if i == "D1" else {"I": True}),
                          "keywords": {"$draft": True} if i == "D1" else {},
                          "from": [{"email": "other@example.invalid", "name": "Other"}],
                          "subject": "Synthetic", "receivedAt": "2025-01-01T00:00:00Z",
@@ -247,6 +248,29 @@ class JmapRpcTest(unittest.TestCase):
         self.assertIn(("upload", RAW), self.peer.calls)
         self.peer.fail_submit = True
         self.rpc("jmap.send", {"accountId": self.account, "raw": encoded}, "jmap_submission_unconfirmed")
+
+    def test_session_batch_modify_and_trash_round_trip(self):
+        session = self.call("jmap.session")
+        self.assertEqual(session["data"], {})
+        self.assertEqual(session["state"]["session"]["primaryAccounts"][MAIL], "A")
+        self.assertEqual({b["role"] for b in session["state"]["mailboxes"]},
+                         {"inbox", "drafts", "sent", "trash", "junk", "archive"})
+        self.peer.calls.clear()
+        batch = self.call("jmap.batchModify", ids=["E1", "E2"],
+                          addLabelIds=["STARRED"], removeLabelIds=["UNREAD"])
+        self.assertIsNone(batch["data"])
+        updates = [args["update"] for method, args in self.peer.calls if method == "Email/set"]
+        self.assertEqual(updates, [{"E1": {"keywords/$flagged": True, "keywords/$seen": True},
+                                    "E2": {"keywords/$flagged": True, "keywords/$seen": True}}])
+        self.peer.calls.clear()
+        self.assertIsNone(self.call("jmap.trash", ids=["E1"])["data"])
+        update = [args["update"] for method, args in self.peer.calls if method == "Email/set"][-1]
+        self.assertEqual(update, {"E1": {"mailboxIds": {"T": True}}})
+        self.peer.membership["E1"] = {"T": True}
+        self.peer.calls.clear()
+        self.assertIsNone(self.call("jmap.untrash", ids=["E1"])["data"])
+        update = [args["update"] for method, args in self.peer.calls if method == "Email/set"][-1]
+        self.assertEqual(update, {"E1": {"mailboxIds/I": True, "mailboxIds/T": None}})
 
     def test_redirect_and_credentials_are_confined(self):
         cred = {"scheme": "bearer", "username": "", "secret": "synthetic-token"}

@@ -110,10 +110,10 @@ def native(op, payload=None, provider=False):
     else:
         args = [str(ROOT / "imap/bloodmail-imap"), op]
     data = json.dumps(payload, separators=(",", ":")).encode() if payload is not None else b""
-    writable = op == "rpc-wire" and payload and (payload.get("body") or any(
+    writable = op == "rpc-wire" and payload and (payload.get("flags") or any(
         c.upper().startswith(("UID STORE ", "UID COPY ", "UID MOVE ", "UID EXPUNGE ", "CREATE ", "RENAME ", "DELETE "))
         for c in payload.get("commands", [])))
-    unknown = "imap_append_unconfirmed" if payload and payload.get("body") else "imap_mutation_unconfirmed"
+    unknown = "imap_append_unconfirmed" if payload and payload.get("flags") else "imap_mutation_unconfirmed"
     try:
         result = subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 env=ENV, timeout=160, check=False)
@@ -186,7 +186,7 @@ def resolve(name, boxes):
     if name.upper() == "INBOX":
         return "INBOX"
     role = {"\\Sent": "sent", "\\Drafts": "drafts", "\\Trash": "trash", "\\Junk": "junk",
-            "\\Archive": "archive"}.get(name)
+            "\\Archive": "archive", "\\All": "all"}.get(name)
     matches = [b["id"] for b in boxes if (b.get("role") == role if role else b.get("id") == name)]
     if len(matches) != 1:
         fail("imap_command_failed")
@@ -960,7 +960,7 @@ def raw_request(p):
 
 def append(p):
     body = decode(p.get("body", ""))
-    if not body or p.get("flags") not in ("seen", "draft") or not clean(p.get("folder")):
+    if p.get("flags") not in ("seen", "draft") or not clean(p.get("folder")) or not p["folder"]:
         fail()
     raw, _, _ = wire(p["folder"], body=body, flags=p["flags"])
     return {"data": b64(raw)}
@@ -981,6 +981,7 @@ def change(p):
         groups.setdefault((folder, generation), []).append(uid)
     boxes = folders()
     method = METHOD
+    caps = None
     if method == "imap.trash":
         dest, add, remove = resolve("\\Trash", boxes), [], []
     elif method == "imap.untrash":
@@ -994,7 +995,16 @@ def change(p):
         if "INBOX" in upper_remove:
             dest = add[0] if add else None
             if dest is None:
-                dest = resolve("\\Archive", boxes)
+                try:
+                    dest = resolve("\\Archive", boxes)
+                except Failure:
+                    # Gmail exposes All Mail instead of Archive. Moving from
+                    # another label to All Mail would remove that label and
+                    # leave Inbox unchanged, so only use it for Inbox batches.
+                    caps = capabilities()
+                    if b"X-GM-EXT-1" not in caps or any(f.upper() != "INBOX" for f, _ in groups):
+                        raise
+                    dest = resolve("\\All", boxes)
         if dest is None:
             for key, target in (("INBOX", "INBOX"), ("TRASH", "\\Trash"), ("SPAM", "\\Junk")):
                 if key in upper_add:
@@ -1010,7 +1020,7 @@ def change(p):
             remove.append("\\Flagged")
         if "STARRED" in upper_add and dest is None:
             add.append("\\Flagged")
-    caps = capabilities() if dest else set()
+    caps = (capabilities() if caps is None else caps) if dest else set()
     can_move = bool(caps & {b"MOVE", b"IMAP4REV2"})
     can_expunge = bool(caps & {b"UIDPLUS", b"IMAP4REV2"})
     if dest and not can_move and not can_expunge and any(f != dest for f, _ in groups):

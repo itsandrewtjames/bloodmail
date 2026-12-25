@@ -8,35 +8,7 @@ import tempfile
 import time
 import unittest
 
-STUB = r'''
-namespace mailcli
-struct RpcSession {serving:bool=false}
-fn rpc_drain(mut session:RpcSession) -> bool {true}
-fn rpc_cleanup(session:RpcSession) {}
-fn rpc_idle(mut session:RpcSession) -> bool {true}
-fn ar_begin(mut session:RpcSession,value:std.json.Value) -> Option<RpcReply> {.None}
-fn ar_collect(mut session:RpcSession,eof:bool) -> bool {true}
-fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random} {rpc_hey(method,params)}
-fn safe_arg(s:str,limit:u64) -> bool {
-    if s.len()>limit {return false}
-    for i in 0..s.len() {if s.byte(i)<32 || s.byte(i)==127 {return false}}
-    true
-}
-fn hey_profile_account() -> Option<str> needs {std.sys.Fs,std.sys.Env} {
-    let .Some(s)=std.sys.Env.var("BLOODMAIL_HEY_TEST_ACCOUNT") else {return .None}
-    .Some(s)
-}
-fn email_valid(s:str) -> bool {s.contains("@")}
-fn job_directory() -> Option<str> needs {std.sys.Env} {.None}
-fn remove_file(s:str) needs {std.sys.Fs} {try {std.sys.Fs.remove(s)?} catch {_=>{}}}
-fn lower(s:str) -> str {std.text.ascii_lower_str(s.clone())}
-pub fn main() -> u8 {
-    provide {std.sys.Host,OAuthSocket} {
-        let args=std.os.args()
-        rpc_call(mut RpcSession {},if args.len()>0 {args[0]} else {""},true)
-    }
-}
-'''
+CLI = Path(__file__).resolve().with_name("bloodmail-cli")
 
 FAKE = r'''#!/usr/bin/python3
 import json, os, sys, time
@@ -106,27 +78,18 @@ class HeyRpcTest(unittest.TestCase):
             if p.is_file(): shutil.copy2(p,provider/p.name)
         shutil.copy2(here.parent/'providers'/'bloodmail-provider',provider/'bloodmail-provider')
         subprocess.run(['blood','build','--release','-o','bloodmail-provider.bin'],cwd=provider,check=True,capture_output=True)
-        cli=cls.root/'cli'
-        cli.mkdir()
-        for name in ('hey_rpc.blood','hey_rpc_login.blood','process_tree.blood','rpc.blood','query_json.blood','auth_socket.blood'):
-            shutil.copy2(here/name,cli/name)
-        chrono=(here/'chronology.blood').read_text().split('fn chronological_message_stamp')[0]
-        (cli/'chronology.blood').write_text(chrono)
-        cache=(here/'rpc_cache.blood').read_text()
-        (cli/'cache.blood').write_text('namespace mailcli\n'+cache[cache.index('fn rpc_cache_kind'):cache.index('fn rpc_cache_file')])
-        shutil.copy2(here/'package.blood',cli/'package.blood')
-        (cli/'stub.blood').write_text(STUB)
-        subprocess.run(['blood','build','mailcli.main','-o','fixture'],cwd=cli,check=True)
-        cls.binary=cli/'fixture'
         cls.bin=cls.root/'bin'
         cls.bin.mkdir()
         (cls.bin/'hey').write_text(FAKE)
         (cls.bin/'hey').chmod(0o755)
-        cls.data=cls.root/'private'
+        cls.data=cls.root/'bloodmail'
         cls.data.mkdir(mode=0o700)
+        profile=cls.data/'hey.profile'
+        profile.write_text(json.dumps({"account":"owner@example.org"}))
+        profile.chmod(0o600)
         cls.env={'PATH':str(cls.bin)+':/usr/bin:/bin','HOME':str(cls.root),
             'BLOODMAIL_ROOT':str(cls.root),'BLOODMAIL_DIR':str(cls.data),
-            'BLOODMAIL_HEY_TEST_ACCOUNT':'owner@example.org',
+            'XDG_DATA_HOME':str(cls.root),
             'LD_LIBRARY_PATH':os.environ.get('LD_LIBRARY_PATH','')}
 
     def setUp(self):
@@ -135,7 +98,7 @@ class HeyRpcTest(unittest.TestCase):
             (self.bin/name).unlink(missing_ok=True)
 
     def call(self,method,params=None,env=None):
-        p=subprocess.run([self.binary,method],input=json.dumps(params or {}),text=True,
+        p=subprocess.run([CLI, "call", method, "--json"],input=json.dumps(params or {}),text=True,
                          capture_output=True,env=env or self.env,timeout=20)
         return json.loads(p.stdout)
 
@@ -209,6 +172,10 @@ class HeyRpcTest(unittest.TestCase):
         (self.bin/'reject').touch()
         self.assertFalse(self.call('hey.act',{'verb':'spam','ids':['12:34']})['ok'])
         self.assertEqual(sum(c['args'][0]=='spam' for c in self.calls()),1)
+
+    def test_logout_uses_bound_fake_program(self):
+        self.assertTrue(self.result('hey.logout')['ok'])
+        self.assertTrue(any(c['args'][:2]==['auth','logout'] for c in self.calls()))
 
     def test_login_completion_and_cancellation(self):
         self.assertTrue(self.result('hey.loginStart')['running'])

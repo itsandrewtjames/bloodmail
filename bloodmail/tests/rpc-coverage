@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Measure successful method dispatch in a disposable build of the Git checkout."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+API = ROOT.parent / "core/backend-api.json"
+
+
+def instrument(cli, report):
+    # Record only registered names, never payloads. A provider may still decline
+    # an accepted asynchronous job. Its eventual outcome belongs in the tests.
+    source = cli / "methods.blood"
+    code = source.read_text()
+    header, = [line for line in code.splitlines() if line.startswith("fn rpc_dispatch(")]
+    wrapper = '''
+    let value=rpc_measured(mut session,method,params)
+    if rpc_methods().contains(method) {
+        let bucket=if value.error.is_empty() {"accepted"} else {"rejected"}
+        try {std.sys.Fs.write_atomic(REPORT/${bucket}/${method}",std.bytes.of_str(""))?} catch {_=>{}}
+    }
+    move value
+}
+
+'''
+    path = json.dumps(str(report), ensure_ascii=False)[:-1]
+    if "$" in path:
+        raise ValueError("Use a temporary directory without dollar signs")
+    source.write_text(code.replace(header, header + wrapper.replace("REPORT", path)
+                                   + header.replace("rpc_dispatch", "rpc_measured")))
+    # The server handles shutdown before routing normal calls.
+    source = cli / "rpc.blood"
+    code = source.read_text()
+    marker = '    let quit=request.method=="system.quit" && result.error.is_empty()'
+    if code.count(marker) != 1:
+        raise RuntimeError("Check system.quit routing")
+    source.write_text(code.replace(marker, marker + '''
+    if quit {try {std.sys.Fs.write_atomic(''' + path + '''/accepted/system.quit",std.bytes.of_str(""))?} catch {_=>{}}}'''))
+
+
+def run(tmp):
+    target = tmp / "bloodmail"
+    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
+    for name in files:
+        if name and (ROOT / name).is_file():
+            (target / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, target / name)
+    for name in ("backend-api.json", "src/providers/domain_queries.json"):
+        dest = tmp / "core" / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(API.parent / name, dest)
+    shutil.copytree(ROOT / ".blood/pkgs", target / ".blood/pkgs")
+    for bucket in ("accepted", "rejected"):
+        (tmp / bucket).mkdir()
+    instrument(target / "cli", tmp)
+    env = dict(os.environ, BLOODMAIL_NOTIFICATIONS="0")
+    subprocess.run(["./build-all"], cwd=target, env=env, check=True)
+    # Share the actual regression suite list, including fixture-only builds.
+    line, = [line for line in (target / "tests/regression").read_text().splitlines()
+             if line.startswith("for suite in ") and "contract" in line]
+    for suite in line.removeprefix("for suite in ").removesuffix("; do").split():
+        subprocess.run(["python3", f"cli/test_{suite}.py"], cwd=target, env=env, check=True)
+    expected = set(json.loads(API.read_text())["methods"])
+    accepted, rejected = ({p.name for p in (tmp / name).iterdir()} for name in ("accepted", "rejected"))
+    print(f"{len(accepted & expected)}/{len(expected)} methods accepted a request")
+    print(f"{len(rejected & expected)} methods also returned RPC errors")
+    if expected - accepted:
+        raise SystemExit("No accepted call for " + ", ".join(sorted(expected - accepted)))
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="bloodmail-rpc-") as folder:
+        run(Path(folder).resolve())

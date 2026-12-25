@@ -77,22 +77,25 @@ fn rpc_wire_mutation(command:str) -> bool {
 fn rpc_wire_command() -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
     let raw=try {std.sys.Stdio.read_all_bytes(45000000)?.to_str()?} catch {_=>return rpc_wire_error("invalid_params")}
     let p=try {std.json.decode<RpcWireRequest>(raw)?} catch {_=>return rpc_wire_error("invalid_params")}
+    let appending=!p.flags.is_empty()
     if p.commands.len()>512 || p.validity>4294967295 || !no_controls(p.folder) ||
-        (!p.body.is_empty() && (!p.commands.is_empty() || p.folder.is_empty() ||
-        (p.flags!="seen" && p.flags!="draft"))) {return rpc_wire_error("invalid_params")}
+        (appending && (!p.commands.is_empty() || p.folder.is_empty() ||
+        (p.flags!="seen" && p.flags!="draft"))) || (!appending && !p.body.is_empty()) {
+        return rpc_wire_error("invalid_params")
+    }
     let uid=false
     for cmd in p.commands {
         if !rpc_wire_allowed(cmd) {return rpc_wire_error("invalid_params")}
         if std.text.ascii_upper_str(cmd).starts_with("UID ") {uid=true}
     }
     if uid && (p.folder.is_empty() || p.validity==0) {return rpc_wire_error("invalid_params")}
-    let body:Option<Vec<u8>>=if p.body.is_empty() {.None} else {base64_bytes(p.body)}
-    if !p.body.is_empty() && body.is_none() {return rpc_wire_error("invalid_params")}
+    let body:Option<Vec<u8>>=if appending {base64_bytes(p.body)} else {.None}
+    if appending && body.is_none() {return rpc_wire_error("invalid_params")}
     let handle=imap_from_settings()
     if handle==0 {return rpc_wire_error("mail_connection_failed")}
     defer Transport.close(handle)
     let validity=0u64
-    if !p.folder.is_empty() && p.body.is_empty() {
+    if !p.folder.is_empty() && !appending {
         let .Some(folder)=quoted_imap(p.folder) else {return rpc_wire_error("invalid_params")}
         let mode=if p.writable {"SELECT"} else {"EXAMINE"}
         let .Some(lines)=imap_request(handle,"${mode} ${folder}") else {return rpc_wire_error("imap_command_failed")}
@@ -146,12 +149,14 @@ struct RpcSmtpRequest { from:str, recipients:Vec<str>, body:str }
 fn rpc_smtp_command() -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
     let input=try {std.sys.Stdio.read_all_bytes(45000000)?.to_str()?} catch {_=>return rpc_wire_error("invalid_params")}
     let p=try {std.json.decode<RpcSmtpRequest>(input)?} catch {_=>return rpc_wire_error("invalid_params")}
-    if !address_valid(p.from) || p.recipients.is_empty() || p.recipients.len()>500 {return rpc_wire_error("invalid_params")}
+    if !address_valid(p.from) || p.recipients.is_empty() || p.recipients.len()>1000 {return rpc_wire_error("invalid_params")}
     for addr in p.recipients {if !address_valid(addr) {return rpc_wire_error("invalid_params")}}
     let .Some(bytes)=base64_bytes(p.body) else {return rpc_wire_error("invalid_params")}
     if bytes.len()>33554432 {return rpc_wire_error("message_too_large")}
     let message=try {bytes.to_str()?.clone()} catch {_=>return rpc_wire_error("invalid_params")}
     if message.contains("\0") {return rpc_wire_error("invalid_params")}
+    let normal=message.replace("\r\n","\n")
+    if normal.contains("\r") {return rpc_wire_error("invalid_params")}
     let handle=smtp_connect(setting("BLOODMAIL_SMTP_HOST",""),port_setting("BLOODMAIL_SMTP_PORT",587),
         setting("BLOODMAIL_SMTP_USER",""),setting("BLOODMAIL_SMTP_PASSWORD",""))
     if handle==0 {return rpc_wire_error("smtp_connection_failed")}
@@ -161,8 +166,6 @@ fn rpc_smtp_command() -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
         if !smtp_request(handle,"RCPT TO:<${addr}>","250") {return rpc_wire_error("smtp_send_failed")}
     }
     if !smtp_request(handle,"DATA","354") {return rpc_wire_error("smtp_send_failed")}
-    let normal=message.replace("\r\n","\n")
-    if normal.contains("\r") {return rpc_wire_error("invalid_params")}
     let data=smtp_data(normal.replace("\n","\r\n"))
     if !data.ends_with("\r\n") {data.push("\r\n")}
     if !write_wire(handle,"${data}.\r\n") || !smtp_response(handle,"250") {return rpc_wire_error("smtp_delivery_unknown")}

@@ -171,6 +171,14 @@ def fake_curl():
         if result is None:
             sys.stdout.write("{}\n404")
             return
+    elif "/drafts/" in url and method == "DELETE":
+        drafts = draft_store()
+        if drafts.pop(url.rsplit("/", 1)[1], None) is None:
+            sys.stdout.write("{}\n404")
+            return
+        save_drafts(drafts)
+        sys.stdout.write("\n204")
+        return
     elif url.endswith("/drafts") or ("/drafts/" in url and method == "PUT"):
         drafts = draft_store()
         draft_id = f"draft{len(drafts) + 1}" if method == "POST" else url.rsplit("/", 1)[1]

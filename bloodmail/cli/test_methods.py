@@ -78,7 +78,33 @@ class Methods(unittest.TestCase):
         self.assertEqual([v["id"] for v in rows],list(range(len(inputs))),r.stdout)
         return rows
 
+    def test_attachment_upload_and_owned_cleanup(self):
+        self.env.update(XDG_RUNTIME_DIR=str(self.root), XDG_DOWNLOAD_DIR=str(self.root))
+        raw = b"sample file"
+        rows = self.pipe([("upload.begin", {"size": len(raw)}),
+                          ("upload.append", dict(upload="upload-1", offset=0, data=encode(raw))),
+                          ("attachment.storeUpload", dict(upload="upload-1", filename="sample.txt", open=False)),
+                          ("system.quit", {})])
+        self.assertEqual(Path(rows[2]["result"]["path"]).read_bytes(), raw)
+        self.assertTrue(rows[3]["result"]["quitReady"])
+        staged = self.root / "bloodmail-rpc-attachments" / "paste-20260101-120000-1.png"
+        staged.parent.mkdir(mode=0o700)
+        staged.write_bytes(raw)
+        staged.chmod(0o600)
+        self.assertTrue(self.call("attachment.forget", {"path": str(staged)})["ok"])
+        self.assertFalse(staged.exists())
+
+    def test_google_contacts_without_consent(self):
+        self.env["PATH"] = "/usr/bin"
+        self.env["BLOODMAIL_GMAIL_DIR"] = str(self.root)
+        profile = self.root / "account-me@example.org.json"
+        profile.write_text(json.dumps({"email": "me@example.org"}))
+        profile.chmod(0o600)
+        self.assertEqual(self.call("contacts.google", {"accountId": "me@example.org"}),
+                         {"granted": False, "contacts": []})
+
     def test_guarded_calls(self):
+        self.assertIn("gmail", [provider["id"] for provider in self.call("providers.list", {})])
         before = self.mail.read_bytes()
         self.assertIn("mail.act", self.call("system.info", {})["methods"])
         self.assertEqual(self.call("accounts.list", {})["accounts"][0]["id"], "imap")

@@ -48,16 +48,27 @@ fn gmail_valid(method:str,p:std.json.Value) -> bool {
                 for item in q_rows(v) {if !resource_id(q_str(item),256) {return false}}
             }
             "query" | "pageToken" => {if v.as_str().is_none() || !safe_arg(s,8192) {return false}}
-            "raw" => {if s.is_empty() || mc_base64_strict(s).is_none() {return false}}
+            "raw" => {
+                if s.is_empty() || mc_base64_strict(s).is_none() {return false}
+                for j in 0..s.len() {
+                    let c=s.byte(j)
+                    if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45 || c==95 || c==61) {return false}
+                }
+            }
             "name" => {if s.trim().is_empty() || !safe_arg(s,1024) {return false}}
             "full" => {if v.as_bool().is_none() {return false}}
             "pageSize" => {if q_num(v)==0 || q_num(v)>100 {return false}}
-            "attachmentId" => {if !resource_id(s,8192) {return false}}
+            "attachmentId" => {
+                if s.is_empty() || !safe_arg(s,8192) {return false}
+                for part in s.split(".") {if part.is_empty() {return false}}
+            }
+            "threadId" => {if !s.is_empty() && !resource_id(s,256) {return false}}
             _ => {if !resource_id(s,256) {return false}}
         }
     }
     for key in allowed {
         if !q_has(p,key) && (key=="id" || key=="messageId" || key=="attachmentId" || key=="ids" || key=="name" || key=="raw" ||
+            key=="addLabelIds" || key=="removeLabelIds" ||
             (key=="threadId" && method=="gmail.threadDrafts")) {return false}
     }
     q_has(p,"accountId")

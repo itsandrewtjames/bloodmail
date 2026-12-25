@@ -39,6 +39,14 @@ fn ir_cursor(s:str) -> bool {
 
 fn ir_validate(method:str,p:std.json.Value) -> str {
     if !p.is_object() {return "invalid_params"}
+    if method=="outlook.graphSend" {
+        if !cal_rpc_fields(p,["accountId","raw"]) {return "invalid_params"}
+        let id=q_str(q_get(p,"accountId"))
+        let raw=q_str(q_get(p,"raw"))
+        if !id.starts_with("outlook:") || !safe_arg(id,1024) || raw.len()>16777216 || !m35_raw(raw).is_empty() {
+            return "invalid_params"
+        }
+    }
     if q_has(p,"requestToken") && !(q_get(p,"requestToken") is .Null) {
         if !(q_get(p,"requestToken") is .Str) {return "invalid_params"}
         let token=q_str(q_get(p,"requestToken"))

@@ -17,6 +17,7 @@ Reference revision `bb6168b` of [Omamail](../README.md), with its [keyboard guid
 
 ## Linux validation notes
 
+- An isolated Linux ARM64 build accepted synthetic calls for all 207 methods in the fork's backend API. The [CLI audit](cli/PARITY.md) distinguishes this check from the 97 upstream examples. Tests now cover Gmail draft deletion after replacement, Google invitation import and stale sequence refusal, upload storage and cleanup, cached profile isolation, and cancellation of queued messages. HEY login checks once more for a completed response if the process exits between polls.
 - The mixed-direction build passed 335 native app tests. `graphics/test-bidi` checks the rendered glyphs, mirrored brackets, font fallback and wrapping. `tests/direction-order.c` checks the visual order of 1,000 generated lines in three base directions. A private Wayland test compared copied content with the original UTF-8. A visual check confirmed that Alex 123, 14:30 and (USD 42.50) remain readable inside Arabic text. The initial frame had reversed all three.
 - Wrapped text is processed in chunks of up to 4,096 bytes at UTF-8 boundaries. Each wrapped line inherits its paragraph direction and resolves its own runs. Explicit direction controls spanning multiple lines may render differently. Full visual caret placement and partial selection across script boundaries remain unverified.
 

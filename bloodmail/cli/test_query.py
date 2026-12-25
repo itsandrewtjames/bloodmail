@@ -69,6 +69,19 @@ class QueryRpcTest(unittest.TestCase):
         self.assertNotIn("error", response, response)
         return response["result"]
 
+    def test_snapshot_and_clear_metadata(self):
+        account = "gmail:one@example.test"
+        args = {"accountId": account, "generation": self.rpc("cache.queryRestore", {"accountId": account})["generation"]}
+        labels = [{"id": "work", "name": "Work"}]
+        profile = {"email": "one@example.test"}
+        self.rpc("cache.queryLabels", dict(args, labels=labels))
+        self.rpc("cache.queryProfile", dict(args, profile=profile))
+        store = self.rpc("cache.querySnapshot", args)["store"]
+        self.assertEqual(store["labels"], labels)
+        self.assertEqual(store["profile"], profile)
+        self.assertEqual(self.rpc("cache.queryClear", args)["store"]["account"], "")
+        self.assertNotEqual(self.rpc("cache.queryRestore", {"accountId": account})["store"]["labels"], labels)
+
     def test_cache_lifecycle_isolated_persistence_and_generation(self):
         account = "gmail:one@example.test"
         generation = self.rpc("cache.queryRestore", {"accountId": account})["generation"]

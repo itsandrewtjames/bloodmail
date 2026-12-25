@@ -30,9 +30,13 @@ def executable(path, content):
     path.chmod(0o755)
 
 RUNNER = '''#!/usr/bin/python3
-import os, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 root=Path(os.environ["BLOODMAIL_ROOT"])
+if sys.argv[1:]==["outlook:fedcba9876543210","raw-send"]:
+    (root/"outlook-send").write_bytes(sys.stdin.buffer.read())
+    print('{"sent":true}')
+    sys.exit(0)
 assert sys.argv[1]=="graph:0123456789abcdef"
 env=dict(os.environ, BLOODMAIL_GRAPH_CLIENT_ID="00000000-1111-2222-3333-444444444444",
          BLOODMAIL_GRAPH_ACCOUNT="sender@example.org", BLOODMAIL_MS_PROFILE="graph:0123456789abcdef")
@@ -108,6 +112,8 @@ if u.path.endswith("/$value"):
     Path(values["output"]).write_bytes((root/"mime").read_bytes())
     print("\\n200",end="");sys.exit(0)
 if u.path.endswith("/sendMail"): print("\\n202",end="");sys.exit(0)
+if u.path.endswith("/move"):
+    (root/"last-move").write_text(values.get("data-raw",values.get("data-binary","")))
 if method=="POST" and (u.path.endswith("/messages") or u.path.endswith("/createReply")):
     answer({"id":"AAMkDraft1234567","isDraft":True},201)
 if method in ("PATCH","DELETE") or u.path.endswith("/move"):
@@ -135,6 +141,7 @@ class M365Rpc(unittest.TestCase):
             package=stage/group/"package.blood"
             package.write_text(package.read_text().replace('toolchain: "0.0.19"', ''))
         shutil.copy2(ROOT/"imap/transport.c",stage/"imap/transport.c")
+        shutil.copy2(ROOT/"cli/imap_rpc_worker.py",stage/"cli/imap_rpc_worker.py")
         (stage/"workspace.blood").write_text('Workspace {members:["cli","providers","imap","codecs"],toolchain:"0.0.19"}\n')
         for group,entry in (("cli","mailcli.main"),("providers","bloodmail_provider.main"),("imap","bloodmail_imap.main")):
             args=["blood","build","--release",entry,"-o","fixture-bin"]
@@ -149,6 +156,7 @@ class M365Rpc(unittest.TestCase):
         self.root=Path(self.tmp.name)
         self.mail=self.root/"mail";self.mail.mkdir(mode=0o700)
         self.gmail=self.root/"gmail";self.gmail.mkdir(mode=0o700)
+        (self.root/"cli").symlink_to(self.cli.parent, target_is_directory=True)
         (self.root/"imap").mkdir()
         (self.root/"imap/bloodmail-imap").symlink_to(self.imap)
         (self.root/"provider").symlink_to(self.provider)
@@ -165,8 +173,8 @@ class M365Rpc(unittest.TestCase):
                   "XDG_DATA_HOME":str(self.root),"TMPDIR":str(self.root),"LD_LIBRARY_PATH":os.environ.get("LD_LIBRARY_PATH","")}
 
     def rpc(self,*requests):
-        lines="".join(json.dumps({"jsonrpc":"2.0","id":i,"method":"m365."+method,
-                                   "params":dict(accountId=ACCOUNT,**params)})+"\n"
+        lines="".join(json.dumps({"jsonrpc":"2.0","id":i,"method":method if "." in method else "m365."+method,
+                                   "params":{"accountId":ACCOUNT,**params}})+"\n"
                       for i,(method,params) in enumerate(requests))
         p=subprocess.run([self.cli,"serve"],input=lines,text=True,capture_output=True,env=self.env,timeout=180,check=True)
         frames=[json.loads(line) for line in p.stdout.splitlines()]
@@ -222,6 +230,37 @@ class M365Rpc(unittest.TestCase):
         self.assertTrue(any(c["method"]=="PATCH" for c in calls))
         self.assertTrue(any(c["url"].endswith("/createReply") for c in calls))
         self.assertTrue(any(c["url"].endswith("/sendMail") for c in calls))
+
+    def test_untrash_and_invalidate(self):
+        untrash,invalidated=self.rpc(("untrash",dict(ids=[encode_id(GRAPH_ID)])),("invalidate",{}))
+        self.assertEqual(untrash["result"]["succeededIds"],[encode_id(GRAPH_ID)],untrash)
+        self.assertEqual(invalidated["result"],{"invalidated":True},invalidated)
+        self.assertEqual(json.loads((self.root/"last-move").read_text()),{"destinationId":"folder-inbox"})
+        before=(self.root/"http-calls").read_text()
+        rejected=self.rpc(("invalidate",dict(accountId="invalid")))[0]
+        self.assertEqual(rejected["error"]["code"],-32602,rejected)
+        self.assertEqual((self.root/"http-calls").read_text(),before)
+        read=self.rpc(("read",dict(id=encode_id(GRAPH_ID),full=True)))[0]
+        self.assertIn("result",read)
+
+    def test_outlook_graph_send(self):
+        profile="outlook:fedcba9876543210"
+        file=self.mail/(profile+".profile")
+        file.write_text(json.dumps({"account":ADDRESS,"work":True,"graph":True}))
+        file.chmod(0o600)
+        reply=self.rpc(("outlook.graphSend",dict(accountId="outlook:"+ADDRESS,raw=b64(MIME))))[0]
+        self.assertNotIn("error",reply,reply)
+        self.assertEqual(reply["result"],{"sent":True},reply)
+        self.assertEqual(json.loads((self.root/"outlook-send").read_text()),
+                         {"accountId":"outlook:"+ADDRESS,"raw":b64(MIME)})
+        (self.root/"outlook-send").unlink()
+        reply=self.rpc(("outlook.graphSend",dict(accountId="outlook:"+ADDRESS,raw="not base64!")))[0]
+        self.assertEqual(reply["error"]["code"],-32602,reply)
+        extra=self.rpc(("outlook.graphSend",dict(accountId="outlook:"+ADDRESS,raw=b64(MIME),extra=True)))[0]
+        self.assertEqual(extra["error"]["code"],-32602,extra)
+        wrong=self.rpc(("outlook.graphSend",dict(accountId=ACCOUNT,raw=b64(MIME))))[0]
+        self.assertEqual(wrong["error"]["code"],-32602,wrong)
+        self.assertFalse((self.root/"outlook-send").exists())
 
     def test_attachment(self):
         multipart=(b'From: sender@example.org\r\nTo: reader@example.org\r\n'

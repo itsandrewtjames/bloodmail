@@ -51,6 +51,13 @@ print(json.dumps({'id':'ok','sensitive':'hidden'}))
                 break
             time.sleep(.03)
 
+    def test_abandon_cancels_queued_messages(self):
+        self.enqueue("one")
+        self.enqueue("two")
+        rows = self.op("abandon")["snapshot"]["entries"]
+        self.assertEqual([row["state"] for row in rows], ["cancelled", "cancelled"])
+        self.assertFalse(self.log.exists())
+
     def test_undo_and_privacy(self):
         r=self.enqueue("one")
         self.assertEqual(r["snapshot"]["entries"][0]["state"],"queued")

@@ -94,13 +94,18 @@ fn hr_login_locked(method:str,base:str) -> RpcResult needs {std.sys.Fs,std.sys.E
         return RpcResult {result:"{\"running\":false}"}
     }
     if valid {
+        if result.is_empty() {
+            if (hr_login_process(base,token,pid,false,false) ?? 0)==1 {
+                return RpcResult {result:"{\"running\":true}"}
+            }
+            // The worker can commit its receipt between the first read and
+            // the process check. Collect that result before clearing state.
+            result=rpc_cache_read(result_path,32) ?? ""
+        }
         if !result.is_empty() {
             remove_file(result_path);remove_file(state_path)
             if result=="ok" {return RpcResult {result:"{\"running\":false,\"ok\":true}"}}
             return RpcResult {error:"hey_login_failed"}
-        }
-        if (hr_login_process(base,token,pid,false,false) ?? 0)==1 {
-            return RpcResult {result:"{\"running\":true}"}
         }
         remove_file(state_path)
         return RpcResult {error:"hey_login_failed"}

@@ -1,4 +1,5 @@
 """Real native provider behind the RPC server, synthetic keyring and HTTP only."""
+import base64
 import json
 from pathlib import Path
 import subprocess
@@ -43,6 +44,9 @@ class GmailRPC(unittest.TestCase):
         self.assertTrue(senders[0]["isPrimary"])
         self.assertFalse(any("pending" in a["email"] for a in senders))
         self.assertIn("drafts", drafts)
+        message = self.rpc(("read", dict(id="m1", full=True)))[0]["result"]
+        self.assertEqual(message["id"], "m1")
+        self.assertIn("payload", message)
 
     def test_queue(self):
         replies = self.rpc(("trash", dict(id="m1")), ("batchModify",
@@ -59,12 +63,102 @@ class GmailRPC(unittest.TestCase):
         self.assertTrue(req["url"].endswith("/messages/batchModify"))
         self.assertEqual(json.loads(req["body"])["ids"],["m1","m2"])
 
+    def requests_since(self, offset):
+        return [json.loads(line) for line in self.log.read_text().splitlines()[offset:]]
+
+    def request_count(self):
+        return len(self.log.read_text().splitlines())
+
+    def test_labels_create_rename_counts_delete(self):
+        Path(self.env["MOCK_LABELS"]).write_text(json.dumps([
+            {"id": "INBOX", "name": "INBOX", "type": "system", "messagesUnread": 3,
+             "messagesTotal": 20, "threadsUnread": 2},
+            {"id": "Label_1", "name": "Work", "type": "user"},
+        ]))
+        start = self.request_count()
+        labels = self.rpc(("labels", {}))[0]["result"]
+        self.assertEqual(labels[0], {"id": "INBOX", "name": "Inbox", "rawName": "INBOX",
+            "system": True, "unread": 3, "total": 20, "threadsUnread": 2})
+        created = self.rpc(("createLabel", {"name": "Work/世界"}))[0]["result"]
+        label_id = created["id"]
+        counts = self.rpc(("labelCounts", {"id": label_id}))[0]["result"]
+        self.assertEqual(counts, {"id": label_id, "unread": 2, "total": 5, "threadsUnread": 0})
+        renamed = self.rpc(("renameLabel", {"id": label_id, "name": "Work/新しい"}))[0]["result"]
+        self.assertEqual(renamed["name"], "Work/新しい")
+        self.assertEqual(self.rpc(("deleteLabel", {"id": label_id}))[0]["result"], {})
+        remaining = self.rpc(("labels", {}))[0]["result"]
+        self.assertNotIn(label_id, [label["id"] for label in remaining])
+        calls = self.requests_since(start)
+        self.assertEqual([(c["method"], c["url"].split("/users/me/")[1]) for c in calls], [
+            ("GET", "labels"), ("POST", "labels"), ("GET", "labels/" + label_id),
+            ("PATCH", "labels/" + label_id), ("DELETE", "labels/" + label_id), ("GET", "labels")])
+        self.assertEqual(json.loads(calls[1]["body"]), {
+            "name": "Work/世界", "labelListVisibility": "labelShow", "messageListVisibility": "show"})
+        self.assertEqual(json.loads(calls[3]["body"]), {"name": "Work/新しい"})
+
+    def test_attachment_and_invalidate(self):
+        start = self.request_count()
+        replies = self.rpc(("attachment", {"messageId": "m1", "attachmentId": "part.one~2"}),
+                           ("invalidate", {}), ("profile", {}))
+        self.assertEqual(replies[0]["result"], {"data": "AP8BAg", "size": 4})
+        self.assertEqual(replies[1]["result"], {"invalidated": True})
+        self.assertEqual(replies[2]["result"]["email"], "me@example.com")
+        calls = self.requests_since(start)
+        self.assertTrue(any(c["url"].endswith("/messages/m1/attachments/part.one~2") for c in calls))
+        self.assertEqual(sum(c["url"].endswith("/profile") for c in calls), 1)
+
+    def test_modify_and_untrash_settle(self):
+        start = self.request_count()
+        replies = self.rpc(("modify", {"id": "m1", "addLabelIds": ["STARRED"], "removeLabelIds": ["UNREAD"]}),
+                           ("untrash", {"id": "m2"}))
+        self.assertEqual(len(replies), 4, replies)
+        for index, method in ((0, "gmail.modify"), (2, "gmail.untrash")):
+            ticket = replies[index]["result"]["ticket"]
+            event = replies[index + 1]
+            self.assertEqual(event["method"], "gmail.settled")
+            self.assertEqual(event["params"]["method"], method)
+            self.assertEqual(event["params"]["ticket"], ticket)
+            self.assertTrue(event["params"]["ok"], event)
+        calls = self.requests_since(start)
+        self.assertEqual([(c["method"], c["url"].split("/users/me/")[1]) for c in calls],
+                         [("POST", "messages/m1/modify"), ("POST", "messages/m2/untrash")])
+        self.assertEqual(json.loads(calls[0]["body"]), {"addLabelIds": ["STARRED"], "removeLabelIds": ["UNREAD"]})
+
+    def test_save_and_update_draft_resolves_message_to_draft(self):
+        raw = lambda text: base64.urlsafe_b64encode(
+            ("From: me@example.com\r\nTo: ada@example.test\r\nSubject: Review\r\n\r\n" + text).encode()
+        ).decode().rstrip("=")
+        start = self.request_count()
+        saved = self.rpc(("saveDraft", {"raw": raw("First"), "threadId": "thread1"}))[0]["result"]
+        message_id = saved["message"]["id"]
+        updated = self.rpc(("updateDraft", {"id": message_id, "raw": raw("Second"),
+                                             "threadId": "thread1"}))[0]["result"]
+        self.assertEqual(updated["id"], saved["id"])
+        self.assertNotEqual(updated["message"]["id"], message_id)
+        calls = self.requests_since(start)
+        self.assertEqual([(c["method"], c["url"].split("/users/me/")[1]) for c in calls],
+                         [("POST", "drafts"), ("GET", "drafts?maxResults=100"), ("PUT", "drafts/" + saved["id"])])
+        self.assertEqual(json.loads(calls[0]["body"])["message"], {"raw": raw("First"), "threadId": "thread1"})
+        self.assertEqual(json.loads(calls[2]["body"])["message"], {"raw": raw("Second"), "threadId": "thread1"})
+
+        deleted = self.rpc(("deleteDraft", {"id": updated["message"]["id"]}))
+        self.assertIn("result", deleted[0], deleted)
+        last = self.requests_since(start)[-1]
+        self.assertEqual(last["method"], "DELETE")
+        self.assertTrue(last["url"].endswith("/drafts/" + saved["id"]))
+
+        repeated = self.rpc(("deleteDraft", {"id": updated["message"]["id"]}))
+        self.assertIn("result", repeated[0], repeated)
+        self.assertEqual(self.requests_since(start)[-1]["method"], "GET")
+
     def test_invalid(self):
         before = self.log.read_text()
         replies = self.rpc(("trash",dict(id="../profile")),("batchModify",dict(ids=[])),
                            ("deleteDraft",dict(id="a",extra=True)),("send",dict(raw="!")),
-                           ("read",dict(id="x",full=1)),("list",dict(pageSize=101)))
-        self.assertEqual([r["error"]["code"] for r in replies], [-32602]*6)
+                           ("read",dict(id="x",full=1)),("list",dict(pageSize=101)),
+                           ("modify",dict(id="m1")),("attachment",dict(messageId="m1",attachmentId="..")),
+                           ("send",dict(raw="aGk+")))
+        self.assertEqual([r["error"]["code"] for r in replies], [-32602]*9)
         self.assertEqual(before,self.log.read_text())
 
 

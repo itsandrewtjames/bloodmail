@@ -70,6 +70,11 @@ class OAuth(unittest.TestCase):
             host=host or f"127.0.0.1:{self.port}"
             s.sendall(f"GET /oauth2callback?{query} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
             return s.recv(2048)
+    def test_form(self):
+        response = self.rpc("form", provider="gmail", endpoint="token", body="grant_type=refresh_token&refresh_token=synthetic")
+        self.assertEqual(response["status"], 200)
+        self.assertEqual(json.loads(response["body"])["access_token"], "synthetic-access")
+
     def test_flow(self):
         flow=self.rpc("begin",**self.begin)
         self.assertNotIn("synthetic-secret",flow["url"])

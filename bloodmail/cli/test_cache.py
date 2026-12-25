@@ -1,53 +1,18 @@
-"""Disposable cache tests. The fixture has no provider implementations."""
+"""Exercise the full CLI against a disposable cache with no provider accounts."""
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import tempfile
 import unittest
 
-STUB = r'''
-namespace mailcli
-struct RpcSession {serving:bool=false}
-fn ar_begin(mut session:RpcSession,value:std.json.Value) -> Option<RpcReply> {.None}
-fn ar_collect(mut session:RpcSession,eof:bool) -> bool {true}
-fn rpc_idle(mut session:RpcSession) -> bool {true}
-fn rpc_cleanup(session:RpcSession) {}
-fn rpc_drain(mut session:RpcSession) -> bool {true}
-fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random} {
-    if method.starts_with("cache.") {return rpc_cache(method,params)}
-    RpcResult {error:"unknown_method"}
-}
-pub fn main() -> u8 {
-    provide {std.sys.Host,OAuthSocket} {
-        let args=std.os.args()
-        if args.len()>0 && args[0]=="serve" {return rpc_serve(mut RpcSession {})}
-        rpc_call(mut RpcSession {},if args.len()>0 {args[0]} else {""},true)
-    }
-}
-'''
+CLI = Path(__file__).resolve().with_name("bloodmail-cli")
 
 
 class CacheTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.build = tempfile.TemporaryDirectory(prefix="bloodmail-cache-build-")
-        cls.addClassCleanup(cls.build.cleanup)
-        root = Path(cls.build.name)
-        for source in Path(__file__).parent.glob("rpc*.blood"):
-            shutil.copy2(source, root / source.name)
-        shutil.copy2(Path(__file__).with_name("direction.blood"), root / "direction.blood")
-        for name in ("package.blood","auth_socket.blood"):
-            shutil.copy2(Path(__file__).with_name(name), root / name)
-        (root / "stub.blood").write_text(STUB)
-        subprocess.run(["blood", "build", "mailcli.main", "-o", "fixture"], cwd=root,
-                       check=True, capture_output=True)
-        cls.binary = root / "fixture"
-
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="bloodmail-cache-test-")
         self.addCleanup(self.temp.cleanup)
@@ -57,7 +22,7 @@ class CacheTest(unittest.TestCase):
                     "LD_LIBRARY_PATH":os.environ.get("LD_LIBRARY_PATH", "")}
 
     def call(self, method, params, error=None):
-        r = subprocess.run([self.binary, method], input=json.dumps(params).encode(),
+        r = subprocess.run([CLI, "call", method, "--json"], input=json.dumps(params).encode(),
                            env=self.env, capture_output=True, timeout=20)
         data = json.loads(r.stdout)
         if error is not None:
@@ -85,6 +50,10 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(self.call("cache.resourceRead", one), resource)
         self.call("cache.resourcePut", {**one,"resource":{"id":"wrong","payload":{"headers":[]}}},
                   "cache_resource_invalid")
+        self.assertEqual(self.call("cache.resourceClear", one), {"cleared":True})
+        self.assertIsNone(self.call("cache.resourceRead", one))
+        self.assertIsNotNone(self.call("cache.bodyRead", one))
+        self.call("cache.resourcePut", {**one,"resource":resource})
         self.assertEqual(self.call("cache.bodyClear", one), {"cleared":True})
         self.assertIsNone(self.call("cache.bodyRead", one))
         self.assertIsNone(self.call("cache.resourceRead", one))

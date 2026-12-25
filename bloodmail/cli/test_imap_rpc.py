@@ -35,6 +35,9 @@ class Peer:
         self.commands, self.messages, self.errors = [], [], []
         self.fail_append = False
         self.move_outcome = "ok"
+        self.raw = RAW
+        self.draft_flag = True
+        self.gmail_all = False
         self.stop = threading.Event()
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
@@ -86,24 +89,27 @@ class Peer:
                 if cmd.startswith(b"B001 LOGIN "):
                     tls.sendall(b"B001 OK login\r\n")
                 elif cmd == b"B001 CAPABILITY":
-                    tls.sendall(b"* CAPABILITY IMAP4rev1 MOVE UIDPLUS SPECIAL-USE\r\nB001 OK caps\r\n")
+                    extra = b" X-GM-EXT-1" if self.gmail_all else b""
+                    tls.sendall(b"* CAPABILITY IMAP4rev1 MOVE UIDPLUS SPECIAL-USE" + extra + b"\r\nB001 OK caps\r\n")
                 elif cmd.startswith(b"B001 LIST "):
+                    all_mail = b'* LIST (\\All) "/" "[Gmail]/All Mail"\r\n' if self.gmail_all else b""
                     tls.sendall(b'* LIST (\\HasNoChildren) "/" "INBOX"\r\n'
                                 b'* LIST (\\Sent) "/" "Sent"\r\n'
                                 b'* LIST (\\Drafts) "/" "Drafts"\r\n'
-                                b'* LIST (\\Trash) "/" "Trash"\r\nB001 OK list\r\n')
+                                b'* LIST (\\Trash) "/" "Trash"\r\n' + all_mail + b'B001 OK list\r\n')
                 elif cmd.startswith((b"B001 SELECT ", b"B001 EXAMINE ")):
                     tls.sendall(b"* OK [UIDVALIDITY 42] selected\r\nB001 OK selected\r\n")
                 elif cmd.startswith(b"B001 UID SEARCH "):
                     tls.sendall(b"* SEARCH 7\r\nB001 OK search\r\n")
                 elif cmd.startswith(b"B001 UID FETCH "):
                     if b"BODY.PEEK[" in cmd:
-                        body = RAW if b"BODY.PEEK[]" in cmd else RAW.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                        body = self.raw if b"BODY.PEEK[]" in cmd else self.raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
                         tls.sendall(b'* 1 FETCH (UID 7 FLAGS (\\Flagged) INTERNALDATE "01-Jan-2025 00:00:00 +0000" '
                                     b'RFC822.SIZE 200 BODY[] {' + str(len(body)).encode() + b"}\r\n" +
                                     body + b")\r\nB001 OK fetch\r\n")
                     else:
-                        tls.sendall(b'* 1 FETCH (UID 7 FLAGS (\\Draft) INTERNALDATE "01-Jan-2025 00:00:00 +0000")\r\n'
+                        flags = b"\\Draft" if self.draft_flag else b"\\Seen"
+                        tls.sendall(b'* 1 FETCH (UID 7 FLAGS (' + flags + b') INTERNALDATE "01-Jan-2025 00:00:00 +0000")\r\n'
                                     b"B001 OK fetch\r\n")
                 elif cmd.startswith(b"B001 STATUS "):
                     tls.sendall(b'* STATUS INBOX (UNSEEN 1 MESSAGES 1 UIDNEXT 8 UIDVALIDITY 42)\r\nB001 OK status\r\n')
@@ -234,6 +240,8 @@ class ImapRpcTest(unittest.TestCase):
         self.assertEqual(base64.urlsafe_b64decode(msg["payload"]["body"]["data"] + "=="), b"Hello\r\n")
         self.rpc("imap.messages", {**p, "ids": ["41.7:INBOX"], "full": True},
                  "imap_message_expired", -32000)
+        response = self.rpc("imap.request", {**p, "commands": ['LIST "" "*"']})
+        self.assertIn(b'* LIST', base64.urlsafe_b64decode(response["data"] + "=="))
         self.rpc("imap.request", {**p, "commands": ["NOOP\r\nDELETE \"Inbox\""]}, "Invalid params", -32602)
 
     def test_loopback_account_search_pages(self):
@@ -245,10 +253,108 @@ class ImapRpcTest(unittest.TestCase):
         self.assertEqual(first["page"]["ids"], ["42.7:Drafts", "42.7:INBOX"])
         token = first["page"]["nextPageToken"]
         self.assertTrue(token)
-        second = self.rpc("imap.list", {**p, "pageToken": token})
+        second = self.rpc("imap.listContinue", {**p, "pageToken": token})
         self.assertEqual(second["page"]["ids"], ["42.7:Sent"])
         self.rpc("imap.list", {**p, "query": "search:UNSEEN", "pageToken": token},
                  "imap_search_expired", -32000)
+
+    def test_folder_discovery_count_and_management(self):
+        peer = self.peer()
+        p = self.config(peer)
+        result = self.rpc("imap.folders", p)
+        self.assertEqual([f["name"] for f in result["folders"]], ["INBOX", "Sent", "Drafts", "Trash"])
+        self.assertEqual(result["special"]["\\sent"], "Sent")
+        self.assertEqual(result["special"]["\\drafts"], "Drafts")
+        self.assertIn("UIDPLUS", result["capabilities"])
+        self.assertEqual(self.rpc("imap.count", {**p, "labelId": "INBOX"}),
+                         {"id": "INBOX", "total": 1, "unread": 1, "threadsUnread": 1})
+        self.assertIn(b'B001 STATUS "INBOX" (MESSAGES UNSEEN)', peer.commands)
+        self.assertEqual(self.rpc("imap.createFolder", {**p, "name": "Work & Notes"}), {})
+        self.assertEqual(self.rpc("imap.renameFolder", {**p, "id": "Work & Notes", "name": "Résumé"}), {})
+        self.assertEqual(self.rpc("imap.deleteFolder", {**p, "id": "R&AOk-sum&AOk-"}), {})
+        self.assertIn(b'B001 CREATE "Work &- Notes"', peer.commands)
+        self.assertIn(b'B001 RENAME "Work & Notes" "R&AOk-sum&AOk-"', peer.commands)
+        self.assertIn(b'B001 DELETE "R&AOk-sum&AOk-"', peer.commands)
+        before = len(peer.commands)
+        self.rpc("imap.createFolder", {**p, "name": "bad\r\nDELETE INBOX"}, "Invalid params", -32602)
+        self.rpc("imap.renameFolder", {**p, "id": "bad\nname", "name": "safe"}, "Invalid params", -32602)
+        self.assertEqual(len(peer.commands), before)
+
+    def test_append_and_attachment_roundtrip(self):
+        peer = self.peer()
+        p = self.config(peer)
+        body = b"From: a@example.invalid\r\nSubject: append\r\n\r\nSynthetic\r\n"
+        result = self.rpc("imap.append", {**p, "folder": "Drafts", "flags": "draft",
+                                          "body": base64.b64encode(body).decode()})
+        self.assertEqual(base64.b64decode(result["data"]), b"")
+        self.assertEqual(peer.messages, [body])
+        self.assertIn(b'B001 APPEND "Drafts" (\\Draft) {' + str(len(body)).encode() + b"}", peer.commands)
+        empty = self.rpc("imap.append", {**p, "folder": "Sent", "flags": "seen", "body": ""})
+        self.assertEqual(base64.b64decode(empty["data"]), b"")
+        self.assertEqual(peer.messages, [body, b""])
+        self.assertIn(b'B001 APPEND "Sent" (\\Seen) {0}', peer.commands)
+        peer.raw = (b"From: a@example.invalid\r\nSubject: files\r\n"
+                    b"Content-Type: multipart/mixed; boundary=x\r\n\r\n"
+                    b"--x\r\nContent-Type: text/plain\r\n\r\nHello\r\n"
+                    b"--x\r\nContent-Type: application/octet-stream\r\n"
+                    b"Content-Disposition: attachment; filename=sample.bin\r\n"
+                    b"Content-Transfer-Encoding: base64\r\n\r\nAP+A\r\n--x--\r\n")
+        message = self.rpc("imap.messages", {**p, "ids": ["42.7:INBOX"], "full": True})["messages"][0]
+        part = message["payload"]["parts"][1]
+        self.assertEqual(part["filename"], "sample.bin")
+        attachment_id = part["body"]["attachmentId"]
+        data = self.rpc("imap.attachment", {**p, "messageId": "42.7:INBOX", "attachmentId": attachment_id})["data"]
+        self.assertEqual(base64.urlsafe_b64decode(data + "=="), b"\x00\xff\x80")
+        self.rpc("imap.attachment", {**p, "messageId": "42.7:INBOX", "attachmentId": "part:missing"},
+                 "imap_attachment_missing", -32000)
+
+    def test_modify_untrash_and_draft_delete_are_uid_scoped(self):
+        peer = self.peer()
+        p = self.config(peer)
+        self.assertEqual(self.rpc("imap.modify", {**p, "ids": ["42.7:INBOX"],
+                         "addLabelIds": ["STARRED"], "removeLabelIds": ["UNREAD"]}), {})
+        self.assertIn(b"B001 UID STORE 7 +FLAGS.SILENT (\\Seen \\Flagged)", peer.commands)
+        self.assertEqual(self.rpc("imap.untrash", {**p, "ids": ["42.7:Trash"]}), {})
+        self.assertIn(b"B001 UID STORE 7 -FLAGS.SILENT (\\Deleted)", peer.commands)
+        self.assertIn(b'B001 UID MOVE 7 "INBOX"', peer.commands)
+        self.assertEqual(self.rpc("imap.deleteDraft", {**p, "id": "42.7:Drafts"}), {})
+        self.assertIn(b"B001 UID EXPUNGE 7", peer.commands)
+        peer.commands.clear()
+        peer.draft_flag = False
+        self.rpc("imap.deleteDraft", {**p, "id": "42.7:Drafts"}, "imap_command_failed", -32000)
+        self.assertFalse(any(b"UID STORE" in c or b"UID EXPUNGE" in c for c in peer.commands))
+        self.rpc("imap.deleteDraft", {**p, "id": "41.7:Drafts"}, "imap_message_expired", -32000)
+        self.assertFalse(any(b"UID STORE" in c or b"UID EXPUNGE" in c for c in peer.commands))
+
+    def test_direct_smtp_send_uses_explicit_envelope_and_dot_stuffs(self):
+        imap, smtp = self.peer(), self.peer(smtp=True)
+        raw = b"From: sender@example.invalid\r\nTo: to@example.invalid\r\n\r\n.line\r\n"
+        result = self.rpc("smtp.send", {**self.config(imap, smtp), "from": "sender@example.invalid",
+                          "recipients": ["to@example.invalid", "hidden@example.invalid"],
+                          "body": base64.b64encode(raw).decode()})
+        self.assertEqual(result, {"sent": True})
+        self.assertIn(b"MAIL FROM:<sender@example.invalid>", smtp.commands)
+        self.assertIn(b"RCPT TO:<hidden@example.invalid>", smtp.commands)
+        self.assertIn(b"\r\n..line\r\n", smtp.messages[0])
+        self.assertEqual(imap.commands, [])
+
+    def test_direct_smtp_rejects_bare_cr_before_connection(self):
+        imap, smtp = self.peer(), self.peer(smtp=True)
+        self.rpc("smtp.send", {**self.config(imap, smtp), "from": "sender@example.invalid",
+                 "recipients": ["to@example.invalid"], "body": base64.b64encode(b"bad\rline").decode()},
+                 "Invalid params", -32602)
+        self.assertEqual(smtp.commands, [])
+        self.assertEqual(smtp.messages, [])
+
+    def test_gmail_archive_only_moves_from_inbox_to_all_mail(self):
+        peer = self.peer()
+        peer.gmail_all = True
+        p = {**self.config(peer), "addLabelIds": [], "removeLabelIds": ["INBOX"]}
+        self.assertEqual(self.rpc("imap.modify", {**p, "ids": ["42.7:INBOX"]}), {})
+        self.assertIn(b'B001 UID MOVE 7 "[Gmail]/All Mail"', peer.commands)
+        peer.commands.clear()
+        self.rpc("imap.modify", {**p, "ids": ["42.7:Sent"]}, "imap_command_failed", -32000)
+        self.assertFalse(any(b"UID MOVE" in c or b"UID STORE" in c for c in peer.commands))
 
     def test_accepted_send_is_success_even_if_sent_copy_fails(self):
         imap, smtp = self.peer(), self.peer(smtp=True)
@@ -420,7 +526,7 @@ class ImapSearchTest(unittest.TestCase):
             with self.assertRaisesRegex(worker.Failure, "imap_mutation_unconfirmed"):
                 worker.native("rpc-wire", {"writable": True, "commands": ["UID MOVE 1 \"Trash\""]})
             with self.assertRaisesRegex(worker.Failure, "imap_append_unconfirmed"):
-                worker.native("rpc-wire", {"body": "eA=="})
+                worker.native("rpc-wire", {"body": "eA==", "flags": "draft"})
 
 
 if __name__ == "__main__":
