@@ -1,7 +1,7 @@
 namespace bloodmail_imap
 
 @derive(std.Json)
-struct AttachmentInfo { part: str, name: str, contentType: str, size: u64 }
+struct AttachmentInfo { part: str, name: str, contentType: str, size: u64, contentId: str = "" }
 
 @derive(std.Json)
 struct AttachmentList { attachments: Vec<AttachmentInfo> }
@@ -77,6 +77,19 @@ fn cid_in_html(cid: str, html: str) -> bool {
     false
 }
 
+fn mime_content_id(raw: str) -> str {
+    let value = raw.trim().clone()
+    if value.starts_with("<") && value.ends_with(">") && value.len() >= 2 {
+        value = value[1..value.len()-1].clone()
+    }
+    if value.is_empty() || value.len() > 255 { return "" }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c <= 32 || c >= 127 || c == 34 || c == 39 || c == 60 || c == 62 || c == 92 { return "" }
+    }
+    value
+}
+
 fn mime_has_attachments(raw: [u8], html: str, depth: u64) -> bool {
     if depth > 16 { return false }
     let .Some(sep) = mime_separator(raw) else { return false }
@@ -128,8 +141,11 @@ fn collect_attachments(raw: [u8], prefix: str, depth: u64, mut out: Vec<Attachme
     let encoding = lower(header_value(headers, "content-transfer-encoding"))
     let .Some(data) = decode_part(body, encoding) else { return }
     let section = if prefix.is_empty() { "1" } else { prefix.clone() }
+    let content_id = if !lower(disposition).starts_with("attachment") && kind.starts_with("image/") {
+        mime_content_id(header_value(headers, "content-id"))
+    } else { "" }
     let info = AttachmentInfo { part: section, name: attachment_name(disposition, content),
-        contentType: if kind.is_empty() { "application/octet-stream" } else { kind }, size: data.len() }
+        contentType: if kind.is_empty() { "application/octet-stream" } else { kind }, size: data.len(), contentId: content_id }
     out.push(Attachment { info, data })
 }
 
@@ -159,7 +175,8 @@ fn attachments_command(id: str, requested: str, destination: str) -> u8
     if requested.is_empty() {
         let info = Vec.new<AttachmentInfo>()
         for item in attachments { info.push(item.info.clone()) }
-        output("${std.json.encode(AttachmentList { attachments: info })}\n")
+        let encoded = std.json.encode(AttachmentList { attachments: info }).replace(",\"contentId\":\"\"", "")
+        output("${encoded}\n")
         return 0
     }
     for item in attachments {
@@ -172,4 +189,17 @@ fn attachments_command(id: str, requested: str, destination: str) -> u8
         }
     }
     failure("No attachment has that part number.")
+}
+
+test "Inline image parts retain their exact content IDs and attachments do not" {
+    let raw = "Content-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\n\r\n<img src='cid:Logo%40example'>\r\n--x\r\nContent-Type: image/png; name=logo.png\r\nContent-Disposition: inline; filename=logo.png\r\nContent-ID: <Logo@example>\r\nContent-Transfer-Encoding: base64\r\n\r\nAQID\r\n--x\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=file.png\r\nContent-ID: <other>\r\n\r\nxyz\r\n--x--\r\n"
+    let parts = Vec.new<Attachment>()
+    collect_attachments(std.bytes.of_str(raw), "", 0, mut parts)
+    assert parts.len() == 2
+    assert parts[0].info.part == "2"
+    assert parts[0].info.contentId == "Logo@example"
+    assert parts[0].data.len() == 3
+    assert parts[1].info.contentId.is_empty()
+    assert mime_content_id("<bad\nvalue>").is_empty()
+    assert mime_content_id("<bad>suffix").is_empty()
 }

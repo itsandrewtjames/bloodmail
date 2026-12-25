@@ -91,6 +91,10 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
 }
 
 fn merge_mail(old: Mailbox, fresh: Mailbox) -> Mailbox {
+    merge_at(old,fresh,0)
+}
+
+fn merge_at(old:Mailbox,fresh:Mailbox,now:i64) -> Mailbox {
     let result = Mailbox {indexes:old.indexes.clone(),heyLabels:old.heyLabels.clone(),reverse:old.reverse.clone()}
     let seen = Set.new<str>()
     let prior_index=std.Map.new<str,u64>()
@@ -113,6 +117,16 @@ fn merge_mail(old: Mailbox, fresh: Mailbox) -> Mailbox {
                     row.folder=prior.folder.clone()
                     row.due=prior.due
                     row.localFolder=prior.folder!=item.folder
+                }
+                // A recent server acknowledgement can precede the search index.
+                // Only protect a disagreeing flag on this exact message.
+                if prior.readUntil>now && prior.readUntil<=now+60 && prior.unread!=item.unread {
+                    row.unread=prior.unread
+                    row.readUntil=prior.readUntil
+                }
+                if prior.starUntil>now && prior.starUntil<=now+60 && prior.starred!=item.starred {
+                    row.starred=prior.starred
+                    row.starUntil=prior.starUntil
                 }
                 if prior.localRead {row.unread=prior.unread;row.localRead=prior.unread!=item.unread}
                 if prior.localStar {row.starred=prior.starred;row.localStar=prior.starred!=item.starred}
@@ -189,7 +203,7 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
         }
         s.uploading=.None
     } else if s.job_op=="batch" {
-        finish_changes(mut s,ready,ok)
+        finish_changes(mut s,ready,ok,now)
         if !s.mail.batchToken.is_empty() {resume_changes(mut s);return}
     } else if ok && read_box(ready) is .Some(fresh) {
         let before = s.mail.clone()
@@ -200,7 +214,7 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
             s.online=true
             s.selected=0
         }
-        s.mail = merge_mail(before,fresh)
+        s.mail = merge_at(before,fresh,now)
         if persist(mut s,before) {
             if selected is .Some(previous) {
                 for pos in 0..s.rows.len() {

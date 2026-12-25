@@ -21,9 +21,50 @@ fn wrap_field(f:ui.TextField,start:u64,end:u64) -> ui.TextField {
     ui.TextField {value:f.value[start..end].clone(),rev:f.rev,selection:ui.FieldSelection {anchor,caret}}
 }
 
+// The staged UI uses this declaration metadata only for paragraph rows.
+fn paragraph_row(f:ui.TextField,start:u64,end:u64) -> ui.TextField {
+    let part=wrap_field(f,start,end)
+    part.ended_preedit=true
+    part.marked= f.selection
+    part.clause=ui.FieldSelection {anchor:start,caret:end}
+    if f.selection.caret>=start && (f.selection.caret<end || end==f.value.len()) {
+        part.marked_line=f.value.clone()
+    }
+    part
+}
+
+fn paragraph_selection(f:ui.TextField,offset:u64,c:ui.FieldChange) -> ui.FieldSelection {
+    if offset>f.value.len() || c.selection.anchor>f.value.len()-offset || c.selection.caret>f.value.len()-offset {
+        return f.selection
+    }
+    let local=ui.FieldSelection {anchor:offset+c.selection.anchor,caret:offset+c.selection.caret}
+    let last=std.num.max(local.anchor,local.caret)
+    let expected=std.num.clamp(f.selection.anchor,offset,last)
+    if local.caret==f.selection.caret && local.anchor==expected {f.selection} else {local}
+}
+
+fn paragraph_navigate(mut f:ui.TextField,selection:ui.FieldSelection,command:str) -> bool {
+    if !command.starts_with("paragraph-nav:") {return false}
+    let parts=command.split(":")
+    if parts.len()!=4 {return false}
+    if parts[1]=="all" {f.select_all();return true}
+    let right=parts[2]=="right"
+    let extend=parts[3]=="shift"
+    let unit=if parts[1]=="word" {ui.CaretUnit.Word} else if parts[1]=="line" {ui.CaretUnit.Line} else {ui.CaretUnit.Grapheme}
+    let next=if !extend && !selection.empty() && unit is .Grapheme {
+        if right {selection.end()} else {selection.start()}
+    } else {
+        ui.edit_step(std.bytes.of_str(f.value),0,f.value.len(),selection.caret,right,unit)
+    }
+    f.select(if extend {selection.anchor} else {next},next)
+    true
+}
+
 fn paragraph_change(mut f:ui.TextField,offset:u64,c:ui.FieldChange) {
     if offset>f.value.len() || c.selection.anchor>f.value.len()-offset || c.selection.caret>f.value.len()-offset {return}
-    let selection=ui.FieldSelection {anchor:c.selection.anchor+offset,caret:c.selection.caret+offset}
+    if c.basis is .Some(rev) && rev!=f.rev {return}
+    let selection=paragraph_selection(f,offset,c)
+    if c.operation is .Select && paragraph_navigate(mut f,selection,c.text) {return}
     let _=f.apply_change(ui.FieldChange {selection,operation:c.operation,text:c.text.clone(),basis:c.basis,time_ns:c.time_ns})
 }
 
@@ -63,7 +104,7 @@ fn wrapped_paragraph(mut v:ui.View<Msg>,i:u64,f:ui.TextField,style:ui.StyleId,fo
         let offset=start
         let active=f.selection.caret>=offset && (f.selection.caret<end || end==f.value.len())
         let key=if active {"line-${i}"} else {"wrap-${i}-${offset}"}
-        let part=wrap_field(f,offset,end)
+        let part=paragraph_row(f,offset,end)
         v.text_field(key,if i==0 && offset==0 {"Write a message"} else {""},part,ui.FieldSpec {style,h:.Fixed {pt:23.0}},{move c => Msg.Paragraph(i,offset,move c)})
         start=end
     }
@@ -83,6 +124,21 @@ test "soft wrapping keeps Unicode intact and edits in paragraph coordinates" {
     assert rebuilt==value
     paragraph_change(mut f,offset,ui.FieldChange {operation:.Type,selection:ui.FieldSelection {},text:"!",basis:.Some(part.rev)})
     assert f.value=="${value[0..offset]}!${value[offset..]}"
+}
+
+test "paragraph navigation extends and replaces selections across visual rows" {
+    let f=ui.TextField {}
+    f.set("Café alpha beta")
+    f.select(5,5)
+    paragraph_change(mut f,5,ui.FieldChange {operation:.Select,text:"paragraph-nav:grapheme:right:shift",selection:ui.FieldSelection {}})
+    assert f.selection.anchor==5 && f.selection.caret==6
+    paragraph_change(mut f,6,ui.FieldChange {operation:.Select,text:"paragraph-nav:grapheme:right:shift",selection:ui.FieldSelection {}})
+    assert f.selection.anchor==5 && f.selection.caret==7
+    paragraph_change(mut f,6,ui.FieldChange {operation:.Type,text:"!",selection:ui.FieldSelection {anchor:0,caret:1}})
+    assert f.value=="Café!lpha beta"
+    paragraph_change(mut f,0,ui.FieldChange {operation:.Select,text:"paragraph-nav:all:right:plain",
+        selection:ui.FieldSelection {anchor:6,caret:6}})
+    assert f.selected()==f.value
 }
 
 struct ParagraphPaste {
@@ -111,8 +167,9 @@ fn paste_paragraphs(mut s:State,index:u64,offset:u64,change:ui.FieldChange) -> b
     let current=s.lines[index]
     if change.basis is .Some(rev) && rev!=current.rev {return false}
     if offset>current.value.len() || change.selection.end()>current.value.len()-offset {return false}
-    let prefix=current.value[0..offset+change.selection.start()].clone()
-    let suffix=current.value[offset+change.selection.end()..].clone()
+    let selection=paragraph_selection(current,offset,change)
+    let prefix=current.value[0..selection.start()].clone()
+    let suffix=current.value[selection.end()..].clone()
     let chunks=text.split("\n")
     let lines=Vec.new<ui.TextField>()
     let styles=Vec.new<str>()
@@ -149,4 +206,13 @@ test "multiline paste splits only hard breaks and supports undo" {
     assert state.line==2 && state.lines[2].selection.caret==7
     assert paste_paragraphs(mut state,2,0,ui.FieldChange {operation:.Undo,selection:ui.FieldSelection {}})
     assert body_text(state)=="Before after" && state.styles[0]=="Bold"
+}
+
+test "multiline paste replaces a selection spanning visual rows" {
+    let state=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    body_set(mut state,"first second third")
+    state.lines[0].select(3,12)
+    let change=ui.FieldChange {operation:.Paste,text:"A\nB",selection:ui.FieldSelection {anchor:0,caret:5}}
+    assert paste_paragraphs(mut state,0,7,change)
+    assert body_text(state)=="firA\nB third"
 }

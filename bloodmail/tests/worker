@@ -29,7 +29,7 @@ case "$*" in
     "gmail login") test -e "$XDG_DATA_HOME/client" ;;
     "graph login") echo 'Open https://microsoft.com/devicelogin and enter ABC-1234' >&2 ;;
     "gmail --account reader@example.test draft-send draft-7") jq -e '(.draftId|not) and .body=="Reviewed"' >"$XDG_DATA_HOME/accepted" ;;
-    "gmail --account reader@example.test sync Label_4") echo '{"messages":[{"id":"abc","date":"2026-12-23","labelIds":["Label_4"]}]}' ;;
+    "gmail --account reader@example.test sync Label_4") echo '{"messages":[{"id":"abc","readUntil":555,"starUntil":555,"localRead":true,"localStar":true,"localFolder":true,"due":33,"date":"2026-12-23","labelIds":["Label_4"]}]}' ;;
     "gmail --account reader@example.test labels") echo '{"labels":[{"id":"Label_4","name":"Studio"}]}' ;;
     "gmail --account reader@example.test label msg-7 add Label_4") echo '{"ok":true}' ;;
     "gmail --account reader@example.test move msg-7 Label_4 Label_3") echo '{"ok":true,"id":"msg-7"}' ;;
@@ -66,6 +66,7 @@ jq -e '.messages[0] | .draftId=="draft-7" and .account=="gmail:reader@example.te
 echo Label_4 >"$dir/job-804.request"
 "$tmp/worker" 804 sync-box gmail:reader@example.test
 jq -e '.messages[0].account=="gmail:reader@example.test" and .messages[0].labelIds==["Label_4"]' "$dir/job-804.ready"
+jq -e '.messages[0] | ([.readUntil,.starUntil,.localRead,.localStar,.localFolder,.due] | all(.==null))' "$dir/job-804.ready"
 "$tmp/worker" 8 labels gmail:reader@example.test
 jq -e '.labels[0].name=="Studio"' "$dir/job-8.ready"
 echo '{"id":"msg-7","action":"add","label":"Label_4"}' >"$dir/job-9.request"

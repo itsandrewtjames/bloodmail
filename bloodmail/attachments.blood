@@ -2,6 +2,7 @@ namespace bloodmail
 
 @derive(std.Json)
 struct AttachmentPart {
+    contentId:str=""
     part: str
     name: str
     contentType: str
@@ -63,7 +64,7 @@ struct AttachmentState {
 }
 
 enum AttachmentMsg {
-    Open, Close, Select(u64), Destination(ui.FieldChange), Save, ReviewInvite(u64), InviteAnswer(str), ConfirmInvite, CancelInvite
+    Open, InlineImages, Close, Select(u64), Destination(ui.FieldChange), Save, ReviewInvite(u64), InviteAnswer(str), ConfirmInvite, CancelInvite
 }
 
 fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -92,6 +93,7 @@ fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.s
 
 fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     match move msg {
+        .InlineImages => { if !preview_open_inline(mut s) { s.attachments.notice = "Inline images unavailable." } }
         .Open => {
             if !s.attachments.job.is_empty() { s.notice = "Wait for the attachment operation to finish."; return }
             if s.rows.is_empty() || s.selected >= s.rows.len() { return }
@@ -207,6 +209,9 @@ fn render_attachments(s: State, mut v: ui.View<Msg>) {
     v.scroll("parts-content", ui.Box {w:.Fill,h:.Fill,gap:9.0}) { mut v =>
         if !s.attachments.notice.is_empty() { v.text_box("notice",s.attachments.notice,.Fill,.Hug,hint) }
         if !s.attachments.items.is_empty() {
+            if preview_inline_available(s) {
+                v.button_box("inline-images","Preview inline images…",.Fill,.Hug,button,.Parts(.InlineImages))
+            }
             v.text_box("heading","Choose a file",.Fill,.Hug,label)
             for i in 0..s.attachments.items.len() {
                 let item = s.attachments.items[i]

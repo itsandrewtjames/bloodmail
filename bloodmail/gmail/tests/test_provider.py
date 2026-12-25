@@ -200,6 +200,16 @@ def fake_curl():
             result["payload"]["headers"].extend([
                 {"name": "List-Unsubscribe", "value": "<mailto:list@example.com>,\r\n <https://example.com/unsubscribe>"},
                 {"name": "List-Unsubscribe-Post", "value": "List-Unsubscribe=One-Click"}])
+        if os.environ.get("MOCK_INLINE") and not matching:
+            result["payload"]["parts"].extend([
+                {"partId":"2", "mimeType":"image/png", "headers":[{"name":"Content-ID","value":"<Logo@example>"}],
+                 "body":{"attachmentId":"inline1", "size":4}},
+                {"partId":"3", "mimeType":"image/png", "headers":[{"name":"Content-ID","value":"<small@example>"}],
+                 "body":{"data":b64(b"PNG!"), "size":4}},
+                {"partId":"4", "mimeType":"image/png", "filename":"file.png", "headers":[
+                    {"name":"Content-ID","value":"<file@example>"},
+                    {"name":"Content-Disposition","value":"attachment"}], "body":{"attachmentId":"file1", "size":4}},
+            ])
     elif url.endswith("/messages/send"):
         result = {"id": "sent1", "threadId": "thread1"}
     elif url.endswith(("/modify", "/trash", "/untrash")):
@@ -571,6 +581,20 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(dest.stat().st_mode & 0o077, 0)
         self.cli("download", "m1", "att1", str(dest), ok=False)
         self.assertEqual(dest.read_bytes(), bytes([0, 255, 1, 2]))
+
+    def test_inline_image_metadata_and_embedded_download(self):
+        self.connect()
+        self.env["MOCK_INLINE"] = "1"
+        items = json.loads(self.cli("attachments", "m1").stdout)["attachments"]
+        by_id = {item["id"]: item for item in items}
+        self.assertEqual(by_id["inline1"]["contentId"], "Logo@example")
+        self.assertEqual(by_id["inline~3"]["contentId"], "small@example")
+        self.assertEqual(by_id["file1"]["contentId"], "")
+        destination = self.root / "inline.png"
+        self.cli("download", "m1", "inline~3", str(destination))
+        self.assertEqual(destination.read_bytes(), b"PNG!")
+        self.cli("download", "m1", "inline~4", str(self.root / "blocked"), ok=False)
+        self.assertFalse((self.root / "blocked").exists())
 
     def test_send_and_draft_with_attachments(self):
         self.connect()

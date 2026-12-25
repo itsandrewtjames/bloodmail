@@ -1,7 +1,7 @@
 namespace bloodmail_provider
 
 @derive(std.Json)
-struct PartInfo { part: str, name: str, contentType: str, size: u64 }
+struct PartInfo { part: str, name: str, contentType: str, size: u64, contentId: str = "" }
 
 @derive(std.Json)
 struct PartList { attachments: Vec<PartInfo> }
@@ -9,7 +9,10 @@ struct PartList { attachments: Vec<PartInfo> }
 struct ProviderPart { info: PartInfo, locator: str }
 
 @derive(std.Json)
-struct GraphPart { id: str, name: Option<str> = .None, contentType: Option<str> = .None, size: u64 }
+struct GraphPart {
+    id: str, name: Option<str> = .None, contentType: Option<str> = .None, size: u64,
+    isInline: Option<bool> = .None, contentId: Option<str> = .None
+}
 
 @derive(std.Json)
 struct GraphParts { value: Vec<GraphPart> }
@@ -17,7 +20,8 @@ struct GraphParts { value: Vec<GraphPart> }
 @derive(std.Json)
 struct JmapPart {
     partId: Option<str> = .None, blobId: Option<str> = .None,
-    name: Option<str> = .None, r#type: str = "", size: u64 = 0
+    name: Option<str> = .None, r#type: str = "", size: u64 = 0,
+    cid: Option<str> = .None, disposition: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -28,12 +32,24 @@ struct JmapParts { list: Vec<JmapPartsEmail>, notFound: Vec<str> = [] }
 
 struct PartsSource { parts: Vec<ProviderPart>, endpoint: str, origin: str, account: str, token: str, graph: bool }
 
-fn add_part(mut parts: Vec<ProviderPart>, id: str, name: str, mime: str, size: u64, locator: str) -> bool {
+fn provider_content_id(raw: str, mime: str, inline: bool) -> str {
+    if !inline || !std.text.ascii_lower_str(mime).starts_with("image/") { return "" }
+    let value = raw.trim().clone()
+    if value.starts_with("<") && value.ends_with(">") && value.len() >= 2 { value = value[1..value.len()-1].clone() }
+    if value.is_empty() || value.len() > 255 { return "" }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c <= 32 || c >= 127 || c == 34 || c == 39 || c == 60 || c == 62 || c == 92 { return "" }
+    }
+    value
+}
+
+fn add_part(mut parts: Vec<ProviderPart>, id: str, name: str, mime: str, size: u64, locator: str, cid: str) -> bool {
     if !valid_message_id(id) || !valid_message_id(locator) || parts.len() >= 100 { return false }
     for part in parts { if part.info.part == id { return false } }
     let info = PartInfo {
         part: id.clone(), name: if name.is_empty() { "attachment" } else { name.clone() },
-        contentType: if mime.is_empty() { "application/octet-stream" } else { mime.clone() }, size
+        contentType: if mime.is_empty() { "application/octet-stream" } else { mime.clone() }, size, contentId: cid.clone()
     }
     parts.push(ProviderPart { info, locator: locator.clone() })
     true
@@ -42,7 +58,7 @@ fn add_part(mut parts: Vec<ProviderPart>, id: str, name: str, mime: str, size: u
 fn graph_parts(id: str) -> Option<PartsSource> needs { std.sys.Env, std.sys.Process } {
     let .Some(token) = graph_token() else { return .None }
     let base = std.text.join(["https://graph.microsoft.com/v1.0/me/messages/", graph_escape(id), "/attachments"], "")
-    let url = std.text.join([base.clone(), "?$$top=100&$$select=id,name,contentType,size"], "")
+    let url = std.text.join([base.clone(), "?$$top=100&$$select=id,name,contentType,size,isInline,contentId"], "")
     let parts = Vec.new<ProviderPart>()
     for _ in 0..100 {
         let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\"") else { return .None }
@@ -54,8 +70,10 @@ fn graph_parts(id: str) -> Option<PartsSource> needs { std.sys.Env, std.sys.Proc
             if kind is .Some(t) {
                 if t != "#microsoft.graph.fileAttachment" { continue }
             }
+            let mime = row.contentType ?? ""
+            let cid = provider_content_id(row.contentId ?? "", mime, row.isInline ?? false)
             if !add_part(mut parts, row.id.clone(), (row.name ?? "").clone(),
-                (row.contentType ?? "").clone(), row.size, row.id.clone()) { return .None }
+                mime, row.size, row.id.clone(), cid) { return .None }
         }
         let .Some(next) = graph_next(raw, base) else {
             return .Some(PartsSource { parts, endpoint: base, origin: "https://graph.microsoft.com", account: "", token, graph: true })
@@ -87,7 +105,8 @@ fn jmap_parts(id: str) -> Option<PartsSource> needs { std.sys.Env, std.sys.Proce
     for row in result.list[0].attachments {
         let .Some(part) = row.partId else { return .None }
         let .Some(blob) = row.blobId else { return .None }
-        if !add_part(mut parts, part, (row.name ?? "").clone(), row.r#type, row.size, blob) { return .None }
+        let cid = provider_content_id(row.cid ?? "", row.r#type, std.text.ascii_lower_str(row.disposition ?? "") != "attachment")
+        if !add_part(mut parts, part, (row.name ?? "").clone(), row.r#type, row.size, blob, cid) { return .None }
     }
     .Some(PartsSource { parts, endpoint: template, origin: base, account, token, graph: false })
 }
@@ -197,7 +216,7 @@ fn provider_parts(provider: str, action: str, id: str, requested: str, destinati
     if action == "parts" {
         let info = Vec.new<PartInfo>()
         for part in source.parts { info.push(part.info.clone()) }
-        return emit(std.json.encode(PartList { attachments: info }))
+        return emit(std.json.encode(PartList { attachments: info }).replace(",\"contentId\":\"\"", ""))
     }
     if action == "attachment" {
         for part in source.parts {

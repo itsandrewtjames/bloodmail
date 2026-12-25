@@ -415,10 +415,21 @@ fn jmap_identity_primary(identity: Identity, configured: str) -> bool {
         (jmap_identity_email(configured) && ascii_lower(identity.email) == ascii_lower(configured)))
 }
 
+fn jmap_identities_valid(identities: Identities) -> bool {
+    if identities.list.is_empty() || identities.list.len() > 1000 { return false }
+    let ids = Set.new<str>()
+    let emails = Set.new<str>()
+    for identity in identities.list {
+        if !valid_message_id(identity.id) || !jmap_identity_email(identity.email) ||
+            !ids.insert(identity.id.clone()) || !emails.insert(ascii_lower(identity.email)) { return false }
+    }
+    true
+}
+
 fn jmap_select_identity(identities: Identities, requested: str, configured: str) -> Option<Identity> {
     if !requested.is_empty() && !jmap_identity_email(requested) { return .None }
+    if !jmap_identities_valid(identities) { return .None }
     let found = Option.None<Identity>
-    if identities.list.len() > 1000 { return .None }
     for candidate in identities.list {
         let matches = if !requested.is_empty() {
             ascii_lower(candidate.email) == ascii_lower(requested)
@@ -445,13 +456,11 @@ fn jmap_send_as() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let .Some(response) = jmap_call(session.apiUrl, token, "Identity/get",
         std.json.encode(AccountArgs { accountId: account.clone() })) else { return failed() }
     let .Some(identities) = jmap_response<Identities>(response, "Identity/get") else { return failed() }
-    if identities.list.len() > 1000 { return failed() }
+    if !jmap_identities_valid(identities) { return failed() }
     let configured = std.sys.Env.var("BLOODMAIL_JMAP_IDENTITY") ?? ""
     let primary = jmap_select_identity(identities, "", configured)
     let rows = Vec.new<JmapSender>()
-    let seen = Set.new<str>()
     for identity in identities.list {
-        if !valid_message_id(identity.id) || !jmap_identity_email(identity.email) || !seen.insert(ascii_lower(identity.email)) { return failed() }
         let name = (identity.name ?? "").trim()
         let reply = ""
         if identity.replyTo is .Some(addresses) {
@@ -569,7 +578,9 @@ fn jmap_compose(action: str, input: SendInput, files: Vec<Attachment>, stamp: Op
     let .Some(bcc) = jmap_addresses(input.bcc) else { return 2 }
     let .Some(attachments) = jmap_attachments(session, account, token, files) else { return failed() }
     let from = Vec.new<Address>()
-    from.push(Address { name: selected.name, email: selected.email })
+    let name = (selected.name ?? "").trim()
+    let safe_name: Option<str> = if !name.is_empty() && name.len() <= 256 && compose_header(name) { .Some(name) } else { .None }
+    from.push(Address { name: safe_name, email: selected.email })
     let html_part = if input.htmlBody.is_empty() { "" } else {
         ",\"htmlBody\":[{\"partId\":\"html\",\"type\":\"text/html\"}]"
     }

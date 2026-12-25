@@ -330,6 +330,7 @@ Path(str(job) + ".ready").write_text(json.dumps(receipt))
         updated = json.loads(self.cache.read_text())["messages"][0]
         self.assertEqual(len(updated["body"]), 2_000_000)
         self.assertFalse(updated["unread"])
+        self.assertGreater(updated["readUntil"], 0)
 
     def test_invalid_worker_receipts_never_change_cached_messages(self):
         self.fake_worker("empty")

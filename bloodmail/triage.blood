@@ -4,7 +4,7 @@ namespace bloodmail
 struct Change {account:str,id:str,verb:str,inverse:str=""}
 
 @derive(std.Json)
-struct Changes {items:Vec<Change> = []}
+struct Changes {items:Vec<Change> = [],automatic:bool=false,allRead:bool=false}
 
 @derive(std.Json)
 struct Moved {index:u64,id:str}
@@ -87,7 +87,8 @@ fn start_changes(mut s:State,changes:Changes) needs {std.sys.Env,std.sys.Fs,std.
         return
     }
     s.undo=.None
-    s.notice="Updating ${changes.items.len()} messages…"
+    s.conversation_state=conversation_flags(s.mail)
+    if !changes.automatic {s.notice="Updating ${changes.items.len()} messages…"}
 }
 
 fn resume_changes(mut s:State) needs {std.sys.Env} {
@@ -101,6 +102,10 @@ fn resume_changes(mut s:State) needs {std.sys.Env} {
 struct BatchReconciliation {mail:Mailbox,count:u64,total:u64,stale:bool}
 
 fn reconcile_batch(move incoming:Mailbox,move receipt:Applied) -> BatchReconciliation {
+    reconcile_at(move incoming,move receipt,0)
+}
+
+fn reconcile_at(move incoming:Mailbox,move receipt:Applied,now:i64) -> BatchReconciliation {
     let mail=move incoming
     let applied=move receipt
     let changes=mail.batch.clone()
@@ -131,9 +136,11 @@ fn reconcile_batch(move incoming:Mailbox,move receipt:Applied) -> BatchReconcili
         if op=="star" || op=="unstar" {
             mail.messages[i].starred=op=="star"
             mail.messages[i].localStar=false
+            mail.messages[i].starUntil=now+60
         } else if op=="read" || op=="unread" {
             mail.messages[i].unread=op=="unread"
             mail.messages[i].localRead=false
+            mail.messages[i].readUntil=now+60
         } else {
             if imap_move_change(change) {
                 let new_id=moved.get_cloned(j) ?? ""
@@ -162,20 +169,21 @@ fn reconcile_batch(move incoming:Mailbox,move receipt:Applied) -> BatchReconcili
     }
     mail.batch=Changes {}
     mail.batchToken=""
-    mail.reverse=move undo
+    if !changes.automatic && !changes.allRead {mail.reverse=move undo}
     BatchReconciliation {mail:move mail, count, total, stale:!stale.is_empty()}
 }
 
-fn finish_changes(mut s:State,ready:str,ok:bool) needs {std.sys.Fs} {
+fn finish_changes(mut s:State,ready:str,ok:bool,now:i64) needs {std.sys.Fs} {
     let applied=if ok {try {
         let data=std.sys.Fs.read_regular_bounded_nofollow(ready,4194304)?
         std.json.decode<Applied>(data.to_str()?)?
     } catch { _ => Applied {indexes:[]} }} else {Applied {indexes:[]}}
     let before=s.mail.clone()
-    let result=reconcile_batch(move s.mail,move applied)
+    let result=reconcile_at(move s.mail,move applied,now)
     s.mail=result.mail
     s.undo=.None
     if persist(mut s,before) {
+        if before.batch.automatic && result.count==result.total {return}
         s.notice=if result.stale {"Confirmed ${result.count} of ${result.total}. Refresh affected folders to reconcile moved messages."}
             else if result.count==result.total {"Updated ${result.count} on server"} else {"Confirmed ${result.count} of ${result.total}. Refresh before retrying."}
     }

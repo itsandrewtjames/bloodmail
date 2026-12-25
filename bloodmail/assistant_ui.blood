@@ -440,18 +440,21 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
     let text = ink(mut v, p.text, 14.0, false)
     let btn = control(mut v, p, false)
     let selected = control(mut v, p, true)
-    let field = v.style(ui.Style {bg:.Some(p.surface),color:.Some(p.text),text_align:.Some(.Left),radius:7.0,pad:ui.Insets.xy(12.0,7.0),font:ui.Font {size_pt:14.0}})
+    let field = v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),text_align:.Some(.Left),radius:7.0,pad:ui.Insets.xy(12.0,7.0),font:ui.Font {size_pt:14.0}})
     v.text_box("privacy",if s.editor_context.is_some() {"Sending shares your subject, typed body and chat with the selected CLI. Attachments and quoted history stay out."} else {"Sending shares the selected message and chat with the chosen CLI provider."},.Fill,.Hug,hint)
     if s.editor_context.is_none() && (s.rows.is_empty() || s.selected >= s.rows.len()) {
         v.text_box("empty","Select a message first.",.Fill,.Hug,text)
         return
     }
     let .Some(m)=assistant_context(s) else {return}
-    v.text_box("source","${m.sender} · ${m.subject}",.Fill,.Hug,text)
-    v.row("agents",ui.Box {w:.Fill,gap:8.0}) { mut v =>
+    v.text_box("source",clipped("${m.sender} · ${m.subject}",if v.width()<500.0 {65} else {132}),.Fill,.Hug,text)
+    let compact=v.width()<500.0
+    let agent_btn=v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),font:ui.Font {size_pt:13.0},pad:ui.Insets.xy(4.0,8.0),text_align:.Some(.Center),radius:6.0,hover_bg:.Some(blend(p.bg,p.text,0.1))})
+    let agent_selected=v.style(ui.Style {bg:.Some(p.accent),color:.Some(p.bg),font:ui.Font {size_pt:13.0},pad:ui.Insets.xy(4.0,8.0),text_align:.Some(.Center),radius:6.0})
+    v.row("agents",ui.Box {w:.Fill,gap:4.0}) { mut v =>
         for agent in ["system", "opencode", "codex", "claude"] {
-            let name=if agent=="system" {"System default"} else if agent=="opencode" {"OpenCode"} else if agent=="codex" {"Codex"} else {"Claude"}
-            v.button_box(agent,name,.Hug,.Hug,if s.assistant.agent == agent {selected} else {btn},.AssistantAgent(agent.clone()))
+            let name=if agent=="system" {if compact {"System"} else {"System default"}} else if agent=="opencode" {"OpenCode"} else if agent=="codex" {"Codex"} else {"Claude"}
+            v.button_box(agent,name,.Fill,.Hug,if s.assistant.agent == agent {agent_selected} else {agent_btn},.AssistantAgent(agent.clone()))
         }
     }
     v.row("model",ui.Box {w:.Fill,gap:8.0}) {mut v =>
@@ -507,7 +510,7 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
-    v.text_field("question","Ask about this message or enter a local command",s.assistant.question,ui.FieldSpec {style:field,h:.Fixed {pt:56.0}},{move c => Msg.AssistantEdit(move c)})
+    v.text_field("question",if s.editor_context.is_some() {"Ask about this draft"} else {"Ask about this message"},s.assistant.question,ui.FieldSpec {style:field,h:.Fixed {pt:56.0}},{move c => Msg.AssistantEdit(move c)})
     if s.assistant.job.is_empty() {
         if s.assistant.page=="history-chat" {
             v.row("history-actions",ui.Box {w:.Fill,gap:7.0}) {mut v =>

@@ -30,6 +30,7 @@ struct MonthState {
     answer: str = ""
     error: str = ""
     undo: Option<CalendarUndo> = .None
+    drag: Option<CalendarDrag> = .None
 }
 
 fn local_day() -> std.time.Date needs { std.sys.Clock } {
@@ -303,6 +304,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
     let date=std.time.format_date(day)
     let text=ink(mut v,s.theme.text,14.0,false)
     if s.panel=="Month" {
+        calendar_drag_preview(s,mut v,hint)
         if s.month.undo is .Some(change) {
             v.row("calendar-undo",ui.Box {w:.Fill,gap:5.0,align:.Center}) {mut v =>
                 v.text_box("changed","Changed ${change.before.title}",.Fill,.Hug,hint)
@@ -326,15 +328,34 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
         v.row("week",ui.Box {w:.Fill,gap:3.0}) {mut v =>
             for name in ["Mo","Tu","We","Th","Fr","Sa","Su"] { v.text_box(name,name,.Fill,.Hug,weekday) }
         }
-        for w in 0..6u64 {
-            v.row("week-${w}",ui.Box {w:.Fill,gap:3.0}) {mut v =>
-                for d in 0..7u64 {
-                    let n=std.time.add_days(start,(7*w+d).to_i64())
-                    let key=std.time.format_date(n)
-                    let marked=false
-                    for e in s.month.rows {if month_contains_day(e,n) {marked=true;break}}
-                    if n.month!=day.month { v.spacer(key,.Fill,.Fixed {pt:27.0}) }
-                    else { v.button_box(key,"${n.day.to_i64()}",.Fill,.Fixed {pt:27.0},if key==date {active} else if marked {busy} else {cell},.Day(n)) }
+        let heights=Vec.new<i64>()
+        for w in 0..6u64 {heights.push(calendar_month_week_height(s.month.rows,start,w))}
+        v.scroll("month-grid",ui.Box {w:.Fill,h:.Fixed {pt:340.0},gap:3.0}) {mut v =>
+            for w in 0..6u64 {
+                v.row("week-${w}",ui.Box {w:.Fill,h:.Fixed {pt:heights[w].to_f32()},gap:3.0,align:.Start}) {mut v =>
+                    for d in 0..7u64 {
+                        let n=std.time.add_days(start,(7*w+d).to_i64())
+                        let key=std.time.format_date(n)
+                        let marked=false
+                        for e in s.month.rows {if month_contains_day(e,n) {marked=true;break}}
+                        v.col("cell-${d}",ui.Box {w:.Fill,h:.Fixed {pt:heights[w].to_f32()},gap:3.0}) {mut v =>
+                            if n.month!=day.month {v.spacer(key,.Fill,.Fixed {pt:27.0})}
+                            else {v.button_box(key,"${n.day.to_i64()}",.Fill,.Fixed {pt:27.0},if key==date {active} else if marked {busy} else {cell},.Day(n))}
+                            let chip=0u64
+                            for i in 0..s.month.rows.len() {
+                                let e=s.month.rows[i]
+                                if e.date!=key {continue}
+                                v.button_box("event-${i}",e.title,.Fill,.Fixed {pt:20.0},if s.month.cursor==.Some(i) {active} else {field},.Event(i))
+                                if calendar_drag_allowed(e) {
+                                    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                                        let (offset,over)=calendar_month_target(ev,d,w,chip,heights)
+                                        .Some(.CalendarDrag(CalendarDragInput {index:i,dayOffset:offset,minuteOffset:0,over,event:ev}))
+                                    })
+                                }
+                                chip+=1
+                            }
+                        }
+                    }
                 }
             }
         }

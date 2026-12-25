@@ -1,0 +1,135 @@
+namespace bloodmail
+
+struct RowFlags { unread:bool,starred:bool }
+
+// Optimistic state belongs to the view. A refused request simply drops the
+// pending batch, leaving the persisted message as it was before the action.
+fn display_flags(batch:Changes,m:Letter) -> RowFlags {
+    let flags=RowFlags {unread:m.unread,starred:m.starred}
+    for change in batch.items {
+        if change.account!=m.account || change.id!=m.id {continue}
+        if change.verb=="read" || change.verb=="unread" {flags.unread=change.verb=="unread"}
+        if change.verb=="star" || change.verb=="unstar" {flags.starred=change.verb=="star"}
+    }
+    flags
+}
+
+test "read receipts survive stale snapshots for one minute and retire on a matching refresh" {
+    let m=Letter {id:"1",account:"gmail:a@example.test",sender:"",subject:"",body:"",thread:"a"}
+    let change=Change {account:m.account.clone(),id:m.id.clone(),verb:"read"}
+    let batch=Changes {items:[change]}
+    assert !display_flags(batch,m).unread && m.unread
+    assert display_flags(batch,Letter {account:"gmail:b@example.test",..m.clone()}).unread
+    let original=Mailbox {messages:[m.clone()],batch}
+    let failed=reconcile_at(move original.clone(),move Applied {indexes:[]},100)
+    assert failed.mail.messages[0].unread && failed.mail.messages[0].readUntil==0
+    let saved=reconcile_at(move original,move Applied {indexes:[0]},100)
+    let fresh=Mailbox {messages:[Letter {starred:true,..m.clone()},Letter {id:"2",..m.clone()}]}
+    let stale=merge_at(saved.mail,fresh,159)
+    assert !stale.messages[0].unread && stale.messages[0].starred && stale.messages[1].unread
+    assert merge_at(stale,fresh,160).messages[0].unread
+    let agrees=merge_at(stale,Mailbox {messages:[Letter {unread:false,..m.clone()}]},159)
+    assert agrees.messages[0].readUntil==0 && merge_at(agrees,fresh,159).messages[0].unread
+}
+
+fn conversation_key(m:Letter) -> str {
+    "${m.account.len()}:${m.account}${m.folder.len()}:${m.folder}${m.thread}"
+}
+
+// Keep the list and command target in agreement, even when the latest
+// message is already read and an older member still carries the star.
+fn conversation_flags(mail:Mailbox) -> std.Map<str,RowFlags> {
+    let result=std.Map.new<str,RowFlags>()
+    let pending=std.Map.new<str,str>()
+    for item in mail.batch.items {
+        pending.insert("${item.account.len()}:${item.account}${item.id}",item.verb.clone())
+    }
+    for m in mail.messages {
+        if !threaded(m) {continue}
+        let key=conversation_key(m)
+        let flags=result.get_cloned(key) ?? RowFlags {unread:false,starred:false}
+        let op=pending.get_cloned("${m.account.len()}:${m.account}${m.id}") ?? ""
+        if op=="unread" || (op!="read" && m.unread) {flags.unread=true}
+        if op=="star" || (op!="unstar" && m.starred) {flags.starred=true}
+        result.insert(key,flags)
+    }
+    result
+}
+
+fn row_flags(s:State,m:Letter) -> RowFlags {
+    if threaded(m) {
+        if s.conversation_state.get_cloned(conversation_key(m)) is .Some(flags) {return flags.clone()}
+    }
+    display_flags(s.mail.batch,m)
+}
+
+test "thread flags reflect pending member changes only within the same folder and account" {
+    let m=Letter {id:"1",sender:"",subject:"",body:"",thread:"t",unread:false,account:"gmail:a@example.test"}
+    let older=Letter {id:"2",unread:true,starred:true,..m.clone()}
+    let mail=Mailbox {messages:[m.clone(),older.clone(),Letter {id:"3",folder:"Sent",..older.clone()},
+        Letter {account:"gmail:b@example.test",..older.clone()}]}
+    let key=conversation_key(m)
+    let .Some(a)=conversation_flags(mail).get_cloned(key) else {assert false;return}
+    assert a.unread && a.starred
+    mail.batch=Changes {items:[Change {account:m.account.clone(),id:"2",verb:"unstar"}]}
+    let .Some(b)=conversation_flags(mail).get_cloned(key) else {assert false;return}
+    assert b.unread && !b.starred
+}
+
+test "opening a conversation keeps the previous explicit undo" {
+    let m=Letter {id:"1",sender:"",subject:"",body:"",account:"gmail:a@example.test"}
+    let previous=Changes {items:[Change {account:m.account.clone(),id:"2",verb:"restore"}]}
+    let batch=Changes {automatic:true,items:[Change {account:m.account.clone(),id:"1",verb:"read",inverse:"unread"}]}
+    let saved=reconcile_at(move Mailbox {messages:[m],reverse:previous,batch},move Applied {indexes:[0]},100)
+    assert !saved.mail.messages[0].unread
+    assert saved.mail.reverse.items.len()==1 && saved.mail.reverse.items[0].verb=="restore"
+}
+
+struct ReadPlan { local:Vec<u64> = [],online:Changes=Changes {allRead:true},skipped:u64=0 }
+
+fn loaded_read_plan(mail:Mailbox,rows:Vec<u64>,offline:Set<str>) -> ReadPlan {
+    let plan=ReadPlan {}
+    if rows.is_empty() {return plan}
+    let members=action_members(mail,rows[0],rows,"read")
+    for i in 0..mail.messages.len() {
+        if !members.contains(i) {continue}
+        let m=mail.messages[i]
+        if !m.unread || m.folder=="Drafts" || !m.sendToken.is_empty() {continue}
+        if offline.contains(m.account) {plan.skipped+=1;continue}
+        if change_for(m,"read") is .Some(change) {plan.online.items.push(change.clone())}
+        else {plan.local.push(i)}
+    }
+    plan
+}
+
+fn mark_loaded_read(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    if !s.job.is_empty() {s.notice="Wait for the current mailbox task.";return}
+    let plan=loaded_read_plan(s.mail,s.rows,s.offline)
+    if plan.online.items.len()>500 {s.notice="Narrow the list to 500 unread messages or fewer.";return}
+    if !plan.local.is_empty() {
+        let before=s.mail.clone()
+        for i in plan.local {
+            s.mail.messages[i].unread=false
+            s.mail.messages[i].localRead=true
+        }
+        if !persist(mut s,before) {return}
+        s.undo=.None
+    }
+    if !plan.online.items.is_empty() {start_changes(mut s,plan.online)}
+    else if plan.local.is_empty() {s.notice="No unread messages available."}
+    else {s.notice="Marked ${plan.local.len()} messages read."}
+    if plan.skipped>0 {s.notice="${s.notice} Skipped ${plan.skipped} offline messages."}
+}
+
+test "mark these read scopes loaded conversations to the connected mailboxes" {
+    let m=Letter {id:"1",sender:"",subject:"",body:"",thread:"a",account:"gmail:a@example.test"}
+    let mail=Mailbox {messages:[m.clone(),Letter {id:"2",..m.clone()},Letter {id:"3",folder:"Sent",..m.clone()},
+       Letter {id:"4",thread:"b",..m.clone()},Letter {account:"Local",..m.clone()},
+       Letter {account:"imap",..m.clone()},Letter {account:"hey",..m.clone()}]}
+    let offline=Set.new<str>()
+    let _=offline.insert("imap")
+    let plan=loaded_read_plan(mail,[0,4,5,6],offline)
+    assert plan.online.items.len()==3 && plan.local.len()==1 && plan.local[0]==4 && plan.skipped==1
+    assert plan.online.items[2].account=="hey" && plan.online.allRead
+    assert loaded_read_plan(mail,[],offline).online.items.is_empty()
+}

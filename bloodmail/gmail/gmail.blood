@@ -25,7 +25,7 @@ struct PartBody { data: Option<str> = .None, attachmentId: str = "", size: Optio
 
 @derive(std.Json)
 struct Part {
-    mimeType: str = "", filename: str = "", headers: Vec<Header> = [], body: Option<PartBody> = .None,
+    partId: str = "", mimeType: str = "", filename: str = "", headers: Vec<Header> = [], body: Option<PartBody> = .None,
     parts: Vec<Part> = []
 }
 
@@ -1226,19 +1226,54 @@ fn reply_info(store: Store, id: str) -> Option<ReplyInfo> needs { std.sys.Proces
 }
 
 @derive(std.Json)
-struct Attachment { id: str, filename: str, mimeType: str, size: i64 }
+struct Attachment { id: str, filename: str, mimeType: str, size: i64, contentId: str = "" }
 
 @derive(std.Json)
 struct Attachments { attachments: Vec<Attachment> }
 
+fn gmail_content_id(p: Part) -> str {
+    if lower(header(p, "content-disposition").split(";")[0].trim()) == "attachment" ||
+        !lower(p.mimeType).starts_with("image/") { return "" }
+    let value = header(p, "content-id").trim().clone()
+    if value.starts_with("<") && value.ends_with(">") && value.len() >= 2 { value = value[1..value.len()-1].clone() }
+    if value.is_empty() || value.len() > 255 { return "" }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c <= 32 || c >= 127 || c == 34 || c == 39 || c == 60 || c == 62 || c == 92 { return "" }
+    }
+    value
+}
+
+fn gmail_inline_part_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() { let c = id.byte(i); if !((c >= 48 && c <= 57) || c == 46) { return false } }
+    !id.starts_with(".") && !id.ends_with(".") && !id.contains("..")
+}
+
 fn collect_attachments(p: Part, mut result: Vec<Attachment>, depth: u64) {
     if depth > 32 { return }
     if p.body is .Some(b) {
-        if !p.filename.is_empty() && safe_id(b.attachmentId) {
-            result.push(Attachment { id: b.attachmentId.clone(), filename: p.filename.clone(), mimeType: p.mimeType.clone(), size: b.size ?? 0 })
+        let cid = gmail_content_id(p)
+        let id = if safe_id(b.attachmentId) { b.attachmentId.clone() }
+            else if !cid.is_empty() && b.data.is_some() && gmail_inline_part_id(p.partId) { "inline~${p.partId}" } else { "" }
+        if !id.is_empty() && (!p.filename.is_empty() || !cid.is_empty()) {
+            result.push(Attachment { id, filename: if p.filename.is_empty() { "Inline image" } else { p.filename.clone() },
+                mimeType: p.mimeType.clone(), size: b.size ?? 0, contentId: cid })
         }
     }
     for child in p.parts { collect_attachments(child, mut result, depth + 1) }
+}
+
+fn gmail_inline_bodies(p: Part, wanted: str, mut matches: Vec<PartBody>, depth: u64) {
+    if depth > 32 { return }
+    if p.partId == wanted && !gmail_content_id(p).is_empty() {
+        if p.body is .Some(body) { if body.data.is_some() { matches.push(body.clone()) } }
+    }
+    for child in p.parts { gmail_inline_bodies(child, wanted, mut matches, depth+1) }
+}
+
+fn gmail_download_id(id: str) -> bool {
+    safe_id(id) || (id.starts_with("inline~") && gmail_inline_part_id(id[7..].clone()))
 }
 
 fn attachments(store: Store, id: str) -> Option<Attachments> needs { std.sys.Process } {
@@ -1257,11 +1292,22 @@ extern service FileOutput {
 }
 
 fn download(store: Store, id: str, attachment: str, dest: str) -> bool needs { std.sys.Process, FileOutput } {
-    if !safe_id(id) || !safe_id(attachment) || dest.is_empty() || dest.len() > 4096 { return false }
+    if !safe_id(id) || !gmail_download_id(attachment) || dest.is_empty() || dest.len() > 4096 { return false }
     for i in 0..dest.len() { if dest.byte(i) == 0 { return false } }
-    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}/attachments/${attachment}", store.access_token, "", false) else { return false }
-    let body = try { std.json.decode<PartBody>(raw)? } catch { _ => return false }
+    let body: PartBody = if attachment.starts_with("inline~") {
+        let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full", store.access_token, "", false) else { return false }
+        let message = try { std.json.decode<Message>(raw)? } catch { _ => return false }
+        let .Some(payload) = message.payload else { return false }
+        let matches = Vec.new<PartBody>()
+        gmail_inline_bodies(payload, attachment[7..].clone(), mut matches, 0)
+        if matches.len() != 1 { return false }
+        matches[0].clone()
+    } else {
+        let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}/attachments/${attachment}", store.access_token, "", false) else { return false }
+        try { std.json.decode<PartBody>(raw)? } catch { _ => return false }
+    }
     let .Some(data) = body.data else { return false }
+    if data.len() > 22369632 { return false }
     let .Some(bytes) = decode64_bytes(data) else { return false }
     let path = std.bytes.Bytes.new()
     path.push_str(dest)
@@ -1371,7 +1417,7 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
     if !((action == "setup" && args.len() == 2) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
          ((action == "attachments" || action == "reply-info" || action == "draft-get" || action == "draft-send") && args.len() == 2 && safe_id(args[1])) ||
          (action == "create-label" && args.len() == 2 && label_path_safe(args[1])) ||
-         (action == "download" && args.len() == 4 && safe_id(args[1]) && safe_id(args[2])) || (action == "sync" && args.len() == 2 && folder_label(args[1]).is_some()) ||
+         (action == "download" && args.len() == 4 && safe_id(args[1]) && gmail_download_id(args[2])) || (action == "sync" && args.len() == 2 && folder_label(args[1]).is_some()) ||
          ((action == "login" || action == "sync" || action == "send" || action == "draft" || action == "labels" || action == "accounts" || action == "send-as") && args.len() == 1) ||
          (action == "disconnect" && args.len() == 2 && args[1] == "CONFIRM" && safe_email(email)) ||
          ((action=="contacts-login" || action=="contacts-list") && args.len()==2 && safe_id(args[1]) && safe_email(email)) ||

@@ -462,6 +462,13 @@ print("302" if (root / "redirect").exists() else "204", end="")
                     {"part":"p2","name":"report.bin","contentType":"application/octet-stream","size":9},
                     {"part":"p3","name":"meeting.ics","contentType":"text/calendar","size":len(calendar)},
                 ]})
+                server.parts.append({"partId":"p4", "blobId":"blob-a", "name":"logo.png", "type":"image/png",
+                                     "size":9, "disposition":"inline", "cid":"<Logo@example>"})
+                result = self.run_cli(["jmap", "parts", "m1"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["attachments"][-1],
+                                 {"part":"p4", "name":"logo.png", "contentType":"image/png", "size":9, "contentId":"Logo@example"})
+                server.parts.pop()
                 destination = pathlib.Path(tmp) / "saved.bin"
                 result = self.run_cli(["jmap", "attachment", "m1", "p2", str(destination)], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -638,6 +645,11 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 {"part":"a1","name":"report.bin","contentType":"application/octet-stream","size":9},
                 {"part":"cal","name":"meeting.ics","contentType":"text/calendar","size":len(calendar)},
             ]})
+            (root / "inline-cid").touch()
+            result = self.run_cli(["graph", "parts", "m1"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["attachments"][-1]["contentId"], "Logo@example")
+            (root / "inline-cid").unlink()
             destination = root / "saved.bin"
             result = self.run_cli(["graph", "attachment", "m1", "a1", str(destination)], env)
             self.assertEqual(result.returncode, 0, result.stderr)

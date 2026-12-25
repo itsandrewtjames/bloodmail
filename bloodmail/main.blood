@@ -2,7 +2,7 @@ namespace bloodmail
 
 enum Msg {
     Appearance(str), ReadPlain(bool), EventScan(str), SuggestEvent(bool), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
-    Paragraph(u64,u64,ui.FieldChange), ToggleHtml, CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str)
+    Paragraph(u64,u64,ui.FieldChange), ToggleHtml, CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str), CalendarDrag(CalendarDragInput)
 }
 
 struct State {
@@ -57,6 +57,7 @@ struct State {
     folder: str = "Inbox"
     selected: u64 = 0
     rows: Vec<u64> = []
+    conversation_state: std.Map<str,RowFlags> = std.Map.new<str,RowFlags>()
     account: str = ""
     accounts: Vec<str> = []
     panel: str = ""
@@ -112,6 +113,7 @@ struct State {
 }
 
 fn refresh(mut s: State) {
+    s.conversation_state=conversation_flags(s.mail)
     s.free_scroll=false
     if s.selected==0 {s.scroll_y=0.0}
     s.anchor=.None
@@ -239,20 +241,31 @@ fn open_row(mut s: State, pos: u64) needs { std.sys.Fs,std.sys.Process,std.sys.E
     s.reading = true
     let i = s.rows[pos]
     if s.mail.messages[i].folder == "Drafts" { compose(mut s,"Edit"); return }
-    if s.mail.messages[i].unread {
-        if s.folder=="Unread" {let _=s.kept_read.insert(merge_key(s.mail.messages[i]))}
-        if change_for(s.mail.messages[i],"read") is .Some(change) {
-            start_changes(mut s,Changes {items:[change.clone()]})
-            return
-        }
+    if !row_flags(s,s.mail.messages[i]).unread {return}
+    let members=action_members(s.mail,i,[],"read")
+    let changes=Changes {automatic:true}
+    let local=Vec.new<u64>()
+    for j in 0..s.mail.messages.len() {
+        if !members.contains(j) || !s.mail.messages[j].unread {continue}
+        let message=s.mail.messages[j]
+        if s.folder=="Unread" {let _=s.kept_read.insert(merge_key(message))}
+        if change_for(message,"read") is .Some(change) {changes.items.push(change.clone())}
+        else {local.push(j)}
+    }
+    if !changes.items.is_empty() {
+        start_changes(mut s,changes)
+    } else if !local.is_empty() {
         let before = s.mail.clone()
-        s.mail.messages[i].localRead=true
-        s.mail.messages[i].unread = false
+        for j in local {
+            s.mail.messages[j].localRead=true
+            s.mail.messages[j].unread=false
+        }
         let _ = persist(mut s,before)
     }
 }
 
 fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if op=="Mark these read" {mark_loaded_read(mut s);return}
     if op=="Preferences" {s.panel="Preferences";s.notice="";let _=load_assistant_preferences(mut s);return}
     if op=="Notification settings" {s.panel=op.clone();s.notice="";return}
     if op=="Toggle notification preview" {if s.panel=="Notification settings" {notification_toggle_preview(mut s)};return}
@@ -302,7 +315,7 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
     let target = before.messages[index]
     let changes=Changes {}
     let verb=match op {
-        "Star" => if target.starred {"unstar"} else {"star"}
+        "Star" => if row_flags(s,target).starred {"unstar"} else {"star"}
         "Read" => "read"
         "Unread" => "unread"
         "Inbox" => "restore"
@@ -323,7 +336,7 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
             continue
         }
         offline=true
-        if op == "Star" { s.mail.messages[i].localStar=true; s.mail.messages[i].starred = !target.starred }
+        if op == "Star" { s.mail.messages[i].localStar=true; s.mail.messages[i].starred = verb=="star" }
         else if op == "Read" { s.mail.messages[i].localRead=true; s.mail.messages[i].unread = false }
         else if op == "Unread" { s.mail.messages[i].localRead=true; s.mail.messages[i].unread = true }
         else if op == "Snooze" {
@@ -598,6 +611,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .EventEdit(i,c) => {let _=s.month.fields[i].apply_change(c)}
         .Answer(answer) => {s.month.answer=answer.clone();s.panel="Confirm RSVP"}
         .CalendarOption(option) => month_option(mut s,option)
+        .CalendarDrag(input) => calendar_drag(mut s,input)
         .CalendarSave => calendar_save(mut s)
         .OpenCalendar => {
             if open_suite("BloodCal") {s.panel=""} else {s.notice="Cannot open BloodCal"}

@@ -69,7 +69,7 @@ Each provider accepts one JSON object on standard input.
 
 The object contains `recipient`, `subject`, `body` and optional `cc` and `bcc` strings. Recipient lists contain bare email addresses separated by commas or semicolons. Graph and JMAP accept an optional `htmlBody` string and `attachments` array of absolute file paths. Graph sends HTML when provided. JMAP sends both the plain text and HTML alternatives. Files must be regular files with no symbolic links in the path. The limit is 10 files and 2 MiB combined. HEY rejects HTML and attachments. A successful response is `{"accepted":true}`. Acceptance does not prove delivery. Exit 6 means the result may be uncertain. Check Sent and Drafts before retrying. The program never retries a send.
 
-JMAP requires a submission account matching the mail account, a Drafts mailbox and a Sent mailbox. If the account has several identities, set `BLOODMAIL_JMAP_IDENTITY` to the desired identity ID. JMAP creates a draft, submits it and requests a move to Sent after submission. Graph requires mail read and send permissions as appropriate. HEY delegates authorization and submission to its CLI.
+JMAP requires a submission account matching the mail account, a Drafts mailbox and a Sent mailbox. Select a sending address in the composer or set `BLOODMAIL_JMAP_IDENTITY` to a default identity ID. The adapter resolves the address against the current account before submission and rejects ambiguous choices. JMAP creates a draft, submits it and requests a move to Sent after submission. Graph requires mail read and send permissions as appropriate. HEY delegates authorization and submission to its CLI.
 
 ## Drafts
 

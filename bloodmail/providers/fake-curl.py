@@ -98,6 +98,8 @@ elif "/me/messages/m1/attachments" in url:
             data = b"\x00\xffbinary\n"
         elif url.endswith("/attachments/cal/$value"):
             data = (root / "calendar.ics").read_bytes()
+        elif url.endswith("/attachments/inline1/$value"):
+            data = b"PNG!"
         else:
             sys.exit(1)
         Path(values["output"][0]).write_bytes(data)
@@ -111,6 +113,9 @@ elif "/me/messages/m1/attachments" in url:
         {"@odata.type":"#microsoft.graph.itemAttachment","id":"item","name":"item",
          "contentType":"message/rfc822","size":10},
     ]}
+    if (root / "inline-cid").exists():
+        result["value"].append({"@odata.type":"#microsoft.graph.fileAttachment", "id":"inline1",
+            "name":"logo.png", "contentType":"image/png", "size":4, "isInline":True, "contentId":"Logo@example"})
     if (root / "evil-parts").exists():
         result["@odata.nextLink"] = "https://evil.example/steal"
 elif "/me/messages/m1" in url:

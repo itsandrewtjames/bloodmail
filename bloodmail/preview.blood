@@ -108,6 +108,32 @@ fn preview_open(mut s: State, index: u64) {
     s.panel="Image preview"
 }
 
+fn preview_inline_indices(s: State) -> Vec<u64> {
+    if s.selected >= s.rows.len() { return [] }
+    let m = s.mail.messages[s.rows[s.selected]]
+    let identity = if m.account.starts_with("gmail:") { "gmail:${m.id}" } else { m.id.clone() }
+    if m.account != s.attachments.account || identity != s.attachments.identity { return [] }
+    inline_image_indices(m, s.attachments.items)
+}
+
+fn preview_inline_available(s: State) -> bool {
+    !preview_inline_indices(s).is_empty()
+}
+
+fn preview_open_inline(mut s: State) -> bool {
+    if !s.preview.job.is_empty() { return false }
+    let indices = preview_inline_indices(s)
+    if indices.is_empty() { return false }
+    let next = PreviewState { active:true }
+    for index in indices {
+        if next.entries.len() >= 12 { break }
+        next.entries.push(PreviewEntry { part:s.attachments.items[index].clone() })
+    }
+    s.preview = move next
+    s.panel = "Image preview"
+    true
+}
+
 fn preview_load(mut s: State) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     if !s.preview.active || !s.preview.job.is_empty() || s.preview.selected>=s.preview.entries.len() {return false}
     let entry=s.preview.entries[s.preview.selected]

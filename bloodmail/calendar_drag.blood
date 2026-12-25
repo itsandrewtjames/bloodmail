@@ -1,0 +1,271 @@
+namespace bloodmail
+
+struct CalendarDragInput {
+    index: u64
+    dayOffset: i64
+    minuteOffset: i64
+    over: bool
+    event: ui.DragEvent
+}
+
+struct CalendarDrag {
+    index: u64
+    original: MonthEvent
+    active: bool = false
+    preview: Option<MonthEvent> = .None
+}
+
+fn calendar_drag_allowed(e: MonthEvent) -> bool {
+    local_event(e) && !e.recurring &&
+        (try {std.time.parse_date(e.date)?;true} catch { _ => false }) &&
+        (e.endDate.is_empty() || (try {std.time.parse_date(e.endDate)?;true} catch { _ => false })) &&
+        (e.allDay || (calendar_minute(e.time)>=0 && calendar_minute(e.endTime)>=0))
+}
+
+fn calendar_drag_moved(dx: f32, dy: f32) -> bool {
+    (if dx<0.0 {-dx} else {dx})+(if dy<0.0 {-dy} else {dy})>=6.0
+}
+
+fn calendar_drag_floor(n: f32) -> i64 {
+    let i=n.to_i64()
+    if n< i.to_f32() {i-1} else {i}
+}
+
+fn calendar_drag_clock(minute: i64) -> str {
+    let h=minute/60
+    let m=minute%60
+    let hour=if h<10 {"0${h}"} else {"${h}"}
+    let min=if m<10 {"0${m}"} else {"${m}"}
+    "${hour}:${min}"
+}
+
+fn calendar_drag_shift(e: MonthEvent, days: i64, minutes: i64) -> Option<MonthEvent> {
+    if !calendar_drag_allowed(e) || days< -366 || days>366 || minutes< -1440 || minutes>1440 {return .None}
+    let first=try {std.time.parse_date(e.date)?} catch { _ => return .None }
+    let last=if e.endDate.is_empty() {first} else {
+        try {std.time.parse_date(e.endDate)?} catch { _ => return .None }
+    }
+    let span=std.time.days_from_civil(last)-std.time.days_from_civil(first)
+    if span<0 || span>3660 {return .None}
+    if e.allDay {
+        if minutes!=0 {return .None}
+        return .Some(MonthEvent {date:std.time.format_date(std.time.add_days(first,days)),
+            endDate:if e.endDate.is_empty() {""} else {std.time.format_date(std.time.add_days(last,days))},..e.clone()})
+    }
+    let start=calendar_minute(e.time)
+    let end=calendar_minute(e.endTime)
+    if span*1440+end<=start {return .None}
+    let new_start=start+minutes
+    let new_end=span*1440+end+minutes
+    let start_day=calendar_drag_floor((new_start.to_f32())/1440.0)
+    let end_day=calendar_drag_floor((new_end.to_f32())/1440.0)
+    let date=std.time.add_days(first,days+start_day)
+    let end_date=std.time.add_days(first,days+end_day)
+    let start_min=new_start-start_day*1440
+    let end_min=new_end-end_day*1440
+    .Some(MonthEvent {date:std.time.format_date(date),time:calendar_drag_clock(start_min),
+        endTime:calendar_drag_clock(end_min),
+        endDate:if end_day==start_day && e.endDate.is_empty() {""} else {std.time.format_date(end_date)},..e.clone()})
+}
+
+fn calendar_drag_args(before: MonthEvent, after: MonthEvent) -> Option<Vec<str>> {
+    if !calendar_drag_allowed(before) || !calendar_drag_allowed(after) ||
+        before.eventId!=after.eventId || before.allDay!=after.allDay {return .None}
+    let args=Vec.new<str>()
+    args.push("events")
+    args.push("update")
+    args.push("${before.eventId}")
+    let changed=false
+    if before.date!=after.date || before.endDate!=after.endDate {
+        args.push("--date")
+        args.push(after.date.clone())
+        args.push("--end-date")
+        args.push(after.endDate.clone())
+        changed=true
+    }
+    if before.time!=after.time {
+        if after.allDay {return .None}
+        args.push("--start")
+        args.push(after.time.clone())
+        changed=true
+    }
+    if before.endTime!=after.endTime {
+        if after.allDay {return .None}
+        args.push("--end")
+        args.push(after.endTime.clone())
+        changed=true
+    }
+    if !changed {return .None}
+    .Some(args)
+}
+
+fn calendar_drag_result(expected: MonthEvent, actual: MonthEvent) -> bool {
+    calendar_same_row(expected,MonthEvent {startMs:expected.startMs,..actual.clone()})
+}
+
+fn calendar_drag(mut s: State, input: CalendarDragInput) needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Env} {
+    let ev=input.event
+    if ev.kind is .Cancel {s.month.drag=.None;return}
+    if ev.kind is .Start {
+        s.month.drag=.None
+        if s.panel!="Month" || input.index>=s.month.rows.len() {return}
+        let row=s.month.rows[input.index]
+        if calendar_drag_allowed(row) {
+            s.month.drag=.Some(CalendarDrag {index:input.index,original:row.clone()})
+        }
+        return
+    }
+    let .Some(drag)=s.month.drag.clone() else {return}
+    if s.panel!="Month" || drag.index!=input.index {s.month.drag=.None;return}
+    let moved=drag.active || calendar_drag_moved(ev.dx,ev.dy)
+    let preview: Option<MonthEvent>=if moved && input.over {calendar_drag_shift(drag.original,input.dayOffset,input.minuteOffset)} else {.None}
+    if !(ev.kind is .End) {
+        s.month.drag=.Some(CalendarDrag {active:moved,preview,..drag})
+        return
+    }
+    s.month.drag=.None
+    if !moved {return}
+    let .Some(after)=preview else {return}
+    let .Some(args)=calendar_drag_args(drag.original,after) else {return}
+    let data=calendar_call(["events","show","${drag.original.eventId}"])
+    let .Some(raw)=data else {s.month.error="Cannot verify the event. Reload before moving.";return}
+    let current=try {std.json.decode<MonthEvent>(raw)?} catch { _ => {
+        s.month.error="Cannot verify the event. Reload before moving.";return
+    } }
+    if !calendar_same_row(drag.original,current) {
+        s.month.error="The event changed. Move cancelled."
+        return
+    }
+    s.month.undo=.None
+    let result=calendar_call(args)
+    let verified=false
+    if result is .Some(output) {
+        let actual=try {std.json.decode<MonthEvent>(output)?} catch { _ => drag.original.clone() }
+        if calendar_drag_result(after,actual) {
+            s.month.undo=calendar_offer_undo(drag.original,actual)
+            verified=true
+        }
+    }
+    let day=s.month.day
+    let mode=s.month.mode.clone()
+    calendar_open(mut s,day,mode)
+    if !verified {s.month.error="Move unconfirmed. Reload and check the event before trying again."}
+}
+
+fn calendar_drag_preview(s: State, mut v: ui.View<Msg>, hint: ui.StyleId) {
+    let label="Drag a local event to move it."
+    if s.month.drag is .Some(drag) {
+        if drag.active && drag.preview is .Some(row) {
+            let time=if row.allDay {"All day"} else {"${row.time} - ${row.endTime}"}
+            label="Moving ${row.title} to ${row.date}  ${time}. Release to save."
+        }
+    }
+    v.text_box("drag-preview",label,.Fill,.Fixed {pt:24.0},hint)
+}
+
+fn calendar_month_week_height(rows: Vec<MonthEvent>, first: std.time.Date, week: u64) -> i64 {
+    let most=0u64
+    for col in 0..7u64 {
+        let key=std.time.format_date(std.time.add_days(first,(week*7+col).to_i64()))
+        let count=0u64
+        for row in rows {if row.date==key {count+=1}}
+        if count>most {most=count}
+    }
+    27+most.to_i64()*23
+}
+
+fn calendar_month_target(ev: ui.DragEvent, column: u64, week: u64, chip: u64, heights: Vec<i64>) -> (i64,bool) {
+    if ev.rect.w<=0.0 || week>=heights.len() {return (0,false)}
+    let pitch=ev.rect.w+3.0
+    let left=ev.rect.x-column.to_f32()*pitch
+    let col=calendar_drag_floor((ev.x-left)/pitch)
+    if col<0 || col>=7 {return (0,false)}
+    let top=ev.rect.y-30.0-chip.to_f32()*23.0
+    let y=ev.y-top
+    let target=week.to_i64()
+    let offset=0i64
+    if y<0.0 {
+        while y<0.0 && target>0 {
+            target-=1
+            y+=(heights[target.to_u64()]+3).to_f32()
+        }
+    } else {
+        while target<heights.len().to_i64() && y>=(heights[target.to_u64()]+3).to_f32() {
+            y-=(heights[target.to_u64()]+3).to_f32()
+            target+=1
+        }
+    }
+    if target<0 || target>=heights.len().to_i64() || y<0.0 || y>=heights[target.to_u64()].to_f32() {return (0,false)}
+    offset=(target-week.to_i64())*7+col-column.to_i64()
+    (offset,true)
+}
+
+fn calendar_grid_target(ev: ui.DragEvent, column: u64, lane: u64, lanes: u64, days: u64,
+    start: i64, base: i64, scale: f32, all: bool) -> (i64,i64,bool) {
+    let width=ev.rect.w*lanes.to_f32()+2.0*(lanes-1).to_f32()
+    if width<=0.0 || scale<=0.0 {return (0,0,false)}
+    let left=ev.rect.x-lane.to_f32()*(ev.rect.w+2.0)-column.to_f32()*(width+4.0)
+    let col=calendar_drag_floor((ev.x-left)/(width+4.0))
+    if col<0 || col>=days.to_i64() {return (0,0,false)}
+    if all {
+        let inside=ev.y>=ev.rect.y-25.0 && ev.y<=ev.rect.y+ev.rect.h+25.0
+        return (col-column.to_i64(),0,inside)
+    }
+    let top=ev.rect.y-(start-base).to_f32()*scale/60.0
+    if ev.y<top || ev.y>=top+24.0*scale {return (0,0,false)}
+    let steps=calendar_drag_floor(ev.dy*60.0/scale/15.0+0.5)
+    (col-column.to_i64(),steps*15,true)
+}
+
+test "Calendar drag threshold and eligibility" {
+    let e=MonthEvent {eventId:7,sourceId:"",title:"Review",date:"2026-12-31",time:"23:15",endTime:"23:45",
+        endDate:"",allDay:false,location:"",description:"",calendar:"Local",recurring:false,startMs:.None}
+    assert !calendar_drag_moved(3.0,2.0)
+    assert calendar_drag_moved(-3.0,3.0)
+    assert calendar_drag_allowed(e)
+    assert !calendar_drag_allowed(MonthEvent {recurring:true,..e.clone()})
+    assert !calendar_drag_allowed(MonthEvent {eventId:0,calendar:"Work",..e.clone()})
+    assert !calendar_drag_allowed(MonthEvent {time:"25:00",..e.clone()})
+    assert !calendar_drag_allowed(MonthEvent {date:"not a date",..e.clone()})
+}
+
+test "Calendar drag preserves durations across midnight and year boundaries" {
+    let e=MonthEvent {eventId:7,sourceId:"",title:"Review",date:"2026-12-31",time:"23:15",endTime:"23:45",
+        endDate:"",allDay:false,location:"",description:"",calendar:"Local",recurring:false,startMs:.None}
+    let .Some(next)=calendar_drag_shift(e,0,30) else {assert false;return}
+    assert next.date=="2026-12-31" && next.time=="23:45" && next.endDate=="2027-01-01" && next.endTime=="00:15"
+    let .Some(previous)=calendar_drag_shift(e,0,-1425) else {assert false;return}
+    assert previous.date=="2026-12-30" && previous.time=="23:30" && previous.endTime=="00:00" &&
+        previous.endDate=="2026-12-31"
+    let .Some(shifted)=calendar_drag_shift(e,1,0) else {assert false;return}
+    assert shifted.date=="2027-01-01" && shifted.time==e.time && shifted.endDate==""
+    let .Some(args)=calendar_drag_args(e,shifted) else {assert false;return}
+    assert args.len()==7 && args[3]=="--date" && args[4]=="2027-01-01" && args[5]=="--end-date" && args[6]==""
+    assert calendar_drag_args(e,e).is_none()
+    assert calendar_drag_shift(MonthEvent {endTime:"22:00",..e.clone()},0,15).is_none()
+}
+
+test "Calendar drag keeps all-day and multi-day spans" {
+    let e=MonthEvent {eventId:8,sourceId:"",title:"Trip",date:"2026-12-31",time:"00:00",endTime:"",
+        endDate:"2027-01-02",allDay:true,location:"",description:"",calendar:"Local",recurring:false,startMs:.None}
+    let .Some(next)=calendar_drag_shift(e,2,0) else {assert false;return}
+    assert next.date=="2027-01-02" && next.endDate=="2027-01-04" && next.time=="00:00" && next.endTime==""
+    assert calendar_drag_shift(e,0,15).is_none()
+    let timed=MonthEvent {allDay:false,time:"18:00",endTime:"09:00",..e.clone()}
+    let .Some(moved)=calendar_drag_shift(timed,1,15) else {assert false;return}
+    assert moved.date=="2027-01-01" && moved.endDate=="2027-01-03" && moved.time=="18:15" && moved.endTime=="09:15"
+}
+
+test "Calendar drag target maps month cells and time grid with snapping" {
+    let rect=ui.Rect {x:106.0,y:230.0,w:30.0,h:20.0}
+    let ev=ui.DragEvent {kind:.Move,x:142.0,y:290.0,start_x:110.0,start_y:235.0,dx:32.0,dy:55.0,rect}
+    let (offset,over)=calendar_month_target(ev,2,1,0,[50i64,50i64,73i64,50i64,50i64,50i64])
+    assert over && offset==8
+    let (bad,outside)=calendar_month_target(ui.DragEvent {x:0.0,..ev},2,1,0,[50i64,50i64,73i64,50i64,50i64,50i64])
+    assert !outside && bad==0
+    let grid=ui.DragEvent {x:148.0,y:150.0,dx:38.0,dy:16.0,rect:ui.Rect {x:106.0,y:134.0,w:30.0,h:20.0},..ev}
+    let (days,minutes,valid)=calendar_grid_target(grid,1,0,1,3,480,360,60.0,false)
+    assert valid && days==1 && minutes==15
+    let (_,negative,valid_back)=calendar_grid_target(ui.DragEvent {dy:-16.0,..grid},1,0,1,3,480,360,60.0,false)
+    assert valid_back && negative== -15
+}

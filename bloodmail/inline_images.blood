@@ -1,0 +1,122 @@
+namespace bloodmail
+
+fn inline_cid_value(source: str) -> Option<str> {
+    let url = source.trim().clone()
+    if url.len() <= 4 || url.len() > 769 || !lower(url).starts_with("cid:") { return .None }
+    let bytes = std.bytes.Bytes.new()
+    let i = 4u64
+    while i < url.len() {
+        let c = url.byte(i)
+        if c == 37 {
+            if i + 2 >= url.len() { return .None }
+            let .Some(a) = hex_digit(url.byte(i+1)) else { return .None }
+            let .Some(b) = hex_digit(url.byte(i+2)) else { return .None }
+            bytes.push_byte(a*16u8+b)
+            i += 3
+        } else {
+            bytes.push_byte(c)
+            i += 1
+        }
+    }
+    let value = try { bytes.to_str()?.clone() } catch { _ => return .None }
+    if value.is_empty() || value.len() > 255 { return .None }
+    for n in 0..value.len() {
+        let c = value.byte(n)
+        if c <= 32 || c >= 127 || c == 34 || c == 39 || c == 60 || c == 62 || c == 92 { return .None }
+    }
+    .Some(value)
+}
+
+fn inline_cid_sources(html: str) -> Vec<str> {
+    let ids = Vec.new<str>()
+    let limit = html.floor_char_boundary(std.num.min(html.len(), 120000u64))
+    let i = 0u64
+    let hidden = ""
+    let depth = 0u64
+    while i < limit && ids.len() < 24 {
+        if html.byte(i) != 60 { i += 1; continue }
+        if html[i..].starts_with("<!--") {
+            i = try { html.find_from("-->", i+4)? + 3 } catch { _ => limit }
+            continue
+        }
+        let end = mail_tag_end(html, i+1)
+        if end >= limit { break }
+        let tag = html[(i+1)..end].trim().clone()
+        i = end + 1
+        let closing = tag.starts_with("/")
+        let start = if closing { 1u64 } else { 0u64 }
+        let n = start
+        while n < tag.len() && !link_space(tag.byte(n)) && tag.byte(n) != 47 { n += 1 }
+        let name = lower(tag[start..n].clone())
+        if !hidden.is_empty() {
+            if name == hidden {
+                if closing {
+                    depth -= 1
+                    if depth == 0 { hidden = "" }
+                } else if !tag.ends_with("/") { depth += 1 }
+            }
+            continue
+        }
+        if closing { continue }
+        if name == "script" || name == "style" || name == "head" || name == "template" ||
+            name == "iframe" || name == "object" || name == "svg" || name == "noscript" ||
+            (name != "img" && name != "br" && name != "hr" && name != "input" && name != "meta" &&
+             name != "link" && !tag.ends_with("/") && remote_image_hidden(tag)) {
+            hidden = name
+            depth = 1
+            continue
+        }
+        if name != "img" || remote_image_hidden(tag) ||
+            remote_image_small(remote_image_attr(tag, "width") ?? "") ||
+            remote_image_small(remote_image_attr(tag, "height") ?? "") { continue }
+        let style = lower(remote_image_attr(tag, "style") ?? "").replace(" ", "").replace("\t", "")
+        if style.contains("width:0px") || style.contains("width:1px") || style.contains("width:2px") ||
+            style.contains("height:0px") || style.contains("height:1px") || style.contains("height:2px") { continue }
+        let .Some(id) = inline_cid_value(remote_image_attr(tag, "src") ?? "") else { continue }
+        if !ids.contains(id) { ids.push(id) }
+    }
+    ids
+}
+
+fn inline_image_indices(m: Letter, items: Vec<AttachmentPart>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if !(is_imap(m.account) || is_jmap(m.account) || is_graph(m.account) || is_outlook(m.account) ||
+         m.account.starts_with("gmail:") || (m.account == "Local" && m.id.starts_with("local:/"))) { return out }
+    for id in inline_cid_sources(m.html) {
+        let count = 0u64
+        let index = 0u64
+        for i in 0..items.len() {
+            if items[i].contentId == id {
+                count += 1
+                index = i
+            }
+        }
+        if count == 1 && !preview_kind(items[index]).is_empty() { out.push(index) }
+    }
+    out
+}
+
+test "Inline CID images follow visible HTML order and reject ambiguous or active parts" {
+    let m = Letter { id:"local:/tmp/example.eml", sender:"", subject:"", body:"",
+        html:"<img src='CID:second%40example'><img src='cid:first'><img src='cid:first'><img hidden src='cid:hidden'><script><img src='cid:script'></script><img src='cid:duplicate'><img src='cid:svg'><img src='cid:bad%2'>" }
+    let items = Vec.new<AttachmentPart>()
+    items.push(AttachmentPart {part:"1",name:"first.png",contentType:"image/png",size:4,contentId:"first"})
+    items.push(AttachmentPart {part:"2",name:"second.jpg",contentType:"image/jpeg",size:4,contentId:"second@example"})
+    items.push(AttachmentPart {part:"3",name:"a.png",contentType:"image/png",size:4,contentId:"duplicate"})
+    items.push(AttachmentPart {part:"4",name:"b.png",contentType:"image/png",size:4,contentId:"duplicate"})
+    items.push(AttachmentPart {part:"5",name:"bad.svg",contentType:"image/svg+xml",size:4,contentId:"svg"})
+    items.push(AttachmentPart {part:"6",name:"hidden.png",contentType:"image/png",size:4,contentId:"hidden"})
+    let indices = inline_image_indices(m, items)
+    assert indices.len() == 2
+    assert indices[0] == 1
+    assert indices[1] == 0
+    let other = Letter { id:"provider", account:"hey", sender:"", subject:"", body:"", html:m.html }
+    assert inline_image_indices(other, items).is_empty()
+}
+
+test "CID decoding preserves case and rejects malformed escapes and controls" {
+    assert inline_cid_value("cid:Logo%40example") == .Some("Logo@example")
+    assert inline_cid_value("cid:one%0Atwo").is_none()
+    assert inline_cid_value("cid:bad%xx").is_none()
+    assert inline_cid_value("https://example.org/image.png").is_none()
+}

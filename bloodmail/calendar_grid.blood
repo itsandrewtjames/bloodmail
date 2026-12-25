@@ -185,6 +185,12 @@ fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active:
                         let e=s.month.rows[i]
                         if e.allDay && month_contains_day(e,day) {
                             v.button_box("event-${i}",e.title,.Fill,.Fixed {pt:23.0},if s.month.cursor==.Some(i) {active} else {event},.Event(i))
+                            if calendar_drag_allowed(e) {
+                                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                                    let (offset,minutes,over)=calendar_grid_target(ev,column,0,1,days,0,0,scale,true)
+                                    .Some(.CalendarDrag(CalendarDragInput {index:i,dayOffset:offset,minuteOffset:minutes,over,event:ev}))
+                                })
+                            }
                         }
                     }
                     v.button_box("add","+",.Fill,.Fixed {pt:21.0},grid,.CalendarOption("slot|${std.time.format_date(day)}|all"))
@@ -224,6 +230,12 @@ fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active:
                                     if top>bottom {v.spacer("gap-${block.index}",.Fill,.Fixed {pt:top-bottom})}
                                     let e=s.month.rows[block.index]
                                     v.button_box("event-${block.index}","${e.time} ${e.title}",.Fill,.Fixed {pt:height},if s.month.cursor==.Some(block.index) {active} else {event},.Event(block.index))
+                                    if calendar_drag_allowed(e) {
+                                        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                                            let (offset,minutes,over)=calendar_grid_target(ev,column,lane,lanes,days,block.start,base,scale,false)
+                                            .Some(.CalendarDrag(CalendarDragInput {index:block.index,dayOffset:offset,minuteOffset:minutes,over,event:ev}))
+                                        })
+                                    }
                                     bottom=top+height
                                 }
                             }

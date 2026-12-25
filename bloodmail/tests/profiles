@@ -21,6 +21,9 @@ set -eu
 case "$1" in
     outlook|graph) [[ ${BLOODMAIL_MS_PROFILE:-} == "$EXPECTED" ]] ;;
     jmap) [[ $TEST_PROFILE == "$EXPECTED" ]] ;;
+    hey) [[ $2 == sync ]] || exit 3
+        echo '{"messages":[{"id":"h","thread":"h","folder":"Inbox","sender":"Ada","subject":"Test","body":"Body","date":"","unread":true,"starred":false,"localRead":true,"due":999,"starUntil":999}]}'
+        exit 0 ;;
     *) exit 3 ;;
 esac
 if [[ $1 == outlook && $2 == graph-* ]]; then
@@ -82,3 +85,12 @@ EXPECTED=outlook:2222222222222222 EXPECT_GRAPH=0 BLOODMAIL_OUTLOOK_GRAPH=1 "$tmp
 "$tmp/worker" 410 graph-logout "$EXPECTED"
 EXPECT_GRAPH=0 "$tmp/run-linux" "$EXPECTED" sync >/dev/null
 echo "Outlook work-only Graph consent is isolated and requires a successful probe."
+# Exercise public command dispatch, the HEY adapter and stale flag policy together.
+unset kind
+jq -n '{messages:[{account:"hey",id:"h",unread:false,starred:true,readUntil:((now|floor)+50),starUntil:((now|floor)+50)}]}' >"$dir/mail.json"
+"$tmp/run-linux" sync hey
+jq -e '.messages[0] | .account=="hey" and .unread==false and .starred and .due==null and .localRead==null' "$dir/mail.json"
+jq '.messages[0] |= (.readUntil=1 | .starUntil=1)' "$dir/mail.json" >"$dir/expired"
+mv "$dir/expired" "$dir/mail.json"
+"$tmp/run-linux" sync hey
+jq -e '.messages[0] | .unread and .starred==false and .starUntil==null and .readUntil==null' "$dir/mail.json"

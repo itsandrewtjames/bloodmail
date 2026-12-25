@@ -39,6 +39,8 @@ elif url == "https://jmap.invalid/api":
                  "replyTo":[{"email":"reply@example.org"}]}]
         if (root / "duplicate").exists():
             rows.append({"id":"duplicate","email":"ALIAS@example.org"})
+        if (root / "duplicate-id").exists():
+            rows[1]["id"] = "primary"
         response = {"list":rows}
     elif method == "Email/set":
         response = {"created":{"c":{"id":"draft1"}}}
@@ -120,10 +122,14 @@ class JmapIdentityTests(unittest.TestCase):
         self.assertFalse(any(method in ("Email/set","EmailSubmission/set") for method, _ in self.calls()))
 
     def test_duplicate_identity_is_rejected(self):
-        (self.root / "duplicate").touch()
-        self.assertNotEqual(self.run_provider("send-as").returncode, 0)
-        result = self.run_provider("send", {"recipient":"to@example.org","fromAddress":"alias@example.org"})
-        self.assertNotEqual(result.returncode, 0)
+        for mode in ("duplicate", "duplicate-id"):
+            with self.subTest(mode=mode):
+                marker = self.root / mode
+                marker.touch()
+                self.assertNotEqual(self.run_provider("send-as").returncode, 0)
+                result = self.run_provider("send", {"recipient":"to@example.org","fromAddress":"alias@example.org"})
+                self.assertNotEqual(result.returncode, 0)
+                marker.unlink()
         self.assertFalse(any(method == "Email/set" for method, _ in self.calls()))
 
     def test_invalid_input_and_wrong_account_cannot_write(self):

@@ -68,7 +68,7 @@ case ${1:-} in
       fi
       shift; exec "$root/providers/bloodmail-provider" "$kind" "$@" ;;
   hey) if [[ -f $dir/hey.profile ]] && jq -e '.disabled==true' "$dir/hey.profile" >/dev/null; then exit 2; fi
-       shift; exec "$root/providers/bloodmail-provider" "$kind" "$@" ;;
+       shift; exec "$root/providers/bloodmail-provider" hey "$@" ;;
   --help) echo "bloodmail [cli --help | --demo | --compose | mailto:URL | default status|enable|undo | import PATH | sync gmail|imap|outlook|graph|jmap|hey | gmail setup CLIENT.json | gmail login]"; exit ;;
 esac
 exec 9>"$file.lock"
@@ -115,13 +115,13 @@ jq -e --arg account "$account" --slurpfile fresh "$stage/new" '
   then error("Invalid mailbox response") else . end |
   .messages as $prior |
   INDEX($prior[] | select(.account==$account); .id) as $existing |
-  [$fresh[0].messages[] | del(.localFiles,.localEdits,.sendToken,.sendDue,.localFolder,.localStar,.localRead) | .account=$account |
+  [$fresh[0].messages[] | del(.localFiles,.localEdits,.sendToken,.sendDue,.localFolder,.localStar,.localRead,.readUntil,.starUntil,.due) | .account=$account |
     if (.date|test("^[0-9]{13}$")) then .date=(.date|tonumber / 1000|strflocaltime("%Y-%m-%d %H:%M")) else . end |
     . as $m | $existing[.id] as $old |
     if $old.localEdits then $old else
     (if ($old.localFolder or ($old.due // 0)>0) then .localFolder=(.folder!=$old.folder) | .folder=$old.folder | .due=($old.due//0) else . end |
-     if $old.localStar then .localStar=(.starred!=$old.starred) | .starred=$old.starred else . end |
-     if $old.localRead then .localRead=(.unread!=$old.unread) | .unread=$old.unread else . end) end] as $incoming |
+     if $old.localStar then .localStar=(.starred!=$old.starred) | .starred=$old.starred elif ($old.starUntil//0)>now and $old.starUntil<=(now+60) and .starred!=$old.starred then .starUntil=$old.starUntil | .starred=$old.starred else . end |
+     if $old.localRead then .localRead=(.unread!=$old.unread) | .unread=$old.unread elif ($old.readUntil//0)>now and $old.readUntil<=(now+60) and .unread!=$old.unread then .readUntil=$old.readUntil | .unread=$old.unread else . end) end] as $incoming |
   INDEX($incoming[];.id) as $updated |
   .messages=($incoming + [$prior[] | select(.account!=$account or $updated[.id]==null)])' "$file" >"$stage/mail"
 [[ $(stat -c %s "$stage/mail") -lt 67108864 ]] || { echo 'Mailbox cache exceeds 64 MiB.' >&2; exit 1; }

@@ -1,0 +1,120 @@
+--- view.blood
++++ view.blood
+@@ -1640,6 +1640,11 @@
+     value_len: u32 = 0
+     read_only: bool = false
+     editor: Option<EditorTarget> = .None
++    paragraph: bool = false
++    paragraph_at: u32 = 0
++    paragraph_len: u32 = 0
++    paragraph_offset: u64 = 0
++    paragraph_selection: ui.FieldSelection = ui.FieldSelection {}
+ }
+
+ pub struct FieldRequest {
+@@ -2206,11 +2211,25 @@
+ priv fn text_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextField, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
+     let (slot, font) = resolve_field_slot_font(v.decl, spec)
+     declare_field_styled(mut v, key, label, spec.w, spec.h, font, slot, f.value, f.selection, f.rev, .SingleLine, f.read_only)
++    // Paragraph rows carry their document snapshot in otherwise unused preedit metadata.
++    let paragraph = f.ended_preedit && (key.starts_with("line-") || key.starts_with("wrap-"))
++    if paragraph {
++        let index = v.fields.len() - 1
++        v.fields[index].paragraph = true
++        v.fields[index].paragraph_offset = f.clause.anchor
++        v.fields[index].paragraph_selection = f.marked
++        v.fields[index].paragraph_at = v.decl.bytes.len().to_u32()
++        v.fields[index].paragraph_len = f.marked_line.len().to_u32()
++        std.buf.push_str(mut v.decl.bytes.items, f.marked_line)
++    }
+     if v.request is .Some(_) {
+         return take_field_change(mut v, f)
+     }
+     if v.drag_request is .Some(_) || v.request_consumed || v.reply is .Some(_) || v.input_request is .Some(_) || v.is_probe { return .None }
+-    let count = f.append_stops(mut v.field_stops)
++    let count = if paragraph {
++        let display = ui.TextField { value: f.value.clone(), selection: f.selection, rev: f.rev }
++        display.append_stops(mut v.field_stops)
++    } else { f.append_stops(mut v.field_stops) }
+     v.fields[v.fields.len() - 1].stop_count = count
+     .None
+ }
+--- slab/field.blood
++++ slab/field.blood
+@@ -348,7 +348,7 @@
+         } else { 0.0 }
+         let wide_field = min_w > tr.w
+         shown.field_slides.push(ui.engine.TextSlide { node: f.node, dx: 0.0 - scroll, dy: 0.0, fade_y: 0.0, min_w })
+-        if !focused || (value_len == 0u32 && tr.w <= 0.0) { continue }
++        if (!focused && !(f.paragraph && anchor != head)) || (value_len == 0u32 && tr.w <= 0.0) { continue }
+         let align_dx = field_align_offset(field_text_align(st, decl.font[i]), tr.w, line_w, wide_field)
+         let ox = (tr.x - at.x) + align_dx
+         if anchor != head {
+@@ -363,6 +363,7 @@
+                 })
+             }
+         }
++        if !focused { continue }
+         let raw_cx = ox + field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, head, line_w, scroll)
+         let cx = if at.w >= 1.5 && raw_cx > at.w - 1.5 { at.w - 1.5 } else if raw_cx < 0.0 { 0.0 } else { raw_cx }
+         shown.field_paints.push(ui.engine.PaintAt {
+@@ -674,6 +675,18 @@
+     field_change(mut w, field, op, "")
+ }
+
++fn paragraph_navigation<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, right: bool, extend: bool, all: bool) -> Option<PendingField> {
++    let .Some(f) = focused_single_field(w) else { return .None }
++    let stale = w.pending is .Rebuild { cause } && !(cause is .Motion)
++    if !f.paragraph || ((w.latch.routes().stamp.rev != w.routing.revision || stale) && !w.staged) { return .None }
++    if w.authority.right(f.id.bits) is .Some(_) && w.field_route(f.id) is .None { return .None }
++    let kind = if all { "all" } else if unit is .Word { "word" } else if unit is .Line { "line" } else { "grapheme" }
++    let direction = if right { "right" } else { "left" }
++    let mode = if extend { "shift" } else { "plain" }
++    let command = "paragraph-nav:${kind}:${direction}:${mode}"
++    field_change(mut w, f.id, ui.FieldOperation.Select, move command)
++}
++
+ fn field_selection_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<str> {
+     let .Some(f) = current_field(w, field) else { return .None }
+     let sel = input_selection(w, field, f)
+@@ -681,6 +694,19 @@
+     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+     let a = clamp_field_offset(bytes, span.0, span.1, sel.anchor).to_u64()
+     let b = clamp_field_offset(bytes, span.0, span.1, sel.caret).to_u64()
++    if f.paragraph && f.paragraph_len > 0 {
++        let offset = f.paragraph_offset
++        let anchor = offset + a
++        let caret = offset + b
++        let expected = std.num.clamp(f.paragraph_selection.anchor, offset, std.num.max(anchor, caret))
++        let full = f.paragraph_selection
++        let at = f.paragraph_at.to_u64()
++        let len = f.paragraph_len.to_u64()
++        if caret == full.caret && anchor == expected && full.end() <= len && at <= bytes.len && len <= bytes.len - at {
++            if full.empty() { return .None }
++            return .Some(std.text.from_utf8_lossy(bytes[at + full.start()..at + full.end()]))
++        }
++    }
+     let lo = if a < b { a } else { b }
+     let hi = if a < b { b } else { a }
+     if hi <= lo { return .None }
+--- step.blood
++++ step.blood
+@@ -3611,7 +3611,17 @@
+ /// Applies one decoded editing chord to the focused single-line field. Clipboard, history and
+ /// deletion need an editable field; caret moves also walk a read-only field's caret.
+ priv fn own_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> (ui.engine.FrameKind, InputAction<Msg>) {
+-    if edit is ui.EditKey.Move { unit, right, extend } { return (ui.engine.step_caret_key(mut w, unit, right, extend), .Done) }
++    if edit is ui.EditKey.Move { unit, right, extend } {
++        if ui.engine.paragraph_navigation(mut w, unit, right, extend, false) is .Some(pending) {
++            return (.Idle, field_action(.Some(move pending)))
++        }
++        return (ui.engine.step_caret_key(mut w, unit, right, extend), .Done)
++    }
++    if edit is ui.EditKey.SelectAll {
++        if ui.engine.paragraph_navigation(mut w, .Grapheme, true, false, true) is .Some(pending) {
++            return (.Idle, field_action(.Some(move pending)))
++        }
++    }
+     let .Some(f) = ui.engine.focused_single_field(w) else {
+         // Backspace with no editable field keeps its old meaning: step the caret left.
+         let back = match edit {
