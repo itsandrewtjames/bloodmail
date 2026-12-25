@@ -33,7 +33,11 @@ fn transport(method: str, url: str, token: str, body: str, prefer: str, form: bo
 }
 
 fn transport_to(method: str, url: str, token: str, body: str, prefer: str, form: bool, upload_path: str, upload_mime: str, output_path: str) -> Option<HttpResult> needs { std.sys.Env, std.sys.Process } {
-    if origin(url).is_none() || (!token.is_empty() && !safe_token(token)) { return .None }
+    transport_checked(method, url, token, body, prefer, form, upload_path, upload_mime, output_path, "")
+}
+
+fn transport_checked(method: str, url: str, token: str, body: str, prefer: str, form: bool, upload_path: str, upload_mime: str, output_path: str, etag: str) -> Option<HttpResult> needs { std.sys.Env, std.sys.Process } {
+    if origin(url).is_none() || (!token.is_empty() && !safe_token(token)) || (!etag.is_empty() && !safe_token(etag)) { return .None }
     let config = std.text.join([
         "url = ", std.json.encode(url), "\nrequest = ", std.json.encode(method),
         "\nsilent\nmax-time = 30\nmax-filesize = 33554432\nwrite-out = \"\\n%{http_code}\"\n"
@@ -41,6 +45,11 @@ fn transport_to(method: str, url: str, token: str, body: str, prefer: str, form:
     if !token.is_empty() {
         config.push("header = ")
         config.push(std.json.encode(std.text.join(["Authorization: Bearer ", token.clone()], "")))
+        config.push("\n")
+    }
+    if !etag.is_empty() {
+        config.push("header = ")
+        config.push(std.json.encode(std.text.join(["If-Match: ", etag.clone()], "")))
         config.push("\n")
     }
     if !output_path.is_empty() {

@@ -577,7 +577,7 @@ fn sync(store: Store, folder: str, search: str) -> Option<Inbox> needs { std.sys
 
 @derive(std.Json)
 struct Compose {
-    recipient: str = "", subject: str = "", body: str = "", cc: str = "", bcc: str = "",
+    recipient: str = "", subject: str = "", body: str = "", htmlBody: str = "", cc: str = "", bcc: str = "",
     threadId: str = "", inReplyTo: str = "", references: str = "", attachments: Vec<str> = [], draftId: str = ""
 }
 
@@ -657,10 +657,27 @@ fn folded64(bytes: [u8]) -> str {
     out
 }
 
+fn compose_body(c: Compose) -> str {
+    let body = ""
+    if !c.htmlBody.is_empty() {
+        body.push("Content-Type: multipart/alternative; boundary=bloodmail-alternative-1\r\n\r\n")
+        body.push("--bloodmail-alternative-1\r\n")
+    }
+    body.push("Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    body.push(folded64(std.bytes.of_str(c.body)))
+    if c.body.is_empty() { body.push("\r\n") }
+    if !c.htmlBody.is_empty() {
+        body.push("--bloodmail-alternative-1\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+        body.push(folded64(std.bytes.of_str(c.htmlBody)))
+        body.push("--bloodmail-alternative-1--\r\n")
+    }
+    body
+}
+
 fn compose_raw(c: Compose, sender: str, files: Vec<OutgoingFile>) -> Option<str> {
     if !safe_email(sender) || !header_safe(c.inReplyTo) || !header_safe(c.references) || (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
        !header_safe(c.recipient) || !header_safe(c.cc) ||
-       !header_safe(c.bcc) || !header_safe(c.subject) || c.body.len() > 8388608 { return .None }
+       !header_safe(c.bcc) || !header_safe(c.subject) || c.body.len() + c.htmlBody.len() > 8388608 { return .None }
     let raw = "From: ${sender}\r\n"
     if !c.recipient.is_empty() { raw.push("To: ${c.recipient}\r\n") }
     if !c.cc.is_empty() { raw.push("Cc: ${c.cc}\r\n") }
@@ -670,12 +687,11 @@ fn compose_raw(c: Compose, sender: str, files: Vec<OutgoingFile>) -> Option<str>
     raw.push(subject_header(c.subject))
     raw.push("MIME-Version: 1.0\r\n")
     if files.is_empty() {
-        raw.push("Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
-        raw.push(folded64(std.bytes.of_str(c.body)))
+        raw.push(compose_body(c))
     } else {
         raw.push("Content-Type: multipart/mixed; boundary=bloodmail-mixed-1\r\n\r\n")
-        raw.push("--bloodmail-mixed-1\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
-        raw.push(folded64(std.bytes.of_str(c.body)))
+        raw.push("--bloodmail-mixed-1\r\n")
+        raw.push(compose_body(c))
         for file in files {
             raw.push("--bloodmail-mixed-1\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''${escape(file.name)}\r\nContent-Transfer-Encoding: base64\r\n\r\n")
             raw.push(folded64(file.data.view_of()))
@@ -741,6 +757,7 @@ fn change(store: Store, action: str, id: str) -> bool needs { std.sys.Process } 
     }
     let labels = LabelChange {}
     if action == "archive" { labels.removeLabelIds.push("INBOX") }
+    else if action == "unarchive" { labels.addLabelIds.push("INBOX") }
     else if action == "read" { labels.removeLabelIds.push("UNREAD") }
     else if action == "unread" { labels.addLabelIds.push("UNREAD") }
     else if action == "star" { labels.addLabelIds.push("STARRED") }
@@ -985,7 +1002,7 @@ fn accounts(dir: str) -> Accounts needs { std.sys.Fs } {
 
 fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     if args.is_empty() {
-        std.sys.Stdio.eprintln("Usage: bloodmail-gmail setup CLIENT.json | login | sync [inbox|sent|drafts|trash|spam|starred|archive|all] | get ID | draft | draft-get DRAFT_ID | draft-send DRAFT_ID | send | labels | label ID add|remove LABEL | archive ID | trash ID | restore ID | read ID | unread ID | star ID | unstar ID")
+        std.sys.Stdio.eprintln("Usage: bloodmail-gmail setup CLIENT.json | login | sync [inbox|sent|drafts|trash|spam|starred|archive|all] | get ID | draft | draft-get DRAFT_ID | draft-send DRAFT_ID | send | labels | label ID add|remove LABEL | archive ID | unarchive ID | trash ID | restore ID | read ID | unread ID | star ID | unstar ID")
         return 2
     }
     let action = args[0]
@@ -994,11 +1011,11 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
          (action == "download" && args.len() == 4 && safe_id(args[1]) && safe_id(args[2])) || (action == "sync" && args.len() == 2 && folder_label(args[1]).is_some()) ||
          ((action == "login" || action == "sync" || action == "send" || action == "draft" || action == "labels" || action == "accounts") && args.len() == 1) ||
          (action == "label" && args.len() == 4 && safe_id(args[1]) && (args[2] == "add" || args[2] == "remove") && safe_id(args[3])) ||
-         ((action == "get" || action == "archive" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && args.len() == 2)) {
+         ((action == "get" || action == "archive" || action == "unarchive" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && args.len() == 2)) {
         std.sys.Stdio.eprintln("Invalid Gmail command or arguments.")
         return 2
     }
-    if (action == "get" || action == "archive" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && !safe_id(args[1]) {
+    if (action == "get" || action == "archive" || action == "unarchive" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && !safe_id(args[1]) {
         std.sys.Stdio.eprintln("Invalid message ID.")
         return 2
     }
@@ -1015,11 +1032,11 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         if (action != "draft" && c.recipient.trim().is_empty()) || !header_safe(c.recipient) || !header_safe(c.cc) ||
            !header_safe(c.bcc) || !header_safe(c.subject) || !header_safe(c.inReplyTo) || !header_safe(c.references) ||
            (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
-           (!c.draftId.is_empty() && (action != "draft" || !safe_id(c.draftId))) || c.body.len() > 8388608 {
+           (!c.draftId.is_empty() && (action != "draft" || !safe_id(c.draftId))) || c.body.len() + c.htmlBody.len() > 8388608 {
             std.sys.Stdio.eprintln("Invalid message headers or body.")
             return 2
         }
-        let .Some(loaded) = read_attachments(c.attachments, c.body.len()) else {
+        let .Some(loaded) = read_attachments(c.attachments, c.body.len() + c.htmlBody.len()) else {
             std.sys.Stdio.eprintln("Attachments must be readable regular files with absolute paths, within the size limit.")
             return 2
         }

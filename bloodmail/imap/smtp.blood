@@ -176,6 +176,23 @@ fn encoded_body(body: str) -> str {
     encoded_binary(std.bytes.of_str(normal))
 }
 
+fn compose_body(outgoing: Outgoing, boundary: str) -> str {
+    let body = ""
+    if !outgoing.htmlBody.is_empty() {
+        body.push("Content-Type: multipart/alternative; boundary=\"${boundary}\"\r\n\r\n")
+        body.push("--${boundary}\r\n")
+    }
+    body.push("Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    body.push(encoded_body(outgoing.body))
+    if outgoing.body.is_empty() { body.push("\r\n") }
+    if !outgoing.htmlBody.is_empty() {
+        body.push("--${boundary}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+        body.push(encoded_body(outgoing.htmlBody))
+        body.push("--${boundary}--\r\n")
+    }
+    body
+}
+
 fn compose(outgoing: Outgoing, sender: str, to: Vec<str>, cc: Vec<str>, files: Vec<OutgoingFile>) -> Option<str>
     needs { std.sys.Clock, std.sys.Random } {
     let random = try { std.rand.below(1000000000)? } catch { _ => return .None }
@@ -191,16 +208,14 @@ fn compose(outgoing: Outgoing, sender: str, to: Vec<str>, cc: Vec<str>, files: V
     message.push("Subject: ${encoded_subject(outgoing.subject)}\r\n")
     message.push("Date: ${date}\r\nMessage-ID: <${stamp.ns}.${random}@bloodmail.local>\r\n")
     message.push("MIME-Version: 1.0\r\n")
+    let alternative = "=_bloodmail_alt_${stamp.ns}_${random}"
     if files.is_empty() {
-        message.push("Content-Type: text/plain; charset=UTF-8\r\n")
-        message.push("Content-Transfer-Encoding: base64\r\n\r\n")
-        message.push(encoded_body(outgoing.body))
+        message.push(compose_body(outgoing, alternative))
     } else {
         let boundary = "=_bloodmail_${stamp.ns}_${random}"
         message.push("Content-Type: multipart/mixed; boundary=\"${boundary}\"\r\n\r\n")
-        message.push("--${boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n")
-        message.push("Content-Transfer-Encoding: base64\r\n\r\n")
-        message.push(encoded_body(outgoing.body))
+        message.push("--${boundary}\r\n")
+        message.push(compose_body(outgoing, alternative))
         for file in files {
             message.push("--${boundary}\r\nContent-Type: ${file_content_type(file.name)}\r\n")
             message.push("Content-Disposition: attachment; ${filename_parameters(file.name)}\r\n")
@@ -216,7 +231,7 @@ fn send_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio, std.sys.C
     let input = try { std.sys.Stdio.read_all_bytes(20971520)? } catch { _ => return failure("Cannot read outgoing message.") }
     let json = try { input.to_str()? } catch { _ => return failure("Outgoing message must be UTF-8 JSON.") }
     let outgoing = try { std.json.decode<Outgoing>(json)? } catch { _ => return failure("Invalid outgoing message JSON.") }
-    if !no_controls(outgoing.subject) || outgoing.subject.len() > 8192 || outgoing.body.len() > 16777216 {
+    if !no_controls(outgoing.subject) || outgoing.subject.len() > 8192 || outgoing.body.len() + outgoing.htmlBody.len() > 16777216 {
         return failure("Invalid outgoing subject or body.")
     }
     let host = setting("BLOODMAIL_SMTP_HOST", "")

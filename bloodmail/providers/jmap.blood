@@ -21,17 +21,21 @@ struct Query { ids: Vec<str>, queryState: str }
 struct Address { name: Option<str> = .None, email: str }
 
 @derive(std.Json)
-struct Part { partId: Option<str> = .None }
+struct Part {
+    partId: Option<str> = .None, r#type: str = "", name: Option<str> = .None, disposition: Option<str> = .None
+}
 
 @derive(std.Json)
-struct BodyValue { value: str, isTruncated: bool = false }
+struct BodyValue { value: str, isTruncated: bool = false, isEncodingProblem: bool = false }
 
 @derive(std.Json)
 struct Email {
     id: str, threadId: str, mailboxIds: std.Map<str, bool>,
     keywords: std.Map<str, bool>, r#from: Option<Vec<Address>> = .None,
     subject: Option<str> = .None, receivedAt: str = "",
-    textBody: Vec<Part> = [], htmlBody: Vec<Part> = [], bodyValues: Option<std.Map<str, BodyValue>> = .None
+    textBody: Vec<Part> = [], htmlBody: Vec<Part> = [], bodyValues: Option<std.Map<str, BodyValue>> = .None,
+    blobId: str = "", bodyStructure: Option<Part> = .None, attachments: Option<Vec<Part>> = .None,
+    to: Option<Vec<Address>> = .None, cc: Option<Vec<Address>> = .None, bcc: Option<Vec<Address>> = .None
 }
 
 @derive(std.Json)
@@ -84,7 +88,44 @@ fn folder_for(email: Email, boxes: Vec<Mailbox>) -> str {
     ""
 }
 
-fn jmap_message(email: Email, boxes: Vec<Mailbox>) -> Option<Message> {
+fn jmap_address_list(addresses: Option<Vec<Address>>) -> str {
+    let out = Vec.new<str>()
+    if addresses is .Some(rows) {
+        for row in rows { out.push(row.email.clone()) }
+    }
+    std.text.join(out, ", ")
+}
+
+fn jmap_recipient_fields(raw: str, index: u64) -> bool {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(raw))
+    try {
+        let row = cursor.field("methodResponses")?.index(0)?.index(1)?.field("list")?.index(index)?
+        let _ = row.field("to")?
+        let _ = row.field("cc")?
+        let _ = row.field("bcc")?
+        true
+    } catch { _ => false }
+}
+
+fn jmap_editable(email: Email, recipients_complete: bool) -> bool {
+    if draft_stamp(email.id, email.blobId).is_empty() || !recipients_complete ||
+        !email.htmlBody.is_empty() || email.textBody.len() != 1 { return false }
+    let .Some(parts) = email.attachments else { return false }
+    if !parts.is_empty() { return false }
+    let .Some(part) = email.bodyStructure else { return false }
+    if part.r#type != "text/plain" || !(part.name ?? "").is_empty() ||
+        !(part.disposition ?? "").is_empty() { return false }
+    let .Some(part_id) = part.partId else { return false }
+    if (email.textBody[0].partId ?? "") != part_id { return false }
+    let .Some(values) = email.bodyValues else { return false }
+    let .Some(value) = values.lookup(part_id) else { return false }
+    !value.isTruncated && !value.isEncodingProblem
+}
+
+fn jmap_message(email: Email, boxes: Vec<Mailbox>, recipients_complete: bool) -> Option<Message> {
+    let drafts = mailbox_role(boxes, "drafts") ?? ""
+    let in_drafts = !drafts.is_empty() && (email.mailboxIds.lookup(drafts) ?? false)
+    let flagged_draft = email.keywords.lookup("$$draft") ?? false
     let sender = ""
     if email.r#from is .Some(addresses) {
         if addresses.len() > 0 {
@@ -118,10 +159,14 @@ fn jmap_message(email: Email, boxes: Vec<Mailbox>) -> Option<Message> {
     if body.is_empty() && !html.is_empty() { body = html_plain(html) }
     .Some(Message {
         id: email.id.clone(), thread: email.threadId.clone(), sender: sender,
+        recipient: jmap_address_list(email.to), cc: jmap_address_list(email.cc), bcc: jmap_address_list(email.bcc),
+        draftId: if email.keywords.lookup("$$draft") ?? false { draft_stamp(email.id, email.blobId) } else { "" },
+        draftUnsafe: (flagged_draft || in_drafts) &&
+            (!flagged_draft || !in_drafts || email.mailboxIds.len() != 1 || !jmap_editable(email, recipients_complete)),
         subject: (email.subject ?? "").clone(), body: body, html: html, date: email.receivedAt.clone(),
         unread: !(email.keywords.lookup("$$seen") ?? false),
         starred: email.keywords.lookup("$$flagged") ?? false,
-        folder: folder_for(email, boxes)
+        folder: if flagged_draft || in_drafts { "Drafts" } else { folder_for(email, boxes) }
     })
 }
 
@@ -150,14 +195,16 @@ fn jmap_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
         position += query.ids.len()
         let args = GetArgs {
             accountId: account.clone(), ids: query.ids.clone(),
-            properties: ["id", "threadId", "mailboxIds", "keywords", "from", "subject", "receivedAt", "textBody", "htmlBody", "bodyValues"]
+            properties: ["id", "threadId", "mailboxIds", "keywords", "from", "subject", "receivedAt", "textBody", "htmlBody", "bodyValues", "blobId", "bodyStructure", "attachments", "to", "cc", "bcc"]
         }
         let .Some(raw_emails) = jmap_call(session.apiUrl, token, "Email/get", std.json.encode(args)) else { return .None }
         let .Some(emails) = jmap_response<Emails>(raw_emails, "Email/get") else { return .None }
         if !emails.notFound.is_empty() || emails.list.len() != query.ids.len() { return .None }
-        for email in emails.list {
+        for i in 0..emails.list.len() {
+            let email = emails.list[i]
             if !query.ids.contains(email.id) { return .None }
-            let .Some(message) = jmap_message(email, boxes) else { return .None }
+            let complete = if email.keywords.lookup("$$draft") ?? false { jmap_recipient_fields(raw_emails, i) } else { false }
+            let .Some(message) = jmap_message(email, boxes, complete) else { return .None }
             messages.push(message)
         }
     }
@@ -246,6 +293,12 @@ fn jmap_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sy
     }
     let from = Vec.new<Address>()
     from.push(Address { name: selected.name, email: selected.email })
+    let html_part = if input.htmlBody.is_empty() { "" } else {
+        ",\"htmlBody\":[{\"partId\":\"html\",\"type\":\"text/html\"}]"
+    }
+    let html_value = if input.htmlBody.is_empty() { "" } else {
+        std.text.join([",\"html\":{\"value\":", std.json.encode(input.htmlBody), "}"], "")
+    }
     let create = std.text.join([
         "{\"accountId\":", std.json.encode(mail_account), ",\"create\":{\"c\":{",
         "\"mailboxIds\":{", std.json.encode(drafts), ":true},",
@@ -253,8 +306,8 @@ fn jmap_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sy
         ",\"to\":", std.json.encode(to), ",\"cc\":", std.json.encode(cc), ",\"bcc\":", std.json.encode(bcc),
         ",\"subject\":", std.json.encode(input.subject),
         ",\"attachments\":", attachments,
-        ",\"textBody\":[{\"partId\":\"body\",\"type\":\"text/plain\"}],",
-        "\"bodyValues\":{\"body\":{\"value\":", std.json.encode(input.body), "}}}}}"
+        ",\"textBody\":[{\"partId\":\"body\",\"type\":\"text/plain\"}]", html_part, ",",
+        "\"bodyValues\":{\"body\":{\"value\":", std.json.encode(input.body), "}", html_value, "}}}}"
     ], "")
     let raw_created = jmap_call(session.apiUrl, token, "Email/set", create)
     let email_id: Option<str> = if raw_created is .Some(raw) {
@@ -282,4 +335,133 @@ fn jmap_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sy
     if accepted { return emit("{\"accepted\":true}") }
     std.sys.Stdio.eprintln("Submission unconfirmed. Check Sent and Drafts before retrying.")
     6
+}
+
+@derive(std.Json)
+struct JmapDraftState {
+    id: str, blobId: str, mailboxIds: std.Map<str, bool>, keywords: std.Map<str, bool>
+}
+
+@derive(std.Json)
+struct JmapDraftStates { state: str, list: Vec<JmapDraftState>, notFound: Vec<str> = [] }
+
+fn jmap_draft_state(api: str, token: str, account: str, stamp: DraftStamp, drafts: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Process } {
+    let args = std.text.join(["{\"accountId\":", std.json.encode(account),
+        ",\"ids\":[", std.json.encode(stamp.id),
+        "],\"properties\":[\"id\",\"blobId\",\"mailboxIds\",\"keywords\"]}"], "")
+    let .Some(raw) = jmap_call(api, token, "Email/get", args) else { return .None }
+    let .Some(result) = jmap_response<JmapDraftStates>(raw, "Email/get") else { return .None }
+    if result.state.is_empty() || !result.notFound.is_empty() || result.list.len() != 1 { return .None }
+    let row = result.list[0]
+    if row.id != stamp.id || row.blobId != stamp.revision || !(row.keywords.lookup("$$draft") ?? false) ||
+        row.mailboxIds.len() != 1 || !(row.mailboxIds.lookup(drafts) ?? false) { return .None }
+    .Some(result.state)
+}
+
+fn jmap_remove_draft(api: str, token: str, account: str, stamp: DraftStamp, drafts: str) -> bool
+    needs { std.sys.Env, std.sys.Process } {
+    let .Some(state) = jmap_draft_state(api, token, account, stamp, drafts) else { return false }
+    let args = std.text.join(["{\"accountId\":", std.json.encode(account),
+        ",\"ifInState\":", std.json.encode(state), ",\"destroy\":[", std.json.encode(stamp.id), "]}"], "")
+    let .Some(raw) = jmap_call(api, token, "Email/set", args) else { return false }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(raw))
+    try {
+        let response = cursor.field("methodResponses")?.index(0)?
+        if response.index(0)?.as_str()? != "Email/set" || response.index(2)?.as_str()? != "0" { return false }
+        response.index(1)?.field("destroyed")?.index(0)?.as_str()? == stamp.id
+    } catch { _ => false }
+}
+
+fn jmap_compose(action: str, input: SendInput, files: Vec<Attachment>, stamp: Option<DraftStamp>) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    let url = std.sys.Env.var("BLOODMAIL_JMAP_URL") ?? ""
+    let token = std.sys.Env.var("BLOODMAIL_JMAP_TOKEN") ?? ""
+    let .Some(base) = origin(url) else { return failed() }
+    let .Some(raw) = request("GET", url, token, "", "") else { return failed() }
+    let session = try { std.json.decode<Session>(raw)? } catch { _ => return failed() }
+    if (origin(session.apiUrl) ?? "") != base { return failed() }
+    let account = session.primaryAccounts.lookup("urn:ietf:params:jmap:mail") ?? ""
+    if account.is_empty() || (action == "draft-send" &&
+        (session.primaryAccounts.lookup("urn:ietf:params:jmap:submission") ?? "") != account) { return failed() }
+    let args = std.json.encode(AccountArgs { accountId: account.clone() })
+    let .Some(raw_boxes) = jmap_call(session.apiUrl, token, "Mailbox/get", args) else { return failed() }
+    let .Some(boxes) = jmap_response<Mailboxes>(raw_boxes, "Mailbox/get") else { return failed() }
+    let .Some(drafts) = mailbox_role(boxes.list, "drafts") else { return failed() }
+    let sent = if action == "draft-send" {
+        let .Some(id) = mailbox_role(boxes.list, "sent") else { return failed() }
+        id
+    } else { "" }
+    if stamp is .Some(expected) {
+        if jmap_draft_state(session.apiUrl, token, account, expected, drafts).is_none() {
+            std.sys.Stdio.eprintln("Draft changed or is unavailable. Refresh before editing.")
+            return 4
+        }
+    }
+    let .Some(raw_identities) = jmap_call(session.apiUrl, token, "Identity/get",
+        std.json.encode(AccountArgs { accountId: account.clone() })) else { return failed() }
+    let .Some(identities) = jmap_response<Identities>(raw_identities, "Identity/get") else { return failed() }
+    let requested = std.sys.Env.var("BLOODMAIL_JMAP_IDENTITY") ?? ""
+    let identity = Option.None<Identity>
+    for candidate in identities.list {
+        if (requested.is_empty() && identities.list.len() == 1) || candidate.id == requested {
+            identity = .Some(candidate.clone())
+        }
+    }
+    let .Some(selected) = identity else { return failed() }
+    let .Some(to) = jmap_addresses(input.recipient) else { return 2 }
+    let .Some(cc) = jmap_addresses(input.cc) else { return 2 }
+    let .Some(bcc) = jmap_addresses(input.bcc) else { return 2 }
+    let .Some(attachments) = jmap_attachments(session, account, token, files) else { return failed() }
+    let from = Vec.new<Address>()
+    from.push(Address { name: selected.name, email: selected.email })
+    let html_part = if input.htmlBody.is_empty() { "" } else {
+        ",\"htmlBody\":[{\"partId\":\"html\",\"type\":\"text/html\"}]"
+    }
+    let html_value = if input.htmlBody.is_empty() { "" } else {
+        std.text.join([",\"html\":{\"value\":", std.json.encode(input.htmlBody), "}"], "")
+    }
+    let create = std.text.join([
+        "{\"accountId\":", std.json.encode(account), ",\"create\":{\"c\":{",
+        "\"mailboxIds\":{", std.json.encode(drafts), ":true},",
+        "\"keywords\":{\"$$draft\":true},\"from\":", std.json.encode(from),
+        ",\"to\":", std.json.encode(to), ",\"cc\":", std.json.encode(cc), ",\"bcc\":", std.json.encode(bcc),
+        ",\"subject\":", std.json.encode(input.subject), ",\"attachments\":", attachments,
+        ",\"textBody\":[{\"partId\":\"body\",\"type\":\"text/plain\"}]", html_part,
+        ",\"bodyValues\":{\"body\":{\"value\":", std.json.encode(input.body), "}", html_value, "}}}}"
+    ], "")
+    let .Some(created) = jmap_call(session.apiUrl, token, "Email/set", create) else { return draft_unconfirmed() }
+    let .Some(items) = jmap_response<CreatedItems>(created, "Email/set") else { return draft_unconfirmed() }
+    let .Some(id) = created_id(items, "c") else { return draft_unconfirmed() }
+    if !valid_message_id(id) { return draft_unconfirmed() }
+    let receipt_args = std.text.join(["{\"accountId\":", std.json.encode(account),
+        ",\"ids\":[", std.json.encode(id), "],\"properties\":[\"id\",\"blobId\",\"mailboxIds\",\"keywords\"]}"], "")
+    let .Some(raw_state) = jmap_call(session.apiUrl, token, "Email/get", receipt_args) else { return draft_unconfirmed() }
+    let .Some(states) = jmap_response<JmapDraftStates>(raw_state, "Email/get") else { return draft_unconfirmed() }
+    if !states.notFound.is_empty() || states.list.len() != 1 { return draft_unconfirmed() }
+    let row = states.list[0]
+    if row.id != id || !(row.keywords.lookup("$$draft") ?? false) ||
+        !(row.mailboxIds.lookup(drafts) ?? false) { return draft_unconfirmed() }
+    let receipt = draft_stamp(id, row.blobId)
+    if receipt.is_empty() { return draft_unconfirmed() }
+    if action == "draft-send" {
+        let submit = std.text.join([
+            "{\"accountId\":", std.json.encode(account),
+            ",\"create\":{\"s\":{\"emailId\":", std.json.encode(id),
+            ",\"identityId\":", std.json.encode(selected.id), "}},",
+            "\"onSuccessUpdateEmail\":{\"#s\":{\"keywords/$$draft\":null,",
+            std.json.encode(std.text.join(["mailboxIds/", pointer_segment(drafts)], "")), ":null,",
+            std.json.encode(std.text.join(["mailboxIds/", pointer_segment(sent)], "")), ":true}}}"
+        ], "")
+        let .Some(raw_sent) = jmap_call(session.apiUrl, token, "EmailSubmission/set", submit) else { return draft_unconfirmed() }
+        let .Some(submitted) = jmap_response<CreatedItems>(raw_sent, "EmailSubmission/set") else { return draft_unconfirmed() }
+        if created_id(submitted, "s").is_none() { return draft_unconfirmed() }
+    }
+    if stamp is .Some(previous) {
+        if !jmap_remove_draft(session.apiUrl, token, account, previous, drafts) {
+            std.sys.Stdio.eprintln("The previous draft remains in Drafts. Its removal was not confirmed.")
+        }
+    }
+    if action == "draft-send" { emit("{\"accepted\":true}") }
+    else { emit(std.text.join(["{\"id\":", std.json.encode(receipt), "}"], "")) }
 }

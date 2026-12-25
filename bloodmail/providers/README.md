@@ -52,12 +52,25 @@ Each provider accepts one JSON object on standard input.
 ./bloodmail-provider hey send < message.json
 ```
 
-The object contains `recipient`, `subject`, `body` and optional `cc` and `bcc` strings. Recipient lists contain bare email addresses separated by commas or semicolons. Bodies are plain text. Graph and JMAP also accept an optional `attachments` array of absolute file paths. Files must be regular files with no symbolic links in the path. The limit is 10 files and 2 MiB combined. HEY rejects attachments. A successful response is `{"accepted":true}`. Acceptance does not prove delivery. Exit 6 means the result may be uncertain. Check Sent and Drafts before retrying. The program never retries a send.
+The object contains `recipient`, `subject`, `body` and optional `cc` and `bcc` strings. Recipient lists contain bare email addresses separated by commas or semicolons. Graph and JMAP accept an optional `htmlBody` string and `attachments` array of absolute file paths. Graph sends HTML when provided. JMAP sends both the plain text and HTML alternatives. Files must be regular files with no symbolic links in the path. The limit is 10 files and 2 MiB combined. HEY rejects HTML and attachments. A successful response is `{"accepted":true}`. Acceptance does not prove delivery. Exit 6 means the result may be uncertain. Check Sent and Drafts before retrying. The program never retries a send.
 
 JMAP requires a submission account matching the mail account, a Drafts mailbox and a Sent mailbox. If the account has several identities, set `BLOODMAIL_JMAP_IDENTITY` to the desired identity ID. JMAP creates a draft, submits it and requests a move to Sent after submission. Graph requires mail read and send permissions as appropriate. HEY delegates authorization and submission to its CLI.
+
+## Drafts
+
+```sh
+./bloodmail-provider graph draft < compose.json
+./bloodmail-provider jmap draft < compose.json
+./bloodmail-provider graph draft-send '<draft-id>' < reviewed.json
+./bloodmail-provider jmap draft-send '<draft-id>' < reviewed.json
+```
+
+A draft accepts the same compose fields as a send and may have no recipient. Include the returned `id` as `draftId` in a subsequent draft request to update it. The ID is an opaque provider ID and revision pair. Sync exposes it as `draftId` together with the recipient, cc and bcc fields. `draftUnsafe` marks drafts whose full content cannot be safely reconstructed, including HTML or attachment drafts and drafts with missing metadata. Open those in the provider to preserve their content.
+
+Graph checks the revision and uses conditional requests when changing or sending a draft. Existing Graph attachments must match the reviewed files. JMAP creates a replacement because message content is immutable. It removes the previous draft only while its blob, draft mailbox and state still match. Both providers send the reviewed compose supplied on stdin. If cleanup fails after a confirmed submission, the send remains accepted and the previous draft may remain. An unconfirmed operation can leave a draft behind. Check Drafts and Sent before retrying.
 
 ## Verification and limits
 
 Run `blood check`, `blood test` and `./test` in this directory. The integration tests use a local TLS JMAP peer and synthetic Graph and HEY executables. They do not contact real accounts.
 
-Sync covers visible Graph folders and their children, JMAP mailboxes and HEY's named boxes. HEY has no star state. Sync has bounded pagination and response sizes. JMAP bodies larger than the requested 4 MiB limit fail sync if the server reports truncation. JMAP cross-origin API and upload endpoints, JMAP token refresh, HTML composition, incremental sync, and HEY message actions are not implemented here. Live provider compatibility remains unverified.
+Sync covers visible Graph folders and their children, JMAP mailboxes and HEY's named boxes. HEY has no star state. Sync has bounded pagination and response sizes. JMAP bodies larger than the requested 4 MiB limit fail sync if the server reports truncation. JMAP cross-origin API and upload endpoints, JMAP token refresh, HEY HTML composition, incremental sync, and HEY message actions are not implemented here. Live provider compatibility remains unverified.

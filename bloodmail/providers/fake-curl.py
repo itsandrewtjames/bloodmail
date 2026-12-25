@@ -45,6 +45,45 @@ elif url.endswith("/me/messages/m1/$value"):
     Path(values["output"][0]).write_bytes(b"Content-Type: text/calendar\r\n\r\n" + (root / "calendar.ics").read_bytes())
     sys.stdout.write("\n200")
     sys.exit()
+elif url.endswith("/me/messages") and method == "POST":
+    state = json.loads(body)
+    state.update({"id":"draft1", "isDraft":True, "changeKey":"v1", "@odata.etag":'W/"v1"'})
+    (root / "graph-draft.json").write_text(json.dumps(state))
+    result = state
+elif "/me/messages/draft1" in url:
+    path = root / "graph-draft.json"
+    state = json.loads(path.read_text())
+    if url.endswith("/$value"):
+        kind = state.get("body", {}).get("contentType", "text").lower()
+        sys.stdout.write("Content-Type: text/" + ("plain" if kind == "text" else "html") + "\r\n\r\nBody\n200")
+        sys.exit()
+    if "/attachments" in url:
+        if method == "POST":
+            state.setdefault("attachments", []).append(json.loads(body))
+            state["changeKey"] = "v" + str(int(state["changeKey"][1:]) + 1)
+            state["@odata.etag"] = 'W/"' + state["changeKey"] + '"'
+            path.write_text(json.dumps(state))
+            result = {"id":"a" + str(len(state["attachments"]))}
+        else:
+            result = {"value":[dict(a, id="a" + str(i), isInline=False) for i, a in enumerate(state.get("attachments", []))]}
+    elif method == "PATCH":
+        if 'If-Match: ' + state["@odata.etag"] not in headers or (root / "draft-conflict").exists():
+            sys.stdout.write("{}\n412")
+            sys.exit()
+        state.update(json.loads(body))
+        state["changeKey"] = "v" + str(int(state["changeKey"][1:]) + 1)
+        state["@odata.etag"] = 'W/"' + state["changeKey"] + '"'
+        path.write_text(json.dumps(state))
+        result = state
+    elif url.endswith("/send") and method == "POST":
+        if 'If-Match: ' + state["@odata.etag"] not in headers or (root / "draft-send-fail").exists():
+            sys.stdout.write("{}\n500")
+        else:
+            (root / "graph-sent.json").write_text(json.dumps(state))
+            sys.stdout.write("\n202")
+        sys.exit()
+    else:
+        result = state
 elif "/me/messages/m1/attachments" in url:
     if "/$value" in url:
         if "output" not in values:
@@ -94,6 +133,8 @@ elif "/in/messages?" in url:
         result["value"][0]["body"] = {"contentType":"html", "content":"<p>Hello &amp; 雪</p><script>bad()</script>"}
 elif "/child/messages?" in url:
     result = {"value":[]}
+    if (root / "sync-draft").exists():
+        result["value"] = [json.loads((root / "graph-draft.json").read_text())]
 elif url.endswith("/me/sendMail") and method == "POST":
     if os.path.exists(os.path.join(os.path.dirname(__file__), "reject")):
         sys.stdout.write("{}\n500")

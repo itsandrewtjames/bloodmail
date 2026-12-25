@@ -228,6 +228,26 @@ class NetworkTests(unittest.TestCase):
             self.assertIsNone(message["Bcc"])
             self.assertEqual(message.get_content(), "First line\r\nSecond line")
 
+    def test_smtp_sends_html_with_plain_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "smtp")
+            env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_SMTP_HOST="localhost",
+                       BLOODMAIL_SMTP_PORT=str(server.port), BLOODMAIL_SMTP_USER="ada",
+                       BLOODMAIL_SMTP_PASSWORD="synthetic", BLOODMAIL_SMTP_FROM="ada@example.test")
+            outgoing = dict(recipient="one@example.test", subject="Formatted", body="Hello 世界\nNext",
+                            htmlBody="<p>Hello <b>世界</b></p>\n<p>Next</p>")
+            result = subprocess.run([BINARY, "send"], input=json.dumps(outgoing), env=env,
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            message = BytesParser(policy=policy.default).parsebytes(server.message)
+            self.assertEqual(message.get_content_type(), "multipart/alternative")
+            plain, html = list(message.iter_parts())
+            self.assertEqual(plain.get_content_type(), "text/plain")
+            self.assertEqual(plain.get_content(), "Hello 世界\r\nNext")
+            self.assertEqual(html.get_content_type(), "text/html")
+            self.assertEqual(html.get_content(), "<p>Hello <b>世界</b></p>\r\n<p>Next</p>")
+
     def test_invalid_address_does_not_connect(self):
         outgoing = dict(recipient="one@example.test\r\nRCPT TO:<bad@example.test>",
                         subject="test", body="test")
@@ -395,13 +415,16 @@ else:
                        BLOODMAIL_SMTP_PORT=str(server.port), BLOODMAIL_SMTP_USER="ada",
                        BLOODMAIL_SMTP_PASSWORD="synthetic", BLOODMAIL_SMTP_FROM="ada@example.test")
             outgoing = dict(recipient="one@example.test", subject="Files", body="Read these",
+                            htmlBody="<p>Read <b>these</b></p>",
                             attachments=[str(first), str(second)])
             result = subprocess.run([BINARY, "send"], input=json.dumps(outgoing), env=env,
                                     capture_output=True, text=True, timeout=15)
             server.finish()
             self.assertEqual(result.returncode, 0, result.stderr)
             message = BytesParser(policy=policy.default).parsebytes(server.message)
-            self.assertEqual(message.get_body().get_content(), "Read these")
+            self.assertEqual(message.get_content_type(), "multipart/mixed")
+            self.assertEqual(message.get_body(("plain",)).get_content(), "Read these")
+            self.assertEqual(message.get_body(("html",)).get_content(), "<p>Read <b>these</b></p>")
             parts = list(message.iter_attachments())
             self.assertEqual(len(parts), 2)
             self.assertEqual(parts[0].get_content_type(), "application/pdf")

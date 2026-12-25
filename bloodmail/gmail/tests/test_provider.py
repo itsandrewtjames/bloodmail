@@ -233,6 +233,7 @@ class ProviderTest(unittest.TestCase):
         self.connect()
         expected = {
             "archive": {"removeLabelIds": ["INBOX"], "addLabelIds": []},
+            "unarchive": {"removeLabelIds": [], "addLabelIds": ["INBOX"]},
             "read": {"removeLabelIds": ["UNREAD"], "addLabelIds": []},
             "unread": {"removeLabelIds": [], "addLabelIds": ["UNREAD"]},
             "star": {"removeLabelIds": [], "addLabelIds": ["STARRED"]},
@@ -308,6 +309,34 @@ class ProviderTest(unittest.TestCase):
             self.assertEqual(parts[0].get_content(), "Hello")
             self.assertEqual(parts[1].get_filename(), attachment.name)
             self.assertEqual(parts[1].get_payload(decode=True), attachment.read_bytes())
+
+    def test_html_alternative_survives_send_and_draft_with_attachments(self):
+        self.connect()
+        attachment = self.root / "résumé.bin"
+        attachment.write_bytes(b"\x00\xff")
+        payload = {"recipient": "a@example.com", "subject": "Formatted", "body": "Hello 世界\nNext",
+                   "htmlBody": "<p>Hello <b>世界</b></p>\n<p>Next</p>"}
+        for attached in (False, True):
+            if attached:
+                payload["attachments"] = [str(attachment)]
+            for action in ("send", "draft"):
+                self.cli(action, data=json.dumps(payload))
+                request = json.loads(self.requests()[-1]["body"])
+                raw = request["raw"] if action == "send" else request["message"]["raw"]
+                message = BytesParser(policy=policy.default).parsebytes(unb64(raw))
+                if attached:
+                    self.assertEqual(message.get_content_type(), "multipart/mixed")
+                    alternative, file = list(message.iter_parts())
+                    self.assertEqual(file.get_filename(), attachment.name)
+                    self.assertEqual(file.get_payload(decode=True), attachment.read_bytes())
+                else:
+                    alternative = message
+                self.assertEqual(alternative.get_content_type(), "multipart/alternative")
+                plain, html = list(alternative.iter_parts())
+                self.assertEqual(plain.get_content_type(), "text/plain")
+                self.assertEqual(plain.get_content(), payload["body"])
+                self.assertEqual(html.get_content_type(), "text/html")
+                self.assertEqual(html.get_content(), payload["htmlBody"])
 
     def test_remote_draft_lifecycle_uses_draft_ids_and_reviewed_content(self):
         self.connect()

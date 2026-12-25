@@ -68,8 +68,41 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
         elif method == "Email/query":
             data = {"ids": ["m1", "m2"] if args["position"] == 0 else [],
                     "queryState": "state1"}
+        elif method == "Email/get" and getattr(self.server, "draft_mode", False) and "blobId" in args["properties"] and "textBody" not in args["properties"]:
+            ids = args["ids"]
+            rows = [self.server.draft_records[i] for i in ids if i in self.server.draft_records]
+            data = {"state":str(self.server.draft_version), "list":rows,
+                    "notFound":[i for i in ids if i not in self.server.draft_records]}
+        elif method == "Email/set" and getattr(self.server, "draft_mode", False):
+            state = str(self.server.draft_version)
+            if "ifInState" in args and args["ifInState"] != state:
+                self.reply({"methodResponses": [["error", {"type":"stateMismatch"}, tag]]})
+                return
+            if "destroy" in args:
+                ids = args["destroy"]
+                if getattr(self.server, "draft_change_before_destroy", False):
+                    self.server.draft_version += 1
+                    self.reply({"methodResponses": [["error", {"type":"stateMismatch"}, tag]]})
+                    return
+                for i in ids:
+                    self.server.draft_records.pop(i, None)
+                self.server.draft_version += 1
+                data = {"destroyed":ids, "newState":str(self.server.draft_version)}
+            else:
+                self.server.draft_version += 1
+                id = "draft" + str(self.server.draft_version)
+                created = args["create"]["c"]
+                self.server.draft_records[id] = {"id":id, "blobId":"blob" + str(self.server.draft_version),
+                    "keywords":created["keywords"], "mailboxIds":created["mailboxIds"], "compose":created}
+                data = {"created":{"c":{"id":id}}, "newState":str(self.server.draft_version)}
+        elif method == "EmailSubmission/set" and getattr(self.server, "draft_mode", False):
+            if getattr(self.server, "draft_send_fail", False):
+                self.reply({"methodResponses":[["error", {"type":"serverFail"}, tag]]})
+                return
+            self.server.sent_record = self.server.draft_records[args["create"]["s"]["emailId"]]["compose"]
+            data = {"created":{"s":{"id":"submission1"}}}
         elif method == "Email/get":
-            if "attachments" in args["properties"]:
+            if "attachments" in args["properties"] and "textBody" not in args["properties"]:
                 data = {"list": [{"id":"m1", "attachments":self.server.parts}], "notFound":[]}
                 self.reply({"methodResponses": [[method, data, tag]]})
                 return
@@ -86,6 +119,13 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
                  "subject": None, "receivedAt": "2026-01-02T12:00:00Z",
                  "textBody": [], "bodyValues": {}},
             ], "notFound": []}
+            if getattr(self.server, "sync_draft", False):
+                for i, row in enumerate(data["list"]):
+                    row.update({"mailboxIds":{"dr":True}, "keywords":{"$draft":True}, "blobId":"blob" + str(i),
+                        "to":[{"email":"to@example.org"}], "cc":[{"email":"cc@example.org"}],
+                        "bcc":[{"email":"bcc@example.org"}], "attachments":[],
+                        "bodyStructure":{"partId":"p1", "type":"text/plain"}})
+                data["list"][1]["attachments"] = [{"partId":"file", "type":"application/octet-stream"}]
             if self.server.html_body:
                 data["list"][0]["htmlBody"] = [{"partId":"html"}]
                 data["list"][0]["bodyValues"]["html"] = {"value":"<p>Hi &amp; 雪</p>"}
@@ -213,6 +253,8 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual(draft["cc"][0]["email"], "b@example.org")
                 self.assertEqual(draft["bcc"][0]["email"], "c@example.org")
                 self.assertEqual(draft["bodyValues"]["body"]["value"], "Hello 雪")
+                self.assertEqual(draft["textBody"], [{"partId":"body", "type":"text/plain"}])
+                self.assertNotIn("htmlBody", draft)
                 submission = calls[3][1]
                 self.assertEqual(submission["create"]["s"], {"emailId":"draft1", "identityId":"ident"})
                 self.assertEqual(submission["onSuccessUpdateEmail"]["#s"],
@@ -220,13 +262,18 @@ class ProviderTests(unittest.TestCase):
                 attachment = pathlib.Path(tmp) / "report.bin"
                 attachment.write_bytes(b"binary\x00\xff\n")
                 server.calls.clear()
-                result = self.run_cli(["jmap", "send"], env, json.dumps(dict(payload, attachments=[str(attachment)])))
+                html = '<p>Hello <strong>雪 &amp; friends</strong></p>'
+                result = self.run_cli(["jmap", "send"], env,
+                                      json.dumps(dict(payload, htmlBody=html, attachments=[str(attachment)])))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(server.uploads, [(b"binary\x00\xff\n", "Bearer synthetic-token", "application/octet-stream")])
                 created = [call[2]["methodCalls"][0] for call in server.calls if len(call) == 3
                            and call[2]["methodCalls"][0][0] == "Email/set"][0][1]["create"]["c"]
                 self.assertEqual(created["attachments"], [{"blobId":"blob1","type":"application/octet-stream",
                                                           "name":"report.bin","disposition":"attachment"}])
+                self.assertEqual(created["textBody"], [{"partId":"body", "type":"text/plain"}])
+                self.assertEqual(created["htmlBody"], [{"partId":"html", "type":"text/html"}])
+                self.assertEqual(created["bodyValues"], {"body":{"value":"Hello 雪"}, "html":{"value":html}})
                 text_file = pathlib.Path(tmp) / "note.txt"
                 text_file.write_text("hello 雪")
                 result = self.run_cli(["jmap", "send"], env, json.dumps(dict(payload, attachments=[str(text_file)])))
@@ -258,6 +305,52 @@ class ProviderTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertFalse(any(len(call) == 3 and call[2]["methodCalls"][0][0] == "Email/set"
                                          for call in server.calls))
+                server.upload_url = f"https://localhost:{server.server_port}/upload/{{accountId}}"
+                server.sync_draft = True
+                result = self.run_cli(["jmap", "sync"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = json.loads(result.stdout)["messages"]
+                self.assertEqual(rows[0]["draftId"], "m1~blob0")
+                self.assertNotIn("draftUnsafe", rows[0])
+                self.assertEqual((rows[0]["recipient"], rows[0]["cc"], rows[0]["bcc"]),
+                                 ("to@example.org", "cc@example.org", "bcc@example.org"))
+                self.assertTrue(rows[1]["draftUnsafe"])
+                server.sync_draft = False
+                server.draft_mode = True
+                server.draft_records = {}
+                server.draft_version = 0
+                initial = {"recipient":"", "subject":"Draft", "body":"First"}
+                result = self.run_cli(["jmap", "draft"], env, json.dumps(initial))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                first = json.loads(result.stdout)["id"]
+                first_id = first.split("~")[0]
+                self.assertIn(first_id, server.draft_records)
+                self.assertEqual(server.draft_records[first_id]["compose"]["to"], [])
+                updated = dict(payload, draftId=first, body="Revised", htmlBody="<p>Revised</p>",
+                               attachments=[str(attachment)])
+                result = self.run_cli(["jmap", "draft"], env, json.dumps(updated))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                second = json.loads(result.stdout)["id"]
+                second_id = second.split("~")[0]
+                self.assertNotIn(first_id, server.draft_records)
+                self.assertEqual(server.draft_records[second_id]["compose"]["bcc"], [{"name":None, "email":"c@example.org"}])
+                server.calls.clear()
+                stale = second_id + "~other-blob"
+                result = self.run_cli(["jmap", "draft-send", stale], env, json.dumps(payload))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(len(call) == 3 and call[2]["methodCalls"][0][0] == "Email/set"
+                                     for call in server.calls))
+                server.draft_send_fail = True
+                result = self.run_cli(["jmap", "draft-send", second], env, json.dumps(dict(payload, body="Reviewed")))
+                self.assertEqual(result.returncode, 6, result.stderr)
+                self.assertIn(second_id, server.draft_records)
+                server.draft_send_fail = False
+                server.draft_change_before_destroy = True
+                result = self.run_cli(["jmap", "draft-send", second], env, json.dumps(dict(payload, body="Reviewed")))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"accepted":True})
+                self.assertEqual(server.sent_record["bodyValues"]["body"]["value"], "Reviewed")
+                self.assertIn(second_id, server.draft_records)
                 server.calls.clear()
                 server.api_url = "https://evil.example/api"
                 result = self.run_cli(["jmap", "sync"], env)
@@ -345,6 +438,19 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(message["ccRecipients"], [{"emailAddress":{"address":"b@example.org"}}])
             self.assertEqual(message["bccRecipients"], [{"emailAddress":{"address":"c@example.org"}}])
             self.assertEqual(message["body"]["content"], "Line 1\nLine 2")
+            self.assertEqual(message["body"]["contentType"], "Text")
+            attachment = root / "report.bin"
+            attachment.write_bytes(b"binary\x00\xff")
+            html = '<p>Hello <strong>雪 &amp; friends</strong></p>'
+            calls_path.unlink()
+            result = self.run_cli(["graph", "send"], env,
+                                  json.dumps(dict(payload, htmlBody=html, attachments=[str(attachment)])))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
+            self.assertEqual(len(calls), 1)
+            message = json.loads(calls[0]["body"])["message"]
+            self.assertEqual(message["body"], {"contentType":"HTML", "content":html})
+            self.assertEqual(base64.b64decode(message["attachments"][0]["contentBytes"]), attachment.read_bytes())
             calls_path.unlink()
             (root / "reject").touch()
             result = self.run_cli(["graph", "send"], env, json.dumps(payload))
@@ -390,10 +496,69 @@ class ProviderTests(unittest.TestCase):
             self.assertNotIn("Private body", calls[0]["args"])
             self.assertIn("b@example.org", calls[0]["args"])
             calls_path.unlink()
+            result = self.run_cli(["hey", "send"], env, json.dumps(dict(payload, htmlBody="<p>HTML</p>")))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertFalse(calls_path.exists())
             (root / "hey-reject").touch()
             result = self.run_cli(["hey", "send"], env, json.dumps(payload))
             self.assertEqual(result.returncode, 6)
             self.assertEqual(len(calls_path.read_text().splitlines()), 1)
+
+    def test_graph_drafts_preserve_revision_and_send_reviewed_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            curl = root / "curl"
+            curl.write_text(FAKE_CURL)
+            curl.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+                       BLOODMAIL_GRAPH_TOKEN="synthetic-token")
+            initial = {"recipient":"", "subject":"Draft", "body":"First"}
+            result = self.run_cli(["graph", "draft"], env, json.dumps(initial))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            first = json.loads(result.stdout)["id"]
+            self.assertEqual(first, "draft1~v1")
+            (root / "sync-draft").touch()
+            result = self.run_cli(["graph", "sync"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            draft = json.loads(result.stdout)["messages"][1]
+            self.assertEqual(draft["draftId"], first)
+            self.assertNotIn("draftUnsafe", draft)
+            attachment = root / "report.bin"
+            attachment.write_bytes(b"binary\x00\xff")
+            reviewed = {"recipient":"a@example.org", "cc":"b@example.org", "bcc":"c@example.org",
+                        "subject":"Reviewed", "body":"Final", "htmlBody":"<p>Final</p>",
+                        "attachments":[str(attachment)]}
+            result = self.run_cli(["graph", "draft"], env, json.dumps(dict(reviewed, draftId=first)))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            second = json.loads(result.stdout)["id"]
+            self.assertEqual(second, "draft1~v3")
+            result = self.run_cli(["graph", "sync"], env)
+            self.assertTrue(json.loads(result.stdout)["messages"][1]["draftUnsafe"])
+            calls = root / "calls.jsonl"
+            calls.unlink()
+            result = self.run_cli(["graph", "draft-send", first], env, json.dumps(reviewed))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(any(c["method"] in ("PATCH", "POST") for c in
+                                 map(json.loads, calls.read_text().splitlines())))
+            (root / "draft-send-fail").touch()
+            result = self.run_cli(["graph", "draft-send", second], env, json.dumps(reviewed))
+            self.assertEqual(result.returncode, 6, result.stderr)
+            self.assertFalse((root / "graph-sent.json").exists())
+            state = json.loads((root / "graph-draft.json").read_text())
+            current = state["id"] + "~" + state["changeKey"]
+            (root / "draft-send-fail").unlink()
+            result = self.run_cli(["graph", "draft-send", current], env,
+                                  json.dumps(dict(reviewed, subject="Approved")))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"accepted":True})
+            sent = json.loads((root / "graph-sent.json").read_text())
+            self.assertEqual(sent["subject"], "Approved")
+            self.assertEqual(sent["bccRecipients"], [{"emailAddress":{"address":"c@example.org"}}])
+            self.assertEqual(base64.b64decode(sent["attachments"][0]["contentBytes"]), attachment.read_bytes())
+            calls.unlink()
+            result = self.run_cli(["graph", "draft-send", "../bad"], env, json.dumps(reviewed))
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(calls.exists())
 
     def test_graph_actions_are_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:

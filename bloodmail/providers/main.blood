@@ -3,7 +3,8 @@ namespace bloodmail_provider
 @derive(std.Json)
 struct Message {
     id: str, sender: str, subject: str, body: str, date: str,
-    unread: bool, starred: bool, folder: str, thread: str, html: str = ""
+    unread: bool, starred: bool, folder: str, thread: str, html: str = "",
+    recipient: str = "", cc: str = "", bcc: str = "", draftId: str = "", draftUnsafe: bool = false
 }
 
 @derive(std.Json)
@@ -13,9 +14,12 @@ fn encode_messages(messages: Messages) -> str {
     let rows = Vec.new<str>()
     for message in messages.messages {
         let row = std.json.encode(message)
-        rows.push(if message.html.is_empty() {
-            row.replace(",\"html\":\"\"}", "}")
-        } else { row })
+        if message.html.is_empty() { row = row.replace(",\"html\":\"\",", ",") }
+        for field in ["recipient", "cc", "bcc", "draftId"] {
+            row = row.replace(std.text.join([",", std.json.encode(field), ":\"\""], ""), "")
+        }
+        if !message.draftUnsafe { row = row.replace(",\"draftUnsafe\":false}", "}") }
+        rows.push(row)
     }
     std.text.join(["{\"messages\":[", std.text.join(rows, ","), "]}"], "")
 }
@@ -23,6 +27,9 @@ fn encode_messages(messages: Messages) -> str {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
+        if args.len() == 3 && (args[0] == "graph" || args[0] == "jmap") && args[1] == "draft-send" {
+            return provider_compose(args[0], "draft-send", args[2])
+        }
         if (args.len() == 3 || args.len() == 5) && (args[0] == "graph" || args[0] == "jmap") {
             if !valid_message_id(args[2]) { return 2 }
             if args.len() == 3 && (args[1] == "parts" || args[1] == "invitation") {
@@ -51,6 +58,9 @@ pub fn main() -> u8 {
         }
         if args[0] == "graph" && args[1] == "login" { return graph_login() }
         if args[0] == "graph" && args[1] == "logout" { return graph_logout() }
+        if (args[0] == "graph" || args[0] == "jmap") && args[1] == "draft" {
+            return provider_compose(args[0], "draft", "")
+        }
         if args[0] == "graph" && args[1] == "send" { return graph_send() }
         if args[0] == "hey" && args[1] == "send" { return hey_send() }
         if args[0] == "jmap" && args[1] == "send" { return jmap_send() }

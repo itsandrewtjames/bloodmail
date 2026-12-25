@@ -22,7 +22,10 @@ struct GraphFlag { flagStatus: str }
 struct GraphMessage {
     id: str, conversationId: str = "", subject: Option<str> = .None,
     r#from: Option<GraphSender> = .None, body: Option<GraphBody> = .None,
-    receivedDateTime: str = "", isRead: bool = false, flag: Option<GraphFlag> = .None
+    receivedDateTime: str = "", isRead: bool = false, flag: Option<GraphFlag> = .None,
+    isDraft: Option<bool> = .None, changeKey: str = "", hasAttachments: Option<bool> = .None,
+    toRecipients: Option<Vec<GraphSender>> = .None, ccRecipients: Option<Vec<GraphSender>> = .None,
+    bccRecipients: Option<Vec<GraphSender>> = .None
 }
 
 @derive(std.Json)
@@ -59,7 +62,15 @@ fn graph_next(raw: str, base: str) -> Option<str> {
     .None
 }
 
-fn graph_message(row: GraphMessage, folder: str) -> Message {
+fn graph_address_list(addresses: Option<Vec<GraphSender>>) -> str {
+    let out = Vec.new<str>()
+    if addresses is .Some(rows) {
+        for row in rows { out.push(row.emailAddress.address.clone()) }
+    }
+    std.text.join(out, ", ")
+}
+
+fn graph_message(row: GraphMessage, folder: str, editable: bool) -> Message {
     let sender = ""
     if row.r#from is .Some(from) {
         let name = (from.emailAddress.name ?? "").clone()
@@ -78,8 +89,11 @@ fn graph_message(row: GraphMessage, folder: str) -> Message {
     if row.flag is .Some(flag) { starred = flag.flagStatus == "flagged" }
     Message {
         id: row.id.clone(), thread: row.conversationId.clone(), sender: sender,
+        recipient: graph_address_list(row.toRecipients), cc: graph_address_list(row.ccRecipients), bcc: graph_address_list(row.bccRecipients),
+        draftId: if (row.isDraft ?? false) && !row.changeKey.is_empty() { draft_stamp(row.id, row.changeKey) } else { "" },
+        draftUnsafe: ((row.isDraft ?? false) || folder == "Drafts") && !editable,
         subject: (row.subject ?? "").clone(), body: body, date: row.receivedDateTime.clone(),
-        unread: !row.isRead, starred: starred, folder: folder.clone(), html: html
+        unread: !row.isRead, starred: starred, folder: if row.isDraft ?? false { "Drafts" } else { folder.clone() }, html: html
     }
 }
 
@@ -117,12 +131,20 @@ fn graph_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
             folders = updated
         }
         let base = std.text.join([path.clone(), "/messages"], "")
-        let url = std.text.join([base.clone(), "?$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag"], "")
+        let url = std.text.join([base.clone(), "?$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients"], "")
         let completed = false
         for _ in 0..1000 {
             let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\", outlook.body-content-type=\"html\"") else { return .None }
             let page = try { std.json.decode<GraphPage>(raw)? } catch { _ => return .None }
-            for row in page.value { messages.push(graph_message(row, folder.displayName)) }
+            for row in page.value {
+                if row.isDraft ?? false {
+                    if graph_plain_draft(row, token) is .Some(plain) {
+                        messages.push(graph_message(plain, folder.displayName, true))
+                        continue
+                    }
+                }
+                messages.push(graph_message(row, folder.displayName, false))
+            }
             let .Some(next) = graph_next(raw, base) else { completed = true; break }
             if next == "invalid" { return .None }
             url = next
@@ -134,7 +156,8 @@ fn graph_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
 
 @derive(std.Json)
 struct SendInput {
-    recipient: str, subject: str, body: str, cc: str = "", bcc: str = "", attachments: Vec<str> = []
+    recipient: str = "", subject: str = "", body: str = "", htmlBody: str = "", cc: str = "", bcc: str = "",
+    attachments: Vec<str> = [], draftId: str = ""
 }
 
 fn valid_address(address: str) -> bool {
@@ -171,14 +194,191 @@ fn graph_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.s
     let .Some(bcc) = graph_recipients(input.bcc) else { return 2 }
     let .Some(files) = load_attachments(input.attachments) else { std.sys.Stdio.eprintln("Invalid or oversized attachment."); return 2 }
     let .Some(token) = graph_token() else { std.sys.Stdio.eprintln("Graph sign-in is unavailable."); return 4 }
+    let content_type = if input.htmlBody.is_empty() { "Text" } else { "HTML" }
+    let content = if input.htmlBody.is_empty() { input.body } else { input.htmlBody }
     let body = std.text.join([
         "{\"message\":{\"subject\":", std.json.encode(input.subject),
-        ",\"body\":{\"contentType\":\"Text\",\"content\":", std.json.encode(input.body),
+        ",\"body\":{\"contentType\":", std.json.encode(content_type), ",\"content\":", std.json.encode(content),
         "},\"toRecipients\":", to, ",\"ccRecipients\":", cc, ",\"bccRecipients\":", bcc,
         ",\"attachments\":", graph_attachments(files), "},\"saveToSentItems\":true}"
     ], "")
     let result = request("POST", "https://graph.microsoft.com/v1.0/me/sendMail", token, body, "")
     if result is .Some(_) { return emit("{\"accepted\":true}") }
+    std.sys.Stdio.eprintln("Send unconfirmed. Check Sent Items before retrying.")
+    6
+}
+
+struct GraphDraftState { message: GraphMessage, etag: str }
+
+fn graph_draft_state(id: str, token: str, body_type: str) -> Option<GraphDraftState> needs { std.sys.Env, std.sys.Process } {
+    let url = std.text.join(["https://graph.microsoft.com/v1.0/me/messages/", graph_escape(id),
+        "?$$select=id,isDraft,changeKey,subject,body,toRecipients,ccRecipients,bccRecipients"], "")
+    let prefer = if body_type == "text" { "IdType=\"ImmutableId\", outlook.body-content-type=\"text\"" }
+        else if body_type == "html" { "IdType=\"ImmutableId\", outlook.body-content-type=\"html\"" }
+        else { "IdType=\"ImmutableId\"" }
+    let .Some(raw) = request("GET", url, token, "", prefer) else { return .None }
+    let message = try { std.json.decode<GraphMessage>(raw)? } catch { _ => return .None }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(raw))
+    let etag = try { cursor.opt_str("@odata.etag")? } catch { _ => return .None }
+    let .Some(tag) = etag else { return .None }
+    if message.id != id || !(message.isDraft ?? false) || !safe_token(tag) ||
+        !parse_draft_stamp(draft_stamp(id, message.changeKey)).is_some() { return .None }
+    .Some(GraphDraftState { message: message, etag: tag })
+}
+
+@derive(std.Json)
+struct GraphDraftFile { id: str, name: str, contentBytes: Option<str> = .None, isInline: Option<bool> = .None }
+
+@derive(std.Json)
+struct GraphDraftFiles { value: Vec<GraphDraftFile> }
+
+fn graph_file_status(id: str, token: str, files: Vec<Attachment>) -> Option<u8> needs { std.sys.Env, std.sys.Process } {
+    let url = std.text.join(["https://graph.microsoft.com/v1.0/me/messages/", graph_escape(id),
+        "/attachments?$$top=100&$$select=id,name,contentBytes,isInline"], "")
+    let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\"") else { return .None }
+    if graph_next(raw, std.text.join(["https://graph.microsoft.com/v1.0/me/messages/", graph_escape(id), "/attachments"], "")).is_some() { return .None }
+    let page = try { std.json.decode<GraphDraftFiles>(raw)? } catch { _ => return .None }
+    if page.value.is_empty() { return .Some(0) }
+    if page.value.len() != files.len() { return .Some(2) }
+    let matched = Set.new<u64>()
+    let cursor = std.json.Cursor.new(std.bytes.of_str(raw))
+    for i in 0..page.value.len() {
+        let item = page.value[i]
+        let kind = try { cursor.field("value")?.index(i)?.opt_str("@odata.type")? } catch { _ => return .None }
+        if (kind ?? "") != "#microsoft.graph.fileAttachment" || (item.isInline ?? true) { return .Some(2) }
+        let .Some(content) = item.contentBytes else { return .Some(2) }
+        let found = false
+        for i in 0..files.len() {
+            if !matched.contains(i) && files[i].name == item.name &&
+                std.enc.base64_str(files[i].bytes, .Standard) == content {
+                let _ = matched.insert(i)
+                found = true
+                break
+            }
+        }
+        if !found { return .Some(2) }
+    }
+    .Some(1)
+}
+
+fn plain_mime_header(raw: str) -> bool {
+    let end = try { raw.find("\r\n\r\n")? } catch { _ => return false }
+    if end > 65536 { return false }
+    let content_type = false
+    let previous_type = false
+    for line in raw[0..end].clone().split("\r\n") {
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if previous_type { return false }
+            continue
+        }
+        previous_type = false
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-disposition:") { return false }
+        if lower.starts_with("content-type:") {
+            if content_type { return false }
+            let value = lower[13..].clone().trim()
+            let mime = value.split(";")[0].clone().trim()
+            if mime != "text/plain" { return false }
+            content_type = true
+            previous_type = true
+        }
+    }
+    content_type
+}
+
+fn graph_plain_draft(row: GraphMessage, token: str) -> Option<GraphMessage> needs { std.sys.Env, std.sys.Process } {
+    if draft_stamp(row.id, row.changeKey).is_empty() { return .None }
+    let url = std.text.join(["https://graph.microsoft.com/v1.0/me/messages/", graph_escape(row.id), "/$$value"], "")
+    let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\"") else { return .None }
+    if !plain_mime_header(raw) { return .None }
+    let .Some(current) = graph_draft_state(row.id, token, "text") else { return .None }
+    let message = current.message
+    if message.changeKey != row.changeKey || message.toRecipients.is_none() ||
+        message.ccRecipients.is_none() || message.bccRecipients.is_none() { return .None }
+    let .Some(body) = message.body else { return .None }
+    if std.text.ascii_lower_str(body.contentType) != "text" { return .None }
+    if (graph_file_status(row.id, token, []) ?? 2) != 0 { return .None }
+    .Some(GraphMessage { body: message.body, ..row.clone() })
+}
+
+fn graph_compose_body(input: SendInput) -> Option<str> {
+    let .Some(to) = graph_recipients(input.recipient) else { return .None }
+    let .Some(cc) = graph_recipients(input.cc) else { return .None }
+    let .Some(bcc) = graph_recipients(input.bcc) else { return .None }
+    let kind = if input.htmlBody.is_empty() { "Text" } else { "HTML" }
+    let content = if input.htmlBody.is_empty() { input.body } else { input.htmlBody }
+    .Some(std.text.join([
+        "{\"subject\":", std.json.encode(input.subject), ",\"body\":{\"contentType\":", std.json.encode(kind),
+        ",\"content\":", std.json.encode(content), "},\"toRecipients\":", to, ",\"ccRecipients\":", cc,
+        ",\"bccRecipients\":", bcc, "}"
+    ], ""))
+}
+
+fn graph_review_matches(row: GraphMessage, input: SendInput) -> bool {
+    let .Some(body) = row.body else { return false }
+    let kind = if input.htmlBody.is_empty() { "text" } else { "html" }
+    let content = if input.htmlBody.is_empty() { input.body } else { input.htmlBody }
+    (row.subject ?? "") == input.subject && std.text.ascii_lower_str(body.contentType) == kind &&
+        body.content == content && graph_address_list(row.toRecipients) == recipient_display(input.recipient) &&
+        graph_address_list(row.ccRecipients) == recipient_display(input.cc) && graph_address_list(row.bccRecipients) == recipient_display(input.bcc)
+}
+
+fn graph_compose(action: str, input: SendInput, files: Vec<Attachment>, stamp: Option<DraftStamp>) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    let .Some(token) = graph_token() else { return failed() }
+    let .Some(body) = graph_compose_body(input) else { return 2 }
+    let id = ""
+    let revision = ""
+    if stamp is .Some(expected) {
+        let .Some(current) = graph_draft_state(expected.id, token, "") else { return failed() }
+        if current.message.changeKey != expected.revision { std.sys.Stdio.eprintln("Draft changed. Refresh before editing."); return 4 }
+        let .Some(status) = graph_file_status(expected.id, token, files) else { return failed() }
+        if status == 2 { std.sys.Stdio.eprintln("Existing draft attachments differ. Preserve them in Graph before editing."); return 4 }
+        let url = std.text.join(["https://graph.microsoft.com/v1.0/me/messages/", graph_escape(expected.id)], "")
+        let result = transport_checked("PATCH", url, token, body, "IdType=\"ImmutableId\"", false, "", "", "", current.etag)
+        let .Some(response) = result else { return draft_unconfirmed() }
+        if response.status == 412 { std.sys.Stdio.eprintln("Draft changed. Refresh before editing."); return 4 }
+        if response.status < 200 || response.status >= 300 { return draft_unconfirmed() }
+        let changed = try { std.json.decode<GraphMessage>(response.body)? } catch { _ => return draft_unconfirmed() }
+        if changed.id != expected.id || draft_stamp(changed.id, changed.changeKey).is_empty() { return draft_unconfirmed() }
+        id = expected.id.clone()
+        revision = changed.changeKey.clone()
+        if status == 0 {
+            for file in files {
+                let .Some(latest) = graph_draft_state(id, token, if input.htmlBody.is_empty() { "text" } else { "html" }) else { return draft_unconfirmed() }
+                if latest.message.changeKey != revision || !graph_review_matches(latest.message, input) { return draft_unconfirmed() }
+                let attachment = graph_attachments([file.clone()])
+                let single = attachment[1..attachment.len()-1].clone()
+                let attachment_url = std.text.join([url.clone(), "/attachments"], "")
+                let result = transport_checked("POST", attachment_url, token, single, "IdType=\"ImmutableId\"",
+                    false, "", "", "", latest.etag)
+                if result is .None { return draft_unconfirmed() }
+                let .Some(added) = result else { return draft_unconfirmed() }
+                if added.status < 200 || added.status >= 300 { return draft_unconfirmed() }
+                let .Some(updated) = graph_draft_state(id, token, if input.htmlBody.is_empty() { "text" } else { "html" }) else { return draft_unconfirmed() }
+                if !graph_review_matches(updated.message, input) { return draft_unconfirmed() }
+                revision = updated.message.changeKey.clone()
+            }
+        }
+    } else {
+        let create = std.text.join([body[0..body.len()-1].clone(), ",\"attachments\":", graph_attachments(files), "}"], "")
+        let .Some(raw) = request("POST", "https://graph.microsoft.com/v1.0/me/messages", token, create, "IdType=\"ImmutableId\"") else { return draft_unconfirmed() }
+        let row = try { std.json.decode<GraphMessage>(raw)? } catch { _ => return draft_unconfirmed() }
+        if !(row.isDraft ?? false) || draft_stamp(row.id, row.changeKey).is_empty() { return draft_unconfirmed() }
+        id = row.id.clone()
+        revision = row.changeKey.clone()
+    }
+    let .Some(current) = graph_draft_state(id, token, if input.htmlBody.is_empty() { "text" } else { "html" }) else { return draft_unconfirmed() }
+    if !revision.is_empty() && revision != current.message.changeKey { return draft_unconfirmed() }
+    if !graph_review_matches(current.message, input) { return draft_unconfirmed() }
+    let .Some(status) = graph_file_status(id, token, files) else { return draft_unconfirmed() }
+    if (files.is_empty() && status != 0) || (!files.is_empty() && status != 1) { return draft_unconfirmed() }
+    if action == "draft" {
+        return emit(std.text.join(["{\"id\":", std.json.encode(draft_stamp(id, current.message.changeKey)), "}"], ""))
+    }
+    let url = std.text.join(["https://graph.microsoft.com/v1.0/me/messages/", graph_escape(id), "/send"], "")
+    let result = transport_checked("POST", url, token, "", "IdType=\"ImmutableId\"", false, "", "", "", current.etag)
+    if result is .Some(response) && response.status >= 200 && response.status < 300 { return emit("{\"accepted\":true}") }
     std.sys.Stdio.eprintln("Send unconfirmed. Check Sent Items before retrying.")
     6
 }

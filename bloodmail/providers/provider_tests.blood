@@ -45,3 +45,14 @@ test "JMAP download substitution cannot change the credential origin" {
 test "HTML fallback excludes hidden content and preserves block boundaries" {
     assert html_plain("<head><style>bad</style></head><p>Hi &amp; bye</p><br>Next") == "Hi & bye\n\nNext"
 }
+
+test "Draft references reject malformed revisions and non-plain MIME" {
+    assert draft_stamp("m1", "v1") == "m1~v1"
+    assert parse_draft_stamp("m1~v1").is_some()
+    assert parse_draft_stamp("m1~v1~v2").is_none()
+    assert parse_draft_stamp("../bad~v1").is_none()
+    assert plain_mime_header("Subject: hi\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello")
+    assert !plain_mime_header("Content-Type: multipart/mixed; boundary=x\r\n\r\nBody")
+    assert !plain_mime_header("Content-Type: text/plain\r\nContent-Disposition: attachment\r\n\r\nBody")
+    assert !plain_mime_header("Content-Type: text/plain\r\n ; extra\r\n\r\nBody")
+}
