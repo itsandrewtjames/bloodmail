@@ -127,6 +127,29 @@ class CalDAVTest(unittest.TestCase):
         self.assertFalse(self.job("create", **dict(details, days="MO,MO"))["ok"])
         self.assertFalse(self.job("create", **dict(details, until="2027-01-01"))["ok"])
 
+    def test_edit_converts_event_shape_in_both_directions(self):
+        self.connect()
+        self.assertTrue(self.job("create", id="cd1234", title="Review", date="2026-12-25",
+                                 allDay=True)["ok"])
+
+        def listed():
+            return self.job("list", **{"from": "2026-12-01", "to": "2026-12-31"})["rows"][0]
+
+        original = listed()
+        self.assertTrue(original["allDay"])
+        self.assertTrue(self.job("update", source=original["sourceId"], title="Review", date="2026-12-25",
+                                 time="09:15", endTime="10:45", allDay=False)["ok"])
+        timed = listed()
+        self.assertFalse(timed["allDay"])
+        self.assertEqual((timed["time"], timed["endTime"]), ("09:15", "10:45"))
+        self.assertFalse(self.job("update", source=original["sourceId"], title="Stale", date="2026-12-25",
+                                  allDay=True)["ok"])
+        self.assertTrue(self.job("update", source=timed["sourceId"], title="Review", date="2026-12-25",
+                                 endDate="2026-12-26", allDay=True)["ok"])
+        converted = listed()
+        self.assertTrue(converted["allDay"])
+        self.assertEqual(converted["endDate"], "2026-12-26")
+
     def test_no_cross_origin_or_unsafe_source(self):
         self.connect()
         self.assertNotEqual(self.run_cli("connect", "cd3333", "Bad", "http://example.test/", "reader",

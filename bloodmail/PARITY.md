@@ -17,6 +17,8 @@ Reference revision `bb6168b` of [Omamail](../README.md), with its [keyboard guid
 
 ## Linux validation notes
 
+- Linux ARM64 checkpoint `12f3d5d` passed 291 native app tests, four private desktop workflows (pointer, calendar, keyboard and phone), three touch tests and two IME tests. The split run produced 168 captures. A missed initial keystroke required a longer virtual keyboard setup delay. The revised focus script and a timing-sensitive RSVP check passed on repeat. Fixtures included 43 IMAP, 35 CLI, 40 Gmail, 53 Google Calendar, 12 CalDAV and 24 multiprovider tests.
+
 - Linux ARM64 checkpoint `b6ddd7c` completed a single isolated run with 276 native app tests and 162 desktop captures, including 2× scaling, Japanese IME composition in search and compose, and image approval and PNG export. The provider fixtures included 40 Gmail, 47 Google Calendar, 12 CalDAV and 24 multiprovider transport tests. The shell widget used offscreen Quickshell and fake commands.
 
 - Linux ARM64 checkpoint `4d710a8` passed 271 app tests and completed 156 isolated captures. The run resumed at the calendar zoom and tenth-account cases after the compositor missed simulated modifier chords. Both cases passed with a longer pause before input. The run included the CalDAV companion, gallery navigation and staged touch tests. It did not exercise physical touch hardware.
@@ -61,6 +63,13 @@ The integration for `61bb22f` passed 176 native app tests, 27 IMAP model tests, 
 
 | Before | After | Why |
 | --- | --- | --- |
+| Long keyboard combinations broke across rows | A wider key column keeps shortcuts together at 320, 375 and 420 points | The action stays aligned with its keys |
+| Draft review excluded attachments | The review explains restoration and offers a retry if a file is unavailable | A copy cannot silently lose files |
+| The empty agenda offered only Month and BloodCal | The agenda exposes Day, Week, Month, Settings, Reminders and New event | Creating an event is possible without learning a shortcut. |
+| A phone showed desktop shortcut hints | Portrait and landscape use mailbox navigation and a bottom toolbar on small displays | Search, refresh, compose and selection actions remain reachable. |
+| A pending attachment could leave a loading label on another picture | The loading state follows the selected item | A cached photo appears immediately when paging. |
+| Complex drafts could only be read | A scrollable review shows recipients, text and expanded web links before making a local copy | A user can keep editing without overwriting the provider version. |
+| Compact account buttons placed their labels at the upper left | The provider names are centered within 44-point targets | Both rows are easier to scan, with a geometry check for all six labels. |
 | Week view shared a narrow form width | Week expands to 1020 pixels with three-day paging at compact sizes | More room for overlapping meetings |
 | Modifier clicks behaved like plain clicks | Wayland passes button and modifier details to the list | Ranges and right-click actions work without opening an email |
 | Writing covered the mailbox | Alt+D opens a separate draft window | The inbox stays available for reference |

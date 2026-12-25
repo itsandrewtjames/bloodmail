@@ -93,6 +93,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel == "Compose" {
         if s.compose_focus!=2 {v.key(.Tab,ui.Mods {},.ComposeTraverse(s.compose_focus,false))}
         if s.compose_focus!=0 && s.compose_focus!=2 {v.key(.Tab,ui.Mods {shift:true},.ComposeTraverse(s.compose_focus,true))}
+        if s.compose_focus==1 {v.key(.Enter,ui.Mods {},.ComposeBody)}
         v.key(.Char {ch:103},ui.Mods {opt:true},.AskDraft)
         if cloud_drafts(s.source) {v.key(.Char {ch:115},ui.Mods {cmd:true,shift:true},.CloudSave)}
         v.key(.Char {ch:111},ui.Mods {cmd:true},.Attach)
@@ -678,7 +679,6 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     } else {
                         recipient_chips_view(s,mut v,0,field,btn,hint)
                         v.text_field("field-1","Subject",s.fields[1],ui.FieldSpec {style:field},{move change => Msg.Edit(1,move change)})
-                        v.on_key(.Enter,ui.Mods {},.ComposeBody)
                         v.on_input({move ev => match move ev.kind {
                             .Focus => .Send(Msg.ComposeFocus(1))
                             _ => .Pass
@@ -812,15 +812,19 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         v.text_box("offline","Demo mail stays offline. Open BloodMail without --demo to connect an account.",.Fill,.Hug,hint)
                     } else {
                         v.text_box("heading","Add an account",.Fill,.Hug,hint)
+                        let provider_height=ui.Sizing.Fixed {pt:if s.phone {44.0} else {36.0}}
+                        let provider=v.style(ui.Style {bg:.Some(blend(p.surface,p.accent,0.11)),color:.Some(p.text),
+                            hover_bg:.Some(blend(p.surface,p.accent,0.24)),radius:6.0,
+                            font:ui.Font {size_pt:13.0},clip_children:true,text_align:.Some(.Center),pad:ui.Insets.xy(4.0,if s.phone {12.0} else {8.0})})
                         v.row("connect",ui.Box {w:.Fill,gap:7.0}) {mut v =>
-                            v.button_box("google","Gmail…",.Fill,.Hug,btn,.Act("Connect Gmail"))
-                            v.button_box("outlook","Outlook",.Fill,.Hug,btn,.Act("Connect Outlook"))
-                            v.button_box("ms","365",.Fill,.Hug,btn,.Act("Connect Microsoft"))
+                            v.button_box("google","Gmail",.Fill,provider_height,provider,.Act("Connect Gmail"))
+                            v.button_box("outlook","Outlook",.Fill,provider_height,provider,.Act("Connect Outlook"))
+                            v.button_box("ms",if v.width()<390.0 {"M365"} else {"Microsoft 365"},.Fill,provider_height,provider,.Act("Connect Microsoft"))
                         }
                         v.row("other",ui.Box {w:.Fill,gap:7.0}) {mut v =>
-                            v.button_box("imap","IMAP",.Fill,.Hug,btn,.Act("Connect IMAP"))
-                            v.button_box("jmap","JMAP",.Fill,.Hug,btn,.Act("Connect JMAP"))
-                            v.button_box("hey","HEY",.Fill,.Hug,btn,.Act("Connect HEY"))
+                            v.button_box("imap","IMAP",.Fill,provider_height,provider,.Act("Connect IMAP"))
+                            v.button_box("jmap","JMAP",.Fill,provider_height,provider,.Act("Connect JMAP"))
+                            v.button_box("hey","HEY",.Fill,provider_height,provider,.Act("Connect HEY"))
                         }
                         v.button_box("calendar-account","Google Calendar…",.Fill,.Hug,field,.CalendarAccess(.Open))
                         v.button_box("auto",if s.auto_sync {"Automatic refresh   ·   Every ${refresh_label(s.interval)}"} else {"Automatic refresh   ·   Off"},.Fill,.Hug,field,.AutoSync)

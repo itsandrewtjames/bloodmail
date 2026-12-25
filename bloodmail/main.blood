@@ -254,11 +254,11 @@ fn compose_from(mut s: State,kind:str,restored:Option<Letter>) {
             if !m.sendToken.is_empty() {s.notice="Message is queued for delivery.";return}
             if !s.detached && !m.id.is_empty() && m.id==s.window_id {s.notice="This draft is open in another window.";return}
             let rich:Option<RichDraft>=.None
-            if m.draftRichCandidate && !m.localEdits && m.hasAttachments==m.draftNeedsFiles && !m.draftId.is_empty() {
+            if !m.draftPlainOnly && m.draftRichCandidate && !m.localEdits && m.hasAttachments==m.draftNeedsFiles && !m.draftId.is_empty() {
                 rich=rich_draft(m.html,m.body,is_graph(m.account))
             }
             if s.uploading.is_some() { s.notice="Wait for the draft upload to finish."; return }
-            if (m.draftUnsafe || m.draftRichCandidate) && rich.is_none() {
+            if (m.draftUnsafe || m.draftRichCandidate || m.draftPlainOnly) && rich.is_none() {
                 if !s.detached && draft_plain_review(m) is .Some(review) {
                     s.draft_copy=.Some(move review)
                     s.panel="Review draft copy"
@@ -632,7 +632,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 if s.draft_files.phase is .Pending {draft_files_launch(mut s)}
                 poll_draft_files(mut s)
                 if s.draft_files.phase is .Ready {
-                    s.panel="Compose"
+                    draft_files_finish(mut s)
                     cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("body").child("line-0"))
                 }
             }
@@ -1077,17 +1077,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             reload_rows(mut s)
         }
         .OAuthPortEdit(c) => {let _=s.oauth_port.apply_change(c)}
-        .EdgeBack(ev,width) => {
-            if s.phone && s.reading && s.panel.is_empty() && row_event_touch(ev) {
-                let now=row_event_time(ev)
-                if ev.kind is .Start {s.edge_started=now}
-                if ev.kind is .End {
-                    if now>=s.edge_started && edge_back(ev.dx,ev.dy,width,now-s.edge_started) {s.reading=false}
-                    s.edge_started=0
-                }
-                if ev.kind is .Cancel {s.edge_started=0}
-            }
-        }
+        .EdgeBack(ev,width) => phone_edge_event(mut s,ev,width)
         .Act(op) => {
             if op=="Selection actions" {phone_selection_menu(mut s);return move cmds}
             if op=="Clear selection" {s.checked=[];s.anchor=.None;return move cmds}

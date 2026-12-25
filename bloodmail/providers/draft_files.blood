@@ -1,11 +1,31 @@
 namespace bloodmail_provider
 
 fn draft_file_name(name: str) -> bool {
-    if name.is_empty() || name.len()>120 || name.starts_with(".") || name.starts_with("-") ||
-        name.starts_with(" ") || name.ends_with(".") || name.ends_with("-") || name.ends_with(" ") {return false}
-    for i in 0..name.len() {
+    if name.is_empty() || name.len() > 120 || name.starts_with(".") || name.starts_with("-") ||
+        name.starts_with(" ") || name.ends_with(".") || name.ends_with("-") || name.ends_with(" ") { return false }
+    let i=0u64
+    while i<name.len() {
         let c=name.byte(i)
-        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==46 || c==95 || c==32 || c==45) {return false}
+        if c<128 {
+            if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==46 || c==95 || c==32 || c==45) {return false}
+            i+=1
+            continue
+        }
+        let width=if c>=240 {4u64} else if c>=224 {3u64} else {2u64}
+        if i+width>name.len() {return false}
+        let scalar=if width==4 {(c-240).to_u64()} else if width==3 {(c-224).to_u64()} else {(c-192).to_u64()}
+        for j in 1..width {
+            let next=name.byte(i+j)
+            if next<128 || next>191 {return false}
+            scalar=scalar*64+(next-128).to_u64()
+        }
+        if !((scalar>=0xc0 && scalar<=0x2af && scalar!=0xd7 && scalar!=0xf7) ||
+            (scalar>=0x370 && scalar<=0x52f) || (scalar>=0x5d0 && scalar<=0x5ea) ||
+            (scalar>=0x620 && scalar<=0x6d3) || (scalar>=0x660 && scalar<=0x669) ||
+            (scalar>=0x900 && scalar<=0x1fff) || (scalar>=0x3040 && scalar<=0x30ff) ||
+            (scalar>=0x3400 && scalar<=0x9fff) || (scalar>=0xac00 && scalar<=0xd7af) ||
+            (scalar>=0x20000 && scalar<=0x2fa1f)) {return false}
+        i+=width
     }
     true
 }

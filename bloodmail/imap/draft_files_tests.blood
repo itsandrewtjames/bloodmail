@@ -21,16 +21,43 @@ test "Rich draft with files retains both preservation flags" {
     assert !editable_draft_files(std.bytes.of_str(raw.replace("--inner--","--wrong--")))
 }
 
+test "HTML-only drafts are reviewed with or without ordinary files" {
+    let html="Content-Type: text/html; charset=utf-8\r\n\r\n<p>Hello <b>there</b></p>"
+    let mixed="Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n${html}\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=notes.pdf\r\n\r\nPDF\r\n--x--\r\n"
+    for raw in [html.clone(),mixed.clone()] {
+        let bytes=std.bytes.of_str(raw)
+        assert editable_html_only_draft(bytes)
+        assert !editable_plain_draft(bytes) && !editable_rich_draft(bytes)
+        let mail=parse_mail(raw,"42.7:Drafts","Drafts",false,false)
+        mark_draft(mut mail,bytes)
+        assert mail.draftPlainOnly && mail.body.contains("Hello")
+    }
+    assert editable_draft_files(std.bytes.of_str(mixed))
+    assert !editable_html_only_draft(std.bytes.of_str(mixed.replace("filename=notes.pdf","filename=../notes.pdf")))
+    assert !editable_html_only_draft(std.bytes.of_str(html.replace("text/html","text/html; charset=unknown")))
+    assert !editable_html_only_draft(std.bytes.of_str(html.replace("Content-Type:","Content-ID: <x>\r\nContent-Type:")))
+}
+
 test "Draft file names match listed names and reject ambiguous MIME" {
     assert draft_file_name("application/pdf","attachment","application/pdf","2")==.Some("attachment-2.pdf")
     assert draft_file_name("text/plain","attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.txt","text/plain","2")==.Some("résumé.txt")
     assert draft_file_name("text/plain","attachment; filename*=ISO-8859-1''caf%E9.txt","text/plain","2")==.Some("café.txt")
     assert draft_file_name("text/plain","attachment; filename=notes.txt; filename*=UTF-8''notes.txt","text/plain","2")==.Some("notes.txt")
     assert draft_file_name("text/plain","attachment","text/plain; name*=UTF-8''notes.txt","2")==.Some("notes.txt")
+    assert draft_file_name("text/plain","attachment; filename*0*=UTF-8''r%C3%A9sum%C3; filename*1*=%A9.txt","text/plain","2")==.Some("résumé.txt")
+    assert draft_file_name("text/plain","attachment","text/plain; name*0=notes; name*1=.txt","2")==.Some("notes.txt")
+    assert draft_file_name("text/plain","attachment; filename=notes.txt; filename*0=notes; filename*1=.txt","text/plain","2")==.Some("notes.txt")
     for disposition in ["inline; filename=notes.txt", "attachment; filename=one.txt; filename=two.txt",
         "attachment; filename=one.txt; filename*=UTF-8''two.txt", "attachment; filename*=UTF-8''bad%ZZ.txt",
         "attachment; filename*=UTF-8''..%2Fnotes.txt", "attachment; filename*=UTF-8''%FF.txt",
-        "attachment; filename*=unknown''notes.txt", "attachment; filename*0*=UTF-8''notes.txt",
+        "attachment; filename*=unknown''notes.txt", "attachment; filename*1=notes.txt",
+        "attachment; filename*0=notes; filename*2=.txt", "attachment; filename*00=notes.txt",
+        "attachment; filename*0=notes; filename*0*=UTF-8''notes; filename*1=.txt",
+        "attachment; filename*=UTF-8''notes.txt; filename*0=notes; filename*1=.txt",
+        "attachment; filename=other.txt; filename*0=notes; filename*1=.txt",
+        "attachment; filename*0*=UTF-8''..%2F; filename*1*=notes.txt",
+        "attachment; filename*0*=UTF-8''bad%ZZ; filename*1*=.txt",
+        "attachment; filename*0=notes; filename*1*=%2Etxt",
         "attachment; filename*=UTF-8'bad_language'notes.txt", "attachment; filename=notes.txt; filename*=UTF-8''bad%2Fnotes.txt",
         "attachment; filename=notes.txt junk", "attachment; filename=\"notes.txt"] {
         assert draft_file_name("text/plain",disposition,"text/plain","2").is_none()
@@ -38,7 +65,7 @@ test "Draft file names match listed names and reject ambiguous MIME" {
     assert draft_file_name("text/plain","attachment; filename=one.txt","text/plain; name=two.txt","2").is_none()
     assert draft_file_name("text/plain","attachment; filename=one.txt","text/plain; charset=ISO-8859-1","2").is_none()
     assert draft_file_name("application/pdf","attachment; filename=notes.txt","application/pdf","2").is_none()
-    let raw="Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nHello\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\r\nPDF\r\n--x\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.txt\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--x--\r\n"
+    let raw="Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nHello\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\r\nPDF\r\n--x\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename*0*=UTF-8''r%C3%A9sum%C3; filename*1*=%A9.txt\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--x--\r\n"
     assert editable_draft_files(std.bytes.of_str(raw))
     let parts=Vec.new<Attachment>()
     collect_attachments(std.bytes.of_str(raw),"",0,mut parts)

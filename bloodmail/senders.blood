@@ -56,11 +56,15 @@ fn sender_action(mut s:State,move action:SenderAction) needs {std.sys.Fs,std.sys
     }
 }
 
-fn finish_senders(mut s:State,ready:str,ok:bool) needs {std.sys.Fs} {
+fn finish_senders(mut s:State,ready:str,ok:bool) needs {std.sys.Fs,std.sys.Env} {
     let values=if ok {try {
         let data=std.sys.Fs.read_regular_bounded_nofollow(ready,262144)?
         std.json.decode<Vec<SenderAlias>>(data.to_str()?)?
     } catch { _ => Vec.new<SenderAlias>() }} else {Vec.new<SenderAlias>()}
+    if s.attachments.mailLookup is .Some(lookup) && lookup.account==s.job_account {
+        mail_rsvp_lookup_finish(mut s,values)
+        return
+    }
     if !values.is_empty() {s.known_senders.insert(s.job_account.clone(),values.clone())}
     if s.source!=s.job_account {return}
     if values.is_empty() && !s.sender.aliases.is_empty() {s.notice="Could not refresh sender addresses.";return}

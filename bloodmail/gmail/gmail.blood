@@ -357,11 +357,59 @@ fn editable_draft(p: Part) -> bool {
 fn draft_filename(name: str) -> bool {
     if name.is_empty() || name.len() > 120 || name.starts_with(".") || name.starts_with("-") ||
         name.starts_with(" ") || name.ends_with(".") || name.ends_with("-") || name.ends_with(" ") { return false }
-    for i in 0..name.len() {
+    let i=0u64
+    while i<name.len() {
         let c=name.byte(i)
-        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==46 || c==95 || c==32 || c==45) { return false }
+        if c<128 {
+            if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==46 || c==95 || c==32 || c==45) {return false}
+            i+=1
+            continue
+        }
+        let width=if c>=240 {4u64} else if c>=224 {3u64} else {2u64}
+        if i+width>name.len() {return false}
+        let scalar=if width==4 {(c-240).to_u64()} else if width==3 {(c-224).to_u64()} else {(c-192).to_u64()}
+        for j in 1..width {
+            let next=name.byte(i+j)
+            if next<128 || next>191 {return false}
+            scalar=scalar*64+(next-128).to_u64()
+        }
+        if !((scalar>=0xc0 && scalar<=0x2af && scalar!=0xd7 && scalar!=0xf7) ||
+            (scalar>=0x370 && scalar<=0x52f) || (scalar>=0x5d0 && scalar<=0x5ea) ||
+            (scalar>=0x620 && scalar<=0x6d3) || (scalar>=0x660 && scalar<=0x669) ||
+            (scalar>=0x900 && scalar<=0x1fff) || (scalar>=0x3040 && scalar<=0x30ff) ||
+            (scalar>=0x3400 && scalar<=0x9fff) || (scalar>=0xac00 && scalar<=0xd7af) ||
+            (scalar>=0x20000 && scalar<=0x2fa1f)) {return false}
+        i+=width
     }
     true
+}
+
+fn draft_file_metadata(part:Part) -> bool {
+    if !draft_filename(part.filename) || !part.parts.is_empty() {return false}
+    let mime=lower(part.mimeType)
+    let fields=mime.split("/")
+    if fields.len()!=2 || fields[0].is_empty() || fields[1].is_empty() || mime.len()>128 ||
+        fields[0]=="multipart" || fields[0]=="message" {return false}
+    // Outgoing files are typed by filename. Do not rewrite a different
+    // declared type as though its metadata had been preserved.
+    if mime!="application/octet-stream" && mime!=(std.mime.from_path(part.filename) ?? "application/octet-stream") {return false}
+    for i in 0..mime.len() {
+        let c=mime.byte(i)
+        if !((c>=97 && c<=122) || (c>=48 && c<=57) || c==47 || c==45 || c==43 || c==46 || c==95) {return false}
+    }
+    let seen=Set.new<str>()
+    for h in part.headers {
+        let key=lower(h.name)
+        if key=="content-id" || key=="content-location" || key=="content-base" {return false}
+        if key=="content-disposition" || key=="content-type" {
+            if !seen.insert(key) {return false}
+            for i in 0..h.value.len() {
+                let c=h.value.byte(i)
+                if c<32 || c==127 {return false}
+            }
+        }
+    }
+    lower(header(part,"content-disposition")).split(";")[0].trim()=="attachment"
 }
 
 fn draft_with_files(p: Part) -> bool {
@@ -372,8 +420,7 @@ fn draft_with_files(p: Part) -> bool {
     let ids=Set.new<str>()
     for i in 1..p.parts.len() {
         let part=p.parts[i]
-        if !draft_filename(part.filename) || lower(part.mimeType)!="application/octet-stream" || !part.parts.is_empty() ||
-            lower(header(part,"content-disposition")).split(";")[0].trim()!="attachment" || !header(part,"content-id").is_empty() { return false }
+        if !draft_file_metadata(part) {return false}
         let .Some(body)=part.body else { return false }
         let size=body.size ?? -1
         if size<0 || size>20971520 {return false}
@@ -677,6 +724,34 @@ fn send_as(store: Store) -> Option<Vec<Alias>> needs { std.sys.Process } {
     .Some(aliases)
 }
 
+// A calendar reply must use exactly one currently verified invited identity.
+fn verified_rsvp_sender(store:Store,c:Compose) -> Option<Alias> needs {std.sys.Process} {
+    if !safe_email(c.fromAddress) || !safe_email(c.rsvpOrganizer) || lower(c.recipient)!=lower(c.rsvpOrganizer) ||
+        c.rsvpAttendees.is_empty() || c.rsvpAttendees.len()>200 {
+        return .None
+    }
+    let .Some(aliases)=send_as(store) else {return .None}
+    let primary=false
+    let verified=Set.new<str>()
+    for alias in aliases {
+        verified.insert(lower(alias.email))
+        if lower(alias.email)==lower(store.email) {primary=true}
+    }
+    if !primary || verified.contains(lower(c.rsvpOrganizer)) {return .None}
+    let seen=Set.new<str>()
+    let chosen=""
+    for address in c.rsvpAttendees {
+        if !safe_email(address) || !seen.insert(lower(address)) {return .None}
+        if verified.contains(lower(address)) {
+            if !chosen.is_empty() {return .None}
+            chosen=lower(address)
+        }
+    }
+    if chosen.is_empty() || chosen!=lower(c.fromAddress) {return .None}
+    for alias in aliases {if lower(alias.email)==chosen {return .Some(alias.clone())}}
+    .None
+}
+
 fn selected_sender(store: Store, requested: str) -> Option<Alias> needs { std.sys.Process } {
     if requested.is_empty() || lower(requested) == lower(store.email) {
         return .Some(Alias { email: store.email.clone(), displayName: "", isPrimary: true, isDefault: false, replyToAddress: "" })
@@ -920,7 +995,7 @@ struct Compose {
     threadId: str = "", inReplyTo: str = "", references: str = "", attachments: Vec<str> = [], draftId: str = "",
     fromAddress: str = "", replyTo: str = "", inlineImages: Vec<InlineImage> = [],
     draftRevision: str = "", draftOriginalFiles: Vec<str> = []
-    calendar:Option<CalendarReplyPart>=.None
+    calendar:Option<CalendarReplyPart>=.None,rsvpAttendees:Vec<str>=[],rsvpOrganizer:str=""
 }
 
 @derive(std.Json)
@@ -1071,7 +1146,8 @@ fn compose_raw(c: Compose, sender: str, display_name: str, files: Vec<OutgoingFi
         raw.push("--bloodmail-mixed-1\r\n")
         raw.push(compose_body(c, images))
         for file in files {
-            raw.push("--bloodmail-mixed-1\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''${escape(file.name)}\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+            let mime=std.mime.from_path(file.name) ?? "application/octet-stream"
+            raw.push("--bloodmail-mixed-1\r\nContent-Type: ${mime}\r\nContent-Disposition: attachment; filename*=UTF-8''${escape(file.name)}\r\nContent-Transfer-Encoding: base64\r\n\r\n")
             raw.push(folded64(file.data.view_of()))
         }
         raw.push("--bloodmail-mixed-1--\r\n")
@@ -1096,9 +1172,7 @@ struct ThreadDraftSend { id: str, message: ThreadRaw }
 
 fn draft_file_match(store: Store, message_id: str, part: Part, files: Vec<OutgoingFile>, matched: Set<u64>) -> Option<u64>
     needs { std.sys.Process } {
-    if part.filename.is_empty() || lower(part.mimeType) != "application/octet-stream" || !part.parts.is_empty() ||
-        lower(header(part, "content-disposition")).split(";")[0].trim() != "attachment" ||
-        !header(part, "content-id").is_empty() { return .None }
+    if !draft_file_metadata(part) {return .None}
     let .Some(body) = part.body else { return .None }
     let size = body.size ?? -1
     if size < 0 || size > 20971520 { return .None }
@@ -1979,7 +2053,8 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         if print_json(views_json(std.json.encode(message))) { return 0 }
     } else if action == "send" || action == "draft" || action == "draft-send" {
         let .Some(c) = compose else { return 2 }
-        let .Some(sender) = selected_sender(store, c.fromAddress) else {
+        let selected=if c.calendar is .Some(_) {verified_rsvp_sender(store,c)} else {selected_sender(store,c.fromAddress)}
+        let .Some(sender) = selected else {
             std.sys.Stdio.eprintln("Choose a verified Send As address for this Gmail account.")
             return 2
         }

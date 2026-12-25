@@ -99,6 +99,8 @@ struct GoogleUndoData {
 struct GoogleCalendarJob {
     operation:str,account:str="",eventId:str="",etag:str="",uid:str="",organizer:str="",
     calendarId:str="",destination:str="",expectedOriginalMs:Option<i64>=.None,expectedOriginalDate:str="",lookupOriginal:str="",
+    lookupSeries:bool=false,expectedSeries:bool=false,
+    inviteResponse:bool=false,inviteAttendees:Vec<str>=[],responseAddress:str="",
     guests:Vec<str>=[],notify:Option<bool>=.None,answer:str="",from:str="",to:str="",
     details:Option<GoogleCalendarDetails>=.None,updateGuests:bool=true,reminder:Option<GoogleCalendarReminderSetting>=.None,recurrence:Option<GoogleCalendarRepeat>=.None,clearRecurrence:bool=false,
     transparency:str="",visibility:str="",meetRequest:str="",timeZone:str="",shape:str="",undo:Option<GoogleUndoData>=.None
@@ -753,7 +755,7 @@ fn google_calendar_new_account(s: State) -> Option<str> {
     .Some(account)
 }
 
-fn calendar_event_edit(mut s: State, index: u64, change: ui.FieldChange) {
+fn calendar_event_edit(mut s: State, index: u64, change: ui.FieldChange) needs {std.sys.Clock} {
     if index==12 {
         if google_calendar_zone_visible(s) {let _=s.month.googleZone.apply_change(change)}
         return
@@ -761,6 +763,8 @@ fn calendar_event_edit(mut s: State, index: u64, change: ui.FieldChange) {
     if index>=s.month.fields.len() {return}
     if index==5 {assistant_question_apply(mut s.month.fields[index],change)}
     else {let _=s.month.fields[index].apply_change(change)}
+    if index==1 || index==2 {calendar_form_follow_start(mut s)}
+    if index==3 || index==6 {calendar_form_note_duration(mut s)}
     s.month.guestSuggestions=[]
     s.month.guestHighlight=0
     if index!=7 {return}

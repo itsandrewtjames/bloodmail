@@ -270,6 +270,20 @@ fn jmap_editable(email: Email, recipients_complete: bool) -> bool {
     !value.isTruncated && !value.isEncodingProblem
 }
 
+fn jmap_html_only(email:Email, recipients_complete:bool) -> bool {
+    if !recipients_complete || draft_stamp(email.id,email.blobId).is_empty() ||
+        !email.textBody.is_empty() || email.htmlBody.len()!=1 {return false}
+    let .Some(body)=jmap_draft_body(email) else {return false}
+    if body.r#type!="text/html" || !(body.name ?? "").is_empty() ||
+        !(body.disposition ?? "").is_empty() || !(body.cid ?? "").is_empty() ||
+        body.subParts.is_some() {return false}
+    let .Some(id)=body.partId else {return false}
+    if (email.htmlBody[0].partId ?? "")!=id || email.htmlBody[0].r#type!="text/html" {return false}
+    let .Some(values)=email.bodyValues else {return false}
+    let .Some(value)=values.lookup(id) else {return false}
+    !value.isTruncated && !value.isEncodingProblem && value.value.len()<=8388608
+}
+
 fn jmap_rich_candidate(email:Email, recipients_complete:bool) -> bool {
     if !recipients_complete || draft_stamp(email.id,email.blobId).is_empty() ||
         email.textBody.len()!=1 || email.htmlBody.len()!=1 {return false}
@@ -366,9 +380,11 @@ fn jmap_message(email: Email, boxes: Vec<Mailbox>, recipients_complete: bool, un
         draftUnsafe: (flagged_draft || in_drafts) &&
             (!flagged_draft || !in_drafts || email.mailboxIds.len() != 1 || !jmap_editable(email, recipients_complete)),
         draftNeedsFiles: flagged_draft && in_drafts && email.mailboxIds.len()==1 &&
-            (jmap_editable(email, recipients_complete) || jmap_rich_candidate(email, recipients_complete)) &&
+            (jmap_editable(email, recipients_complete) || jmap_rich_candidate(email, recipients_complete) ||
+                jmap_html_only(email,recipients_complete)) &&
             !((email.attachments ?? []).is_empty()),
         draftRichCandidate: flagged_draft && in_drafts && email.mailboxIds.len()==1 && jmap_rich_candidate(email,recipients_complete),
+        draftPlainOnly: flagged_draft && in_drafts && email.mailboxIds.len()==1 && jmap_html_only(email,recipients_complete),
         subject: (email.subject ?? "").clone(), body: body, html: html, date: email.receivedAt.clone(),
         hasAttachments: jmap_has_attachments(email, html),
         unread: !(email.keywords.lookup("$$seen") ?? false),

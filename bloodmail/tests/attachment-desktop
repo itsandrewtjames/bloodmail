@@ -111,9 +111,22 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(worker.desktop_openable("invoice.txt", b"\x7fELFexecutable"))
         self.assertEqual(worker.desktop_name("．．／victim.txt"), "victim.txt")
 
+    def test_unicode_documents_and_disguised_names(self):
+        for bom, codec in ((b"\xff\xfe", "utf-16le"), (b"\xfe\xff", "utf-16be")):
+            document = bom + "日本語".encode(codec)
+            self.assertTrue(worker.desktop_openable("メモ.txt", document))
+            self.assertFalse(worker.desktop_openable("notes.txt", document[:-1]))
+            for active in ("<HTML>", "[Desktop Entry]", "#!/bin/sh", "<svg>"):
+                self.assertFalse(worker.desktop_openable("notes.txt", bom + active.encode(codec)))
+            self.assertFalse(worker.desktop_openable("table.tsv", bom + "x\t=1".encode(codec)))
+        for name in ("a.html", "a.ｓｖｇ", "a.svg\u200b", "a\u2024desktop"):
+            self.assertFalse(worker.desktop_openable(name, b"test"))
+        self.assertTrue(worker.desktop_openable("invoice.pdf", b"%PDF-1.7"))
+
     def test_common_documents_and_media_are_checked_by_content(self):
         fixtures = {
             "notes.md": b"# Meeting\nNotes\n",
+            "table.tsv": b"Name\tCount\nApples\t12\n",
             "table.csv": b"Name,Count\nApples,12\n",
             "data.json": b'{"count":12}',
             "audio.wav": b"RIFF" + b"\x00" * 4 + b"WAVEdata",

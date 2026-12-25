@@ -10,6 +10,7 @@ struct Mail {
     draftUnsafe: bool = false
     draftNeedsFiles: bool = false
     draftRichCandidate: bool = false
+    draftPlainOnly: bool = false
     replyTo: str = ""
     messageId: str = ""
     inReplyTo: str = ""
@@ -50,6 +51,8 @@ struct Outgoing {
     inReplyTo: str = ""
     references: str = ""
     calendar: Option<CalendarReplyPart> = .None
+    rsvpAttendees: Vec<str> = []
+    rsvpOrganizer: str = ""
     attachments: Vec<str> = []
     inlineImages: Vec<InlineImage> = []
 }
@@ -334,6 +337,7 @@ fn mark_draft(mut mail: Mail, raw: [u8]) {
     mail.draftId=mail.id.clone()
     mail.draftNeedsFiles=editable_draft_files(raw)
     mail.draftRichCandidate=editable_rich_draft(raw) || (mail.draftNeedsFiles && editable_rich_draft_files(raw))
+    mail.draftPlainOnly=editable_html_only_draft(raw)
     mail.draftUnsafe=!mail.draftNeedsFiles && !editable_plain_draft(raw)
     if mime_separator(raw) is .Some(sep) {
         let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")

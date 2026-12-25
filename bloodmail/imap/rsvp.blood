@@ -193,10 +193,19 @@ fn rsvp_build(req: RsvpRequest, stamp: str) -> Option<Outgoing> {
     for line in ["REQUEST-STATUS:2.0;Success", "END:VEVENT", "END:VCALENDAR"] { lines.push(line.clone()) }
     let calendar = ""
     for line in lines { calendar.push(rsvp_fold(line)); calendar.push("\r\n") }
+    let attendees=Vec.new<str>()
+    let seen=Set.new<str>()
+    if invite.attendees.len()>200 {return .None}
+    for raw in invite.attendees {
+        let .Some(address)=rsvp_address(raw) else {return .None}
+        if !seen.insert(lower(address)) {return .None}
+        attendees.push(lower(address))
+    }
     let title = if summary.is_empty() { "(no subject)" } else { summary.replace("\r", " ").replace("\n", " ").replace("\t", " ") }
     .Some(Outgoing { fromAddress: me.clone(), recipient: organizer, subject: "${word}: ${title}",
         threadId:req.threadId.clone(),inReplyTo:req.inReplyTo.clone(),references:req.references.clone(),
-        body: "${me} has ${verb} this invitation.", calendar: .Some(CalendarReplyPart { method: "REPLY", text: calendar }) })
+        body: "${me} has ${verb} this invitation.", calendar: .Some(CalendarReplyPart { method: "REPLY", text: calendar }),
+        rsvpAttendees:attendees,rsvpOrganizer:lower(organizer) })
 }
 
 fn rsvp_format_command() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
@@ -217,4 +226,18 @@ test "RSVP preserves safe threading headers and rejects header injection" {
     assert out.threadId=="thread1" && out.inReplyTo=="<invite@example.test>"
     assert out.references=="<earlier@example.test> <invite@example.test>"
     assert rsvp_build(RsvpRequest {inReplyTo:"<x>\r\nBcc: evil@example.test",..req},"20261225T120000Z").is_none()
+}
+
+test "RSVP carries the complete unique attendee set for sender verification" {
+    let invite=Invitation {uid:"event@example.test",method:"REQUEST",summary:"Review",
+        organizer:"mailto:host@example.test",start:"20261225T140000Z",end:"20261225T150000Z",
+        attendees:["mailto:Alias@example.test","guest@example.test"]}
+    let req=RsvpRequest {accountAddress:"alias@example.test",answer:"yes",invite:invite.clone()}
+    let .Some(out)=rsvp_build(req,"20261225T120000Z") else {assert false;return}
+    assert out.rsvpOrganizer=="host@example.test"
+    assert out.rsvpAttendees.len()==2 && out.rsvpAttendees[0]=="alias@example.test"
+    let duplicate=Invitation {attendees:["mailto:alias@example.test","ALIAS@example.test"],..invite.clone()}
+    assert rsvp_build(RsvpRequest {invite:duplicate,..req.clone()},"20261225T120000Z").is_none()
+    let invalid=Invitation {attendees:["mailto:alias@example.test","bad\\r\\naddress"],..invite.clone()}
+    assert rsvp_build(RsvpRequest {invite:invalid,..req.clone()},"20261225T120000Z").is_none()
 }

@@ -12,7 +12,7 @@ struct MonthEvent {
     recurring: bool, startMs: Option<i64>, uid: str = "", guests:str="", organizer:str="", canEdit:bool=false, canReply:bool=false,
     canManageGuests:bool=false,canTransfer:bool=false,canDrag:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,reminderMode:str="default",reminderMinutes:str="",simpleRepeat:Option<GoogleCalendarRepeat>=.None,
     transparency:str="",visibility:str="",canCreateMeet:bool=false,hasConference:bool=false,conferenceUrl:str="",timeZone:str="",authAccount:str="",
-    originalStartMs:Option<i64>=.None,originalStartDate:str="",endMs:Option<i64>=.None
+    originalStartMs:Option<i64>=.None,originalStartDate:str="",endMs:Option<i64>=.None,replyAddress:str=""
 }
 
 struct MonthState {
@@ -31,6 +31,7 @@ struct MonthState {
     fields: Vec<ui.TextField> = []
     baseline: Vec<str> = []
     allDay: bool = false
+    durationMinutes: i64 = -1
     repeat: str = ""
     scope: str = "this"
     clearReminder: bool = false
@@ -125,7 +126,7 @@ fn month_field(mut s: State, index: u64, value: str) {
     else {s.month.fields[index].set(value.clone())}
 }
 
-fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.sys.Fs } {
+fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Clock } {
     s.month.nativeDavReview=false
     calendar_google_reminder_form_reset(mut s)
     s.month.fields=[]
@@ -144,6 +145,7 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
     s.month.selected=index
     s.month.error=""
     s.month.allDay=false
+    s.month.durationMinutes=-1
     s.month.repeat=""
     s.month.scope="this"
     s.month.deleting=false
@@ -174,6 +176,7 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
         s.month.baseline.push(value.clone())
     }
     assistant_question_set(mut s.month.fields[5],values[5])
+    calendar_form_note_duration(mut s)
     if index<s.month.rows.len() && s.month.rows[index].canTransfer && google_calendar_id(s.month.rows[index].sourceId).is_some() {
         s.month.destinations=calendar_destinations()
     }
@@ -651,9 +654,10 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 v.button_box("review-confirm","Confirm save",.Hug,.Hug,active,.CalendarSave)
                 v.button_box("review-back","Back to editing",.Hug,.Hug,btn,.CalendarOption("native-dav-review-back"))
             } else if e.canEdit && s.month.fields.len()>=7 {
+                v.button_box("all-day",if s.month.allDay {"Switch to timed event"} else {"Switch to all-day event"},.Hug,.Hug,btn,.CalendarOption("all-day"))
                 let labels=["Title","Date (YYYY-MM-DD)","Start (HH:MM)","End (HH:MM)","Location","Description","Last date (YYYY-MM-DD, optional)"]
                 for i in 0..7u64 {
-                    if e.allDay && (i==2 || i==3) {continue}
+                    if s.month.allDay && (i==2 || i==3) {continue}
                     if i==5 {calendar_description_view(s,mut v,field,hint);continue}
                     v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
                 }

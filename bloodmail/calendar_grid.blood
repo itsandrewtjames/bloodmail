@@ -312,11 +312,15 @@ test "calendar automatic scale fits sixteen hours, clamps and resets after zoom"
 
 fn calendar_range_label(first:std.time.Date,compact:bool) -> str {
     let last=std.time.add_days(first,6)
-    if !compact {return "${std.time.format_date(first)} – ${std.time.format_date(last)}"}
     let months=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
     let start=months[first.month.to_u64()-1]
-    if first.month==last.month {return "${start} ${first.day.to_i64()}–${last.day.to_i64()}"}
-    "${start} ${first.day.to_i64()}–${months[last.month.to_u64()-1]} ${last.day.to_i64()}"
+    let finish=months[last.month.to_u64()-1]
+    if !compact && first.year!=last.year {
+        return "${start} ${first.day.to_i64()}, ${first.year} – ${finish} ${last.day.to_i64()}, ${last.year}"
+    }
+    let year=if compact {""} else {", ${first.year}"}
+    if first.month==last.month {return "${start} ${first.day.to_i64()}–${last.day.to_i64()}${year}"}
+    "${start} ${first.day.to_i64()}–${finish} ${last.day.to_i64()}${year}"
 }
 
 fn calendar_view_action(mode:str,width:f32,height:f32) -> Msg {
@@ -342,6 +346,8 @@ fn calendar_scroll_start(s:State,available:f32,compact:bool) -> f32 {
 }
 
 test "week headers and initial time scroll handle empty weeks and early calls" {
+    assert calendar_range_label(std.time.Date {year:2026,month:12,day:28},false)=="Dec 28, 2026 – Jan 3, 2027"
+    assert calendar_range_label(std.time.Date {year:2026,month:12,day:7},false)=="Dec 7–13, 2026"
     assert calendar_range_label(std.time.Date {year:2026,month:12,day:28},true)=="Dec 28–Jan 3"
     assert calendar_range_label(std.time.Date {year:2026,month:12,day:7},true)=="Dec 7–13"
     assert calendar_first_hour([])==7

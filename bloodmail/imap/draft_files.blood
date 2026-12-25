@@ -36,6 +36,7 @@ fn editable_text_draft(raw: [u8], expected:str) -> bool {
 }
 
 fn editable_plain_draft(raw: [u8]) -> bool {editable_text_draft(raw,"text/plain")}
+fn editable_html_draft(raw: [u8]) -> bool {editable_text_draft(raw,"text/html")}
 
 fn draft_decode_part(raw:[u8], encoding:str) -> Option<Vec<u8>> {
     if encoding=="quoted-printable" {
@@ -109,10 +110,10 @@ fn draft_file_name(kind:str, disposition:str, content:str, section:str) -> Optio
     let .Some(disp_params)=strict_mime_parameters(disposition) else {return .None}
     let .Some(type_params)=strict_mime_parameters(content) else {return .None}
     for param in disp_params {
-        if param.key!="filename" && param.key!="filename*" {return .None}
+        if param.key!="filename" && !param.key.starts_with("filename*") {return .None}
     }
     for param in type_params {
-        if param.key!="name" && param.key!="name*" {return .None}
+        if param.key!="name" && !param.key.starts_with("name*") {return .None}
     }
     let .Some(disp)=strict_mime_name(disp_params,"filename") else {return .None}
     let .Some(typed)=strict_mime_name(type_params,"name") else {return .None}
@@ -151,7 +152,7 @@ fn editable_draft_files(raw: [u8]) -> bool {
         if encoding!="" && encoding!="base64" && encoding!="quoted-printable" && encoding!="7bit" && encoding!="8bit" {return false}
         let .Some(data)=draft_decode_part(part[psep.1..],encoding) else {return false}
         if i==0 {
-            if !editable_plain_draft(part) && !editable_rich_draft(part) {return false}
+            if !editable_plain_draft(part) && !editable_html_draft(part) && !editable_rich_draft(part) {return false}
             continue
         }
         if draft_file_name(kind,disposition,part_content,"${i+1}").is_none() {return false}
@@ -159,6 +160,17 @@ fn editable_draft_files(raw: [u8]) -> bool {
         if total>20971520 {return false}
     }
     true
+}
+
+fn editable_html_only_draft(raw:[u8]) -> bool {
+    if editable_html_draft(raw) {return true}
+    if !editable_draft_files(raw) {return false}
+    let .Some(sep)=mime_separator(raw) else {return false}
+    let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
+    let boundary=parameter(header_value(headers,"content-type"),"boundary")
+    let body=raw[sep.1..]
+    let ranges=multipart_ranges(body,boundary)
+    !ranges.is_empty() && editable_html_draft(body[ranges[0].0..ranges[0].1])
 }
 
 fn editable_rich_draft_files(raw:[u8]) -> bool {

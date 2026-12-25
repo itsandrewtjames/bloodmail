@@ -7,7 +7,12 @@ test "Draft attachment classification keeps only preservable ordinary files" {
         body:.Some(PartBody {size:.Some(2),attachmentId:"file1"})}
     let mixed=Part {mimeType:"multipart/mixed",parts:[text.clone(),file.clone()]}
     assert draft_with_files(mixed)
-    assert !draft_with_files(Part {parts:[text.clone(),Part {mimeType:"image/png",..file.clone()}],..mixed.clone()})
+    assert draft_with_files(Part {parts:[text.clone(),Part {mimeType:"image/png",filename:"résumé.png",..file.clone()}],..mixed.clone()})
+    assert !draft_with_files(Part {parts:[text.clone(),Part {mimeType:"multipart/mixed",..file.clone()}],..mixed.clone()})
+    assert !draft_with_files(Part {parts:[text.clone(),Part {mimeType:"image/png;bad",..file.clone()}],..mixed.clone()})
+    assert !draft_with_files(Part {parts:[text.clone(),Part {mimeType:"application/pdf",..file.clone()}],..mixed.clone()})
+    assert !draft_with_files(Part {parts:[text.clone(),Part {filename:"bad😀.pdf",..file.clone()}],..mixed.clone()})
+    assert !draft_with_files(Part {parts:[text.clone(),Part {headers:[Header {name:"Content-Disposition",value:"attachment"},Header {name:"Content-Disposition",value:"inline"}],..file.clone()}],..mixed.clone()})
     assert !draft_with_files(Part {parts:[text.clone(),Part {filename:"../notes.bin",..file.clone()}],..mixed.clone()})
     assert !draft_with_files(Part {parts:[text.clone(),Part {headers:[Header {name:"Content-ID",value:"<x>"}],..file.clone()}],..mixed.clone()})
     assert !draft_with_files(Part {parts:[text,file.clone(),file],..mixed.clone()})

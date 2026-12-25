@@ -8,6 +8,8 @@ struct MailRsvpRequest {
 @derive(std.Json)
 struct MailRsvpReceipt {confirmed:bool=false}
 
+struct MailRsvpLookup {index:u64,account:str,message:str}
+
 struct MailRsvp {
     index:u64, account:str, message:str, request:MailRsvpRequest,
     target:str="", previous:str=""
@@ -24,13 +26,13 @@ fn mail_invited_address(s:State,event:AttachmentEvent) -> Option<str> {
        invite_wall(event.start).is_none() {return .None}
     let method=lower(event.method)
     if method!="request" && method!="cancel" {return .None}
-    if gmail && (method!="request" || lower(event.status)=="cancelled") {return .None}
+    if gmail && (method!="request" || lower(event.status)=="cancelled" || invite_candidates(event) is .None) {return .None}
     let own=Set.new<str>()
     if gmail {
         let address=lower(account[6..])
         if contact_email_valid(address) {own.insert(address)}
     }
-    for profile in s.profile_names {if profile.id==account {own.insert(lower(profile.address))}}
+    if !gmail {for profile in s.profile_names {if profile.id==account {own.insert(lower(profile.address))}}}
     if is_jmap(account) || gmail {
         let aliases=s.known_senders.get_cloned(account) ?? []
         for alias in aliases {own.insert(lower(alias.email))}
@@ -92,6 +94,36 @@ fn mail_rsvp_record(review:MailRsvp,answer:str) -> bool needs {std.sys.Env,std.s
     let file=try {std.sys.AtomicFile.create(path,384)?} catch {_=>return false}
     try {file.write_all(std.bytes.of_str(answer))?} catch {_=>{file.abort();return false}}
     try {file.commit()?;true} catch {_=>false}
+}
+
+// Fetch the full verified sender list before showing a Gmail email reply.
+// Cached identities may omit another invited alias or have been revoked.
+fn mail_rsvp_begin(mut s:State,i:u64) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    if i>=s.attachments.events.len() || !s.job.is_empty() || s.detached {return}
+    let account=s.attachments.account.clone()
+    if !account.starts_with("gmail:") {mail_rsvp_review(mut s,i);return}
+    if !s.accounts.contains(account) || s.offline.contains(account) || s.receive_only.contains(account) {return}
+    if invite_eligible(s.attachments.events[i],account) && s.attachments.googleMailFallback!=.Some(i) {return}
+    let lookup=MailRsvpLookup {index:i,account:account.clone(),message:s.attachments.identity.clone()}
+    if launch(mut s,"send-as",account) {s.attachments.mailLookup=.Some(lookup)}
+    else {s.attachments.notice="Could not verify Gmail sender addresses."}
+}
+
+fn mail_rsvp_lookup_finish(mut s:State,values:Vec<SenderAlias>) needs {std.sys.Env,std.sys.Fs} {
+    let .Some(lookup)=s.attachments.mailLookup.clone() else {return}
+    s.attachments.mailLookup=.None
+    if s.panel!="Attachments" || s.detached || s.attachments.account!=lookup.account ||
+        s.attachments.identity!=lookup.message || s.job_account!=lookup.account || lookup.index>=s.attachments.events.len() {return}
+    let primary=invite_account(lookup.account)
+    let found=false
+    for alias in values {if lower(alias.email)==primary {found=true}}
+    if !found {s.attachments.notice="Could not verify Gmail sender addresses. Nothing was sent.";return}
+    s.known_senders.insert(lookup.account.clone(),values.clone())
+    if mail_invited_address(s,s.attachments.events[lookup.index]) is .None {
+        s.attachments.notice="No unique verified Gmail identity matches this invitation."
+        return
+    }
+    mail_rsvp_review(mut s,lookup.index)
 }
 
 fn mail_rsvp_review(mut s:State,i:u64) needs {std.sys.Env,std.sys.Fs} {
@@ -245,6 +277,9 @@ test "Gmail email fallback accepts only a verified invited sender and safe messa
     assert mail_invited_address(s,event).is_none()
     s.known_senders.insert(account,[SenderAlias {email:"alias@example.test"}])
     assert mail_invited_address(s,event)==.Some("alias@example.test")
+    let duplicate=AttachmentEvent {attendees:["mailto:alias@example.test","ALIAS@example.test"],..event.clone()}
+    let invalid=AttachmentEvent {attendees:["mailto:alias@example.test","invalid"],..event.clone()}
+    assert mail_invited_address(s,duplicate).is_none() && mail_invited_address(s,invalid).is_none()
     let (thread,reply,refs)=mail_rsvp_headers(s)
     assert thread=="thread1" && reply=="<invite@example.test>" && refs=="<earlier@example.test> <invite@example.test>"
     s.mail.messages[0].messageId="<bad@example.test>\r\nBcc: bad@example.test"

@@ -39,7 +39,13 @@ MOCK
 cat >"$BLOODMAIL_ROOT/run-linux" <<'MOCK'
 #!/bin/bash
 set -eu
-[[ $# == 4 && $1 == gmail && $2 == --account && $3 == reader@example.test && $4 == send ]] || exit 2
+[[ $# == 4 && $1 == gmail && $2 == --account && $3 == reader@example.test ]] || exit 2
+if [[ $4 == send-as ]]; then
+    echo '[{"email":"reader@example.test","isPrimary":true}]'
+    touch "$HOME/senders-ready"
+    exit 0
+fi
+[[ $4 == send ]] || exit 2
 jq -ce 'select(.fromAddress=="reader@example.test" and .recipient=="host@example.test" and
     .threadId=="thread1" and .inReplyTo=="<invitation@example.test>" and
     .calendar.method=="REPLY" and (.calendar.text|contains("PARTSTAT=TENTATIVE")))' >"$HOME/sent-reply"
@@ -55,7 +61,11 @@ workflow = '''
             "$POINTER" 450 340
             sleep 1
             if [[ -n ${CALENDAR_ACTION_CAPTURE:-} ]]; then grim "$CALENDAR_ACTION_CAPTURE/gmail-fallback.png"; fi
-            wtype -s 200 -M alt -k r -m alt -s 300 -M alt -k 2 -m alt -s 300
+            wtype -s 200 -M alt -k r -m alt -s 300
+            for _ in {1..100}; do [[ -f $HOME/senders-ready ]] && break; sleep .1; done
+            test -f "$HOME/senders-ready"
+            sleep 1
+            wtype -s 200 -M alt -k 2 -m alt -s 300
             test ! -e "$HOME/sent-reply"
             if [[ -n ${CALENDAR_ACTION_CAPTURE:-} ]]; then grim "$CALENDAR_ACTION_CAPTURE/gmail-confirm.png"; fi
             wtype -s 200 -M ctrl -k Return -m ctrl

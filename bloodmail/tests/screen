@@ -358,6 +358,10 @@ MOCK
             cp imap/parts-worker "$BLOODMAIL_ROOT/imap/"
             touch "$HOME/hold-files"
             jq '.messages=[.messages[0]+{account:"graph",folder:"Drafts",id:"draft-files",draftId:"draft-files",draftNeedsFiles:true,hasAttachments:true,body:"Review",recipient:"reader@example.test"}]' tests/demo.json >"$tmp/mail.json"
+            if [[ $DATA == hydrate && ${PLAIN_FILES:-0} == 1 ]]; then
+                jq '.messages[0] += {draftPlainOnly:true,draftUnsafe:true,html:"<p>Review</p>",body:"",draftRevision:"old"}' "$tmp/mail.json" >"$tmp/files"
+                mv "$tmp/files" "$tmp/mail.json"
+            fi
             if [[ $DATA == forward ]]; then jq '.messages[0] |= (.folder="Inbox" | del(.draftNeedsFiles,.draftId))' "$tmp/mail.json" >"$tmp/forward"; mv "$tmp/forward" "$tmp/mail.json"; fi
         elif [[ $DATA == plain-copy ]]; then
             jq '.messages=[.messages[0]+{account:"graph",folder:"Drafts",id:"mixed",draftId:"provider-copy",draftRichCandidate:true,draftUnsafe:true,recipient:"ada@example.test",subject:"Design notes",body:"See notes.",html:"<p>See <a href=\"https://example.org/proofs\"><b>notes</b></a>.</p>"}]' tests/demo.json >"$tmp/mail.json"
@@ -710,6 +714,27 @@ CHECK_SCALE
             [[ $DATA == setup ]]
             wtype -s 180 -M ctrl -k Return -m ctrl -s 1900
             grep -Fxq true "$tmp/verified" ;;
+        phone-labels)
+            [[ $DATA == profiles && $MODE == 375x650 && $SWAYSOCK == "$tmp"/sway-ipc* ]]
+            grim -o HEADLESS-1 -t ppm "$tmp/providers.ppm"
+            python3 - "$tmp/providers.ppm" <<'CHECK_CENTER'
+from pathlib import Path
+import sys
+_,width,height,_,pixels = Path(sys.argv[1]).read_bytes().split(None, 4)
+assert (width,height)==(b"375",b"650")
+for top in (161,215):
+    for left in (32,138,244):
+        ink = []
+        for y in range(3,41):
+            for x in range(3,96):
+                start = ((top+y)*375+left+x)*3
+                if pixels[start] > 128:
+                    ink.append((x,y))
+        assert ink, (left,top)
+        xs,ys = zip(*ink)
+        assert abs(min(xs)+max(xs)-98) <= 7 and abs(min(ys)+max(ys)-43) <= 7, (left,top)
+CHECK_CENTER
+            ;;
         phone-select-two) wtype -s 250 -M shift -k Down -m shift -s 250 ;;
         range-archive)
             wtype -s 200 -M shift -k Down -s 150 -k Down -s 150 -k Up -m shift -s 180 -k e -s 300 ;;
@@ -840,6 +865,16 @@ MOCK
             wtype -s 250 -M ctrl -k Return -m ctrl -s 450 -M ctrl -k s -m ctrl -s 550
             jq -e '(.messages|length)==2 and any(.messages[]; .draftId=="provider-copy" and (.html|contains("<a href"))) and
                     any(.messages[]; (.draftId//"")=="" and .body=="See notes <https://example.org/proofs>.")' "$tmp/mail.json" ;;
+        copy-files)
+            [[ $DATA == hydrate && ${PLAIN_FILES:-0} == 1 ]]
+            wtype -s 700 -M ctrl -k 5 -m ctrl -s 400 -k Return -s 450 -M ctrl -k Return -m ctrl -s 1650 -M ctrl -k s -m ctrl -s 300
+            test -f "$HOME/retry-needed"
+            jq -e '(.messages|length)==1 and .messages[0].draftNeedsFiles and .messages[0].draftId=="draft-files"' "$tmp/mail.json"
+            rm "$HOME/hold-files"
+            wtype -s 400 -k Return -s 1500 -M ctrl -k s -m ctrl -s 650
+            jq -e '(.messages|length)==2 and any(.messages[]; .draftId=="draft-files" and .draftRevision=="old" and .html=="<p>Review</p>")' "$tmp/mail.json"
+            file=$(jq -er '.messages[] | select(.localEdits and .body=="Review" and (.draftId//"")=="" and (.draftRevision//"")=="" and (.draftOriginalFiles//[]|length)==0) | .localFiles[0]' "$tmp/mail.json")
+            [[ $file == "$BLOODMAIL_DIR"/draftfiles-*/0/review.txt && $(cat "$file") == proof ]] ;;
         hydrate-fail)
             [[ $DATA == hydrate ]]
             wtype -s 260 -M ctrl -k 5 -m ctrl -s 320 -k Return -s 1650 -M ctrl -k s -m ctrl -s 300

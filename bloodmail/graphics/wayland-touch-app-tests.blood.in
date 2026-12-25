@@ -5,6 +5,7 @@ fn touch_app_draw(s:State,mut v:ui.View<Msg>) {listing(s,mut v,false)}
 fn touch_app_on(mut s:State,move msg:Msg,move cmds:ui.Cmds<Msg>) -> ui.Cmds<Msg> needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Env} {
     match msg {
         .RowDrag(pos,ev,hover) => row_drag_handle(mut s,pos,ev,hover)
+        .EdgeBack(ev,width) => phone_edge_event(mut s,ev,width)
         _ => ()
     }
     move cmds
@@ -85,5 +86,26 @@ test "Touch row cancelled hold cannot select a recycled or later row" {
         row_swipe_hold(mut s,0,1u64)
         row_swipe_hold(mut s,1,1u64)
         assert s.checked.is_empty() && s.row_drag.active && !s.row_drag.held
+    }
+}
+
+test "Touch row reader edge navigates back only on a completed swipe" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let w=ui.Scene.open<Msg>(512,375.0,650.0)
+        w.prefer(.Instant)
+        let m=Letter {id:"one",account:"Demo",sender:"Ada",subject:"Test",body:"Message",folder:"Inbox",unread:false}
+        let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[m]},rows:[0],reading:true,phone:true}
+        let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
+        let flag=ui.engine.TOUCH_FLAG
+        for cancelled in [true,false] {
+            let time=if cancelled {1u64} else {500000001u64}
+            assert sh.route_event_with(touch_app_event(ui.engine.EV_DOWN,flag,6,280,time),mut w,mut s,draw,touch_app_on)
+            assert sh.route_event_with(touch_app_event(ui.engine.EV_MOVE,flag,165,280,time+200000000),mut w,mut s,draw,touch_app_on)
+            assert s.reading
+            let release=if cancelled {flag | ui.engine.TOUCH_CANCEL_FLAG} else {flag}
+            assert sh.route_event_with(touch_app_event(ui.engine.EV_UP,release,165,280,time+240000000),mut w,mut s,draw,touch_app_on)
+            assert s.reading==cancelled
+        }
     }
 }

@@ -49,6 +49,17 @@ test "Changed drafts and attachments cannot bypass plain copy review" {
     assert s.notice.contains("changed")
 }
 
+test "HTML-only drafts use reviewed copies and preserve attached files" {
+    let original=Letter {id:"m1",draftId:"d1",account:"imap",folder:"Drafts",draftUnsafe:true,
+        draftPlainOnly:true,draftNeedsFiles:true,hasAttachments:true,sender:"Me",subject:"Review",
+        html:"<p>One <b>two</b></p><blockquote>Previous</blockquote>",body:"One two"}
+    let .Some(review)=draft_plain_review(original.clone()) else {assert false;return}
+    assert review.body=="One two\n> Previous"
+    assert draft_plain_review(Letter {draftNeedsFiles:false,..original.clone()}).is_none()
+    assert draft_plain_review(Letter {html:"<p>One<img src='cid:x'></p>",..original.clone()}).is_none()
+    assert draft_plain_review(Letter {html:"<p>One<script>bad</script></p>",..original.clone()}).is_none()
+}
+
 test "Reviewed copies expose link targets and keep simple table columns" {
     let html="<p>See <a href='https://example.org/Path?a=1&amp;b=2' target='_blank'><b>notes</b></a>.</p>"
     let .Some(expanded)=plain_draft_copy(html,"See notes.",false) else {assert false;return}

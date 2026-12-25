@@ -766,10 +766,11 @@ def desktop_openable(name, data):
         return len(data) >= 12 and data[4:8] == b"ftyp" and 8 <= int.from_bytes(data[:4], "big") <= len(data)
     if ext == ".webm":
         return data.startswith(b"\x1a\x45\xdf\xa3") and b"webm" in data[:4096].lower()
-    if ext not in (".txt", ".md", ".csv", ".json"):
+    if ext not in (".txt", ".text", ".log", ".md", ".markdown", ".csv", ".tsv", ".json"):
         return False
     try:
-        text = data.decode("utf-8-sig")
+        encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        text = data.decode(encoding)
     except UnicodeError:
         return False
     folded = text.lstrip().lower()
@@ -778,8 +779,8 @@ def desktop_openable(name, data):
     try:
         if ext == ".json":
             json.loads(text)
-        if ext == ".csv":
-            for row in csv.reader(io.StringIO(text)):
+        if ext in (".csv", ".tsv"):
+            for row in csv.reader(io.StringIO(text, newline=""), delimiter="\t" if ext == ".tsv" else ",", strict=True):
                 if any(cell.lstrip().startswith(("=", "+", "-", "@")) for cell in row):
                     return False
     except (ValueError, csv.Error, RecursionError):

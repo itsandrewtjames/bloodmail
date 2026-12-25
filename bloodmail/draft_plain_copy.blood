@@ -206,9 +206,9 @@ fn plain_draft_copy(html:str, plain:str, derived:bool) -> Option<str> {
 struct DraftPlainReview { original:Letter, body:str }
 
 fn draft_plain_review(m:Letter) -> Option<DraftPlainReview> {
-    if m.folder!="Drafts" || !m.draftRichCandidate || m.localEdits || m.id.is_empty() || m.draftId.is_empty() ||
-        m.hasAttachments || m.draftNeedsFiles || !m.sendToken.is_empty() {return .None}
-    let .Some(body)=plain_draft_copy(m.html,m.body,is_graph(m.account)) else {return .None}
+    if m.folder!="Drafts" || (!m.draftRichCandidate && !m.draftPlainOnly) || m.localEdits ||
+        m.id.is_empty() || m.draftId.is_empty() || m.hasAttachments!=m.draftNeedsFiles || !m.sendToken.is_empty() {return .None}
+    let .Some(body)=plain_draft_copy(m.html,m.body,m.draftPlainOnly || is_graph(m.account)) else {return .None}
     if body.len()>131072 || body.split("\n").len()>1024 {return .None}
     .Some(DraftPlainReview {original:m.clone(),body})
 }
@@ -228,6 +228,8 @@ fn draft_plain_confirm(mut s:State) {
     if current is .None {s.panel="";s.notice="The draft changed. Reopen it before making a copy.";return}
     let .Some(item)=current else {return}
     if item.draftId!=original.draftId || item.body!=original.body || item.html!=original.html ||
+        item.draftPlainOnly!=original.draftPlainOnly || item.draftNeedsFiles!=original.draftNeedsFiles ||
+        item.hasAttachments!=original.hasAttachments ||
         item.subject!=original.subject || item.recipient!=original.recipient || item.cc!=original.cc ||
         item.bcc!=original.bcc || item.replyTo!=original.replyTo || item.draftRevision!=original.draftRevision ||
         item.fromAddress!=original.fromAddress || item.messageId!=original.messageId ||
@@ -238,10 +240,10 @@ fn draft_plain_confirm(mut s:State) {
         return
     }
     let copy=Letter {id:"",draftId:"",draftRevision:"",draftOriginalFiles:[],draftUnsafe:false,
-        draftRichCandidate:false,draftNeedsFiles:false,hasAttachments:false,localFiles:[],localEdits:true,
+        draftRichCandidate:false,draftPlainOnly:false,draftNeedsFiles:false,hasAttachments:false,localFiles:[],localEdits:true,
         body:review.body.clone(),html:"",signature:"",signatureRich:ImportedSignature {},bodyQuote:"",
-        includeQuote:false,paragraphStyles:[],forwardOrigin:.None,..original}
-    compose_from(mut s,"Edit",.Some(copy))
+        includeQuote:false,paragraphStyles:[],forwardOrigin:.None,..original.clone()}
+    draft_copy_start(mut s,original,copy)
     if s.panel=="Compose" {
         s.dirty=true
         s.notice="Editing a new plain-text copy. The original provider draft remains unchanged."
@@ -253,6 +255,9 @@ fn draft_plain_review_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.
     let body=ink(mut v,s.theme.text,14.0,false)
     let label=ink(mut v,s.theme.text,15.0,true)
     v.text_box("warning","Check the text and link destinations. Editing creates a new draft without formatting. The original stays unchanged.",.Fill,.Hug,hint)
+    if review.original.draftNeedsFiles {
+        v.text_box("files","Original attachments will be restored to the new copy before editing.",.Fill,.Hug,hint)
+    }
     v.scroll("plain-review",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
         v.text_box("subject",if review.original.subject.is_empty() {"(No subject)"} else {review.original.subject.clone()},.Fill,.Hug,label)
         v.text_box("to","To    ${review.original.recipient}",.Fill,.Hug,hint)

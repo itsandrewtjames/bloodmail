@@ -110,11 +110,12 @@ def fake_curl():
             {"sendAsEmail": os.environ.get("MOCK_EMAIL", "me@example.com"), "displayName": "Primary",
              "isPrimary": True, "verificationStatus": "pending"},
             {"sendAsEmail": "support@example.org", "displayName": "Support 世界",
-             "isDefault": True, "verificationStatus": "accepted", "replyToAddress": "reply@example.org"},
+             "isDefault": True, "verificationStatus": "pending" if os.environ.get("MOCK_ALIAS_REVOKED") else "accepted",
+             "replyToAddress": "reply@example.org"},
             {"sendAsEmail": "waiting@example.org", "verificationStatus": "pending"},
             {"sendAsEmail": "unknown@example.org"},
             {"sendAsEmail": "invalid", "verificationStatus": "accepted"},
-            {"sendAsEmail": "SUPPORT@example.org", "verificationStatus": "accepted"},
+            {"sendAsEmail": "SUPPORT@example.org", "verificationStatus": "pending" if os.environ.get("MOCK_ALIAS_REVOKED") else "accepted"},
         ]}
     elif url.endswith("/labels"):
         labels_path = Path(os.environ["MOCK_LABELS"])
@@ -639,6 +640,34 @@ class ProviderTest(unittest.TestCase):
         names = [row["name"] for row in json.loads(self.cli("labels").stdout)["labels"]]
         self.assertEqual(names.count("Work/Unconfirmed"), 1)
 
+    def test_calendar_reply_rechecks_all_verified_invited_addresses(self):
+        self.connect()
+        compose = {"recipient": "host@example.org", "subject": "Accepted: Review", "body": "Accepted",
+                   "fromAddress": "support@example.org",
+                   "calendar": {"method": "REPLY", "text": "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nEND:VCALENDAR\r\n"},
+                   "rsvpAttendees": ["support@example.org", "guest@example.org"],
+                   "rsvpOrganizer": "host@example.org"}
+        self.cli("--account", "me@example.com", "send", data=json.dumps(compose))
+        sent = self.requests()[-1]
+        self.assertTrue(sent["url"].endswith("/messages/send"))
+        for changes in ({"rsvpAttendees": ["support@example.org", "me@example.com"]},
+                        {"rsvpAttendees": ["support@example.org", "SUPPORT@example.org"]},
+                        {"rsvpOrganizer": "me@example.com"}, {"rsvpOrganizer": "support@example.org"},
+                        {"fromAddress": "me@example.com"}, {"rsvpAttendees": []}):
+            before = len(self.requests())
+            self.cli("--account", "me@example.com", "send", data=json.dumps(dict(compose, **changes)), ok=False)
+            self.assertFalse(any(r["url"].endswith("/messages/send") for r in self.requests()[before:]))
+        self.env["MOCK_ALIAS_REVOKED"] = "1"
+        before = len(self.requests())
+        self.cli("--account", "me@example.com", "send", data=json.dumps(compose), ok=False)
+        self.assertFalse(any(r["url"].endswith("/messages/send") for r in self.requests()[before:]))
+        self.env["MOCK_ALIASES_FAIL"] = "1"
+        before = len(self.requests())
+        before = len(self.requests())
+        self.cli("--account", "me@example.com", "send", data=json.dumps(dict(compose,
+                 fromAddress="me@example.com", rsvpAttendees=["me@example.com"])), ok=False)
+        self.assertFalse(any(r["url"].endswith("/messages/send") for r in self.requests()[before:]))
+
     def test_send_as_is_verified_and_reply_to_is_preserved(self):
         self.connect()
         aliases = json.loads(self.cli("--account", "me@example.com", "send-as").stdout)
@@ -1068,6 +1097,35 @@ class ProviderTest(unittest.TestCase):
         dest = self.root / "restored"
         self.cli("download", message["id"], "file~1", str(dest))
         self.assertEqual(dest.read_bytes(), original.read_bytes())
+
+    def test_typed_unicode_draft_file_is_restored_and_checked_before_edit(self):
+        self.connect()
+        original = self.root / "résumé.pdf"
+        original.write_bytes(b"%PDF-1.7\x00synthetic")
+        compose = {"recipient": "a@example.org", "body": "First", "attachments": [str(original)]}
+        receipt = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)
+        path = Path(self.env["MOCK_DRAFTS"])
+        drafts = json.loads(path.read_text())
+        message = drafts[receipt["id"]]["message"]
+        part = message["payload"]["parts"][1]
+        part["partId"] = "1"
+        self.assertEqual(part["filename"], original.name)
+        self.assertEqual(part["mimeType"], "application/pdf")
+        path.write_text(json.dumps(drafts))
+        view = json.loads(self.cli("draft-get", receipt["id"]).stdout)
+        self.assertTrue(view["draftNeedsFiles"])
+        parts = json.loads(self.cli("attachments", message["id"]).stdout)["attachments"]
+        dest = self.root / "restored"
+        self.cli("download", message["id"], parts[0]["id"], str(dest))
+        self.assertEqual(dest.read_bytes(), original.read_bytes())
+        edit = dict(compose, draftId=receipt["id"], draftRevision=receipt["draftRevision"],
+                    draftOriginalFiles=[str(original)], body="Edited")
+        original.write_bytes(b"changed")
+        count = len(self.requests())
+        self.cli("draft", data=json.dumps(edit), ok=False)
+        self.assertFalse(any(r["method"] == "PUT" for r in self.requests()[count:]))
+        original.write_bytes(dest.read_bytes())
+        self.cli("draft", data=json.dumps(edit))
 
     def test_stale_unsafe_or_non_draft_cannot_be_replaced(self):
         self.connect()

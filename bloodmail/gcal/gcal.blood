@@ -660,7 +660,7 @@ struct CalendarRow {
     uid:str,guests:str,organizer:str,canEdit:bool,canReply:bool,
     canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,
     reminderLeads:Vec<i64>=[],endMs:Option<i64>=.None,reminderMode:str="default",reminderMinutes:str="",canTransfer:bool=false,canDrag:bool=false,
-    reminderAllowed:bool=false,originalStartMs:Option<i64>=.None,originalStartDate:str="",simpleRepeat:Option<Recurrence>=.None,
+    reminderAllowed:bool=false,originalStartMs:Option<i64>=.None,originalStartDate:str="",replyAddress:str="",simpleRepeat:Option<Recurrence>=.None,
     transparency:str="",visibility:str="",canCreateMeet:bool=false,hasConference:bool=false,conferenceUrl:str="",timeZone:str=""
 }
 
@@ -726,6 +726,54 @@ fn can_edit(e: Event, email: str) -> bool {
 fn can_reply(e: Event, email: str) -> bool {
     !e.locked && e.status!="cancelled" && safe_email(e.organizer.email) && !e.organizer.r#self &&
         lower(e.organizer.email)!=lower(email) && self_guest(e,email) is .Some(_)
+}
+
+@derive(std.Json)
+struct VerifiedSender {email:str}
+
+// Ask the Gmail provider to verify Send As membership for this exact account.
+// The provider filters out unverified aliases and handles its own credentials.
+fn verified_invited_address(account:str,attendees:Vec<str>,organizer:str) -> Option<str> needs {std.sys.Env,std.sys.Process} {
+    if !safe_email(account) || !safe_email(organizer) || attendees.is_empty() || attendees.len()>200 {return .None}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
+    if !root.starts_with("/") || root=="/" {return .None}
+    let cmd=std.sys.command("${root}/gmail/bloodmail-gmail")
+    for arg in ["--account",account.clone(),"send-as"] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,45000000000)
+    let out=try {std.sys.Process.run(cmd)?} catch {_=>return .None}
+    if out.timed_out || !(out.status is .Code {code:0}) || out.stdout.len()>262144 {return .None}
+    let aliases=try {std.json.decode<Vec<VerifiedSender>>(out.stdout)?} catch {_=>return .None}
+    let verified=Set.new<str>()
+    for alias in aliases {
+        if !safe_email(alias.email) {return .None}
+        verified.insert(lower(alias.email))
+    }
+    if !verified.contains(lower(account)) || verified.contains(lower(organizer)) {return .None}
+    let seen=Set.new<str>()
+    let chosen=""
+    for address in attendees {
+        if !safe_email(address) || !seen.insert(lower(address)) {return .None}
+        if verified.contains(lower(address)) {
+            if !chosen.is_empty() {return .None}
+            chosen=lower(address)
+        }
+    }
+    if chosen.is_empty() {.None} else {.Some(chosen)}
+}
+
+fn invited_guest(e:Event,address:str) -> Option<Guest> {
+    if !safe_email(address) || e.locked || e.status=="cancelled" || e.attendeesOmitted || !safe_email(e.organizer.email) ||
+        e.organizer.r#self || lower(e.organizer.email)==lower(address) {return .None}
+    let found=Option<Guest>.None
+    for guest in e.attendees {
+        if lower(guest.email)!=lower(address) {
+            if guest.r#self {return .None}
+            continue
+        }
+        if found is .Some(_) {return .None}
+        found=.Some(guest.clone())
+    }
+    found
 }
 
 fn can_manage_guests(e: Event, email: str) -> bool {
@@ -1031,6 +1079,8 @@ struct ReminderSetting {mode:str,minutes:i64=0}
 struct Job {
     operation:str, account:str="", eventId:str="", etag:str="", uid:str="", organizer:str="",
     calendarId:str="",destination:str="",expectedOriginalMs:Option<i64>=.None,expectedOriginalDate:str="",lookupOriginal:str="",
+    lookupSeries:bool=false,expectedSeries:bool=false,
+    inviteResponse:bool=false,inviteAttendees:Vec<str>=[],responseAddress:str="",
     guests:Vec<str>=[], notify:Option<bool>=.None, answer:str="", from:str="", to:str="",
     details:Option<EventDetails>=.None,updateGuests:bool=true,recurrence:Option<Recurrence>=.None,
     reminder:Option<ReminderSetting>=.None,invitation:Option<InviteImport>=.None,clearRecurrence:bool=false,
@@ -1686,6 +1736,10 @@ fn undo_matches(saved:Event,snapshot:UndoSnapshot) -> bool {
 }
 
 fn response_occurrence_matches(e:Event,job:Job) -> bool {
+    if job.expectedSeries {
+        return job.operation=="respond" && job.expectedOriginalMs is .None && job.expectedOriginalDate.is_empty() &&
+            e.recurringEventId.is_empty() && !e.recurrence.is_empty()
+    }
     if job.expectedOriginalMs is .None && job.expectedOriginalDate.is_empty() {return true}
     if job.operation!="respond" || e.recurringEventId.is_empty() || !safe_id(e.recurringEventId) {return false}
     if job.expectedOriginalMs is .Some(ms) {
@@ -1696,11 +1750,14 @@ fn response_occurrence_matches(e:Event,job:Job) -> bool {
 
 // Read-only lookup for an incoming invitation. Resolve a series occurrence by
 // its original start, including moved exceptions, before presenting a review.
-fn lookup_invitation(store:Store,job:Job) -> JobResult needs {std.sys.Process,std.sys.Clock} {
-    if !safe_uid(job.uid) || !safe_email(job.organizer) || !job.calendarId.is_empty() && job.calendarId!="primary" {
+fn lookup_invitation(store:Store,job:Job) -> JobResult needs {std.sys.Process,std.sys.Clock,std.sys.Env} {
+    if !safe_uid(job.uid) || !safe_email(job.organizer) || !job.calendarId.is_empty() && job.calendarId!="primary" ||
+        (job.lookupSeries && !job.lookupOriginal.is_empty()) {
         return JobResult {error:"Invalid invitation identity."}}
     if !job.lookupOriginal.is_empty() && invite_time_value(job.lookupOriginal) is .None {
         return JobResult {error:"Invalid invitation occurrence."}}
+    let .Some(address)=verified_invited_address(store.email,job.inviteAttendees,job.organizer) else {
+        return JobResult {error:"The invited Gmail identity could not be verified."}}
     let .Some(base)=calendar_base("primary") else {return JobResult {error:"Calendar unavailable."}}
     let .Some(raw)=http_ok("GET","${base}?iCalUID=${escape(job.uid)}&showDeleted=true&maxResults=2500",store.access_token,"",false,"") else {
         return JobResult {error:"Cannot find the invitation in Google Calendar."}}
@@ -1731,14 +1788,20 @@ fn lookup_invitation(store:Store,job:Job) -> JobResult needs {std.sys.Process,st
         }
         let .Some(instance)=found else {return JobResult {error:"No matching Google occurrence was found."}}
         target=instance
-    } else if !root.recurrence.is_empty() {return JobResult {error:"Choose an exact invitation occurrence."}}
-    if !can_reply(target,store.email) {return JobResult {error:"This account cannot respond to the invitation."}}
+    } else if job.lookupSeries!=(!root.recurrence.is_empty()) {return JobResult {error:"The invitation recurrence scope changed."}}
+    if invited_guest(target,address) is .None {return JobResult {error:"This account cannot respond to the invitation."}}
     let source=CalendarSourceInfo {account:store.email.clone(),id:"primary",name:store.email.clone(),writable:true,primary:true}
     let .Some(row)=calendar_row(target,source) else {return JobResult {error:"The calendar invitation is unavailable."}}
+    row.canReply=true
+    row.replyAddress=address
     JobResult {ok:true,rows:[row]}
 }
 
 fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env} {
+    if job.inviteResponse && (job.operation!="respond" || !source.primary || !safe_email(job.responseAddress)) {
+        return JobResult {error:"Invalid invitation response."}}
+    if (job.expectedSeries || job.expectedOriginalMs is .Some(_) || !job.expectedOriginalDate.is_empty()) && !source.primary {
+        return JobResult {error:"Invalid invitation calendar."}}
     if !safe_id(job.eventId) || !safe_etag(job.etag) || !safe_uid(job.uid) || !safe_email(job.organizer) {
         return JobResult {error:"Invalid event identity."}
     }
@@ -1894,9 +1957,15 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
         body="{${std.text.join(fields,",")}}"
         notify=if job.reminder is .Some(_) && !job.updateGuests && job.details is .None {false} else {choice}
     } else if job.operation=="respond" {
-        if !can_reply(e,store.email) {return JobResult {error:"This account cannot respond to the event."}}
+        let address=store.email.clone()
+        if job.inviteResponse {
+            let .Some(verified)=verified_invited_address(store.email,job.inviteAttendees,job.organizer) else {
+                return JobResult {error:"The invited Gmail identity could not be verified. No response was sent."}}
+            if verified!=lower(job.responseAddress) {return JobResult {error:"The invited Gmail identity changed. No response was sent."}}
+            address=verified
+        } else if !can_reply(e,store.email) {return JobResult {error:"This account cannot respond to the event."}}
         let response=match job.answer {"yes"=>"accepted","maybe"=>"tentative","no"=>"declined",_=>return JobResult {error:"Invalid response."}}
-        let .Some(guest)=self_guest(e,store.email) else {return JobResult {error:"Cannot identify the invited attendee."}}
+        let .Some(guest)=invited_guest(e,address) else {return JobResult {error:"Cannot identify the invited attendee."}}
         body="{\"attendeesOmitted\":true,\"attendees\":[{\"email\":${std.json.encode(guest.email)},\"responseStatus\":${std.json.encode(response)}}]}"
         notify=true
     } else {return JobResult {error:"Unsupported operation."}}
@@ -1914,7 +1983,8 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
     if job.operation=="respond" {
         if !response_occurrence_matches(saved,job) {return JobResult {error:"Response unconfirmed. Check the exact occurrence before retrying."}}
         let expected=match job.answer {"yes"=>"accepted","maybe"=>"tentative",_=>"declined"}
-        let .Some(guest)=self_guest(saved,store.email) else {return JobResult {error:"Response unconfirmed. Refresh before trying again."}}
+        let address=if job.inviteResponse {job.responseAddress.clone()} else {store.email.clone()}
+        let .Some(guest)=invited_guest(saved,address) else {return JobResult {error:"Response unconfirmed. Refresh before trying again."}}
         if guest.responseStatus!=expected {return JobResult {error:"Response unconfirmed. Refresh before trying again."}}
     } else {
         if job.operation=="undo" {

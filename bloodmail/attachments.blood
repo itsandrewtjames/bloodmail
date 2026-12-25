@@ -70,6 +70,7 @@ struct AttachmentState {
     started: i64 = 0
     notice: str = ""
     mailReview:Option<MailRsvp>=.None
+    mailLookup:Option<MailRsvpLookup>=.None
     review: Option<InviteReview> = .None
     uncertain: bool = false
     responseIndex: Option<u64> = .None
@@ -157,7 +158,7 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
                 s.attachments.notice = ""
             }
         }
-        .MailReview(i) => mail_rsvp_review(mut s,i)
+        .MailReview(i) => mail_rsvp_begin(mut s,i)
         .MailReply(answer) => {
             if answer!="yes" && answer!="no" && answer!="maybe" {return}
             if s.attachments.mailReview is .Some(review) {
@@ -207,6 +208,14 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
                     s.attachments.notice="Cannot identify this Google event."
                     return
                 }
+                let .Some(address)=invite_row_address(event,s.attachments.account,review.event) else {
+                    s.attachments.notice="Cannot identify the invited Gmail address."
+                    return
+                }
+                let .Some(attendees)=invite_candidates(event) else {return}
+                job.inviteResponse=true
+                job.inviteAttendees=attendees
+                job.responseAddress=address
                 if !event.recurrenceId.is_empty() {
                     job.expectedOriginalMs=review.event.originalStartMs
                     job.expectedOriginalDate=review.event.originalStartDate.clone()
@@ -215,6 +224,7 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
                         return
                     }
                 }
+                if !event.recurrence.is_empty() {job.expectedSeries=true}
                 job.answer=review.answer.clone()
                 let identity="${s.attachments.account}\n${s.attachments.identity}"
                 if google_calendar_start(mut s,job,"invite",review.index,identity) {
@@ -369,7 +379,8 @@ fn render_attachments(s: State, mut v: ui.View<Msg>) {
             }
             let gmail=s.attachments.account.starts_with("gmail:")
             let emailFallback=gmail && (s.attachments.googleMailFallback==.Some(i) || !invite_eligible(event,s.attachments.account))
-            if mail_invited_address(s,event).is_some() && (!gmail || emailFallback) {
+            let canEmail=mail_invited_address(s,event).is_some() || (gmail && emailFallback && invite_eligible(event,s.attachments.account))
+            if canEmail && (!gmail || emailFallback) {
                 if s.attachments.mailReview is .Some(reply) {
                     if reply.index==i {mail_rsvp_view(reply,mut v,text,hint,button,active)}
                 } else if s.rsvp.is_none() && s.inviteSave.token.is_empty() {
@@ -398,6 +409,9 @@ fn render_attachments(s: State, mut v: ui.View<Msg>) {
             v.text_box("review-warning",invite_identity_note(review.event),.Fill,.Hug,hint)
             if !s.attachments.events[review.index].recurrenceId.is_empty() {
                 v.text_box("review-occurrence","This occurrence only",.Fill,.Hug,hint)
+            }
+            if !s.attachments.events[review.index].recurrence.is_empty() {
+                v.text_box("review-series","Entire recurring series",.Fill,.Hug,hint)
             }
             for answer in ["yes","maybe","no"] {
                 v.button_box("answer-${answer}",answer,.Hug,.Hug,if review.answer==answer {active} else {button},.Parts(.InviteAnswer(answer.clone())))

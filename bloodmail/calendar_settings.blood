@@ -94,11 +94,49 @@ fn calendar_color_keys() -> Vec<str> {
     keys
 }
 
+// Match the upstream 31-based unsigned hash over UTF-16 code units. Source
+// identities stay stable across restarts, and primary Google IDs use the
+// upstream source spelling.
+fn calendar_color_hash(text:str) -> u64 {
+    let hash=0u64
+    let i=0u64
+    while i<text.len() {
+        let first=text.byte(i).to_u64()
+        let point=first
+        let count=1u64
+        if first>=240 {point=first%8;count=4}
+        else if first>=224 {point=first%16;count=3}
+        else if first>=192 {point=first%32;count=2}
+        if i+count>text.len() {return hash}
+        for n in 1..count {point=point*64+(text.byte(i+n).to_u64()%64)}
+        if point>65535 {
+            let value=point-65536
+            hash=(hash*31+55296+value/1024)%4294967296
+            hash=(hash*31+56320+value%1024)%4294967296
+        } else {hash=(hash*31+point)%4294967296}
+        i+=count
+    }
+    hash
+}
+
+fn calendar_source_default_color(id:str) -> str {
+    let identity=id.clone()
+    if google_calendar_target(id) is .Some((account,calendar)) {
+        if calendar=="primary" {identity="google:${account}"}
+        else {
+            let digest=std.crypto.sha256(std.bytes.of_str("google\0${account}\0${calendar}"))
+            identity="google:${account}:${std.enc.hex_32(digest)}"
+        }
+    }
+    let keys=calendar_color_keys()
+    keys[calendar_color_hash(identity)%keys.len()].clone()
+}
+
 fn calendar_source_color_key(prefs: CalendarPreferences, id: str) -> str {
     for entry in prefs.colors {
         if entry.id==id && calendar_color_keys().contains(entry.key) {return entry.key.clone()}
     }
-    "accent"
+    calendar_source_default_color(id)
 }
 
 fn calendar_color_set(prefs: CalendarPreferences, id: str, key: str) -> Option<CalendarPreferences> {
@@ -106,7 +144,7 @@ fn calendar_color_set(prefs: CalendarPreferences, id: str, key: str) -> Option<C
     let next=prefs.clone()
     let keep=Vec.new<CalendarSourceColor>()
     for entry in prefs.colors {if entry.id!=id {keep.push(entry.clone())}}
-    if key!="accent" {keep.push(CalendarSourceColor {id:id.clone(),key:key.clone()})}
+    keep.push(CalendarSourceColor {id:id.clone(),key:key.clone()})
     next.colors=move keep
     .Some(next)
 }
@@ -694,13 +732,17 @@ test "calendar source colors remain scoped and reset to the theme" {
     let next=calendar_color_set(prefs,"gcal:work@example.test","red") ?? CalendarPreferences {}
     assert calendar_source_color_key(next,"local")=="blue"
     assert calendar_source_color_key(next,"gcal:work@example.test")=="red"
-    assert calendar_source_color_key(next,"other")=="accent"
+    assert calendar_source_color_key(next,"other")=="red"
+    assert calendar_source_color_key(next,"gcal:reader@example.test")=="yellow"
+    assert calendar_source_default_color("gcal:reader@example.test:team%40example.test")=="red"
+    assert calendar_color_hash("😀")==1772899
     assert calendar_color_set(next,"local","invalid").is_none()
     assert calendar_color_set(next,"","red").is_none()
     let reset=calendar_color_set(next,"local","accent") ?? next
     assert calendar_source_color_key(reset,"local")=="accent"
     assert calendar_source_color_key(reset,"gcal:work@example.test")=="red"
     let saved=std.json.decode<CalendarPreferences>(std.json.encode(reset))?
+    assert calendar_source_color_key(saved,"local")=="accent"
     assert calendar_source_color_key(saved,"gcal:work@example.test")=="red"
 }
 

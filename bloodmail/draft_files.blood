@@ -3,6 +3,7 @@ namespace bloodmail
 enum DraftFilesPhase { Empty, Pending, Loading, Ready, Failed }
 
 struct DraftFiles {
+    copy_source:Option<Letter>=.None
     originals:Vec<str>=[]
     revision:str=""
     phase: DraftFilesPhase = .Empty
@@ -64,7 +65,7 @@ fn poll_draft_files(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     let bad=try {std.sys.Fs.exists(failed)?} catch { _ => false }
     if !ok && !bad && std.time.wall_ns()/1000000000-s.draft_files.started<360 {return}
     s.draft_files.job=""
-    if s.draft!=s.draft_files.message || s.source!=s.draft_files.account || s.provider_draft!=s.draft_files.stamp {
+    if !draft_files_current(s) {
         s.draft_files.phase=.Failed
         s.draft_files.notice="The draft changed. Close this dialog and reopen the draft."
         return
@@ -103,4 +104,55 @@ fn poll_draft_files(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
         }
     }
     if ok || bad {try {std.sys.Fs.remove(if ok {ready} else {failed})?} catch { _ => {} }}
+}
+
+// The fetch targets the original, but the composer never receives its write identity.
+fn draft_copy_start(mut s:State, original:Letter, copy:Letter) {
+    compose_from(mut s,"Edit",.Some(copy.clone()))
+    if s.panel!="Compose" || !original.draftNeedsFiles {return}
+    draft_files_start(mut s,original)
+    s.draft_files.copy_source=.Some(original.clone())
+    s.draft_files.revision=""
+    s.draft_files.originals=[]
+    s.panel="Restore attachments"
+}
+
+fn draft_files_current(s:State) -> bool {
+    if s.source!=s.draft_files.account {return false}
+    if s.draft_files.copy_source is .Some(original) {
+        if !s.draft.is_empty() || !s.provider_draft.is_empty() || !s.picker.files.is_empty() {return false}
+        for item in s.mail.messages {
+            if item.id==original.id && item.account==original.account {
+                return std.json.encode(item)==std.json.encode(original)
+            }
+        }
+        return false
+    }
+    s.draft==s.draft_files.message && s.provider_draft==s.draft_files.stamp
+}
+
+fn draft_files_finish(mut s:State) {
+    if s.draft_files.copy_source.is_some() {
+        s.draft_files=DraftFiles {}
+        s.dirty=true
+        s.notice="Editing a new plain-text copy with attachments. The original draft remains unchanged."
+    }
+    s.panel="Compose"
+}
+
+test "A recovered attachment copy refuses changed originals and never targets their revision" {
+    let original=Letter {id:"file-message",draftId:"server-id",draftRevision:"revision",
+        account:"imap",folder:"Drafts",draftUnsafe:true,draftPlainOnly:true,hasAttachments:true,
+        draftNeedsFiles:true,sender:"Me",recipient:"ada@example.test",subject:"Files",html:"<p>Review</p>",body:""}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[original.clone()]},accounts:["imap"]}
+    compose_from(mut s,"Edit",.Some(original.clone()))
+    assert s.panel=="Review draft copy"
+    draft_plain_confirm(mut s)
+    assert s.panel=="Restore attachments" && !draft_files_ready(s)
+    assert s.draft_files.phase is .Pending && draft_files_current(s)
+    assert s.draft.is_empty() && s.provider_draft.is_empty() && s.draft_files.revision.is_empty()
+    s.mail.messages[0].draftRevision="changed"
+    assert !draft_files_current(s)
+    s.mail.messages.clear()
+    assert !draft_files_current(s)
 }

@@ -170,7 +170,10 @@ def fake_curl():
             else:
                 payload = json.loads(body)
                 if payload.get("attendeesOmitted"):
-                    event["attendees"][0]["responseStatus"] = payload["attendees"][0]["responseStatus"]
+                    answer = payload["attendees"][0]
+                    for guest in event["attendees"]:
+                        if guest["email"].lower() == answer["email"].lower():
+                            guest["responseStatus"] = answer["responseStatus"]
                 else:
                     for boundary in ("start", "end"):
                         value = payload.get(boundary, {})
@@ -198,6 +201,14 @@ class CalendarTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         (root / "bin").mkdir()
+        (root / "gmail").mkdir()
+        gmail = root / "gmail" / "bloodmail-gmail"
+        gmail.write_text(f'#!{sys.executable}\n'
+                         'import json, os, sys\n'
+                         'assert sys.argv[1:] == ["--account", "reader@example.test", "send-as"]\n'
+                         'print(open(os.environ["MOCK_SEND_AS_FILE"]).read())\n')
+        gmail.chmod(0o700)
+        (root / "send-as").write_text(json.dumps([{"email": "reader@example.test"}]))
         for name, mode in (("curl", "--curl"), ("xdg-open", "--browser")):
             script = root / "bin" / name
             script.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{HERE}" {mode} "$@"\n')
@@ -220,7 +231,7 @@ class CalendarTests(unittest.TestCase):
                         BLOODMAIL_NOTIFICATIONS="1",
                         MOCK_CHALLENGE=str(root / "challenge"), MOCK_LOG=str(root / "log"),
                         MOCK_EVENT=str(root / "event"), MOCK_NOTIFY=str(root / "notify"),
-                        MOCK_INVITES=str(root / "invites"))
+                        MOCK_INVITES=str(root / "invites"), MOCK_SEND_AS_FILE=str(root / "send-as"))
         for name in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR"):
             self.env.pop(name, None)
         self.env.update(DBUS_SESSION_BUS_ADDRESS="synthetic", MOCK_KEYRING=str(root / "keyring"))
@@ -917,7 +928,7 @@ class CalendarTests(unittest.TestCase):
         (self.root / "invites").write_text(json.dumps([master]))
         request = {"operation": "lookup-invite", "account": "reader@example.test", "calendarId": "primary",
                    "uid": "uid@example.test", "organizer": "host@example.test",
-                   "lookupOriginal": "2026-12-18T09:00:00Z"}
+                   "lookupOriginal": "2026-12-18T09:00:00Z", "inviteAttendees": ["reader@example.test"]}
         result = self.job(request, 1)
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["rows"][0]["originalStartMs"], 1797584400000)
@@ -934,6 +945,65 @@ class CalendarTests(unittest.TestCase):
         self.assertFalse(self.job(request, 6)["ok"])
         self.assertFalse(any(entry["method"] in ("PATCH", "POST", "DELETE") and "/events" in entry["url"]
                              for entry in self.log()))
+
+    def test_series_invitation_requires_explicit_series_scope(self):
+        self.login()
+        master = dict(self.event, id="invite_1", organizer={"email": "host@example.test"},
+                      recurrence=["RRULE:FREQ=WEEKLY;COUNT=4"])
+        (self.root / "invites").write_text(json.dumps([master]))
+        lookup = {"operation": "lookup-invite", "account": "reader@example.test", "calendarId": "primary",
+                  "uid": "uid@example.test", "organizer": "host@example.test", "lookupSeries": True,
+                  "inviteAttendees": ["reader@example.test"]}
+        self.assertTrue(self.job(lookup, 1)["ok"])
+        self.assertFalse(self.job(dict(lookup, lookupSeries=False), 2)["ok"])
+        self.assertFalse(self.job(dict(lookup, lookupOriginal="2026-12-18T09:00:00Z"), 3)["ok"])
+        event = dict(master, id="event_1")
+        (self.root / "event").write_text(json.dumps(event))
+        respond = {"operation": "respond", "account": "reader@example.test", "eventId": "event_1",
+                   "etag": '"rev1"', "uid": "uid@example.test", "organizer": "host@example.test",
+                   "answer": "maybe", "expectedSeries": True}
+        (self.root / "event").write_text(json.dumps(dict(event, recurringEventId="another")))
+        self.assertFalse(self.job(respond, 4)["ok"])
+        self.assertFalse(any(entry["method"] == "PATCH" for entry in self.log()))
+        (self.root / "event").write_text(json.dumps(event))
+        self.assertTrue(self.job(respond, 5)["ok"])
+        writes = [entry for entry in self.log() if entry["method"] == "PATCH"]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(json.loads(writes[0]["body"]), {"attendeesOmitted": True,
+                         "attendees": [{"email": "reader@example.test", "responseStatus": "tentative"}]})
+
+    def test_invited_alias_is_verified_again_before_calendar_response(self):
+        self.login()
+        send_as = self.root / "send-as"
+        send_as.write_text(json.dumps([{"email": "reader@example.test"}, {"email": "alias@example.test"}]))
+        event = dict(self.event, organizer={"email": "host@example.test"},
+                     attendees=[{"email": "alias@example.test", "self": True, "responseStatus": "needsAction"}])
+        (self.root / "event").write_text(json.dumps(event))
+        (self.root / "invites").write_text(json.dumps([dict(event, id="invite_1")]))
+        lookup = {"operation": "lookup-invite", "account": "reader@example.test", "calendarId": "primary",
+                  "uid": "uid@example.test", "organizer": "host@example.test", "inviteAttendees": ["alias@example.test"]}
+        result = self.job(lookup, 1)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["rows"][0]["replyAddress"], "alias@example.test")
+        self.assertFalse(self.job(dict(lookup, inviteAttendees=["reader@example.test", "alias@example.test"]), 2)["ok"])
+        self.assertFalse(self.job(dict(lookup, organizer="alias@example.test"), 3)["ok"])
+        response = {"operation": "respond", "account": "reader@example.test", "eventId": "event_1", "etag": '"rev1"',
+                    "uid": "uid@example.test", "organizer": "host@example.test", "answer": "yes", "inviteResponse": True,
+                    "inviteAttendees": ["alias@example.test"], "responseAddress": "alias@example.test"}
+        send_as.write_text(json.dumps([{"email": "reader@example.test"}]))
+        self.assertFalse(self.job(response, 4)["ok"])
+        self.assertFalse(any(entry["method"] == "PATCH" for entry in self.log()))
+        send_as.write_text(json.dumps([{"email": "reader@example.test"}, {"email": "alias@example.test"}]))
+        self.assertFalse(self.job(dict(response, responseAddress="reader@example.test"), 5)["ok"])
+        self.assertFalse(self.job(dict(response, inviteAttendees=["alias@example.test", "reader@example.test"]), 6)["ok"])
+        send_as.write_text(json.dumps([{"email": "alias@example.test"}]))
+        self.assertFalse(self.job(response, 7)["ok"])
+        self.assertFalse(any(entry["method"] == "PATCH" for entry in self.log()))
+        send_as.write_text(json.dumps([{"email": "reader@example.test"}, {"email": "alias@example.test"}]))
+        self.assertTrue(self.job(response, 8)["ok"])
+        writes = [entry for entry in self.log() if entry["method"] == "PATCH"]
+        self.assertEqual(json.loads(writes[0]["body"])["attendees"][0]["email"], "alias@example.test")
+        self.assertFalse(self.job(dict(response, responseAddress="other@example.test"), 9)["ok"])
 
     def test_details_edit_preserves_guests_and_guards_revision(self):
         self.login()
