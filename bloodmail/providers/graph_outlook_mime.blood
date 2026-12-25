@@ -64,6 +64,26 @@ fn outlook_address_header(message: str, label: str, addresses: str) -> str {
     out
 }
 
+fn calendar_reply_mime(input: SendInput, sender: str) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    let .Some(part) = input.calendar else { return .None }
+    if part.method != "REPLY" || part.text.is_empty() || part.text.len() > 131072 ||
+        !valid_address(sender) || !valid_address(input.recipient) || !outlook_header_text(input.subject, 8192) ||
+        !input.cc.is_empty() || !input.bcc.is_empty() || !input.replyTo.is_empty() || !input.htmlBody.is_empty() ||
+        !input.attachments.is_empty() { return .None }
+    let random = try { std.rand.below(1000000000)? } catch { _ => return .None }
+    let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
+    let date = std.time.format_civil(std.time.utc(stamp), "%a, %d %b %Y %H:%M:%S +0000")
+    let boundary = "=_bloodmail_reply_${stamp.ns}_${random}"
+    let message = "From: <${sender}>\r\nTo: <${input.recipient}>\r\nSubject: ${outlook_subject(input.subject)}\r\nDate: ${date}\r\n"
+    message.push("Message-ID: <${stamp.ns}.${random}@bloodmail.local>\r\nMIME-Version: 1.0\r\n")
+    message.push("Content-Type: multipart/alternative; boundary=\"${boundary}\"\r\n\r\n--${boundary}\r\n")
+    message.push(outlook_text_part("plain", input.body))
+    message.push("--${boundary}\r\nContent-Type: text/calendar; charset=UTF-8; method=REPLY\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    message.push(outlook_binary(std.bytes.of_str(part.text)))
+    message.push("--${boundary}--\r\n")
+    .Some(message)
+}
+
 fn outlook_graph_mime(input: SendInput, auth: GraphAuth, files: Vec<Attachment>) -> Option<str>
     needs { std.sys.Clock, std.sys.Random } {
     if !auth.outlook || !valid_address(auth.account) ||
@@ -138,7 +158,14 @@ fn outlook_graph_submit(token: str, message: str) -> bool needs { std.sys.Env, s
 
 fn outlook_graph_send(auth: GraphAuth, input: SendInput, files: Vec<Attachment>) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
-    let .Some(message) = outlook_graph_mime(input, auth, files) else { return 2 }
+    let message = if input.calendar.is_some() {
+        if ascii_lower(input.fromAddress) != auth.account { return 2 }
+        let .Some(raw) = calendar_reply_mime(input, auth.account) else { return 2 }
+        raw
+    } else {
+        let .Some(raw) = outlook_graph_mime(input, auth, files) else { return 2 }
+        raw
+    }
     let .Some(token) = microsoft_refresh(auth) else { std.sys.Stdio.eprintln("Graph sign-in is unavailable."); return 4 }
     if !graph_identity_matches(token, auth.account) { std.sys.Stdio.eprintln("Graph account does not match Outlook."); return 4 }
     if outlook_graph_submit(token, message) { return emit("{\"accepted\":true}") }

@@ -35,7 +35,8 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Escape,plain,.Close)
     if s.panel=="Message actions" {row_menu_keys(s,mut v)}
     if s.panel=="Confirm" { v.key(.Enter,ui.Mods {cmd:true},.Confirm) }
-    if !s.panel.is_empty() && s.panel!="Preferences" {
+    if s.panel=="Add a mailbox" {v.key(.Char {ch:44},ui.Mods {cmd:true},.Act("Accounts"))}
+    else if !s.panel.is_empty() && s.panel!="Preferences" {
         v.key(.Char {ch:44},ui.Mods {cmd:true},.Act("Preferences"))
     }
     if s.panel=="Month" || s.panel=="Calendar" {
@@ -93,6 +94,14 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Down,plain,.LinkStep(1))
         v.key(.Enter,plain,.ReviewLink(s.link_index))
     }
+    if s.panel=="Attachments" {
+        if s.attachments.mailReview.is_some() {
+            for i in 0..3u64 {v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.Parts(.MailReply(["yes","maybe","no"][i].clone())))}
+            v.key(.Enter,ui.Mods {cmd:true},.Parts(.MailConfirm(false)))
+        } else if s.attachments.events.len()==1 && mail_invited_address(s,s.attachments.events[0]).is_some() {
+            v.key(.Char {ch:114},ui.Mods {opt:true},.Parts(.MailReview(0)))
+        }
+    }
     if s.panel=="Open link?" {v.key(.Enter,ui.Mods {cmd:true},.OpenLink)}
     if s.panel=="Mailbox settings" && !s.offline.contains(s.managed) {v.key(.Char {ch:100},plain,.AccountAction(.Disconnect))}
     if s.panel=="Disconnect mailbox?" {v.key(.Enter,ui.Mods {cmd:true},.AccountAction(.Confirm))}
@@ -106,7 +115,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     }
     if s.panel=="Accounts" {v.key(.Char {ch:98},plain,.About(.Open))}
     if s.panel=="About BloodMail" {v.key(.Char {ch:100},plain,.About(.Diagnose))}
-    if s.panel=="Accounts" && !s.accounts.contains("Demo") {
+    if (s.panel=="Accounts" || s.panel=="Add a mailbox") && !s.accounts.contains("Demo") {
         v.key(.Char {ch:110},plain,.Act("Notification settings"))
         for i in 0..std.num.min(s.accounts.len(),9u64) {
             v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.AccountAction(.Select(s.accounts[i].clone())))
@@ -437,13 +446,16 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                         if !item.html.is_empty() && s.body_mode!="Plain text" && !deferred {
                             formatted_body_width_direction(mut v,item.html,p,s.zoom,reader_width,s.body_mode=="Original",s.direction)
                         } else {
-                        let plain_style=message_ink(mut v,item.body,p.text,reader_points(s.zoom),false,resolve_body_rtl(item.body,s.direction),body)
-                        let lines = item.body.lines()
-                        for j in 0..lines.len() {
-                            let line = lines[j]
-                            if line.is_empty() { v.spacer("break-${j}",.Fill,.Fixed {pt:6.0}) }
-                            else { v.text_box("body-${j}",line,.Fill,.Hug,plain_style) }
-                        }
+                            let plain=reader_plain_text(item.body)
+                            let lines=plain.lines()
+                            for j in 0..lines.len() {
+                                let line=lines[j]
+                                if line.is_empty() {v.spacer("break-${j}",.Fill,.Fixed {pt:6.0})}
+                                else {
+                                    let style=message_ink(mut v,line,p.text,reader_points(s.zoom),false,resolve_body_rtl(line,s.direction),body)
+                                    v.text_box("body-${j}",line,.Fill,.Hug,style)
+                                }
+                            }
                         }
                         reader_thumbnails(s,mut v,item)
                     }
@@ -476,7 +488,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
     let bg = v.style(ui.Style {bg:.Some(p.surface),border:.Some(p.border),border_w:1.0,radius:14.0,pad:ui.Insets.all(inset),blocks_input:true})
     let calendar=s.panel=="Month"
     let width=if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {940.0f32} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
-    let height=if s.panel=="Message actions" {if s.checked.len()>1 {320.0f32} else {480.0f32}} else if s.panel=="Image preview" || s.panel=="Remote images" {760.0f32} else if calendar && s.month.mode=="month" {740.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {210.0f32} else {530.0f32}
+    let height=if s.panel=="Message actions" {if s.checked.len()>1 {320.0f32} else {480.0f32}} else if s.panel=="Image preview" || s.panel=="Remote images" {760.0f32} else if calendar && s.month.mode=="month" {740.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {155.0f32} else {530.0f32}
     let pad = if s.detached && s.panel=="Compose" {ui.Insets.all(0.0)} else {ui.Insets.xy(panel_margin(v.width(),width),panel_margin(v.height(),height))}
     v.stack("shade",ui.Box {w:.Fill,h:.Fill,style:overlay}) { mut v =>
         v.describe_dialog()
@@ -547,7 +559,8 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     let connected=can_send(s.source) && !s.offline.contains(s.source)
                     let sendable=connected && !s.receive_only.contains(s.source)
                     v.row("save",ui.Box {w:.Fill,gap:6.0}) { mut v =>
-                        v.button_box("save","Save draft",.Hug,.Hug,if sendable {btn} else {primary},.Save)
+                        v.button_box("discard","Discard",.Hug,.Hug,btn,.Discard)
+                        v.button_box("save",if compact {"Save"} else {"Save draft"},.Hug,.Hug,if sendable {btn} else {primary},.Save)
                         if !s.detached && connected && !(is_jmap(s.source) && !sendable) {
                             v.button_box("cloud","Save online",.Hug,.Hug,btn,.CloudSave)
                         }
@@ -723,6 +736,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let btn = control(mut v,p,false)
     let field = v.style(ui.Style {bg:.Some(p.surface),color:.Some(p.text),text_align:.Some(.Left),radius:7.0,pad:ui.Insets.xy(12.0,7.0),font:ui.Font {size_pt:14.0}})
     v.stack("window",ui.Box {w:.Fill,h:.Fill}) { mut v =>
+        if s.panel=="Add a mailbox" {first_run_view(s,mut v);return}
         if s.detached {
             if s.panel.is_empty() {
                 v.key(.Char {ch:122},ui.Mods {opt:true},.UndoSend)

@@ -59,13 +59,15 @@ Select a Gmail account and press Shift+F5 to refresh its labels. Use the plus or
 
 Cached search accepts quoted phrases, exclusions and OR. Try `from:alex has:attachment -subject:"old copy"` or `on:2026-12-23`. Attachment matches depend on cached provider metadata. Refresh older mail before relying on that filter.
 
-For server search, select a connected account, press /, enter a query and press Ctrl+Enter. Repeat Ctrl+Enter to load more results when available. The default page size is 25. Server search operators vary by provider.
+Press / and type to filter cached mail. Ctrl+Enter searches the selected account on its server. In All accounts, Search all sends the query to each connected provider. Use Ctrl+Enter again to load the next page or retry a failed mailbox. Successful results stay visible while another account retries. The default page size is 25. Server search operators vary by provider.
 
-BloodMail remembers the last selected account. Automatic refresh starts off. When enabled it defaults to two minutes, with checks staggered across accounts at least 15 seconds apart.
+BloodMail remembers the last selected account. Automatic refresh starts off. When enabled it defaults to two minutes, with checks staggered across accounts at least 15 seconds apart. While the app is open, automatic refresh checks up to 50 unread inbox messages per account for notifications before the full refresh. The first check establishes a baseline. A failed refresh may leave a notified message unavailable in the reader.
 
 Ctrl+Shift+, opens Preferences. Choose Omarchy for the current desktop palette, System for the desktop light or dark preference, or a fixed Light or Dark theme. Reader size, plain text, sidebar visibility and undo time are saved locally.
 
 ## Reading and replying
+
+In Drafts, click a message to preview it. Press Enter, O or C to edit it. Escape prompts for unsaved changes. Tab or Shift+Tab moves between Save draft, Discard and Cancel. Enter activates the selected action.
 
 Open Details to inspect message headers. Use the copy controls to copy individual values.
 
@@ -88,6 +90,8 @@ In Accounts, choose the mailbox name for settings. Disconnect keeps the local ca
 ## Google Calendar
 
 Choose Accounts → Google Calendar to connect a primary calendar. Enter the matching Google address and, if needed, a desktop OAuth client file. The browser asks separately for calendar access. Disconnecting removes the local grant. Check Google’s account permissions if revocation fails.
+
+In calendar settings, choose a default writable destination for new events. A Google event can use the calendar default reminders, no reminder, or a custom time up to four weeks in advance. When editing, Keep current preserves advanced policies.
 
 Select a connected Google primary calendar when creating a one-off or recurring event. Check the date and recurrence scope before confirming a deletion. When editing a Google event you organize, review the guest list and choose whether Google should notify attendees. Use the arrow keys and Enter to choose a contact suggestion. Check the account before confirming an RSVP. A changed event or conflicting invitation needs another review. A fixed offset alone cannot establish the local time on a different date, so some date edits require a named time zone.
 

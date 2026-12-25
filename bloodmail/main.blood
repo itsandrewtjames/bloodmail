@@ -2,7 +2,7 @@ namespace bloodmail
 
 enum Msg {
     CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), ReviewAssistantEvent(u64), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), LinkStep(i64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), PreviewRow(u64), DraftChoice(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
-    Paragraph(u64,u64,ui.FieldChange), HeaderDetails, CopyHeader(str,str), RenderHeavy, ExpandBody(str), CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Interval(i64), PageSize(i64), Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), GoogleReminderEdit(ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str), CalendarDrag(CalendarDragInput), CalendarSlotDrag(CalendarSlotInput)
+    Paragraph(u64,u64,ui.FieldChange), HeaderDetails, CopyHeader(str,str), RenderHeavy, ExpandBody(str), CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Interval(i64), PageSize(i64), Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), GoogleReminderEdit(ui.FieldChange), OAuthPortEdit(ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str), CalendarDrag(CalendarDragInput), CalendarSlotDrag(CalendarSlotInput)
 }
 
 struct State {
@@ -49,6 +49,8 @@ struct State {
     preview:PreviewState = PreviewState {}
     image_host:u64=0
     picker: Picker = Picker {}
+    oauth_port:ui.TextField=ui.TextField {}
+    rsvp:Option<MailRsvp>=.None
     inviteSave:GoogleInviteSaveState=GoogleInviteSaveState {}
     attachments: AttachmentState = AttachmentState {}
     editor_context:Option<Letter> = .None
@@ -110,7 +112,7 @@ struct State {
     after_read:Changes = Changes {}
     remote: Option<Letter> = .None
     interval:i64=120
-    page_size:i64=25
+    page_size:i64=50
     remembered_account:str=""
     calendarReminders:CalendarReminderState=CalendarReminderState {}
     notification_watches:NotificationWatches=NotificationWatches {}
@@ -310,7 +312,7 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
         return
     }
     if op=="Mark these read" {mark_loaded_read(mut s);return}
-    if op=="Preferences" {s.panel="Preferences";s.notice="";let _=load_assistant_preferences(mut s);return}
+    if op=="Preferences" {s.panel="Preferences";s.notice="";oauth_settings_open(mut s);let _=load_assistant_preferences(mut s);return}
     if op=="Notification settings" {s.panel=op.clone();s.notice="";return}
     if op=="Toggle notification preview" {if s.panel=="Notification settings" {notification_toggle_preview(mut s)};return}
     if op=="Toggle notifications" {if s.panel=="Notification settings" {notification_toggle(mut s)};return}
@@ -467,7 +469,14 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             poll_forward_files(mut s)
             if !s.detached {
                 collect_window(mut s)
+                let editing=s.panel=="Compose"
                 check_compose(mut s)
+                if !editing && s.panel=="Compose" {
+                    let dialog=ui.key("window").child("shade").child("center").child("dialog")
+                    if s.fields[0].value.is_empty() {cmds.focus(dialog.child("field-0"))}
+                    else if s.fields[1].value.is_empty() {cmds.focus(dialog.child("field-1"))}
+                    else {cmds.focus(dialog.child("body").child("line-0"))}
+                }
                 if !s.accounts.contains("Demo") {poll_notifications(mut s)}
                 background_sync(mut s,now)
             }
@@ -693,7 +702,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .FilePath(c) => {let _=s.picker.path.apply_change(c)}
         .Interval(d) => {s.interval=refresh_step(s.interval,d);s.next_check=0;save_preferences(mut s)}
-        .PageSize(d) => {s.page_size=std.num.clamp(s.page_size+d,10i64,100i64);save_preferences(mut s)}
+        .PageSize(d) => {s.page_size=search_size_step(s.page_size,d);save_preferences(mut s)}
         .AutoSync => { s.auto_sync = !s.auto_sync; s.notification_watches=NotificationWatches {}; s.next_check=0; save_preferences(mut s) }
         .Source => {
             if !s.provider_draft.is_empty() {s.notice="A synced draft belongs to its original account.";return move cmds}
@@ -787,7 +796,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             s.selected = 0
             refresh(mut s)
         }
+        .OAuthPortEdit(c) => {let _=s.oauth_port.apply_change(c)}
         .Act(op) => {
+            if op=="Save OAuth port" || op=="Default OAuth port" || op=="Automatic OAuth port" {
+                if s.panel=="Preferences" {oauth_settings_option(mut s,op)}
+                return move cmds
+            }
             if op=="Preferences" && s.panel!="Preferences" {s.settings_return=s.panel.clone()}
             if op!="Toggle notifications" && op!="Toggle notification preview" {s.panel = ""}
             act(mut s,op)
@@ -798,7 +812,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
             if s.panel == "Compose" {
                 let dialog=ui.key("window").child("shade").child("center").child("dialog")
-                if s.fields[0].value.is_empty() {cmds.focus(dialog.child("field-0"))}
+                if s.draft.is_empty() && s.fields[0].value.is_empty() {cmds.focus(dialog.child("field-0"))}
+                else if s.draft.is_empty() && s.fields[1].value.is_empty() {cmds.focus(dialog.child("field-1"))}
                 else {cmds.focus(dialog.child("body").child("line-0"))}
             }
         }
@@ -814,6 +829,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
             if s.panel=="Assistant" && !s.assistant.job.is_empty() {cancel_assistant(mut s);return move cmds}
             if s.panel=="Compose" && !s.suggestions.is_empty() {s.suggestions=[];return move cmds}
+            if s.panel.starts_with("Connect ") && first_run(s) {
+                s.panel="Add a mailbox";s.notice="";return move cmds
+            }
             if s.panel=="Review suggestion" {s.panel="Assistant"}
             else if s.panel=="Assistant" {close_assistant(mut s)}
             else if s.panel=="Google Calendar" {s.panel="Accounts"}
@@ -899,6 +917,10 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Save => {
             let m = draft_message(s)
             if store_draft(mut s,m) { s.panel = ""; s.notice = "Draft saved locally" }
+            else if s.panel=="Save draft?" {
+                s.panel="Compose"
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("body").child("line-${s.line}"))
+            }
         }
         .Send => {
             if !sender_valid(s) {s.notice="Check the Reply-To address.";return move cmds}
@@ -924,6 +946,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len()==2 && args[0]=="--parse-mailto" {return parse_mailto(args[1])}
         let detached=args.len()==2 && args[1]=="--draft-window" && args[0].ends_with(".window")
         if !detached && args.len() != 1 { std.sys.Stdio.eprintln("Use the BloodMail launcher."); return 2 }
         let .Some(mail) = read_box(args[0]) else { std.sys.Stdio.eprintln("Cannot read mailbox. File unchanged."); return 1 }
@@ -968,6 +991,7 @@ pub fn main() -> u8 {
         } else if read_box("${state.path}.window") is .Some(open) && open.messages.len()==1 {
             state.window_id=open.messages[0].id.clone()
         }
+        if first_run(state) && state.panel.is_empty() {state.panel="Add a mailbox"}
         provide { ui.WindowHost } {
             let width=if detached {670.0f32} else {1180.0f32}
             let height=if detached {610.0f32} else {740.0f32}

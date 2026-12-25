@@ -7,7 +7,8 @@ struct GoogleInviteSaveState {
 @derive(std.Json)
 struct GoogleInviteImport {
     mailbox:str,uid:str,organizer:str,sequence:i64,answer:str,
-    title:str="",description:str="",location:str="",start:str="",end:str=""
+    title:str="",description:str="",location:str="",start:str="",end:str="",
+    scope:str="single",recurrence:str="",zone:str="",exclusions:Vec<str>=[],originalStart:str=""
 }
 
 @derive(std.Json)
@@ -16,9 +17,24 @@ struct GoogleInviteImportJob {operation:str,account:str,invitation:GoogleInviteI
 @derive(std.Json)
 struct GoogleInviteImportResult {ok:bool=false,status:str="",error:str=""}
 
+fn google_invite_clock(raw: str) -> bool {
+    if raw.len()!=15 && raw.len()!=16 {return false}
+    if raw.byte(8)!=84 || (raw.len()==16 && raw.byte(15)!=90) {return false}
+    for i in 0..15 {
+        if i!=8 && (raw.byte(i)<48 || raw.byte(i)>57) {return false}
+    }
+    let date="${raw[0..4]}-${raw[4..6]}-${raw[6..8]}"
+    let d=try {std.time.parse_date(date)?} catch { _ => return false }
+    if std.time.format_date(d)!=date {return false}
+    let h=try {std.num.parse_i64(raw[9..11])?} catch { _ => return false }
+    let m=try {std.num.parse_i64(raw[11..13])?} catch { _ => return false }
+    let s=try {std.num.parse_i64(raw[13..15])?} catch { _ => return false }
+    h<24 && m<60 && s<60
+}
+
 fn google_invite_utc_literal(raw: str) -> Option<str> {
-    if raw.len()!=16 || !raw.ends_with("Z") || invite_wall(raw) is .None {return .None}
-    .Some("${raw[0..4]}-${raw[4..6]}-${raw[6..8]}T${raw[9..11]}:${raw[11..13]}:00Z")
+    if raw.len()!=16 || !raw.ends_with("Z") || !google_invite_clock(raw) {return .None}
+    .Some("${raw[0..4]}-${raw[4..6]}-${raw[6..8]}T${raw[9..11]}:${raw[11..13]}:${raw[13..15]}Z")
 }
 
 fn google_invite_utc(raw: str, zone: str) -> Option<str> needs {std.sys.Process} {
@@ -26,20 +42,58 @@ fn google_invite_utc(raw: str, zone: str) -> Option<str> needs {std.sys.Process}
         if !zone.is_empty() && lower(zone)!="utc" && lower(zone)!="etc/utc" {return .None}
         return google_invite_utc_literal(raw)
     }
-    let .Some(ms)=invite_instant(raw,zone) else {return .None}
-    if ms< -2208988800000 || ms>4102444800000 {return .None}
+    if !google_invite_clock(raw) || google_invite_zone(raw,zone) is .None {return .None}
+    let code="import sys,datetime,zoneinfo\nd=datetime.datetime.strptime(sys.argv[1],'%Y%m%dT%H%M%S')\nz=zoneinfo.ZoneInfo(sys.argv[2])\na=d.replace(tzinfo=z,fold=0); b=d.replace(tzinfo=z,fold=1)\nif a.utcoffset()!=b.utcoffset(): sys.exit(1)\nu=a.astimezone(datetime.timezone.utc)\nif u.astimezone(z).replace(tzinfo=None)!=d: sys.exit(1)\nprint(int(u.timestamp()))"
+    let cmd=std.sys.command("python3")
+    for a in ["-c",code,raw.clone(),zone.clone()] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let seconds=try {
+        let result=std.sys.Process.run(cmd)?
+        if result.timed_out || !(result.status is .Code {code:0}) {return .None}
+        std.num.parse_i64(result.stdout.trim())?
+    } catch { _ => return .None }
+    if seconds< -2208988800 || seconds>4102444800 {return .None}
+    let ms=seconds*1000
     let dt=std.time.utc(std.time.Timestamp {ns:ms*1000000})
     let h=dt.time.hour.to_i64()
     let m=dt.time.minute.to_i64()
+    let s=dt.time.second.to_i64()
     let hour=if h<10 {"0${h}"} else {"${h}"}
     let minute=if m<10 {"0${m}"} else {"${m}"}
-    .Some("${std.time.format_date(dt.date)}T${hour}:${minute}:00Z")
+    let second=if s<10 {"0${s}"} else {"${s}"}
+    .Some("${std.time.format_date(dt.date)}T${hour}:${minute}:${second}Z")
+}
+
+fn google_invite_time(raw: str, zone: str) -> Option<str> needs {std.sys.Process} {
+    if raw.len()==8 {
+        if !zone.is_empty() || invite_wall(raw) is .None {return .None}
+        return .Some("${raw[0..4]}-${raw[4..6]}-${raw[6..8]}")
+    }
+    google_invite_utc(raw,zone)
+}
+
+fn google_invite_zone(raw: str, zone: str) -> Option<str> {
+    if raw.len()==8 {return if zone.is_empty() {.Some("")} else {.None}}
+    if raw.ends_with("Z") {
+        if zone.is_empty() || lower(zone)=="utc" || lower(zone)=="etc/utc" {return .Some("UTC")}
+        return .None
+    }
+    if zone.is_empty() || zone.len()>128 || zone.contains("..") || zone.starts_with("/") {return .None}
+    for i in 0..zone.len() {
+        let c=zone.byte(i)
+        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) ||
+            c==47 || c==95 || c==45 || c==43) {return .None}
+    }
+    .Some(zone.clone())
 }
 
 fn google_invite_base(event: AttachmentEvent, mailbox: str, address: str, answer: str) -> Option<GoogleInviteImport> {
     if !calendar_invitation_mailbox(mailbox) || !contact_email_valid(address) ||
         event.uid.is_empty() || event.uid.len()>1024 || event.uid.trim()!=event.uid ||
-        !event.recurrence.is_empty() || !event.recurrenceId.is_empty() || !event.recurrenceIdZone.is_empty() {return .None}
+        event.exclusionsInvalid || event.exclusions.len()>256 ||
+        (!event.recurrence.is_empty() && !event.recurrenceId.is_empty()) ||
+        (event.recurrence.is_empty() && !event.exclusions.is_empty()) ||
+        (event.recurrenceId.is_empty() && !event.recurrenceIdZone.is_empty()) {return .None}
     for i in 0..event.uid.len() {if event.uid.byte(i)<32 || event.uid.byte(i)==127 {return .None}}
     let organizer=invite_address(event.organizer)
     if !contact_email_valid(organizer) || lower(organizer)==lower(address) {return .None}
@@ -60,26 +114,34 @@ fn google_invite_base(event: AttachmentEvent, mailbox: str, address: str, answer
         if sequence>2147483647 {return .None}
     }
     .Some(GoogleInviteImport {mailbox:"${mailbox}|${lower(address)}",uid:event.uid.clone(),organizer,sequence,answer:answer.clone(),
+        scope:if !event.recurrenceId.is_empty() {"occurrence"} else if !event.recurrence.is_empty() {"series"} else {"single"},
+        recurrence:event.recurrence.clone(),
         title:event.summary.clone(),description:event.description.clone(),location:event.location.clone()})
 }
 
 fn google_invite_import(event: AttachmentEvent, mailbox: str, address: str, answer: str) -> Option<GoogleInviteImport> needs {std.sys.Process} {
     let .Some(payload)=google_invite_base(event,mailbox,address,answer) else {return .None}
+    if payload.scope=="occurrence" {
+        let .Some(original)=google_invite_time(event.recurrenceId,event.recurrenceIdZone) else {return .None}
+        payload.originalStart=original
+    }
     if answer=="no" || answer=="cancel" {return .Some(payload)}
     if event.summary.trim().is_empty() || event.summary.len()>1024 || event.description.len()>65536 || event.location.len()>2048 {return .None}
-    if event.start.len()==8 && event.end.len()==8 {
-        let .Some(start)=invite_wall(event.start) else {return .None}
-        let .Some(end)=invite_wall(event.end) else {return .None}
-        if end<=start {return .None}
-        payload.start="${event.start[0..4]}-${event.start[4..6]}-${event.start[6..8]}"
-        payload.end="${event.end[0..4]}-${event.end[4..6]}-${event.end[6..8]}"
-    } else {
-        let endzone=if event.endTimezone.is_empty() {event.timezone.clone()} else {event.endTimezone.clone()}
-        let .Some(start)=google_invite_utc(event.start,event.timezone) else {return .None}
-        let .Some(end)=google_invite_utc(event.end,endzone) else {return .None}
-        if end<=start {return .None}
-        payload.start=start
-        payload.end=end
+    let endzone=if event.endTimezone.is_empty() && !event.end.ends_with("Z") {event.timezone.clone()} else {event.endTimezone.clone()}
+    let .Some(start)=google_invite_time(event.start,event.timezone) else {return .None}
+    let .Some(end)=google_invite_time(event.end,endzone) else {return .None}
+    if end.len()!=start.len() || end<=start {return .None}
+    payload.start=start
+    payload.end=end
+    if payload.scope=="series" {
+        let zone=if event.recurrenceZone.is_empty() {event.timezone.clone()} else {event.recurrenceZone.clone()}
+        let .Some(name)=google_invite_zone(event.start,zone) else {return .None}
+        payload.zone=name
+        for excluded in event.exclusions {
+            let .Some(value)=google_invite_time(excluded.value,excluded.zone) else {return .None}
+            if value.len()!=payload.start.len() {return .None}
+            payload.exclusions.push(value)
+        }
     }
     .Some(payload)
 }
@@ -144,9 +206,16 @@ test "private invitation copies require a unique invited address and resolved ti
         mailbox:"",uid:"",organizer:"",sequence:0,answer:""}
     assert payload.sequence==2
     assert google_invite_utc_literal(event.start)==.Some("2026-12-28T14:00:00Z")
+    assert google_invite_utc_literal("20261228T140037Z")==.Some("2026-12-28T14:00:37Z")
+    assert google_invite_utc_literal("20261228T140060Z").is_none()
     assert google_invite_utc_literal("20261228T140000").is_none()
     assert google_invite_base(event,"imap:0123456789abcdef","other@example.test","yes").is_none()
-    assert google_invite_base(AttachmentEvent {recurrence:"FREQ=DAILY",..event.clone()},"imap","reader@example.test","yes").is_none()
+    let series=google_invite_base(AttachmentEvent {recurrence:"FREQ=DAILY",..event.clone()},"imap","reader@example.test","yes")
+    assert (series ?? payload).scope=="series"
+    let occurrence=google_invite_base(AttachmentEvent {recurrenceId:"20261228T140000Z",..event.clone()},"imap","reader@example.test","yes")
+    assert (occurrence ?? payload).scope=="occurrence"
+    assert google_invite_base(AttachmentEvent {recurrence:"FREQ=DAILY",recurrenceId:"20261228T140000Z",..event.clone()},"imap","reader@example.test","yes").is_none()
+    assert google_invite_base(AttachmentEvent {exclusionsInvalid:true,..event.clone()},"imap","reader@example.test","yes").is_none()
     assert google_invite_base(AttachmentEvent {sequence:"-1",..event.clone()},"imap","reader@example.test","yes").is_none()
     assert google_invite_base(AttachmentEvent {method:"CANCEL",..event.clone()},"imap","reader@example.test","cancel").is_some()
 }

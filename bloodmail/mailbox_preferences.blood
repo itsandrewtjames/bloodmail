@@ -63,3 +63,22 @@ test "refresh intervals respect bounds and stagger accounts" {
     assert refresh_spacing(120,2)==60 && refresh_spacing(30,10)==15
     assert refresh_label(300)=="5 min" && refresh_label(15)=="15 sec" && refresh_label(7200)=="2 h"
 }
+
+fn search_size_step(value:i64,delta:i64) -> i64 {
+    let size=std.num.clamp(value,10i64,500i64)
+    let step=if size>100 || (size==100 && delta>0) {50i64} else {5i64}
+    if delta<0 {std.num.max(10i64,((size-1)/step)*step)}
+    else {std.num.min(500i64,((size/step)+1)*step)}
+}
+
+test "search sizes stay within transport bounds and cover every menu option" {
+    let n=10i64
+    while n<500 {
+        let (width,count)=search_batch(n)
+        assert width<=100 && count<=5 && width*count==n.to_u64()
+        let next=search_size_step(n,1)
+        assert next>n && search_size_step(next,-1)==n
+        n=next
+    }
+    assert search_size_step(500,1)==500 && search_size_step(10,-1)==10
+}

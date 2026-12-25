@@ -42,6 +42,7 @@ fn link_clean(value:str,body:bool) -> bool {
 
 fn link_draft(url:str) -> Option<Envelope> {
     if url.len()>8192 || !url.starts_with("mailto:") || url.contains("#") || !link_clean(url,false) {return .None}
+    if url.starts_with("mailto://") {return .None}
     let cut=try {url.find_from("?",7)?} catch {_=>url.len()}
     let .Some(initial)=unsubscribe_unescape(url[7..cut]) else {return .None}
     let to=initial.clone()
@@ -56,6 +57,11 @@ fn link_draft(url:str) -> Option<Envelope> {
             let .Some(key)=unsubscribe_unescape(field[0..sep]) else {return .None}
             let .Some(value)=unsubscribe_unescape(field[sep+1..]) else {return .None}
             let name=lower(key)
+            if name.is_empty() {return .None}
+            for i in 0..name.len() {
+                let c=name.byte(i)
+                if !(c==45 || (c>=97 && c<=122) || (c>=48 && c<=57)) {return .None}
+            }
             if !link_clean(name,false) || !link_clean(value,name=="body") {return .None}
             if name=="subject" || name=="body" {
                 if !provided.insert(name.clone()) {return .None}
@@ -72,6 +78,7 @@ fn link_draft(url:str) -> Option<Envelope> {
     let .Some(recipient)=compose_address_list(to,mut seen) else {return .None}
     let .Some(copies)=compose_address_list(cc,mut seen) else {return .None}
     let .Some(blind)=compose_address_list(bcc,mut seen) else {return .None}
+    if seen.len()>100 {return .None}
     .Some(Envelope {recipient,cc:copies,bcc:blind,subject,body})
 }
 
@@ -120,4 +127,17 @@ test "message mail links allow reviewed fields without header injection or file 
     assert link_draft("mailto:a@example.org?subject=x%0D%0ABcc:bad@example.org").is_none()
     assert link_draft("mailto:a@example.org?body=%00").is_none()
     assert link_draft("mailto:a@example.org?subject=a&subject=b").is_none()
+}
+
+@derive(std.Json)
+struct MailtoFields {recipient:str,cc:str,bcc:str,subject:str,body:str}
+
+// A launcher request carries text only. In particular, never serialize
+// attachment paths or a sender identity taken from a URI.
+fn parse_mailto(raw:str) -> u8 needs {std.sys.Stdio} {
+    if raw.len()>8192 || raw.len()<7 || raw.floor_char_boundary(7)!=7 || lower(raw[0..7])!="mailto:" {return 2}
+    let .Some(mail)=link_draft("mailto:${raw[7..]}") else {return 2}
+    let fields=MailtoFields {recipient:mail.recipient,cc:mail.cc,bcc:mail.bcc,subject:mail.subject,body:mail.body}
+    let data=std.json.encode(fields)
+    try {std.sys.Stdio.write_out(std.bytes.of_str(data))?;0u8} catch {_=>2u8}
 }

@@ -234,20 +234,35 @@ extern service MailSocket {
 
 struct MailListener { fd: i32, port: u64 }
 
-fn mail_listener() -> Option<MailListener> needs { MailSocket, std.sys.Random } {
+fn mail_listener_at(port:u64) -> Option<MailListener> needs {MailSocket} {
+    let address=std.bytes.Bytes.new()
+    for b in [2u8,0u8,(port/256).to_u8(),(port%256).to_u8(),127u8,0u8,0u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8] {
+        address.push_byte(b)
+    }
+    let fd=MailSocket.socket(2,2049,0)
+    if fd<0 {return .None}
+    if MailSocket.bind(fd,address.view_of())==0 && MailSocket.listen(fd,4)==0 {
+        return .Some(MailListener {fd,port})
+    }
+    let _=MailSocket.close(fd)
+    .None
+}
+
+fn mail_listener() -> Option<MailListener> needs {MailSocket,std.sys.Random,std.sys.Env,std.sys.Fs,std.sys.Stdio} {
+    let .Some(configured)=configured_oauth_port() else {
+        std.sys.Stdio.eprintln("The saved sign-in port is invalid. Check sign-in settings.")
+        return .None
+    }
+    if configured!=0 {
+        let .Some(listener)=mail_listener_at(configured.to_u64()) else {
+            std.sys.Stdio.eprintln("Could not listen on the configured sign-in port. Close the other listener or change the port in Preferences.")
+            return .None
+        }
+        return .Some(listener)
+    }
     for _ in 0..32 {
-        let port = try { std.rand.below(40000)? } catch { _ => return .None }
-        let port = port + 20000
-        let address = std.bytes.Bytes.new()
-        for b in [2u8, 0u8, (port / 256).to_u8(), (port % 256).to_u8(), 127u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] {
-            address.push_byte(b)
-        }
-        let fd = MailSocket.socket(2, 2049, 0)
-        if fd < 0 { return .None }
-        if MailSocket.bind(fd, address.view_of()) == 0 && MailSocket.listen(fd, 4) == 0 {
-            return .Some(MailListener { fd: fd, port: port })
-        }
-        let _ = MailSocket.close(fd)
+        let port=try {std.rand.below(40000)?} catch {_=>return .None}
+        if mail_listener_at(port+20000) is .Some(listener) {return .Some(listener)}
     }
     .None
 }
@@ -520,7 +535,8 @@ struct Event {
     id:str,etag:str="",iCalUID:str="",summary:str="",description:str="",location:str="",
     start:EventTime=EventTime {},end:EventTime=EventTime {},attendees:Vec<Guest>=[],
     organizer:Guest=Guest {},attendeesOmitted:bool=false,guestsCanModify:bool=false,
-    status:str="",eventType:str="",recurringEventId:str="",recurrence:Vec<str>=[],locked:bool=false,
+    status:str="",eventType:str="",visibility:str="",recurringEventId:str="",recurrence:Vec<str>=[],locked:bool=false,
+    originalStartTime:EventTime=EventTime {},
     reminders:ReminderPolicy=ReminderPolicy {},extendedProperties:InviteProperties=InviteProperties {}
 }
 

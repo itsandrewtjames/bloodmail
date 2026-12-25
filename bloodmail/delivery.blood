@@ -31,6 +31,11 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
     if op=="unsubscribe" {
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(s.url))?} catch { _ => return false }
     }
+    if op=="rsvp" {
+        let .Some(reply)=s.rsvp else {return false}
+        if account!=reply.account || !mail_rsvp_current(s,reply) {return false}
+        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(reply.request)))?} catch {_=>return false}
+    }
     if op=="search-page" {
         let .Some(request)=s.pages.request else {return false}
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(request)))?} catch { _ => return false }
@@ -177,6 +182,7 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
         }
     }
     else if s.job_account=="calendar" {finish_calendar_access(mut s,ok,ready)}
+    else if s.job_op=="rsvp" {finish_mail_rsvp(mut s,ready,ok)}
     else if s.job_op=="search-page" {finish_search_page(mut s,ready,ok,now)}
     else if s.job_op=="labels" || s.job_op=="label" {finish_labels(mut s,ready,ok)}
     else if s.job_op=="check-release" {release_result(mut s,ok,ready)}

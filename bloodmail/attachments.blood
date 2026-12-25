@@ -19,6 +19,9 @@ struct AttachmentGuest {
 }
 
 @derive(std.Json)
+struct InvitationDateValue {value:str,zone:str=""}
+
+@derive(std.Json)
 struct AttachmentEvent {
     uid: str = ""
     method: str = ""
@@ -33,6 +36,9 @@ struct AttachmentEvent {
     organizerName: str = ""
     attendees: Vec<str> = []
     guests: Vec<AttachmentGuest> = []
+    exclusions:Vec<InvitationDateValue>=[]
+    exclusionsInvalid:bool=false
+    recurrenceZone:str=""
     duration:str=""
     timezones:Vec<str>=[]
     recurrence: str = ""
@@ -59,6 +65,7 @@ struct AttachmentState {
     operation: str = ""
     started: i64 = 0
     notice: str = ""
+    mailReview:Option<MailRsvp>=.None
     review: Option<InviteReview> = .None
     uncertain: bool = false
     responseIndex: Option<u64> = .None
@@ -66,7 +73,7 @@ struct AttachmentState {
 }
 
 enum AttachmentMsg {
-    Open, InlineImages, Close, Select(u64), Destination(ui.FieldChange), Save, ReviewInvite(u64), InviteAnswer(str), ConfirmInvite, CancelInvite
+    MailReview(u64), MailReply(str), MailConfirm(bool), Open, InlineImages, Close, Select(u64), Destination(ui.FieldChange), Save, ReviewInvite(u64), InviteAnswer(str), ConfirmInvite, CancelInvite
 }
 
 fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -118,6 +125,16 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
                 s.attachments.notice = ""
             }
         }
+        .MailReview(i) => mail_rsvp_review(mut s,i)
+        .MailReply(answer) => {
+            if answer!="yes" && answer!="no" && answer!="maybe" {return}
+            if s.attachments.mailReview is .Some(review) {
+                let next=review.clone()
+                next.request.answer=answer.clone()
+                s.attachments.mailReview=.Some(move next)
+            }
+        }
+        .MailConfirm(copyOnly) => mail_rsvp_confirm(mut s,copyOnly)
         .ReviewInvite(i) => {
             if i>=s.attachments.events.len() || s.attachments.uncertain || !s.attachments.job.is_empty() {return}
             s.attachments.review=.None
@@ -138,7 +155,7 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
                 s.attachments.review=.Some(InviteReview {index:review.index,event:review.event.clone(),answer:answer.clone()})
             }
         }
-        .CancelInvite => {s.attachments.review=.None;s.attachments.notice=""}
+        .CancelInvite => {s.attachments.mailReview=.None;s.attachments.review=.None;s.attachments.notice=""}
         .ConfirmInvite => {
             let .Some(review)=s.attachments.review.clone() else {return}
             if review.answer.is_empty() || review.index>=s.attachments.events.len() || s.attachments.uncertain {return}
@@ -272,7 +289,14 @@ fn render_attachments(s: State, mut v: ui.View<Msg>) {
                 }
             }
             if !event.description.is_empty() { v.text_box("description-${i}",event.description,.Fill,.Hug,text) }
-            if invite_eligible(event,s.attachments.account) && !s.attachments.uncertain && !(s.attachments.review is .Some(_)) {
+            if mail_invited_address(s,event).is_some() {
+                if s.attachments.mailReview is .Some(reply) {
+                    if reply.index==i {mail_rsvp_view(reply,mut v,text,hint,button,active)}
+                } else if s.rsvp.is_none() && s.inviteSave.token.is_empty() {
+                    let cancelled=lower(event.method)=="cancel" || lower(event.status)=="cancelled"
+                    v.button_box("mail-invite-${i}",if cancelled {"Review cancellation"} else {"Respond by email…"},.Hug,.Hug,button,.Parts(.MailReview(i)))
+                }
+            } else if invite_eligible(event,s.attachments.account) && !s.attachments.uncertain && !(s.attachments.review is .Some(_)) {
                 v.button_box("find-invite-${i}","Find event in BloodCal",.Hug,.Hug,button,.Parts(.ReviewInvite(i)))
             } else if !invite_eligible(event,s.attachments.account) && lower(event.method)=="request" &&
                 lower(event.status)!="cancelled" && !(s.attachments.review is .Some(_)) {

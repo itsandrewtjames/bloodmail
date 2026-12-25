@@ -9,7 +9,8 @@ struct InviteProperties { private:InvitePrivate=InvitePrivate {} }
 @derive(std.Json)
 struct InviteImport {
     mailbox:str,uid:str,organizer:str,sequence:i64,answer:str,
-    title:str="",description:str="",location:str="",start:str="",end:str=""
+    title:str="",description:str="",location:str="",start:str="",end:str="",
+    scope:str="single",recurrence:str="",zone:str="",exclusions:Vec<str>=[],originalStart:str=""
 }
 
 fn invite_safe_text(value: str, limit: u64) -> bool {
@@ -27,19 +28,142 @@ fn invite_time_value(value: str) -> Option<(str,i64)> {
     .Some(("dateTime",ms))
 }
 
+fn invite_zone_valid(zone: str) -> bool {
+    if zone.is_empty() || zone.len()>128 || zone.contains("..") || zone.starts_with("/") {return false}
+    for i in 0..zone.len() {
+        let c=zone.byte(i)
+        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) ||
+            c==47 || c==95 || c==45 || c==43) {return false}
+    }
+    true
+}
+
+fn invite_weekday(value: str) -> bool {
+    value=="MO" || value=="TU" || value=="WE" || value=="TH" || value=="FR" || value=="SA" || value=="SU"
+}
+
+fn invite_integer(value: str, maximum: i64, signed: bool) -> bool {
+    if value.is_empty() || value.len()>9 {return false}
+    let first=if signed && (value.starts_with("-") || value.starts_with("+")) {1u64} else {0u64}
+    if first>=value.len() {return false}
+    for i in first..value.len() {if value.byte(i)<48 || value.byte(i)>57 {return false}}
+    let n=try {std.num.parse_i64(value)?} catch { _ => return false }
+    n!=0 && n>= -maximum && n<=maximum && (signed || n>0)
+}
+
+fn invite_rule_until(value: str) -> bool {
+    if value.len()!=8 && value.len()!=16 {return false}
+    if value.len()==16 && (value.byte(8)!=84 || value.byte(15)!=90) {return false}
+    let n=if value.len()==8 {8u64} else {15u64}
+    for i in 0..n {if i!=8 && (value.byte(i)<48 || value.byte(i)>57) {return false}}
+    let date="${value[0..4]}-${value[4..6]}-${value[6..8]}"
+    if valid_day(date) is .None {return false}
+    if value.len()==8 {return true}
+    let h=try {std.num.parse_i64(value[9..11])?} catch { _ => return false }
+    let m=try {std.num.parse_i64(value[11..13])?} catch { _ => return false }
+    let s=try {std.num.parse_i64(value[13..15])?} catch { _ => return false }
+    h<24 && m<60 && s<60
+}
+
+fn invite_rule_valid(rule: str) -> bool {
+    if rule.is_empty() || rule.len()>8192 {return false}
+    for i in 0..rule.len() {
+        let c=rule.byte(i)
+        if !((c>=65 && c<=90) || (c>=48 && c<=57) || c==61 || c==59 || c==44 || c==43 || c==45) {return false}
+    }
+    let seen=Set.new<str>()
+    for part in rule.split(";") {
+        let pair=part.split("=")
+        if pair.len()!=2 || !seen.insert(pair[0].clone()) || pair[1].is_empty() {return false}
+        let key=pair[0]
+        let value=pair[1]
+        if key=="FREQ" {
+            if value!="DAILY" && value!="WEEKLY" && value!="MONTHLY" && value!="YEARLY" {return false}
+        } else if key=="UNTIL" {
+            if !invite_rule_until(value) {return false}
+        } else if key=="COUNT" || key=="INTERVAL" {
+            if !invite_integer(value,2147483647,false) {return false}
+        } else if key=="WKST" {
+            if !invite_weekday(value) {return false}
+        } else if key=="BYDAY" {
+            for day in value.split(",") {
+                if day.len()<2 {return false}
+                let n=day.len()-2
+                if !invite_weekday(day[n..].clone()) || (n>0 && !invite_integer(day[0..n].clone(),53,true)) {return false}
+            }
+        } else {
+            let limit=match key {
+                "BYMONTH"=>12i64,"BYMONTHDAY"=>31i64,"BYYEARDAY"=>366i64,
+                "BYWEEKNO"=>53i64,"BYSETPOS"=>366i64,"BYHOUR"=>23i64,
+                "BYMINUTE"=>59i64,"BYSECOND"=>59i64,_=>return false
+            }
+            let signed=key=="BYMONTHDAY" || key=="BYYEARDAY" || key=="BYWEEKNO" || key=="BYSETPOS"
+            for n in value.split(",") {
+                let zero= !n.is_empty()
+                for i in 0..n.len() {if n.byte(i)!=48 {zero=false}}
+                if (key=="BYHOUR" || key=="BYMINUTE" || key=="BYSECOND") && zero {continue}
+                if !invite_integer(n,limit,signed) {return false}
+            }
+        }
+    }
+    seen.contains("FREQ") && !(seen.contains("COUNT") && seen.contains("UNTIL"))
+}
+
+fn invite_recurrence(invite: InviteImport) -> Option<Vec<str>> {
+    if !invite_rule_valid(invite.recurrence) || invite.exclusions.len()>256 {return .None}
+    let kind=if invite.start.len()==10 {"date"} else {"dateTime"}
+    if (kind=="date" && !invite.zone.is_empty()) || (kind=="dateTime" && !invite_zone_valid(invite.zone)) {return .None}
+    let rules=Vec.new<str>()
+    rules.push("RRULE:${invite.recurrence}")
+    for part in invite.recurrence.split(";") {
+        let pair=part.split("=")
+        if pair.len()==2 && pair[0]=="UNTIL" && ((kind=="date" && pair[1].len()!=8) ||
+            (kind=="dateTime" && pair[1].len()!=16)) {return .None}
+    }
+    let seen=Set.new<str>()
+    for value in invite.exclusions {
+        let .Some((actual,_))=invite_time_value(value) else {return .None}
+        if actual!=kind || !seen.insert(value.clone()) {return .None}
+        if kind=="dateTime" && (value.len()!=20 || !value.ends_with("Z")) {return .None}
+        let compact=value.replace("-","").replace(":","")
+        rules.push(if kind=="date" {"EXDATE;VALUE=DATE:${compact}"} else {"EXDATE:${compact}"})
+    }
+    .Some(rules)
+}
+
+fn invite_recurrence_matches(invite: InviteImport, event: Event) -> bool {
+    let .Some(rules)=invite_recurrence(invite) else {return false}
+    if !invite.zone.is_empty() && (event.start.timeZone!=invite.zone || event.end.timeZone!=invite.zone) {return false}
+    std.json.encode(rules)==std.json.encode(event.recurrence)
+}
+
 fn invite_valid(invite: InviteImport) -> bool {
     let mailbox=invite.mailbox.split("|")
     if mailbox.len()!=2 || mailbox[0].is_empty() || mailbox[0].len()>64 || !safe_email(mailbox[1]) ||
         invite.uid.is_empty() || !invite_safe_text(invite.mailbox,384) || !invite_safe_text(invite.uid,1024) ||
         !safe_email(invite.organizer) || invite.sequence<0 || invite.sequence>2147483647 ||
         (invite.answer!="yes" && invite.answer!="maybe" && invite.answer!="no" && invite.answer!="cancel") {return false}
+    if invite.scope=="single" {
+        if !invite.recurrence.is_empty() || !invite.originalStart.is_empty() || !invite.exclusions.is_empty() || !invite.zone.is_empty() {return false}
+    } else if invite.scope=="series" {
+        if !invite_rule_valid(invite.recurrence) || !invite.originalStart.is_empty() {return false}
+    } else if invite.scope=="occurrence" {
+        if !invite.recurrence.is_empty() || !invite.exclusions.is_empty() || !invite.zone.is_empty() ||
+            invite_time_value(invite.originalStart) is .None {return false}
+    } else {return false}
     if invite.answer=="no" || invite.answer=="cancel" {return true}
     if invite.title.trim().is_empty() || invite.title.len()>1024 || invite.location.len()>2048 ||
         invite.description.len()>65536 || invite.title.contains("\0") || invite.location.contains("\0") ||
         invite.description.contains("\0") {return false}
     let .Some((startkind,start))=invite_time_value(invite.start) else {return false}
     let .Some((endkind,end))=invite_time_value(invite.end) else {return false}
-    startkind==endkind && end>start
+    if startkind!=endkind || end<=start {return false}
+    if invite.scope=="occurrence" {
+        let .Some((originalkind,_))=invite_time_value(invite.originalStart) else {return false}
+        if originalkind!=startkind {return false}
+    }
+    if invite.scope=="series" && invite_recurrence(invite) is .None {return false}
+    true
 }
 
 fn invite_time_matches(value: str, remote: EventTime) -> bool {
@@ -62,16 +186,25 @@ fn invite_payload(invite: InviteImport, destination: str, existing: bool) -> Opt
     fields.push("\"summary\":${std.json.encode(invite.title)}")
     fields.push("\"description\":${std.json.encode(invite.description)}")
     fields.push("\"location\":${std.json.encode(invite.location)}")
-    fields.push("\"start\":{\"${startkind}\":${std.json.encode(invite.start)}}")
-    fields.push("\"end\":{\"${endkind}\":${std.json.encode(invite.end)}}")
+    let zone=if invite.scope=="series" && !invite.zone.is_empty() {",\"timeZone\":${std.json.encode(invite.zone)}"} else {""}
+    fields.push("\"start\":{\"${startkind}\":${std.json.encode(invite.start)}${zone}}")
+    fields.push("\"end\":{\"${endkind}\":${std.json.encode(invite.end)}${zone}}")
+    if invite.scope=="series" {
+        let .Some(rules)=invite_recurrence(invite) else {return .None}
+        fields.push("\"recurrence\":${std.json.encode(rules)}")
+    }
     fields.push("\"status\":${std.json.encode(if invite.answer=="maybe" {"tentative"} else {"confirmed"})}")
     fields.push("\"transparency\":\"opaque\"")
+    if invite.scope!="occurrence" {fields.push("\"visibility\":\"private\"")}
     fields.push("\"extendedProperties\":${marker}")
     if !existing {
         fields.push("\"iCalUID\":${std.json.encode(invite.uid)}")
         fields.push("\"organizer\":{\"email\":${std.json.encode(invite.organizer)}}")
         fields.push("\"attendees\":[{\"email\":${std.json.encode(destination)},\"responseStatus\":${std.json.encode(if invite.answer=="maybe" {"tentative"} else {"accepted"})}}]")
-    } else {fields.push("\"attendeesOmitted\":true")}
+    } else {
+        fields.push("\"attendeesOmitted\":true")
+        fields.push("\"attendees\":[{\"email\":${std.json.encode(destination)},\"responseStatus\":${std.json.encode(if invite.answer=="maybe" {"tentative"} else {"accepted"})}}]")
+    }
     .Some("{${std.text.join(fields,",")}}")
 }
 
@@ -79,9 +212,32 @@ fn invite_lookup_match(page: Page, invite: InviteImport) -> Option<Event> {
     let found=Option<Event>.None
     if !page.nextPageToken.is_empty() {return .None}
     for item in page.items {
-        if item.iCalUID!=invite.uid || !item.recurringEventId.is_empty() {return .None}
+        if item.iCalUID!=invite.uid {return .None}
+        if !item.recurringEventId.is_empty() {continue}
         if found is .Some(_) {return .None}
         found=.Some(item.clone())
+    }
+    found
+}
+
+fn invite_instance(store: Store, master: Event, invite: InviteImport) -> Option<Event> needs {std.sys.Process} {
+    if !safe_id(master.id) || invite.scope!="occurrence" {return .None}
+    let url="https://www.googleapis.com/calendar/v3/calendars/primary/events/${escape(master.id)}/instances?showDeleted=true&maxResults=2500&originalStart=${escape(invite.originalStart)}"
+    let .Some(raw)=http_ok("GET",url,store.access_token,"",false,"") else {return .None}
+    let page=try {std.json.decode<Page>(raw)?} catch { _ => return .None }
+    if !page.nextPageToken.is_empty() {return .None}
+    let found=Option<Event>.None
+    for instance in page.items {
+        if !invite_time_matches(invite.originalStart,instance.originalStartTime) {continue}
+        if found is .Some(_) || instance.recurringEventId!=master.id || instance.iCalUID!=invite.uid ||
+            lower(instance.organizer.email)!=lower(invite.organizer) || !safe_id(instance.id) || !safe_etag(instance.etag) {return .None}
+        let marker=instance.extendedProperties.private
+        if !marker.bloodmailMailbox.is_empty() && marker.bloodmailMailbox!=invite.mailbox {return .None}
+        if !marker.bloodmailSequence.is_empty() {
+            let seq=try {std.num.parse_i64(marker.bloodmailSequence)?} catch { _ => return .None }
+            if seq<0 || seq>2147483647 {return .None}
+        }
+        found=.Some(instance.clone())
     }
     found
 }
@@ -102,7 +258,7 @@ fn import_invitation(store: Store, invite: InviteImport) -> JobResult needs {std
         return JobResult {error:"Cannot check the destination calendar. No changes were made."}
     }
     let page=try {std.json.decode<Page>(raw)?} catch { _ => return JobResult {error:"Invalid calendar lookup. No changes were made."} }
-    if !page.nextPageToken.is_empty() || page.items.len()>1 {
+    if !page.nextPageToken.is_empty() {
         return JobResult {error:"Multiple calendar copies may exist. No changes were made."}
     }
     let current=invite_lookup_match(page,invite)
@@ -110,8 +266,10 @@ fn import_invitation(store: Store, invite: InviteImport) -> JobResult needs {std
         return JobResult {error:"Calendar copy could not be identified. No changes were made."}
     }
     if current is .Some(event) {
-        if lower(event.organizer.email)!=lower(invite.organizer) || !event.recurrence.is_empty() {
-            return JobResult {error:"The calendar copy belongs to another organizer or series. No changes were made."}
+        if lower(event.organizer.email)!=lower(invite.organizer) ||
+            (invite.scope=="single" && !event.recurrence.is_empty()) ||
+            (invite.scope!="single" && event.recurrence.is_empty()) {
+            return JobResult {error:"The calendar copy has a different organizer or recurrence scope. No changes were made."}
         }
         if !invite_owned(event,invite) {return JobResult {ok:true,status:"existing"}}
         let seq=try {std.num.parse_i64(event.extendedProperties.private.bloodmailSequence)?} catch { _ => return JobResult {error:"Invalid saved invitation revision."} }
@@ -120,11 +278,28 @@ fn import_invitation(store: Store, invite: InviteImport) -> JobResult needs {std
         if !safe_id(event.id) || !safe_etag(event.etag) {return JobResult {error:"Invalid saved invitation identity."}}
     }
     let remove=invite.answer=="no" || invite.answer=="cancel"
+    let target=current.clone()
+    if invite.scope=="occurrence" {
+        let .Some(master)=current else {
+            if remove {return JobResult {ok:true,status:"absent"}}
+            return JobResult {error:"Save the invitation series before saving an occurrence."}
+        }
+        if master.visibility!="private" {return JobResult {error:"The invitation series is no longer private. No changes were made."}}
+        let .Some(instance)=invite_instance(store,master,invite) else {
+            return JobResult {error:"The exact calendar occurrence could not be identified. No changes were made."}
+        }
+        let sequence=instance.extendedProperties.private.bloodmailSequence
+        if !sequence.is_empty() {
+            let seq=try {std.num.parse_i64(sequence)?} catch { _ => return JobResult {error:"Invalid saved occurrence revision."} }
+            if seq>invite.sequence {return JobResult {ok:true,status:"newer"}}
+        }
+        target=.Some(instance)
+    }
     if remove && current is .None {return JobResult {ok:true,status:"absent"}}
-    let .Some(body)=invite_payload(invite,store.email,current is .Some(_)) else {
+    let .Some(body)=invite_payload(invite,store.email,target is .Some(_)) else {
         return JobResult {error:"Invalid invitation details."}
     }
-    let response=if current is .Some(event) {
+    let response=if target is .Some(event) {
         http("PATCH","${base}/${escape(event.id)}?sendUpdates=none",store.access_token,body,false,event.etag)
     } else {http("POST","${base}/import",store.access_token,body,false,"")}
     let .Some(result)=response else {return JobResult {error:"Calendar save unconfirmed. Check the calendar before retrying."}}
@@ -136,13 +311,48 @@ fn import_invitation(store: Store, invite: InviteImport) -> JobResult needs {std
     let saved=try {std.json.decode<Event>(result.body)?} catch { _ => return JobResult {error:"Calendar save unconfirmed. Check the calendar before retrying."} }
     if saved.iCalUID!=invite.uid || lower(saved.organizer.email)!=lower(invite.organizer) ||
         !invite_owned(saved,invite) || saved.extendedProperties.private.bloodmailSequence!="${invite.sequence}" ||
-        (current is .Some(event) && saved.id!=event.id) ||
+        (target is .Some(event) && saved.id!=event.id) ||
+        (invite.scope=="occurrence" && (current is .None || !invite_time_matches(invite.originalStart,saved.originalStartTime))) ||
+        (invite.scope=="series" && !remove && !invite_recurrence_matches(invite,saved)) ||
         (remove && saved.status!="cancelled") ||
         (!remove && (saved.summary!=invite.title || saved.description!=invite.description ||
             saved.location!=invite.location || !invite_time_matches(invite.start,saved.start) ||
             !invite_time_matches(invite.end,saved.end) ||
+            (saved.visibility!="private" && (invite.scope!="occurrence" || !saved.visibility.is_empty())) ||
             saved.status!=(if invite.answer=="maybe" {"tentative"} else {"confirmed"}))) {
         return JobResult {error:"Calendar save unconfirmed. Check the calendar before retrying."}
     }
     JobResult {ok:true,status:if remove {"removed"} else {"saved"}}
+}
+
+test "invitation recurrence rules reject unsafe or ambiguous syntax" {
+    assert invite_rule_valid("FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4")
+    assert invite_rule_valid("FREQ=MONTHLY;BYDAY=-1FR;BYHOUR=09;BYMINUTE=00;BYSECOND=00")
+    assert invite_rule_valid("FREQ=DAILY;UNTIL=20261228T140000Z")
+    assert !invite_rule_valid("FREQ=WEEKLY;COUNT=4;UNTIL=20261228")
+    assert !invite_rule_valid("FREQ=WEEKLY;FREQ=DAILY")
+    assert !invite_rule_valid("FREQ=DAILY\r\nEXDATE:20261228")
+    assert !invite_rule_valid("FREQ=HOURLY")
+    assert !invite_rule_valid("FREQ=WEEKLY;BYDAY=99XX")
+}
+
+test "invitation recurrence preserves zones and excludes only matching time types" {
+    let invite=InviteImport {mailbox:"imap|guest@example.test",uid:"uid",organizer:"host@example.test",
+        sequence:1,answer:"yes",title:"Meeting",scope:"series",recurrence:"FREQ=WEEKLY;COUNT=4",
+        zone:"Europe/Berlin",start:"2026-12-28T14:00:00Z",end:"2026-12-28T15:00:00Z"}
+    invite.exclusions.push("2027-01-04T14:00:00Z")
+    assert invite_valid(invite)
+    let rules=invite_recurrence(invite) ?? []
+    assert rules.len()==2 && rules[0]=="RRULE:FREQ=WEEKLY;COUNT=4" && rules[1]=="EXDATE:20270104T140000Z"
+    let bad=invite.clone()
+    bad.exclusions.push("2027-01-11")
+    assert !invite_valid(bad)
+    let occurrence=InviteImport {scope:"occurrence",recurrence:"",zone:"",exclusions:[],
+        originalStart:"2027-01-04T14:00:00Z",..invite.clone()}
+    assert invite_valid(occurrence)
+    assert !invite_valid(InviteImport {originalStart:"",..occurrence.clone()})
+    let day=InviteImport {scope:"series",recurrence:"FREQ=DAILY",zone:"",
+        start:"2026-12-28",end:"2026-12-29",exclusions:["2026-12-30"],..invite.clone()}
+    let dayrules=invite_recurrence(day) ?? []
+    assert dayrules.len()==2 && dayrules[1]=="EXDATE;VALUE=DATE:20261230"
 }

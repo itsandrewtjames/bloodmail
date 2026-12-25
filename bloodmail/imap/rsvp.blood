@@ -1,0 +1,196 @@
+namespace bloodmail_imap
+
+@derive(std.Json)
+struct RsvpRequest { accountAddress: str, answer: str, invite: Invitation }
+
+fn rsvp_address(value: str) -> Option<str> {
+    let trimmed = value.trim()
+    let address = if lower(trimmed).starts_with("mailto:") { trimmed[7..].clone() } else { trimmed }
+    if !address_valid(address) { return .None }
+    .Some(address)
+}
+
+fn rsvp_text(value: str, limit: u64) -> bool {
+    if value.len() > limit { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if (c < 32 && c != 10 && c != 13 && c != 9) || c == 127 { return false }
+    }
+    true
+}
+
+fn rsvp_escape(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").replace(";", "\\;").replace(",", "\\,")
+}
+
+fn rsvp_fold(value: str) -> str {
+    let out = ""
+    let at = 0u64
+    let capacity = 75u64
+    while at < value.len() {
+        let end = if value.len() - at > capacity { at + capacity } else { value.len() }
+        while end > at && !value.is_char_boundary(end) { end -= 1 }
+        if end == at { return "" }
+        if at != 0 { out.push("\r\n ") }
+        out.push(value[at..end])
+        at = end
+        capacity = 74
+    }
+    out
+}
+
+fn rsvp_date(label: str, value: str, zone: str) -> Option<str> {
+    if value.len() != 8 && value.len() != 15 && value.len() != 16 { return .None }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if i == 8 && value.len() > 8 { if c != 84 { return .None } }
+        else if i == 15 { if c != 90 { return .None } }
+        else if c < 48 || c > 57 { return .None }
+    }
+    let .Some(year) = decimal(value[0..4].clone()) else { return .None }
+    let .Some(month) = decimal(value[4..6].clone()) else { return .None }
+    let .Some(day) = decimal(value[6..8].clone()) else { return .None }
+    if year == 0 || month == 0 || month > 12 || day == 0 { return .None }
+    let date = try { std.time.parse_date("${value[0..4]}-${value[4..6]}-${value[6..8]}")? } catch { _ => return .None }
+    let _ = try { std.time.date(date.year, date.month, date.day)? } catch { _ => return .None }
+    if value.len() > 8 {
+        let .Some(hour) = decimal(value[9..11].clone()) else { return .None }
+        let .Some(minute) = decimal(value[11..13].clone()) else { return .None }
+        let .Some(second) = decimal(value[13..15].clone()) else { return .None }
+        if hour > 23 || minute > 59 || second > 60 { return .None }
+    }
+    if !zone.is_empty() {
+        if value.len() != 15 || zone.len() > 256 { return .None }
+        for i in 0..zone.len() {
+            let c = zone.byte(i)
+            if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                c == 95 || c == 43 || c == 46 || c == 47 || c == 32 || c == 45) { return .None }
+        }
+        return .Some("${label};TZID=\"${zone}\":${value}")
+    }
+    if value.len() == 8 { .Some("${label};VALUE=DATE:${value}") }
+    else { .Some("${label}:${value}") }
+}
+
+fn rsvp_zone(raw: str) -> Option<Vec<str>> {
+    if !rsvp_text(raw, 65536) { return .None }
+    let lines = raw.replace("\r\n", "\n").split("\n")
+    let result = Vec.new<str>()
+    let root = false
+    let nested = ""
+    let ended = false
+    let has_id = false
+    for line in lines {
+        if line.is_empty() { continue }
+        if line.len() > 2048 || line.contains("\r") || line.contains("\t") || ended { return .None }
+        let colon = position(line, ":")
+        if colon == line.len() { return .None }
+        let key = lower(line[0..colon].clone().split(";")[0])
+        let val = line[(colon+1)..].clone()
+        if key == "begin" {
+            if val == "VTIMEZONE" && !root { root = true }
+            else if root && nested.is_empty() && (val == "STANDARD" || val == "DAYLIGHT") { nested = val }
+            else { return .None }
+        } else if key == "end" {
+            if !nested.is_empty() && val == nested { nested = "" }
+            else if root && nested.is_empty() && val == "VTIMEZONE" { ended = true }
+            else { return .None }
+        } else {
+            if !root || !(key == "tzid" || key == "dtstart" || key == "tzoffsetfrom" || key == "tzoffsetto" ||
+                key == "tzname" || key == "rrule" || key == "rdate" || key == "comment" ||
+                key == "last-modified" || key == "x-lic-location") { return .None }
+            if key == "tzid" && nested.is_empty() && !val.is_empty() { has_id = true }
+        }
+        result.push(line.clone())
+    }
+    if !ended || !has_id { .None } else { .Some(result) }
+}
+
+fn rsvp_duration(value: str) -> bool {
+    if value.len() < 3 || value.len() > 64 || !value.starts_with("P") { return false }
+    let digits = false
+    let time = false
+    let rank = 0u64
+    let parts = 0u64
+    for i in 1..value.len() {
+        let c = value.byte(i)
+        if c >= 48 && c <= 57 { digits = true }
+        else if c == 84 {
+            if digits || time || rank > 1 { return false }
+            time = true
+        } else {
+            if !digits { return false }
+            let next = if !time && c == 87 { 5u64 } else if !time && c == 68 { 1u64 }
+                else if time && c == 72 { 2u64 } else if time && c == 77 { 3u64 }
+                else if time && c == 83 { 4u64 } else { return false }
+            if next <= rank || (next == 5 && (parts != 0 || i + 1 != value.len())) { return false }
+            rank = next
+            parts += 1
+            digits = false
+        }
+    }
+    !digits && parts > 0 && (!time || rank >= 2)
+}
+
+fn rsvp_build(req: RsvpRequest, stamp: str) -> Option<Outgoing> {
+    let .Some(me) = rsvp_address(req.accountAddress) else { return .None }
+    let invite = req.invite
+    let .Some(organizer) = rsvp_address(invite.organizer) else { return .None }
+    if lower(me) == lower(organizer) || lower(invite.method) != "request" || lower(invite.status) == "cancelled" ||
+        invite.uid.is_empty() || !rsvp_text(invite.uid, 1024) || !rsvp_text(invite.summary, 4096) ||
+        invite.timezones.len() > 32 || (invite.exclusionsInvalid && !invite.recurrenceId.is_empty()) { return .None }
+    let state = ""
+    let word = ""
+    let verb = ""
+    if req.answer == "yes" { state = "ACCEPTED"; word = "Accepted"; verb = "accepted" }
+    else if req.answer == "maybe" { state = "TENTATIVE"; word = "Tentative"; verb = "tentatively accepted" }
+    else if req.answer == "no" { state = "DECLINED"; word = "Declined"; verb = "declined" }
+    else { return .None }
+    let seq = if invite.sequence.is_empty() { 0u64 } else {
+        if invite.sequence.len() > 9 { return .None }
+        let .Some(number) = decimal(invite.sequence) else { return .None }
+        number
+    }
+    let lines = Vec.new<str>()
+    for line in ["BEGIN:VCALENDAR", "PRODID:-//BloodMail//BloodMail//EN", "VERSION:2.0", "METHOD:REPLY"] { lines.push(line.clone()) }
+    for zone in invite.timezones {
+        let .Some(zlines) = rsvp_zone(zone) else { return .None }
+        for line in zlines { lines.push(line.clone()) }
+    }
+    lines.push("BEGIN:VEVENT")
+    lines.push("UID:${rsvp_escape(invite.uid)}")
+    lines.push("SEQUENCE:${seq}")
+    lines.push("DTSTAMP:${stamp}")
+    lines.push("ORGANIZER:mailto:${organizer}")
+    lines.push("ATTENDEE;PARTSTAT=${state}:mailto:${me}")
+    let summary = invite.summary.trim()
+    if !summary.is_empty() { lines.push("SUMMARY:${rsvp_escape(summary)}") }
+    if !invite.recurrenceId.is_empty() {
+        let .Some(line) = rsvp_date("RECURRENCE-ID", invite.recurrenceId, invite.recurrenceIdZone) else { return .None }
+        lines.push(line)
+    }
+    let .Some(start) = rsvp_date("DTSTART", invite.start, invite.timezone) else { return .None }
+    lines.push(start)
+    if !invite.end.is_empty() {
+        let .Some(end) = rsvp_date("DTEND", invite.end, invite.endTimezone) else { return .None }
+        lines.push(end)
+    } else if !invite.duration.is_empty() {
+        if !rsvp_duration(invite.duration) { return .None }
+        lines.push("DURATION:${invite.duration}")
+    }
+    for line in ["REQUEST-STATUS:2.0;Success", "END:VEVENT", "END:VCALENDAR"] { lines.push(line.clone()) }
+    let calendar = ""
+    for line in lines { calendar.push(rsvp_fold(line)); calendar.push("\r\n") }
+    let title = if summary.is_empty() { "(no subject)" } else { summary.replace("\r", " ").replace("\n", " ").replace("\t", " ") }
+    .Some(Outgoing { fromAddress: me.clone(), recipient: organizer, subject: "${word}: ${title}",
+        body: "${me} has ${verb} this invitation.", calendar: .Some(CalendarReplyPart { method: "REPLY", text: calendar }) })
+}
+
+fn rsvp_format_command() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let raw = try { std.sys.Stdio.read_all_bytes(131072)? } catch { _ => return 2 }
+    let req = try { std.json.decode<RsvpRequest>(raw.to_str()?)? } catch { _ => return 2 }
+    let stamp = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: std.time.wall_ns() }), "%Y%m%dT%H%M%SZ")
+    let .Some(outgoing) = rsvp_build(req, stamp) else { return 2 }
+    output("${std.json.encode(outgoing)}\n")
+    0
+}

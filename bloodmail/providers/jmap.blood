@@ -531,7 +531,7 @@ fn created_id(result: CreatedItems, key: str) -> Option<str> {
     if item.id.is_empty() { .None } else { .Some(item.id.clone()) }
 }
 
-fn jmap_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+fn jmap_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
     provider_compose("jmap", "send", "")
 }
 
@@ -571,8 +571,35 @@ fn jmap_remove_draft(api: str, token: str, account: str, stamp: DraftStamp, draf
     } catch { _ => false }
 }
 
+fn jmap_calendar_submit(session: Session, account: str, token: str, selected: Identity, drafts: str, sent: str, input: SendInput) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let .Some(template) = session.uploadUrl else { return 2 }
+    let url = template.replace("{accountId}", graph_escape(account))
+    if url.contains("{") || url.contains("}") || (origin(url) ?? "") != (origin(session.apiUrl) ?? "") { return 2 }
+    let .Some(message) = calendar_reply_mime(input, selected.email) else { return 2 }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(std.bytes.of_str(message))
+    let file = Attachment { name: "reply.eml", mime: "message/rfc822", bytes: bytes.into_vec() }
+    let .Some(blob) = upload_attachment(url, token, file) else { return failed() }
+    if blob.accountId != account || blob.size != message.len() || !valid_message_id(blob.blobId) { return failed() }
+    let args = std.text.join(["{\"accountId\":", std.json.encode(account), ",\"emails\":{\"c\":{\"blobId\":", std.json.encode(blob.blobId),
+        ",\"mailboxIds\":{", std.json.encode(drafts), ":true},\"keywords\":{\"$$draft\":true,\"$$seen\":true}}}}"], "")
+    let .Some(raw) = jmap_call(session.apiUrl, token, "Email/import", args) else { return draft_unconfirmed() }
+    let .Some(items) = jmap_response<CreatedItems>(raw, "Email/import") else { return draft_unconfirmed() }
+    let .Some(id) = created_id(items, "c") else { return draft_unconfirmed() }
+    if !valid_message_id(id) { return draft_unconfirmed() }
+    let submit = std.text.join(["{\"accountId\":", std.json.encode(account), ",\"create\":{\"s\":{\"emailId\":", std.json.encode(id),
+        ",\"identityId\":", std.json.encode(selected.id), "}},\"onSuccessUpdateEmail\":{\"#s\":{\"keywords/$$draft\":null,",
+        std.json.encode(std.text.join(["mailboxIds/", pointer_segment(drafts)], "")), ":null,",
+        std.json.encode(std.text.join(["mailboxIds/", pointer_segment(sent)], "")), ":true}}}"], "")
+    let .Some(raw_sent) = jmap_call(session.apiUrl, token, "EmailSubmission/set", submit) else { return draft_unconfirmed() }
+    let .Some(submitted) = jmap_response<CreatedItems>(raw_sent, "EmailSubmission/set") else { return draft_unconfirmed() }
+    if created_id(submitted, "s").is_none() { return draft_unconfirmed() }
+    emit("{\"accepted\":true}")
+}
+
 fn jmap_compose(action: str, input: SendInput, files: Vec<Attachment>, stamp: Option<DraftStamp>) -> u8
-    needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
     let .Some(reply_to) = jmap_reply_addresses(input.replyTo) else { return 2 }
     if !input.fromAddress.is_empty() && !jmap_identity_email(input.fromAddress) { return 2 }
     let url = std.sys.Env.var("BLOODMAIL_JMAP_URL") ?? ""
@@ -605,6 +632,10 @@ fn jmap_compose(action: str, input: SendInput, files: Vec<Attachment>, stamp: Op
     let .Some(selected) = jmap_select_identity(identities, input.fromAddress, configured) else {
         std.sys.Stdio.eprintln("The requested JMAP sending identity is unavailable or ambiguous.")
         return 2
+    }
+    if input.calendar.is_some() {
+        if action != "send" || input.fromAddress.is_empty() || !files.is_empty() || stamp.is_some() { return 2 }
+        return jmap_calendar_submit(session, account, token, selected, drafts, sent, input)
     }
     let .Some(to) = jmap_addresses(input.recipient) else { return 2 }
     let .Some(cc) = jmap_addresses(input.cc) else { return 2 }

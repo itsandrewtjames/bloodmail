@@ -4,12 +4,12 @@ import pathlib
 import subprocess
 import unittest
 
-SCRIPT = pathlib.Path(__file__).resolve().parent.parent / "mailto-draft"
+APP = pathlib.Path(__file__).resolve().parent.parent / "bloodmail"
 
 
 class MailtoTests(unittest.TestCase):
     def parse(self, uri):
-        return subprocess.run([str(SCRIPT), uri], capture_output=True, text=True, timeout=10)
+        return subprocess.run([str(APP), "--parse-mailto", uri], capture_output=True, text=True, timeout=10)
 
     def test_addresses_subject_and_multiline_utf8_body(self):
         result = self.parse("MAILTO:alice@example.org,bob%2Btag@example.org?"
@@ -36,6 +36,7 @@ class MailtoTests(unittest.TestCase):
             "mailto:a@example.org%00", "mailto:a@example.org?body=%FF",
             "mailto:a@example.org?subject=%G0", "mailto:a@example.org?subject=a&subject=b",
             "mailto://evil@example.org", "mailto:a@example.org#fragment",
+            "mailto:?body=" + "a" * 8192, "mailto:?%00=1",
             "https://example.org", "mailto:a@example.org?body=%01",
         ]:
             with self.subTest(uri=uri):

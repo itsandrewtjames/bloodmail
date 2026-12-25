@@ -10,6 +10,9 @@ struct InvitationPerson {
 }
 
 @derive(std.Json)
+struct InvitationDateValue { value: str, zone: str = "" }
+
+@derive(std.Json)
 struct Invitation {
     uid: str = ""
     method: str = ""
@@ -27,6 +30,9 @@ struct Invitation {
     attendees: Vec<str> = []
     guests: Vec<InvitationPerson> = []
     recurrence: str = ""
+    recurrenceZone: str = ""
+    exclusions: Vec<InvitationDateValue> = []
+    exclusionsInvalid: bool = false
     recurrenceId: str = ""
     recurrenceIdZone: str = ""
     sequence: str = ""
@@ -171,6 +177,7 @@ fn parse_invitations(data: [u8], mut events: Vec<Invitation>) {
         else if key == "dtstart" {
             current.start = value
             current.timezone = ics_parameter(head, "tzid")
+            current.recurrenceZone = current.timezone.clone()
         } else if key == "dtend" {
             current.end = value
             current.endTimezone = ics_parameter(head, "tzid")
@@ -190,8 +197,24 @@ fn parse_invitations(data: [u8], mut events: Vec<Invitation>) {
                     cutype: ics_parameter(head, "cutype") })
             }
         }
-        else if key == "rrule" { current.recurrence = value }
+        else if key == "rrule" {
+            if !current.recurrence.is_empty() || value.is_empty() { current.exclusionsInvalid = true }
+            current.recurrence = value
+        }
+        else if key == "rdate" { current.exclusionsInvalid = true }
+        else if key == "exdate" {
+            let zone = ics_parameter(head, "tzid")
+            let kind = lower(ics_parameter(head, "value"))
+            if !kind.is_empty() && kind != "date" && kind != "date-time" { current.exclusionsInvalid = true }
+            for date in value.split(",") {
+                if current.exclusions.len() >= 512 || rsvp_date("EXDATE", date, zone).is_none() ||
+                    (kind == "date" && date.len() != 8) || (kind == "date-time" && date.len() == 8) {
+                    current.exclusionsInvalid = true
+                } else { current.exclusions.push(InvitationDateValue { value: date.clone(), zone: zone.clone() }) }
+            }
+        }
         else if key == "recurrence-id" {
+            if !ics_parameter(head, "range").is_empty() { current.exclusionsInvalid = true }
             current.recurrenceId = value
             current.recurrenceIdZone = ics_parameter(head, "tzid")
         }

@@ -1,0 +1,42 @@
+namespace bloodmail
+
+fn first_run(s:State) -> bool {
+    !s.detached && s.accounts.is_empty() && s.mail.messages.is_empty() &&
+        s.window_id.is_empty() && s.pending.is_none()
+}
+
+fn first_run_view(s:State,mut v:ui.View<Msg>) {
+    let p=s.theme
+    let title=ink(mut v,p.text,24.0,true)
+    let brand=ink(mut v,p.accent,15.0,true)
+    let hint=ink(mut v,blend(p.text,p.bg,0.22),14.0,false)
+    let row=v.style(ui.Style {bg:.Some(p.surface),color:.Some(p.text),hover_bg:.Some(blend(p.surface,p.accent,0.16)),
+        radius:8.0,text_align:.Some(.Left),pad:ui.Insets.xy(15.0,11.0),font:ui.Font.sized(15.0,ui.FACE_SEMIBOLD)})
+    let background=v.style(ui.Style {bg:.Some(p.bg)})
+    let button=control(mut v,p,false)
+    let inset=ui.Insets.xy(panel_margin(v.width(),448.0),panel_margin(v.height(),435.0))
+    keys(s,mut v)
+    v.col("welcome",ui.Box {w:.Fill,h:.Fill,pad:inset,style:background,gap:12.0}) {mut v =>
+        v.text_box("brand","BloodMail",.Fill,.Hug,brand)
+        v.text_box("title","Add a mailbox",.Fill,.Hug,title)
+        v.text_box("hint","Choose your email provider.",.Fill,.Hug,hint)
+        v.scroll("providers",ui.Box {w:.Fill,h:.Fill,gap:7.0}) {mut v =>
+            for (name,action) in [("Gmail","Gmail"),("Outlook.com","Outlook"),("Microsoft 365","Microsoft"),("HEY","HEY"),("IMAP and SMTP","IMAP"),("JMAP","JMAP")] {
+                v.button_box(action,name,.Fill,.Hug,row,.Act("Connect ${action}"))
+            }
+        }
+        v.button_box("skip","Continue without an account",.Fill,.Hug,button,.Close)
+    }
+}
+
+test "the first-run chooser leaves demo, offline and saved mailboxes alone" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    assert first_run(s)
+    s.accounts=["Demo"]
+    assert !first_run(s)
+    s.accounts=["imap"]
+    assert !first_run(s)
+    s.accounts=[]
+    s.window_id="draft"
+    assert !first_run(s)
+}

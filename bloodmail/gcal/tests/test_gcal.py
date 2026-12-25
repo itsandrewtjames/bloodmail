@@ -68,7 +68,51 @@ def fake_curl():
         event_path = Path(os.environ["MOCK_EVENT"])
         event = json.loads(event_path.read_text())
         path = urllib.parse.urlsplit(url)
-        if method == "GET" and path.path.endswith("/events"):
+        invite_path = Path(os.environ["MOCK_INVITES"])
+        invites = json.loads(invite_path.read_text()) if invite_path.exists() else []
+        instance_path = invite_path.with_name("instance")
+        query = urllib.parse.parse_qs(path.query)
+        if method == "GET" and "iCalUID" in query:
+            result = {"items": [e for e in invites if e.get("iCalUID") == query["iCalUID"][0]]}
+            if os.environ.get("MOCK_INVITE_PAGINATE"):
+                result["nextPageToken"] = "more"
+        elif method == "GET" and path.path.endswith("/events/invite_1/instances"):
+            original = query["originalStart"][0]
+            if instance_path.exists():
+                instance = json.loads(instance_path.read_text())
+            else:
+                kind = "date" if len(original) == 10 else "dateTime"
+                instance = dict(invites[0], id="invite_instance_1", etag='"instance1"',
+                                recurringEventId="invite_1", originalStartTime={kind: original})
+                instance.pop("recurrence", None)
+                instance_path.write_text(json.dumps(instance))
+            if os.environ.get("MOCK_INVITE_BAD_INSTANCE"):
+                instance["recurringEventId"] = "another_series"
+            result = {"items": [instance]}
+            if os.environ.get("MOCK_INVITE_DUP_INSTANCE"):
+                result["items"].append(instance)
+        elif method == "POST" and path.path.endswith("/events/import"):
+            payload = json.loads(body)
+            result = dict(payload, id="invite_1", etag='"invite1"')
+            invites.append(result)
+            invite_path.write_text(json.dumps(invites))
+        elif method == "PATCH" and path.path.endswith("/events/invite_instance_1"):
+            instance = json.loads(instance_path.read_text())
+            if f'If-Match: {instance["etag"]}' not in headers:
+                status = 412
+            else:
+                instance.update(json.loads(body), etag='"instance2"')
+                result = instance
+                instance_path.write_text(json.dumps(instance))
+        elif method == "PATCH" and path.path.endswith("/events/invite_1"):
+            if not invites or f'If-Match: {invites[0]["etag"]}' not in headers or os.environ.get("MOCK_INVITE_STALE"):
+                status = 412
+            else:
+                payload = json.loads(body)
+                invites[0].update(payload, etag='"invite2"')
+                result = invites[0]
+                invite_path.write_text(json.dumps(invites))
+        elif method == "GET" and path.path.endswith("/events"):
             if os.environ.get("MOCK_FAIL_ACCOUNT") and "Authorization: Bearer test-other" in headers:
                 status = 503
             else:
@@ -130,7 +174,8 @@ class CalendarTests(unittest.TestCase):
                         TZ="UTC",
                         BLOODMAIL_NOTIFICATIONS="1",
                         MOCK_CHALLENGE=str(root / "challenge"), MOCK_LOG=str(root / "log"),
-                        MOCK_EVENT=str(root / "event"), MOCK_NOTIFY=str(root / "notify"))
+                        MOCK_EVENT=str(root / "event"), MOCK_NOTIFY=str(root / "notify"),
+                        MOCK_INVITES=str(root / "invites"))
         for name in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR"):
             self.env.pop(name, None)
         (root / "app").mkdir(mode=0o700)
@@ -166,6 +211,135 @@ class CalendarTests(unittest.TestCase):
 
     def login(self):
         self.call("login", "reader@example.test")
+
+    def test_private_invitation_import_update_and_remove(self):
+        self.login()
+        invite = {"mailbox": "imap:0123456789abcdef|guest@example.test", "uid": "meeting@example.test",
+                  "organizer": "host@example.test", "sequence": 2, "answer": "yes",
+                  "title": 'Review "日本語"', "description": "Line one\nLine two", "location": "Room",
+                  "start": "2026-12-28T14:00:00Z", "end": "2026-12-28T15:00:00Z"}
+        request = {"operation": "import-invite", "account": "reader@example.test", "invitation": invite}
+        self.assertEqual(self.job(request, 1)["status"], "saved")
+        writes = [e for e in self.log() if e["method"] in ("POST", "PATCH") and "/events" in e["url"]]
+        self.assertEqual(len(writes), 1)
+        payload = json.loads(writes[0]["body"])
+        self.assertTrue(writes[0]["url"].endswith("/events/import"))
+        self.assertEqual(payload["iCalUID"], invite["uid"])
+        self.assertEqual(payload["organizer"], {"email": invite["organizer"]})
+        self.assertEqual(payload["visibility"], "private")
+        self.assertEqual(payload["attendees"], [{"email": "reader@example.test", "responseStatus": "accepted"}])
+        self.assertEqual(payload["extendedProperties"]["private"]["bloodmailMailbox"], invite["mailbox"])
+        self.assertEqual(payload["description"], invite["description"])
+        invite.update(sequence=3, answer="maybe")
+        self.assertEqual(self.job(request, 2)["status"], "saved")
+        patch = [e for e in self.log() if e["method"] == "PATCH"][-1]
+        self.assertIn("sendUpdates=none", patch["url"])
+        self.assertIn('If-Match: "invite1"', patch["headers"])
+        patch_body = json.loads(patch["body"])
+        self.assertTrue(patch_body["attendeesOmitted"])
+        self.assertEqual(patch_body["attendees"], [{"email": "reader@example.test", "responseStatus": "tentative"}])
+        invite.update(sequence=1, answer="no")
+        self.assertEqual(self.job(request, 3)["status"], "newer")
+        invite.update(sequence=4)
+        self.assertEqual(self.job(request, 4)["status"], "removed")
+        self.assertEqual(json.loads((self.root / "invites").read_text())[0]["status"], "cancelled")
+
+    def test_invitation_import_refuses_ambiguous_or_unowned_copies(self):
+        self.login()
+        invite = {"mailbox": "imap|guest@example.test", "uid": "meeting@example.test",
+                  "organizer": "host@example.test", "sequence": 0, "answer": "no"}
+        request = {"operation": "import-invite", "account": "reader@example.test", "invitation": invite}
+        self.assertEqual(self.job(request, 1)["status"], "absent")
+        existing = {"id": "invite_1", "etag": '"invite1"', "iCalUID": invite["uid"],
+                    "organizer": {"email": invite["organizer"]}}
+        path = self.root / "invites"
+        path.write_text(json.dumps([existing]))
+        self.assertEqual(self.job(request, 2)["status"], "existing")
+        path.write_text(json.dumps([dict(existing, organizer={"email": "other@example.test"})]))
+        self.assertFalse(self.job(request, 3)["ok"])
+        path.write_text(json.dumps([existing, existing]))
+        self.assertFalse(self.job(request, 4)["ok"])
+        path.write_text(json.dumps([existing]))
+        path.write_text(json.dumps([dict(existing, extendedProperties={"private": {
+            "bloodmailMailbox": "imap|another@example.test", "bloodmailSequence": "0"}})]))
+        self.assertEqual(self.job(request, 5)["status"], "existing")
+        path.write_text(json.dumps([dict(existing, extendedProperties={"private": {
+            "bloodmailMailbox": invite["mailbox"], "bloodmailSequence": "0"}})]))
+        self.env["MOCK_INVITE_STALE"] = "1"
+        self.assertFalse(self.job(request, 6)["ok"])
+        del self.env["MOCK_INVITE_STALE"]
+        path.write_text(json.dumps([existing]))
+        self.env["MOCK_INVITE_PAGINATE"] = "1"
+        self.assertFalse(self.job(request, 7)["ok"])
+        writes = [e for e in self.log() if e["method"] in ("POST", "PATCH") and "/events" in e["url"]]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]["method"], "PATCH")
+
+    def test_recurring_invitation_preserves_rule_exclusions_and_targets_exact_instance(self):
+        self.login()
+        invite = {"mailbox": "imap|guest@example.test", "uid": "series@example.test",
+                  "organizer": "host@example.test", "sequence": 1, "answer": "yes",
+                  "title": "Weekly", "start": "2026-12-28T14:00:00Z", "end": "2026-12-28T15:00:00Z",
+                  "scope": "series", "recurrence": "FREQ=WEEKLY;BYDAY=MO;COUNT=4",
+                  "zone": "Europe/Berlin", "exclusions": ["2027-01-04T14:00:00Z"]}
+        request = {"operation": "import-invite", "account": "reader@example.test", "invitation": invite}
+        self.assertEqual(self.job(request, 1)["status"], "saved")
+        master = json.loads((self.root / "invites").read_text())[0]
+        self.assertEqual(master["recurrence"], ["RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4", "EXDATE:20270104T140000Z"])
+        self.assertEqual(master["start"]["timeZone"], "Europe/Berlin")
+        occurrence = dict(invite, scope="occurrence", recurrence="", zone="", exclusions=[],
+                          originalStart="2027-01-11T14:00:00Z", start="2027-01-11T15:00:00Z",
+                          end="2027-01-11T16:00:00Z", sequence=2)
+        request["invitation"] = occurrence
+        self.assertEqual(self.job(request, 2)["status"], "saved")
+        self.assertEqual(json.loads((self.root / "invites").read_text())[0], master)
+        writes = [e for e in self.log() if e["method"] == "PATCH"]
+        self.assertEqual(len(writes), 1)
+        self.assertIn("/events/invite_instance_1?sendUpdates=none", writes[0]["url"])
+        self.assertNotIn("recurrence", json.loads(writes[0]["body"]))
+        self.assertIn('If-Match: "instance1"', writes[0]["headers"])
+        occurrence.update(answer="no", sequence=3)
+        self.assertEqual(self.job(request, 3)["status"], "removed")
+        self.assertEqual(json.loads((self.root / "invites").read_text())[0], master)
+        self.assertEqual(json.loads((self.root / "instance").read_text())["status"], "cancelled")
+
+    def test_occurrence_never_creates_or_changes_a_series_and_scope_must_match(self):
+        self.login()
+        invite = {"mailbox": "imap|guest@example.test", "uid": "series@example.test",
+                  "organizer": "host@example.test", "sequence": 1, "answer": "yes",
+                  "title": "Meeting", "start": "2026-12-28T14:00:00Z", "end": "2026-12-28T15:00:00Z",
+                  "scope": "occurrence", "originalStart": "2026-12-28T14:00:00Z"}
+        request = {"operation": "import-invite", "account": "reader@example.test", "invitation": invite}
+        self.assertFalse(self.job(request, 1)["ok"])
+        invite.update(scope="series", originalStart="", recurrence="FREQ=WEEKLY", zone="UTC")
+        self.assertTrue(self.job(request, 2)["ok"])
+        invite.update(scope="single", recurrence="", zone="")
+        self.assertFalse(self.job(request, 3)["ok"])
+        invite.update(scope="occurrence", originalStart="2026-12-28T14:00:00Z")
+        self.env["MOCK_INVITE_BAD_INSTANCE"] = "1"
+        self.assertFalse(self.job(request, 4)["ok"])
+        del self.env["MOCK_INVITE_BAD_INSTANCE"]
+        self.env["MOCK_INVITE_DUP_INSTANCE"] = "1"
+        self.assertFalse(self.job(request, 5)["ok"])
+        writes = [e for e in self.log() if e["method"] == "PATCH"]
+        self.assertEqual(writes, [])
+
+    def test_all_day_series_and_occurrence_use_civil_dates(self):
+        self.login()
+        invite = {"mailbox": "imap|guest@example.test", "uid": "days@example.test",
+                  "organizer": "host@example.test", "sequence": 1, "answer": "maybe",
+                  "title": "All day", "start": "2026-12-28", "end": "2026-12-29",
+                  "scope": "series", "recurrence": "FREQ=DAILY;COUNT=4",
+                  "exclusions": ["2026-12-30"]}
+        request = {"operation": "import-invite", "account": "reader@example.test", "invitation": invite}
+        self.assertEqual(self.job(request, 1)["status"], "saved")
+        master = json.loads((self.root / "invites").read_text())[0]
+        self.assertEqual(master["recurrence"], ["RRULE:FREQ=DAILY;COUNT=4", "EXDATE;VALUE=DATE:20261230"])
+        self.assertEqual(master["start"], {"date": "2026-12-28"})
+        invite.update(scope="occurrence", recurrence="", exclusions=[], originalStart="2026-12-29",
+                      start="2026-12-29", end="2026-12-30", sequence=2, answer="no")
+        self.assertEqual(self.job(request, 2)["status"], "removed")
+        self.assertEqual(json.loads((self.root / "invites").read_text())[0], master)
 
     def log(self):
         return [json.loads(line) for line in (self.root / "log").read_text().splitlines()]

@@ -137,3 +137,32 @@ test "Calendar invitation retains guest parameters and separate zones" {
     assert event.guests[1].name=="Room^A"
     assert event.guests[1].cutype=="RESOURCE"
 }
+
+test "Invitation retains timezone, duration and exclusion dates" {
+    let events = Vec.new<Invitation>()
+    let data = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/London\r\nBEGIN:STANDARD\r\nDTSTART:19701025T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:abc\r\nDTSTART;TZID=Europe/London:20261225T120000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY\r\nEXDATE;TZID=Europe/London:20261225T120000,20270101T120000\r\nEXDATE;VALUE=DATE:20270108\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    parse_invitations(std.bytes.of_str(data), mut events)
+    assert events.len() == 1
+    let event = events[0]
+    assert event.duration == "PT1H"
+    assert event.timezones.len() == 1
+    assert event.timezones[0].starts_with("BEGIN:VTIMEZONE\r\nTZID:Europe/London")
+    assert event.recurrenceZone == "Europe/London"
+    assert event.exclusions.len() == 3
+    assert event.exclusions[0].zone == "Europe/London"
+    assert event.exclusions[1].value == "20270101T120000"
+    assert event.exclusions[2].zone == ""
+    assert !event.exclusionsInvalid
+}
+
+test "Unsupported recurrence properties prevent a lossy calendar import" {
+    for field in ["EXDATE:20260230T120000", "RDATE:20270101T120000Z", "RRULE:FREQ=DAILY\r\nRRULE:FREQ=WEEKLY",
+                  "RECURRENCE-ID;RANGE=THISANDFUTURE:20261225T120000Z"] {
+        let events = Vec.new<Invitation>()
+        let data = std.text.join(["BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:x\r\n", field.clone(),
+                                  "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"], "")
+        parse_invitations(std.bytes.of_str(data), mut events)
+        assert events.len() == 1
+        assert events[0].exclusionsInvalid
+    }
+}

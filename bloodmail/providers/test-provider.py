@@ -52,6 +52,7 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
             "uploadUrl": self.server.upload_url,
             "downloadUrl": self.server.download_url,
             "capabilities": {"urn:ietf:params:jmap:core":{}, "urn:ietf:params:jmap:mail":{},
+                             **({"urn:stalwart:jmap":{}} if getattr(self.server, "learns_junk", False) else {}),
                              **({} if getattr(self.server, "receive_only", False) else {"urn:ietf:params:jmap:submission":{}})},
             "accounts": {"acct":{"isReadOnly":False,"accountCapabilities":{"urn:ietf:params:jmap:mail":{"emailQuerySortOptions":["receivedAt"]},
                          **({} if getattr(self.server, "receive_only", False) else {"urn:ietf:params:jmap:submission":{}})}}},
@@ -565,6 +566,12 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 self.assertEqual(len(server.uploads), 2)
                 self.assertFalse(any(len(call) == 3 and call[2]["methodCalls"][0][0] == "Email/set"
                                      for call in server.calls))
+                server.calls.clear()
+                unsupported = self.run_cli(["jmap", "action", "spam", "m1"], env)
+                self.assertNotEqual(unsupported.returncode, 0)
+                self.assertIn("cannot learn from Junk", unsupported.stderr)
+                self.assertFalse(any(len(call) == 3 for call in server.calls))
+                server.learns_junk = True
                 for action, expected in [
                     ("read", {"id":"m1", "mailboxIds":{"in":True}, "keywords":{"$seen":True}}),
                     ("unread", {"id":"m1", "mailboxIds":{"in":True}, "keywords":{}}),

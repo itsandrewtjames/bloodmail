@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Offline RSVP tests using only synthetic SMTP and provider fixtures."""
+import base64
+from email import policy
+from email.parser import BytesParser
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent
+IMAP = Path(os.environ.get("RSVP_IMAP_BIN", ROOT / "bloodmail-imap"))
+PROVIDER = Path(os.environ.get("RSVP_PROVIDER_BIN", ROOT.parent / "providers/bloodmail-provider.bin"))
+TLS = runpy.run_path(str(ROOT / "test-cli"))["TLSFixture"]
+INVITE = {"uid": "meeting-1", "method": "REQUEST", "organizer": "mailto:organizer@example.test",
+          "summary": "Lunch, planning", "start": "20261225T120000", "timezone": "Europe/London",
+          "duration": "PT1H", "sequence": "2", "recurrenceId": "20261225T120000",
+          "recurrenceIdZone": "Europe/London",
+          "timezones": ["BEGIN:VTIMEZONE\r\nTZID:Europe/London\r\nBEGIN:STANDARD\r\nDTSTART:19701025T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0000\r\nEND:STANDARD\r\nEND:VTIMEZONE"]}
+
+FAKE_CURL = r'''#!/usr/bin/python3
+import base64, json, sys
+from pathlib import Path
+root = Path(__file__).resolve().parent
+cfg = {}
+for line in sys.stdin.read().splitlines():
+    if " = " in line:
+        key, val = line.split(" = ", 1)
+        if val.startswith('"'): cfg[key] = json.loads(val)
+url, method = cfg["url"], cfg["request"]
+body = cfg.get("data-binary", "")
+def reply(value, status=200):
+    sys.stdout.write(json.dumps(value) + "\n" + str(status))
+    sys.exit()
+if "graph.microsoft.com" in url:
+    if method == "GET" and "/me?" in url:
+        reply({"mail": "me@example.test", "userPrincipalName": "me@example.test"})
+    if method == "POST" and url.endswith("/me/sendMail"):
+        (root / "message.eml").write_bytes(base64.b64decode(body))
+        sys.stdout.write("\n" + ("500" if (root / "reject").exists() else "202"))
+        sys.exit()
+    raise AssertionError(url)
+if method == "GET":
+    reply({"apiUrl": "https://jmap.example.test/api", "uploadUrl": "https://jmap.example.test/upload/{accountId}",
+           "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct"},
+           "capabilities": {"urn:ietf:params:jmap:submission": {}},
+           "accounts": {"acct": {"accountCapabilities": {"urn:ietf:params:jmap:submission": {}}}}})
+if url.endswith("/upload/acct"):
+    data = Path(body[1:]).read_bytes()
+    (root / "message.eml").write_bytes(data)
+    reply({"accountId": "acct", "blobId": "blob1", "size": len(data)})
+name, args, tag = json.loads(body)["methodCalls"][0]
+with (root / "calls").open("a") as f: f.write(json.dumps([name, args]) + "\n")
+if name == "Mailbox/get":
+    result = {"list": [{"id":"dr", "name":"Drafts", "role":"drafts"},
+                       {"id":"se", "name":"Sent", "role":"sent"}]}
+elif name == "Identity/get":
+    result = {"list": [{"id":"identity", "email":"me@example.test"}]}
+elif name == "Email/import":
+    assert args["emails"]["c"]["blobId"] == "blob1"
+    result = {"created": {"c": {"id":"message1"}}}
+elif name == "EmailSubmission/set":
+    assert args["create"]["s"] == {"emailId":"message1", "identityId":"identity"}
+    result = {} if (root / "reject").exists() else {"created":{"s":{"id":"submission1"}}}
+else: raise AssertionError(name)
+reply({"methodResponses": [[name, result, tag]]})
+'''
+
+
+def check_message(raw):
+    message = BytesParser(policy=policy.default).parsebytes(raw)
+    assert message.get_content_type() == "multipart/alternative"
+    assert str(message["From"]) == "me@example.test"
+    assert str(message["To"]) == "organizer@example.test"
+    assert message["Cc"] is None and message["Bcc"] is None
+    plain, calendar = list(message.iter_parts())
+    assert plain.get_content_type() == "text/plain"
+    assert calendar.get_content_type() == "text/calendar"
+    assert calendar.get_param("method") == "REPLY"
+    body = calendar.get_content()
+    for line in ("METHOD:REPLY", "UID:meeting-1", "SEQUENCE:2", "ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.test",
+                 "ORGANIZER:mailto:organizer@example.test", "DURATION:PT1H", "BEGIN:VTIMEZONE",
+                 'RECURRENCE-ID;TZID="Europe/London":20261225T120000'):
+        assert line in body, line
+    assert body.count("ATTENDEE;") == 1
+    assert b"SUMMARY:Lunch\\, planning" in calendar.get_payload(decode=True)
+
+
+class RsvpTests(unittest.TestCase):
+    def format(self, invite=None, answer="yes", account="me@example.test"):
+        request = {"accountAddress": account, "answer": answer, "invite": INVITE if invite is None else invite}
+        return subprocess.run([str(IMAP), "rsvp-format"], input=json.dumps(request), text=True,
+                              capture_output=True, timeout=10)
+
+    def test_format_answers_and_folding(self):
+        for answer, partstat in [("yes", "ACCEPTED"), ("maybe", "TENTATIVE"), ("no", "DECLINED")]:
+            result = self.format(dict(INVITE, summary="雪" * 100), answer)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            outgoing = json.loads(result.stdout)
+            calendar = outgoing["calendar"]["text"]
+            self.assertIn("PARTSTAT=" + partstat, calendar)
+            self.assertTrue(all(len(line.encode()) <= 75 for line in calendar.split("\r\n")))
+            self.assertEqual(outgoing["fromAddress"], "me@example.test")
+            self.assertEqual(outgoing["recipient"], "organizer@example.test")
+
+    def test_rejects_invalid_and_unsafe_invitations(self):
+        for invite in [dict(INVITE, method="CANCEL"), dict(INVITE, status="CANCELLED"),
+                       dict(INVITE, organizer="mailto:me@example.test"),
+                       dict(INVITE, organizer="x@example.test\r\nBcc: evil@example.test"),
+                       dict(INVITE, start="20260230T120000"), dict(INVITE, timezone="X\r\nATTENDEE:evil"),
+                       dict(INVITE, timezones=["BEGIN:VTIMEZONE\r\nTZID:x\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT"]),
+                       dict(INVITE, sequence="-1")]:
+            result = self.format(invite)
+            self.assertNotEqual(result.returncode, 0, invite)
+            self.assertEqual(result.stdout, "")
+        self.assertNotEqual(self.format(answer="unknown").returncode, 0)
+
+    def test_smtp_preserves_calendar_and_checks_sender(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outgoing = json.loads(self.format().stdout)
+            server = TLS(tmp, "smtp")
+            env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "SSL_CERT_FILE": server.cert,
+                   "BLOODMAIL_SMTP_HOST": "localhost", "BLOODMAIL_SMTP_PORT": str(server.port),
+                   "BLOODMAIL_SMTP_USER": "me", "BLOODMAIL_SMTP_PASSWORD": "synthetic",
+                   "BLOODMAIL_SMTP_FROM": "me@example.test"}
+            result = subprocess.run([str(IMAP), "send"], input=json.dumps(outgoing), text=True,
+                                    capture_output=True, env=env, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            check_message(server.message)
+            self.assertEqual([x for x in server.commands if x.startswith("RCPT TO:")],
+                             ["RCPT TO:<organizer@example.test>"])
+            outgoing["fromAddress"] = "other@example.test"
+            result = subprocess.run([str(IMAP), "send"], input=json.dumps(outgoing), text=True,
+                                    capture_output=True, env=env, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_graph_and_jmap_submission(self):
+        outgoing = json.loads(self.format().stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            curl = root / "curl"
+            curl.write_text(FAKE_CURL)
+            curl.chmod(0o755)
+            env = {"PATH": tmp + ":/usr/bin:/bin", "HOME": tmp, "BLOODMAIL_GRAPH_TOKEN": "synthetic",
+                   "BLOODMAIL_JMAP_TOKEN": "synthetic", "BLOODMAIL_JMAP_URL": "https://jmap.example.test/session"}
+            for provider in ("graph", "jmap"):
+                with self.subTest(provider=provider):
+                    result = subprocess.run([str(PROVIDER), provider, "send"], input=json.dumps(outgoing),
+                                            text=True, capture_output=True, env=env, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), {"accepted": True})
+                    check_message((root / "message.eml").read_bytes())
+                    (root / "reject").touch()
+                    result = subprocess.run([str(PROVIDER), provider, "send"], input=json.dumps(outgoing),
+                                            text=True, capture_output=True, env=env, timeout=30)
+                    self.assertNotEqual(result.returncode, 0)
+                    (root / "reject").unlink()
+            calls = [json.loads(x)[0] for x in (root / "calls").read_text().splitlines()]
+            self.assertIn("Email/import", calls)
+            self.assertIn("EmailSubmission/set", calls)
+            outgoing["fromAddress"] = "wrong@example.test"
+            for provider in ("graph", "jmap"):
+                result = subprocess.run([str(PROVIDER), provider, "send"], input=json.dumps(outgoing),
+                                        text=True, capture_output=True, env=env, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_worker_publishes_only_confirmed_supported_sends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "worker"
+            shutil.copy(ROOT.parent / "worker", worker)
+            (root / "imap").mkdir()
+            (root / "imap/bloodmail-imap").symlink_to(IMAP)
+            sender = root / "run-linux"
+            sender.write_text("""#!/bin/sh
+set -eu
+[ "$2" = send ]
+cat > "$XDG_DATA_HOME/captured"
+[ ! -f "$XDG_DATA_HOME/reject" ] || exit 6
+printf '{"accepted":true}'
+""")
+            sender.chmod(0o755)
+            data = root / "data"
+            jobs = data / "bloodmail"
+            jobs.mkdir(parents=True)
+            env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "XDG_DATA_HOME": str(data)}
+
+            def run(account, reject=False):
+                for item in jobs.iterdir():
+                    item.unlink()
+                (jobs / "job-1.request").write_text(json.dumps({
+                    "accountAddress": "me@example.test", "answer": "yes", "invite": INVITE}))
+                if reject:
+                    (data / "reject").touch()
+                return subprocess.run([str(worker), "1", "rsvp", account], env=env, timeout=10)
+
+            result = run("imap:0123456789abcdef")
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(json.loads((jobs / "job-1.ready").read_text()), {"confirmed": True})
+            self.assertEqual(json.loads((data / "captured").read_text())["recipient"], "organizer@example.test")
+            result = run("imap:0123456789abcdef", reject=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((jobs / "job-1.failed").exists())
+            self.assertFalse((jobs / "job-1.ready").exists())
+            result = run("hey")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((jobs / "job-1.failed").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -203,9 +203,29 @@ fn finish_changes(mut s:State,ready:str,ok:bool,now:i64) needs {std.sys.Fs} {
         let spam= !before.batch.items.is_empty()
         for change in before.batch.items {if change.verb!="spam" {spam=false}}
         s.notice=if result.stale {"Confirmed ${result.count} of ${result.total}. Refresh affected folders to reconcile moved messages."}
-            else if spam && result.count==result.total {"Reported as spam"}
+            else if spam && result.count==result.total {spam_completion(before.batch)}
             else if result.count==result.total {"Updated ${result.count} on server"} else {"Confirmed ${result.count} of ${result.total}. Refresh before retrying."}
     }
+}
+
+fn spam_completion(changes:Changes) -> str {
+    if changes.items.is_empty() {return ""}
+    for item in changes.items {
+        if item.verb!="spam" {return ""}
+        if !item.account.starts_with("gmail:") && item.account!="hey" && !is_jmap(item.account) {return "Moved to Spam"}
+    }
+    "Reported as spam"
+}
+
+test "spam feedback distinguishes reporting from folder moves" {
+    let gmail=Change {account:"gmail:ada@example.test",id:"1",verb:"spam"}
+    let jmap=Change {account:"jmap:0123456789abcdef",id:"2",verb:"spam"}
+    assert spam_completion(Changes {items:[gmail.clone(),jmap.clone(),Change {account:"hey",..gmail.clone()}]})=="Reported as spam"
+    for account in ["imap","outlook","graph","imap:0123456789abcdef"] {
+        assert spam_completion(Changes {items:[gmail.clone(),Change {account:account.clone(),..jmap.clone()}]})=="Moved to Spam"
+    }
+    assert spam_completion(Changes {}).is_empty()
+    assert spam_completion(Changes {items:[Change {verb:"trash",..gmail.clone()}]}).is_empty()
 }
 
 test "provider undo depends on the source folder and identifier lifetime" {

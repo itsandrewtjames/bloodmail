@@ -98,6 +98,11 @@ case "$2" in
     unsubscribe)
         ./providers/bloodmail-provider unsubscribe <"$path.request" | jq -ce 'select(.accepted==true)' >"$path.tmp"
         rm -f "$path.request" ;;
+    rsvp)
+        [[ $kind == imap || $kind == outlook || $kind == graph || $kind == jmap ]] || exit 2
+        ./imap/bloodmail-imap rsvp-format <"$path.request" | "${provider[@]}" send |
+            jq -ce 'select(.accepted==true or .ok==true) | {confirmed:true}' >"$path.tmp"
+        rm -f "$path.request" ;;
     setup)
         [[ $kind == imap || $kind == jmap ]] || exit 2
         ./account-helper setup "$account" < "$path.request"

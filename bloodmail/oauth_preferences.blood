@@ -1,0 +1,89 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct OAuthPortPreferences { port:i64=-1 }
+
+fn oauth_port_valid(port:i64) -> bool {port==0 || (port>=1024 && port<=65535)}
+
+fn oauth_port_path() -> Option<str> needs {std.sys.Env} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    .Some(std.path.join(dir,"oauth-settings.json"))
+}
+
+fn oauth_port_read() -> Option<i64> needs {std.sys.Env,std.sys.Fs} {
+    let .Some(path)=oauth_port_path() else {return .Some(0)}
+    try {
+        if !std.sys.Fs.exists(path)? {return .Some(0)}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,4096)?
+        let prefs=std.json.decode<OAuthPortPreferences>(bytes.to_str()?)?
+        if !oauth_port_valid(prefs.port) {return .None}
+        .Some(prefs.port)
+    } catch {_=>.None}
+}
+
+fn oauth_port_parse(value:str) -> Option<i64> {
+    let text=value.trim()
+    if text.is_empty() {return .Some(0)}
+    if text.len()>5 {return .None}
+    for i in 0..text.len() {if text.byte(i)<48 || text.byte(i)>57 {return .None}}
+    let port=try {std.num.parse_i64(text)?} catch {_=>return .None}
+    if port<1024 || !oauth_port_valid(port) {return .None}
+    .Some(port)
+}
+
+fn oauth_settings_open(mut s:State) needs {std.sys.Env,std.sys.Fs} {
+    let .Some(port)=oauth_port_read() else {
+        s.oauth_port.set("")
+        s.notice="The saved sign-in port could not be read. Save a port to replace it."
+        return
+    }
+    s.oauth_port.set(if port==0 {""} else {"${port}"})
+}
+
+fn oauth_settings_option(mut s:State,action:str) needs {std.sys.Env,std.sys.Fs} {
+    if s.panel!="Preferences" {return}
+    if action=="Default OAuth port" {s.oauth_port.set("9481");return}
+    if action=="Automatic OAuth port" {s.oauth_port.set("");return}
+    if action!="Save OAuth port" {return}
+    let .Some(port)=oauth_port_parse(s.oauth_port.value) else {
+        s.notice="Enter a port from 1024 to 65535, or leave it blank for automatic."
+        return
+    }
+    let .Some(path)=oauth_port_path() else {s.notice="Sign-in settings are unavailable.";return}
+    let ok=try {std.sys.Fs.write_atomic(path,std.bytes.of_str(std.json.encode(OAuthPortPreferences {port})))?;true} catch {_=>false}
+    if !ok {s.notice="The sign-in port could not be saved.";return}
+    s.oauth_port.set(if port==0 {""} else {"${port}"})
+    s.notice="Sign-in port saved."
+}
+
+test "OAuth ports accept automatic or a valid unprivileged decimal port" {
+    assert oauth_port_parse("")==.Some(0)
+    assert oauth_port_parse(" 9481 ")==.Some(9481)
+    assert oauth_port_parse("1024")==.Some(1024)
+    assert oauth_port_parse("65535")==.Some(65535)
+    for value in ["0","1023","65536","-1","+9481","9.481","abc","999999"] {
+        assert oauth_port_parse(value).is_none()
+    }
+}
+
+test "OAuth settings only save valid choices" {
+    provide {std.sys.Host} {
+        let dir=std.r#test.TempDir.with_prefix("bloodmail_oauth_ports")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {std.sys.Env.Test} {
+            std.sys.Env.Test.set("BLOODMAIL_DIR",dir.path())
+            let s=State {theme:dark_palette(),path:"unused",mail:Mailbox {},panel:"Preferences"}
+            assert oauth_port_read()==.Some(0)
+            oauth_settings_open(mut s)
+            oauth_settings_option(mut s,"Default OAuth port")
+            oauth_settings_option(mut s,"Save OAuth port")
+            assert oauth_port_read()==.Some(9481)
+            s.oauth_port.set("80")
+            oauth_settings_option(mut s,"Save OAuth port")
+            assert oauth_port_read()==.Some(9481)
+            oauth_settings_option(mut s,"Automatic OAuth port")
+            oauth_settings_option(mut s,"Save OAuth port")
+            assert oauth_port_read()==.Some(0)
+        }
+    }
+}

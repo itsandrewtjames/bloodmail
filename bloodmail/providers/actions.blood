@@ -82,6 +82,35 @@ fn mailbox_role(boxes: Vec<Mailbox>, role: str) -> Option<str> {
     .None
 }
 
+// Match the upstream providers known to train their junk filter.
+fn jmap_learns_junk(raw: str, account: str, api: str) -> bool {
+    let cursor=std.json.Cursor.new(std.bytes.of_str(raw))
+    let global=try {cursor.field("capabilities")?.field("urn:stalwart:jmap")?.kind()? == .Object} catch {_=>false}
+    let scoped=try {cursor.field("accounts")?.field(account)?.field("accountCapabilities")?.field("urn:stalwart:jmap")?.kind()? == .Object} catch {_=>false}
+    if global || scoped {return true}
+    let .Some(authority)=origin(api) else {return false}
+    let tail=authority[8..authority.len()].clone()
+    let host_port=tail.split(":")
+    if host_port.len()>2 || host_port.is_empty() {return false}
+    if host_port.len()==2 {
+        if host_port[1].is_empty() {return false}
+        for i in 0..host_port[1].len() {if host_port[1].byte(i)<48 || host_port[1].byte(i)>57 {return false}}
+    }
+    ascii_lower(host_port[0]).ends_with(".fastmail.com")
+}
+
+test "JMAP spam reporting requires a recognized server or account capability" {
+    let plain="{\"capabilities\":{},\"accounts\":{\"a\":{\"accountCapabilities\":{}},\"b\":{\"accountCapabilities\":{\"urn:stalwart:jmap\":{}}}}}"
+    let global="{\"capabilities\":{\"urn:stalwart:jmap\":{}},\"accounts\":{}}"
+    assert !jmap_learns_junk(plain,"a","https://mail.example.test/api")
+    assert jmap_learns_junk(plain,"b","https://mail.example.test/api")
+    assert jmap_learns_junk(global,"a","https://mail.example.test/api")
+    assert jmap_learns_junk(plain,"a","https://API.FASTMAIL.COM:443/api")
+    for url in ["https://fastmail.com.evil.test/api","https://evilfastmail.com/api","https://example.test/api.fastmail.com","https://api.fastmail.com@evil.test/api","http://api.fastmail.com/api"] {
+        assert !jmap_learns_junk(plain,"a",url)
+    }
+}
+
 fn jmap_action(action: str, id: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let url = std.sys.Env.var("BLOODMAIL_JMAP_URL") ?? ""
     let token = std.sys.Env.var("BLOODMAIL_JMAP_TOKEN") ?? ""
@@ -91,6 +120,10 @@ fn jmap_action(action: str, id: str) -> u8 needs { std.sys.Env, std.sys.Process,
     if (origin(session.apiUrl) ?? "") != base { return failed() }
     let .Some(account) = session.primaryAccounts.lookup("urn:ietf:params:jmap:mail") else { return failed() }
     if !jmap_session_matches(raw_session, account) { return failed() }
+    if action=="spam" && !jmap_learns_junk(raw_session,account,session.apiUrl) {
+        std.sys.Stdio.eprintln("This JMAP account cannot learn from Junk.")
+        return failed()
+    }
     let args = std.text.join([
         "{\"accountId\":", std.json.encode(account), ",\"ids\":[", std.json.encode(id),
         "],\"properties\":[\"id\",\"mailboxIds\",\"keywords\"]}"

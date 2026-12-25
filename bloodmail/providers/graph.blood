@@ -259,10 +259,14 @@ fn graph_sync_box(id: str) -> Option<Messages> needs { std.sys.Env, std.sys.Proc
 }
 
 @derive(std.Json)
+struct CalendarReplyPart { method: str = "", text: str = "" }
+
+@derive(std.Json)
 struct SendInput {
     fromAddress:str="",replyTo:str="",inReplyTo:str="",references:str="",threadId:str="",
     recipient: str = "", subject: str = "", body: str = "", htmlBody: str = "", cc: str = "", bcc: str = "",
     attachments: Vec<str> = [], draftId: str = ""
+    calendar: Option<CalendarReplyPart> = .None
 }
 
 fn valid_address(address: str) -> bool {
@@ -297,6 +301,8 @@ fn graph_send_using(auth:Option<GraphAuth>) -> u8 needs { std.sys.Env, std.sys.P
         if n == 0 { break }
     }
     let input = try { std.json.decode<SendInput>(bytes.to_str()?)? } catch { _ => return 2 }
+    if input.calendar is .Some(part) && (part.method != "REPLY" || part.text.len() > 131072 ||
+        !input.htmlBody.is_empty() || !input.attachments.is_empty()) { return 2 }
     if input.recipient.is_empty() || input.subject.contains("\r") || input.subject.contains("\n") { return 2 }
     let .Some(to) = graph_recipients(input.recipient) else { return 2 }
     let .Some(cc) = graph_recipients(input.cc) else { return 2 }
@@ -306,6 +312,13 @@ fn graph_send_using(auth:Option<GraphAuth>) -> u8 needs { std.sys.Env, std.sys.P
     if auth is .Some(outlook) { return outlook_graph_send(outlook, input, files) }
     let token=if auth is .Some(outlook) {microsoft_refresh(outlook)} else {graph_token()}
     let .Some(token) = token else { std.sys.Stdio.eprintln("Graph sign-in is unavailable."); return 4 }
+    if input.calendar.is_some() {
+        if !valid_address(input.fromAddress) || !graph_identity_matches(token, ascii_lower(input.fromAddress)) { return 4 }
+        let .Some(message) = calendar_reply_mime(input, input.fromAddress) else { return 2 }
+        if outlook_graph_submit(token, message) { return emit("{\"accepted\":true}") }
+        std.sys.Stdio.eprintln("Send unconfirmed. Check Sent Items before retrying.")
+        return 6
+    }
     let content_type = if input.htmlBody.is_empty() { "Text" } else { "HTML" }
     let content = if input.htmlBody.is_empty() { input.body } else { input.htmlBody }
     let body = std.text.join([

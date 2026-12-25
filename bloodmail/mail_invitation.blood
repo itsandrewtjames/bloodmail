@@ -1,0 +1,187 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct MailRsvpRequest {accountAddress:str,answer:str,invite:AttachmentEvent}
+
+@derive(std.Json)
+struct MailRsvpReceipt {confirmed:bool=false}
+
+struct MailRsvp {
+    index:u64, account:str, message:str, request:MailRsvpRequest,
+    target:str="", previous:str=""
+}
+
+fn mail_invited_address(s:State,event:AttachmentEvent) -> Option<str> {
+    let account=s.attachments.account
+    if !(is_imap(account) || is_outlook(account) || is_graph(account) || is_jmap(account)) ||
+        !s.accounts.contains(account) || s.offline.contains(account) || s.receive_only.contains(account) {return .None}
+    let organizer=invite_address(event.organizer)
+    if !contact_email_valid(organizer) || event.uid.trim().is_empty() || event.uid.len()>1024 ||
+       event.uid.contains("\n") || event.uid.contains("\r") || event.uid.contains("\0") ||
+       invite_wall(event.start).is_none() {return .None}
+    let method=lower(event.method)
+    if method!="request" && method!="cancel" {return .None}
+    let own=Set.new<str>()
+    for profile in s.profile_names {if profile.id==account {own.insert(lower(profile.address))}}
+    if is_jmap(account) {
+        let aliases=s.known_senders.get_cloned(account) ?? []
+        for alias in aliases {own.insert(lower(alias.email))}
+    }
+    if own.contains(organizer) {return .None}
+    let chosen=""
+    for raw in event.attendees {
+        let address=invite_address(raw)
+        if !own.contains(address) || !contact_email_valid(address) {continue}
+        if !chosen.is_empty() {return .None}
+        chosen=address
+    }
+    if chosen.is_empty() {.None} else {.Some(chosen)}
+}
+
+// Keep only the response, keyed by the exact message and event revision.
+// A missing or unreadable receipt never permits a calendar-only retry.
+fn mail_rsvp_path(review:MailRsvp) -> Option<str> needs {std.sys.Env} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    let parts:Vec<str>=[review.account.clone(),review.message.clone(),review.request.accountAddress.clone(),std.json.encode(review.request.invite)]
+    let digest=std.crypto.sha256(std.bytes.of_str(std.json.encode(parts)))
+    let hex=""
+    for byte in digest {std.text.push_hex_u64(mut hex,byte.to_u64(),2)}
+    .Some(std.path.join(dir,"rsvp-${hex}.response"))
+}
+
+fn mail_rsvp_prior(review:MailRsvp) -> str needs {std.sys.Env,std.sys.Fs} {
+    let .Some(path)=mail_rsvp_path(review) else {return ""}
+    let value=try {std.sys.Fs.read_regular_bounded_nofollow(path,16)?.to_str()?} catch {_=>return ""}
+    if value=="yes" || value=="maybe" || value=="no" || value=="pending" {value} else {""}
+}
+
+fn mail_rsvp_record(review:MailRsvp,answer:str) -> bool needs {std.sys.Env,std.sys.Fs} {
+    let .Some(path)=mail_rsvp_path(review) else {return false}
+    let file=try {std.sys.AtomicFile.create(path,384)?} catch {_=>return false}
+    try {file.write_all(std.bytes.of_str(answer))?} catch {_=>{file.abort();return false}}
+    try {file.commit()?;true} catch {_=>false}
+}
+
+fn mail_rsvp_review(mut s:State,i:u64) needs {std.sys.Env,std.sys.Fs} {
+    if i>=s.attachments.events.len() || !s.job.is_empty() || s.detached {return}
+    let event=s.attachments.events[i]
+    let .Some(address)=mail_invited_address(s,event) else {return}
+    let account=s.attachments.account.clone()
+    let cancelled=lower(event.method)=="cancel" || lower(event.status)=="cancelled"
+    let target=calendar_invitation_target_read(account) ?? ""
+    let review=MailRsvp {index:i,account,message:s.attachments.identity.clone(),target,
+        request:MailRsvpRequest {accountAddress:address,answer:if cancelled {"cancel"} else {""},invite:event.clone()}}
+    review.previous=mail_rsvp_prior(review)
+    s.attachments.mailReview=.Some(move review)
+    s.attachments.notice=""
+}
+
+fn mail_rsvp_current(s:State,review:MailRsvp) -> bool {
+    if s.attachments.account!=review.account || s.attachments.identity!=review.message ||
+        review.index>=s.attachments.events.len() || s.detached {return false}
+    let event=s.attachments.events[review.index]
+    std.json.encode(event)==std.json.encode(review.request.invite) &&
+        mail_invited_address(s,event)==.Some(review.request.accountAddress.clone())
+}
+
+fn mail_rsvp_copy(mut s:State,review:MailRsvp,answer:str) needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if review.target.is_empty() {return}
+    if google_invite_save_start(mut s,review.request.invite,review.account,review.request.accountAddress,answer,review.message,review.target) {
+        s.attachments.responseNote="Updating the private calendar copy…"
+    } else {
+        s.attachments.responseNote="Calendar copy unavailable. Check the destination and event time."
+    }
+}
+
+fn mail_rsvp_confirm(mut s:State,copyOnly:bool) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let .Some(review)=s.attachments.mailReview.clone() else {return}
+    if !s.job.is_empty() || s.pending.is_some() || !s.inviteSave.token.is_empty() {s.attachments.notice="Wait for the current operation.";return}
+    if !mail_rsvp_current(s,review) || mail_rsvp_prior(review)!=review.previous ||
+        (calendar_invitation_target_read(review.account) ?? "")!=review.target {
+        s.attachments.notice="The invitation or calendar settings changed. Review again."
+        s.attachments.mailReview=.None
+        return
+    }
+    let answer=review.request.answer
+    let event=review.request.invite
+    let cancelled=lower(event.method)=="cancel" || lower(event.status)=="cancelled"
+    if copyOnly {
+        if review.target.is_empty() || (!cancelled && (review.previous.is_empty() || review.previous=="pending")) {return}
+        s.attachments.responseIndex=.Some(review.index)
+        mail_rsvp_copy(mut s,review,if cancelled {"cancel"} else {review.previous})
+        s.attachments.mailReview=.None
+        return
+    }
+    if cancelled || (answer!="yes" && answer!="no" && answer!="maybe") || review.previous=="pending" || answer==review.previous {return}
+    if !mail_rsvp_record(review,"pending") {s.attachments.notice="Could not record the reply. Nothing sent.";return}
+    s.rsvp=.Some(review.clone())
+    if !launch(mut s,"rsvp",review.account) {
+        let _=mail_rsvp_record(review,review.previous)
+        s.rsvp=.None
+        s.attachments.notice="Could not start the reply."
+        return
+    }
+    s.attachments.mailReview=.None
+    s.attachments.responseIndex=.Some(review.index)
+    s.attachments.responseNote="Waiting for the mail provider…"
+}
+
+fn finish_mail_rsvp(mut s:State,path:str,ok:bool) needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    let .Some(review)=s.rsvp.clone() else {return}
+    s.rsvp=.None
+    let confirmed=ok && s.job_account==review.account && (try {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,4096)?.to_str()?
+        std.json.decode<MailRsvpReceipt>(raw)?.confirmed
+    } catch {_=>false})
+    let answer=review.request.answer
+    let saved=confirmed && mail_rsvp_record(review,answer)
+    s.notice=if saved {"RSVP sent · ${answer}"} else if confirmed {"Reply sent. Could not save the confirmation."} else {"Reply unconfirmed. Check Sent before retrying."}
+    if !mail_rsvp_current(s,review) {return}
+    s.attachments.responseIndex=.Some(review.index)
+    s.attachments.responseNote=s.notice.clone()
+    if saved {mail_rsvp_copy(mut s,review,answer)}
+}
+
+fn mail_rsvp_view(reply:MailRsvp,mut v:ui.View<Msg>,text:ui.StyleId,hint:ui.StyleId,button:ui.StyleId,active:ui.StyleId) {
+    let r=reply.request
+    let cancelled=lower(r.invite.method)=="cancel" || lower(r.invite.status)=="cancelled"
+    let destination=if reply.target.starts_with("gcal:") {reply.target[5..].clone()} else {""}
+    if cancelled {
+        v.text_box("cancelled","The organizer cancelled this event. No reply will be sent.",.Fill,.Hug,text)
+    } else {
+        v.text_box("from","From    ${r.accountAddress}",.Fill,.Hug,text)
+        v.text_box("to","To    ${invite_address(r.invite.organizer)}",.Fill,.Hug,text)
+    }
+    if !destination.is_empty() {v.text_box("copy","Private calendar copy    ${destination}",.Fill,.Hug,hint)}
+    if !cancelled && reply.previous=="pending" {
+        v.text_box("uncertain","Previous response unconfirmed. Check your Sent folder.",.Fill,.Hug,hint)
+    } else if !cancelled {
+        if !reply.previous.is_empty() {v.text_box("sent","Last response    ${reply.previous}",.Fill,.Hug,hint)}
+        v.row("answers",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+            for answer in ["yes","maybe","no"] {
+                v.button_box(answer,match answer {"yes"=>"Yes","maybe"=>"Maybe",_=>"No"},.Fill,.Hug,if r.answer==answer {active} else {button},.Parts(.MailReply(answer.clone())))
+            }
+        }
+        if !r.answer.is_empty() && r.answer!=reply.previous {
+            v.button_box("confirm-mail","Send ${r.answer} to organizer",.Fill,.Hug,active,.Parts(.MailConfirm(false)))
+        }
+    }
+    if !destination.is_empty() && (cancelled || (!reply.previous.is_empty() && reply.previous!="pending" && r.answer.is_empty())) {
+        v.button_box("calendar-only",if cancelled || reply.previous=="no" {"Remove saved event"} else {"Save or update calendar copy"},.Fill,.Hug,button,.Parts(.MailConfirm(true)))
+    }
+    v.button_box("cancel-response","Back",.Fill,.Hug,button,.Parts(.CancelInvite))
+}
+
+test "email RSVP requires one invited sending identity and the same message revision" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},accounts:["imap"],profile_names:[ProfileName {id:"imap",address:"me@example.org",title:"Personal"}]}
+    let event=AttachmentEvent {uid:"event-1",start:"20261225T130000Z",method:"REQUEST",organizer:"mailto:other@example.org",attendees:["mailto:me@example.org"]}
+    s.attachments=AttachmentState {identity:"message-1",account:"imap",events:[event.clone()]}
+    let reply=MailRsvp {index:0,account:"imap",message:"message-1",request:MailRsvpRequest {answer:"yes",invite:event.clone(),accountAddress:"me@example.org"}}
+    assert mail_rsvp_current(s,reply)
+    s.attachments.events[0].sequence="2"
+    assert !mail_rsvp_current(s,reply)
+    event.attendees.push("mailto:ME@example.org")
+    assert mail_invited_address(s,event).is_none()
+    event.attendees=["mailto:stranger@example.org"]
+    assert mail_invited_address(s,event).is_none()
+}

@@ -1,0 +1,81 @@
+namespace bloodmail
+
+fn reader_undrawn(code: u64) -> bool {
+    code == 0x00AD || code == 0x034F || code == 0x061C || code == 0x180E ||
+        (code >= 0x200B && code <= 0x200F) || (code >= 0x2060 && code <= 0x2064) || code == 0xFEFF
+}
+
+fn reader_plain_text(text: str) -> str {
+    let normalized = ""
+    let at = 0u64
+    let visible = false
+    while at < text.len() {
+        let (code, next) = direction_code(text, at)
+        if code == 13 {
+            normalized.push("\n")
+            at = if next < text.len() && text.byte(next) == 10 { next + 1 } else { next }
+            visible = false
+        } else {
+            let joiner = false
+            if (code == 0x200C || code == 0x200D) && visible && next < text.len() {
+                let (following, _) = direction_code(text, next)
+                joiner = !direction_space(following) && !reader_undrawn(following)
+            }
+            if !reader_undrawn(code) || joiner {
+                normalized.push(text[at..next])
+                if !joiner { visible = !direction_space(code) }
+            }
+            at = next
+        }
+    }
+    let result = ""
+    let start = 0u64
+    let at = 0u64
+    let nonblank = false
+    let breaks = 0u64
+    while at < normalized.len() {
+        let (code, next) = direction_code(normalized, at)
+        if code == 10 {
+            if nonblank {
+                result.push(normalized[start..at])
+                breaks = 0
+            }
+            if breaks < 2 { result.push("\n"); breaks += 1 }
+            start = next
+            nonblank = false
+        } else if !direction_space(code) { nonblank = true }
+        at = next
+    }
+    if nonblank { result.push(normalized[start..normalized.len()]) }
+    let first = 0u64
+    let last = 0u64
+    let at = 0u64
+    let found = false
+    while at < result.len() {
+        let (code, next) = direction_code(result, at)
+        if !direction_space(code) {
+            if !found { first = at; found = true }
+            last = next
+        }
+        at = next
+    }
+    if !found { "" } else { result[first..last].clone() }
+}
+
+test "Plain reader removes invisible padding and collapses blank lines" {
+    let joiner=std.text.from_scalar(0x034Fu32)
+    let soft=std.text.from_scalar(0x00ADu32)
+    let zero=std.text.from_scalar(0x200Bu32)
+    let bom=std.text.from_scalar(0xFEFFu32)
+    let input=std.text.join(["  Lead",joiner," ",soft,"\r\n \t\r\n\r\n\r\nBody.  "],"")
+    assert reader_plain_text(input) == "Lead \n\nBody."
+    assert reader_plain_text("a\r  b\r\nc") == "a\n  b\nc"
+    assert reader_plain_text("Name  Jane") == "Name  Jane"
+    assert reader_plain_text("un​subscribe") == "unsubscribe"
+    assert reader_plain_text(std.text.join([zero,bom," \n\t"],"")) == ""
+    assert reader_plain_text("שלום\n  世界\n\nNext") == "שלום\n  世界\n\nNext"
+    let zwj=std.text.from_scalar(0x200Du32)
+    let zwnj=std.text.from_scalar(0x200Cu32)
+    let joined=std.text.join(["👩",zwj,"💻 می",zwnj,"روم"],"")
+    assert reader_plain_text(joined) == joined
+}

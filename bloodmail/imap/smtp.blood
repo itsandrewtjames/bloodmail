@@ -245,7 +245,9 @@ fn send_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio, std.sys.C
     let input = try { std.sys.Stdio.read_all_bytes(20971520)? } catch { _ => return failure("Cannot read outgoing message.") }
     let json = try { input.to_str()? } catch { _ => return failure("Outgoing message must be UTF-8 JSON.") }
     let outgoing = try { std.json.decode<Outgoing>(json)? } catch { _ => return failure("Invalid outgoing message JSON.") }
-    if outgoing.calendar is .Some(part) && (part.method != "REPLY" || part.text.len() > 131072 || !outgoing.htmlBody.is_empty()) {
+    if outgoing.calendar is .Some(part) && (part.method != "REPLY" || part.text.is_empty() || part.text.len() > 131072 ||
+        !outgoing.htmlBody.is_empty() || !outgoing.cc.is_empty() || !outgoing.bcc.is_empty() ||
+        !outgoing.replyTo.is_empty() || !outgoing.attachments.is_empty() || !address_valid(outgoing.recipient)) {
         return failure("Invalid calendar reply.")
     }
     if !no_controls(outgoing.subject) || outgoing.subject.len() > 8192 || outgoing.body.len() + outgoing.htmlBody.len() > 16777216 {
