@@ -164,6 +164,11 @@ mode = os.environ["FAKE_MODE"]
 if mode == "lost":
     sys.exit(1)
 if operation == "send":
+    cache = json.loads((base / "mail.json").read_text())
+    staged = [m for m in cache["messages"] if m.get("sendToken") == token]
+    assert len(staged) == 1 and staged[0]["folder"] == "Drafts"
+    assert staged[0]["account"] == account and staged[0]["body"] == request["body"]
+    assert Path(str(job) + ".request").stat().st_mode & 0o077 == 0
     receipt = {} if mode == "empty" else {"messages": ["invalid"]} if mode == "invalid" else {"messages": []}
     Path(str(job) + ".ready").write_text(json.dumps(receipt))
     sys.exit(0)
@@ -285,6 +290,160 @@ Path(str(job) + ".ready").write_text(json.dumps(receipt))
         self.root.chmod(0o755)
         self.cli("trash", "m1", "--account", "me@example.org", "--confirm", "--json", ok=False)
         self.assertFalse((self.root / "worker-log").exists())
+
+    def test_send_previews_stdin_without_writes_or_worker(self):
+        self.fake_worker()
+        attachment = self.base / "report.txt"
+        attachment.write_text("synthetic file")
+        before = self.cache.read_bytes()
+        result = self.data("send", "--account", "me@example.org", "--to", "Ada@example.org",
+                           "--to", "ada@example.org", "--cc", "cc@example.org",
+                           "--bcc", "hidden@example.org", "--subject", "Quarterly",
+                           "--attach", str(attachment), data="private synthetic body\n")
+        self.assertTrue(result["dryRun"])
+        self.assertFalse(result["executed"])
+        self.assertEqual(result["from"], "me@example.org")
+        self.assertEqual(result["to"], ["Ada@example.org"])
+        self.assertEqual(result["cc"], ["cc@example.org"])
+        self.assertEqual(result["bcc"], ["hidden@example.org"])
+        self.assertEqual(result["body"], "private synthetic body\n")
+        self.assertEqual(result["attachments"], [{"name": "report.txt", "size": 14}])
+        self.assertEqual(self.cache.read_bytes(), before)
+        self.assertFalse((self.root / "worker-log").exists())
+        self.assertEqual(list(self.root.glob("job-*")), [])
+
+    def test_confirmed_send_stages_then_reconciles_native_sent_record(self):
+        self.fake_worker()
+        data = json.loads(self.cache.read_text())
+        data["futureMetadata"] = {"keep": True}
+        self.cache.write_text(json.dumps(data))
+        result = self.data("send", "--account", "me@example.org", "--to", "to@example.org",
+                           "--bcc", "hidden@example.org", "--subject", "private subject",
+                           "--confirm", data="private synthetic body")
+        self.assertTrue(result["executed"])
+        self.assertFalse(result["dryRun"])
+        self.assertFalse(result["pending"])
+        self.assertEqual(result["body"], "")
+        stored = json.loads(self.cache.read_text())
+        self.assertEqual(stored["futureMetadata"], {"keep": True})
+        sent = stored["messages"][0]
+        self.assertEqual(sent["id"], result["localId"])
+        self.assertEqual((sent["folder"], sent["sendToken"], sent["sendDue"]), ("Sent", "", 0))
+        self.assertEqual(sent["body"], "private synthetic body")
+        self.assertFalse(sent["localEdits"])
+        log = json.loads((self.root / "worker-log").read_text())
+        self.assertEqual(log["account"], "gmail:me@example.org")
+        self.assertEqual(log["argv"][1:], ["send", "gmail:me@example.org"])
+        self.assertTrue(log["argv"][0].isdigit())
+        self.assertNotIn("private", " ".join(log["argv"]))
+        self.assertEqual(log["request"]["body"], "private synthetic body")
+        self.assertEqual(log["request"]["bcc"], "hidden@example.org")
+        self.assertEqual(list(self.root.glob("job-*")), [])
+
+    def test_send_unconfirmed_or_invalid_receipts_keep_pending_draft(self):
+        for mode in ("lost", "empty", "invalid"):
+            with self.subTest(mode=mode):
+                self.write_cache()
+                if not (self.base / "app").exists():
+                    self.fake_worker(mode)
+                self.extra_env["FAKE_MODE"] = mode
+                result = json.loads(self.cli("send", "--account", "me@example.org", "--to",
+                                             "to@example.org", "--confirm", "--json", data="body", ok=False).stdout)
+                self.assertTrue(result["pending"])
+                self.assertTrue(result["executed"])
+                draft = json.loads(self.cache.read_text())["messages"][0]
+                self.assertEqual(draft["folder"], "Drafts")
+                self.assertTrue(draft["sendToken"].isdigit())
+                self.assertEqual(draft["id"], result["localId"])
+                self.assertEqual(draft["body"], "body")
+                previous = self.cache.read_bytes()
+                retry = self.cli("send", "--account", "me@example.org", "--to", "to@example.org",
+                                 "--confirm", "--json", data="body", ok=False)
+                self.assertEqual(json.loads(retry.stdout)["error"]["code"], "delivery_pending")
+                self.assertEqual(self.cache.read_bytes(), previous)
+
+    def test_send_rejects_invalid_input_without_writes_or_leaking_values(self):
+        self.fake_worker()
+        before = self.cache.read_bytes()
+        for args in (
+            ("--to", "not-an-address"), ("--to", "bad@example.org\r\nBcc:evil@example.org"),
+            ("--to", "x@-example.org"), ("--to", "a..b@example.org"),
+            ("--to", "to@example.org", "--subject", "private\nInjected"),
+            ("--to", "to@example.org", "--attach", "relative"),
+            ("--to", "to@example.org", "--attach", str(self.base / "missing")),
+        ):
+            with self.subTest(args=args):
+                result = self.cli("send", "--account", "me@example.org", *args, "--confirm",
+                                  "--json", data="private body", ok=False)
+                self.assertNotIn("private", result.stdout + result.stderr)
+        result = self.cli("send", "--account", "me@example.org", "--to", "to@example.org",
+                          "--confirm", "--json", data="bad\0body", ok=False)
+        self.assertEqual(json.loads(result.stdout)["error"]["code"], "mail_send_invalid_body")
+        self.assertEqual(self.cache.read_bytes(), before)
+        self.assertFalse((self.root / "worker-log").exists())
+
+    def test_send_rejects_linked_attachments_and_read_only_cache(self):
+        self.fake_worker()
+        real = self.base / "file"
+        real.write_text("file")
+        link = self.base / "link"
+        link.symlink_to(real)
+        directory_link = self.base / "linked-directory"
+        directory_link.symlink_to(self.root, target_is_directory=True)
+        (self.root / "attachment").write_text("file")
+        for path in (link, directory_link / "attachment", self.base / ".." / self.base.name / "file"):
+            self.cli("send", "--account", "me@example.org", "--to", "to@example.org",
+                     "--attach", str(path), "--confirm", "--json", data="body", ok=False)
+        self.cli("send", "--account", "me@example.org", "--to", "to@example.org",
+                 "--cache", str(self.cache), "--confirm", "--json", data="body", ok=False)
+        with self.lock.open("r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.cli("send", "--account", "me@example.org", "--to", "to@example.org",
+                     "--confirm", "--json", data="body", ok=False)
+        self.assertFalse((self.root / "worker-log").exists())
+
+    def test_named_accounts_keep_full_id_for_actions_and_send(self):
+        self.fake_worker()
+        for provider in ("imap", "jmap", "graph", "outlook"):
+            account = provider + ":0123456789abcdef"
+            self.messages = [dict(self.messages[0], account=account)]
+            self.write_cache()
+            self.assertEqual(self.data("accounts", "list")["accounts"][0]["provider"], provider)
+            self.data("mark", "read", "m1", "--account", account, "--confirm")
+            self.assertEqual(json.loads((self.root / "worker-log").read_text())["account"], account)
+            self.data("send", "--account", account, "--to", "to@example.org", "--confirm", data="body")
+            self.assertEqual(json.loads((self.root / "worker-log").read_text())["account"], account)
+            self.cli("send", "--account", account, "--to", "to@example.org", "--from", "me@example.org",
+                     "--json", data="body", ok=False)
+
+    def test_gmail_alias_is_marked_for_provider_verification(self):
+        result = self.data("send", "--account", "me@example.org", "--to", "to@example.org",
+                           "--from", "alias@example.org", data="body")
+        self.assertEqual(result["from"], "alias@example.org")
+        self.assertTrue(result["senderVerificationRequired"])
+        self.cli("list", "--to", "to@example.org", "--json", ok=False)
+        self.messages = [dict(self.messages[0], account="hey")]
+        self.write_cache()
+        result = self.cli("send", "--to", "to@example.org", "--json", data="body", ok=False)
+        self.assertEqual(json.loads(result.stdout)["error"]["code"], "mail_send_provider_unsupported")
+
+    def test_send_size_limits_and_invalid_named_accounts(self):
+        self.fake_worker()
+        for account, body in (
+            ("gmail:me@example.org", "x" * (8388608 + 1)),
+            ("jmap:0123456789abcdef", "x" * (4194304 + 1)),
+            ("imap:0123456789abcdef", "x" * (16777216 + 1)),
+            ("imap:bad", "body"),
+            ("gmail:invalid", "body"),
+        ):
+            with self.subTest(account=account):
+                self.messages = [dict(self.messages[0], account=account)]
+                self.write_cache()
+                before = self.cache.read_bytes()
+                self.cli("send", "--account", account, "--to", "to@example.org",
+                         "--confirm", "--json", data=body, ok=False)
+                self.assertEqual(self.cache.read_bytes(), before)
+                self.assertFalse((self.root / "worker-log").exists())
 
     def test_explicit_cache_path_and_duplicate_message_refusal(self):
         other = self.root / "alternate"

@@ -61,8 +61,15 @@ def private_file(path, size):
         return raw
 
 
-def profile():
-    raw = private_file(directory() / "imap.profile", 16384)
+def account_key(account):
+    if not re.fullmatch(r"imap(?::[a-f0-9]{16,32})?", account):
+        raise Failure("contacts_server_changed")
+    return account
+
+
+def profile(account="imap"):
+    account = account_key(account)
+    raw = private_file(directory() / (account + ".profile"), 16384)
     try:
         cfg = json.loads(raw) if raw is not None else None
         host = cfg["host"].lower()
@@ -75,8 +82,10 @@ def profile():
             raise ValueError()
         if len(user) > 1024 or any(ord(c) < 32 or ord(c) == 127 for c in user):
             raise ValueError()
-        binding = hashlib.sha256(json.dumps(
-            [host, user, cfg.get("port"), address, credential], separators=(",", ":")).encode()).hexdigest()
+        fields = [host, user, cfg.get("port"), address, credential]
+        if account != "imap":
+            fields.insert(0, account)
+        binding = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
         return host, user, binding
     except (TypeError, ValueError, KeyError, AttributeError):
         return None
@@ -136,8 +145,13 @@ def atomic(path, data):
         temp.unlink(missing_ok=True)
 
 
-def saved():
-    raw = private_file(directory() / "dav-contacts.json", LIMIT)
+def cache_path(account):
+    account = account_key(account)
+    return directory() / ("dav-contacts.json" if account == "imap" else "dav-contacts-" + account + ".json")
+
+
+def saved(account="imap"):
+    raw = private_file(cache_path(account), LIMIT)
     if raw is None:
         return {}
     try:
@@ -149,19 +163,19 @@ def saved():
         raise Failure("contacts_cache_unavailable")
 
 
-def put(value):
-    atomic(directory() / "dav-contacts.json", dict(value, version=1))
+def put(value, account="imap"):
+    atomic(cache_path(account), dict(value, version=1))
 
 
 def empty(error=""):
     return {"enabled": False, "books": [], "contacts": [], "fetchedAt": 0, "error": error}
 
 
-def read_bound():
-    current = profile()
-    state = saved()
+def read_bound(account="imap"):
+    current = profile(account)
+    state = saved(account)
     if state and state.get("binding") != (current[2] if current else None):
-        put({"generation": secrets.token_hex(16), "binding": current[2] if current else None})
+        put({"generation": secrets.token_hex(16), "binding": current[2] if current else None}, account)
         return empty("contacts_server_changed")
     if not state.get("enabled"):
         return empty(state.get("error", ""))
@@ -359,8 +373,10 @@ def fetch(transport):
             "fetchedAt": int(time.time()), "error": ""}
 
 
-def fetch_with_keyring(host, user, binding):
-    command = [str(ROOT / "account-helper"), "run", "imap", str(Path(__file__).resolve()), "_fetch", host, user, binding]
+def fetch_with_keyring(host, user, binding, account="imap"):
+    account = account_key(account)
+    command = [str(ROOT / "account-helper"), "run", account, str(Path(__file__).resolve()),
+               "_fetch", account, host, user, binding]
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=60, check=False)
@@ -374,18 +390,19 @@ def fetch_with_keyring(host, user, binding):
         return empty("contacts_auth_refused")
 
 
-def operate(operation, host="", user="", fetcher=fetch_with_keyring):
+def operate(operation, host="", user="", fetcher=fetch_with_keyring, account="imap"):
+    account = account_key(account)
     with locked():
         if operation == "read":
-            return read_bound()
+            return read_bound(account)
         if operation == "forget":
-            current = profile()
-            put({"generation": secrets.token_hex(16), "binding": current[2] if current else None})
+            current = profile(account)
+            put({"generation": secrets.token_hex(16), "binding": current[2] if current else None}, account)
             return empty()
-        current = profile()
+        current = profile(account)
         if not current or current[:2] != (host, user):
             return empty("contacts_server_changed")
-        state = saved()
+        state = saved(account)
         if operation == "refresh":
             if not state.get("enabled") or state.get("binding") != current[2]:
                 return empty("contacts_server_changed")
@@ -395,33 +412,33 @@ def operate(operation, host="", user="", fetcher=fetch_with_keyring):
             if state.get("binding") != current[2]:
                 state = {}
             state = dict(state, binding=current[2], generation=generation)
-            put(state)
+            put(state, account)
         else:
             raise Failure("contacts_invalid_response")
-    answer = fetcher(host, user, current[2])
+    answer = fetcher(host, user, current[2], account)
     with locked():
-        latest = saved()
-        if latest.get("generation") != generation or profile() != current:
+        latest = saved(account)
+        if latest.get("generation") != generation or profile(account) != current:
             return empty("contacts_server_changed")
         if answer.get("enabled") is True:
-            put(dict(answer, binding=current[2], generation=generation))
+            put(dict(answer, binding=current[2], generation=generation), account)
             return answer
         error = answer.get("error") or "contacts_unavailable"
         if latest.get("enabled"):
-            put(dict(latest, error=error))
-            return dict(read_bound(), error=error)
-        put(dict(latest, error=error))
+            put(dict(latest, error=error), account)
+            return dict(read_bound(account), error=error)
+        put(dict(latest, error=error), account)
         return empty(error)
 
 
 def main(args):
-    if len(args) == 1 and args[0] in ("read", "forget"):
-        return operate(args[0])
-    if len(args) == 3 and args[0] in ("find", "refresh"):
-        return operate(args[0], args[1], args[2])
-    if len(args) == 4 and args[0] == "_fetch":
-        _, host, user, binding = args
-        current = profile()
+    if len(args) == 2 and args[0] in ("read", "forget"):
+        return operate(args[0], account=args[1])
+    if len(args) == 4 and args[0] in ("find", "refresh"):
+        return operate(args[0], args[2], args[3], account=args[1])
+    if len(args) == 5 and args[0] == "_fetch":
+        _, account, host, user, binding = args
+        current = profile(account)
         if (current is None or current != (host, user, binding) or
                 os.environ.get("BLOODMAIL_IMAP_HOST", "").lower() != host or
                 os.environ.get("BLOODMAIL_IMAP_USER") != user):
@@ -430,15 +447,15 @@ def main(args):
         if not password:
             return empty("contacts_auth_refused")
         return fetch(Transport("https://" + host + "/", user, password))
-    if len(args) == 5 and args[0] == "job" and args[2] in ("find", "refresh"):
-        _, token, operation, host, user = args
+    if len(args) == 6 and args[0] == "job" and args[2] in ("find", "refresh"):
+        _, token, operation, account, host, user = args
         with open(os.devnull, "r+b", buffering=0) as null:
             for fd in (0, 1, 2):
                 os.dup2(null.fileno(), fd)
         if not re.fullmatch(r"[0-9]{1,30}", token):
             raise Failure("contacts_invalid_response")
         try:
-            answer = operate(operation, host, user)
+            answer = operate(operation, host, user, account=account)
         except Failure as exc:
             answer = empty(exc.code)
         atomic(directory() / ("dav-job-" + token + ".ready"), answer)

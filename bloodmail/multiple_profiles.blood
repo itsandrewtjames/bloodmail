@@ -26,11 +26,12 @@ fn account_title(s:State,id:str) -> str {
 
 fn remember_profile(mut s:State,id:str,p:Profile) {
     if !is_imap(id) && !is_jmap(id) && !microsoft_profile(id) {return}
-    if is_imap(id) && p.smtpHost.is_empty() {let _=s.receive_only.insert(id.clone())}
+    if (is_imap(id) && p.smtpHost.is_empty()) || (is_jmap(id) && !p.canSend) {let _=s.receive_only.insert(id.clone())}
     else {let _=s.receive_only.remove(id)}
     let provider=if is_imap(id) {"IMAP"} else if is_graph(id) {"365"} else if is_outlook(id) {"Outlook"} else {"JMAP"}
-    let address=if microsoft_profile(id) {p.account.clone()} else if is_imap(id) {p.fromAddress.clone()} else if !p.identityEmail.is_empty() {p.identityEmail.clone()} else {p.identity.clone()}
-    let title=if address.is_empty() {mailbox_name(id)} else {"${address} · ${provider}"}
+    let address=if microsoft_profile(id) {p.account.clone()} else if is_imap(id) {p.fromAddress.clone()} else if !p.identityEmail.is_empty() {p.identityEmail.clone()} else if !p.identity.is_empty() {p.identity.clone()} else {p.user.clone()}
+    let base=if address.is_empty() {mailbox_name(id)} else {"${address} · ${provider}"}
+    let title=if s.receive_only.contains(id) {"${base} · Read only"} else {base}
     for i in 0..s.profile_names.len() {
         if s.profile_names[i].id==id {s.profile_names[i].title=title.clone();return}
     }
@@ -77,6 +78,23 @@ test "profile identifiers keep provider routing and names isolated" {
     let s=State {path:"",theme:dark_palette(),mail:Mailbox {}}
     remember_profile(mut s,id,Profile {fromAddress:"one@example.test"})
     remember_profile(mut s,"imap",Profile {fromAddress:"two@example.test",smtpHost:"smtp.example.test"})
-    assert account_title(s,id)=="one@example.test · IMAP"
+    assert account_title(s,id)=="one@example.test · IMAP · Read only"
     assert s.receive_only.contains(id) && !s.receive_only.contains("imap")
+}
+
+fn configured_source(account:str) -> bool needs {std.sys.Env} {
+    let key=match account {
+        "graph"=>"BLOODMAIL_GRAPH_ACCOUNT"
+        "outlook"=>"BLOODMAIL_OUTLOOK_ACCOUNT"
+        "imap"=>"BLOODMAIL_IMAP_HOST"
+        "jmap"=>"BLOODMAIL_JMAP_URL"
+        _=>return false
+    }
+    if std.sys.Env.var(key) is .Some(value) {return !value.trim().is_empty()}
+    false
+}
+
+fn has_server_mail(s:State) -> bool {
+    for account in s.accounts {if can_send(account) {return true}}
+    false
 }

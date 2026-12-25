@@ -64,6 +64,10 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="New folder" {v.key(.Enter,ui.Mods {cmd:true},.NewFolder(.Save))}
     if s.panel=="Move message" {for i in 0..9u64 {v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.Folder(.Choose(i)))}}
     if s.panel=="Confirm move" {v.key(.Enter,ui.Mods {cmd:true},.Folder(.Apply))}
+    if s.panel=="Preferences" {
+        let modes=appearance_modes()
+        for i in 0..modes.len() {v.key(.Char {ch:49+i.to_u32()},plain,.Appearance(modes[i].clone()))}
+    }
     if s.panel=="Accounts" {v.key(.Char {ch:98},plain,.About(.Open))}
     if s.panel=="About BloodMail" {v.key(.Char {ch:100},plain,.About(.Diagnose))}
     if s.panel=="Accounts" && !s.accounts.contains("Demo") {
@@ -112,7 +116,10 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     }
     if s.panel=="Calendar" {v.key(.Char {ch:109},plain,.Month(0))}
     if s.panel=="New event" || s.panel=="Event" {v.key(.Enter,ui.Mods {cmd:true},.CalendarSave)}
-    if s.panel=="Assistant" {v.key(.Enter,ui.Mods {cmd:true},.AssistantAsk)}
+    if s.panel=="Assistant" {
+        v.key(.Enter,ui.Mods {cmd:true},.AssistantAsk)
+        if s.editor_context.is_none() {v.key(.Char {ch:101},ui.Mods {opt:true},.SuggestEvent(s.assistant.event.is_some()))}
+    }
     if !s.panel.is_empty() { return }
     let viewport=list_viewport(v.height())
     let page=(viewport/86.0).to_i64()
@@ -155,6 +162,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:45},ui.Mods {cmd:true},.Zoom(-1))
     v.key(.Char {ch:48},ui.Mods {cmd:true},.Zoom(0))
     v.key(.Char {ch:44},ui.Mods {cmd:true},.Act("Accounts"))
+    v.key(.Char {ch:44},ui.Mods {cmd:true,shift:true},.Act("Preferences"))
     v.key(.Char {ch:114},ui.Mods {cmd:true},.Sync(""))
     v.key(.F {n:5},plain,.Sync(""))
     v.key(.Char {ch:63},ui.Mods {shift:true},.Act("Help"))
@@ -178,7 +186,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.F {n:1},plain,.Act("Help"))
     if can_create_folder(search_source(s)) {v.key(.Char {ch:110},ui.Mods {cmd:true,shift:true},.NewFolder(.Open))}
     let available=mailbox_folders(s)
-    if supports_folders(search_source(s)) {v.key(.F {n:5},ui.Mods {shift:true},.RefreshFolders)}
+    if supports_folders(search_source(s)) || search_source(s).starts_with("gmail:") {v.key(.F {n:5},ui.Mods {shift:true},.RefreshFolders)}
     for i in 0..std.num.min(9u64,available.len()) {
         v.key(.Char {ch:49+i.to_u32()},ui.Mods {cmd:true},.Box(available[i].clone()))
     }
@@ -196,14 +204,34 @@ fn rail(s: State, mut v: ui.View<Msg>) {
         v.spacer("space",.Fill,.Fixed {pt:4.0})
         v.text("mailboxes","  MAILBOXES",small)
         v.scroll("boxes",ui.Box {w:.Fill,h:.Fill,gap:3.0}) { mut v =>
-            if supports_folders(search_source(s)) {v.button_box("refresh-folders",if search_source(s)=="hey" {"Refresh labels"} else {"Refresh folders"},.Fill,.Hug,control(mut v,p,false),.RefreshFolders)}
+            if supports_folders(search_source(s)) || search_source(s).starts_with("gmail:") {v.button_box("refresh-folders",if search_source(s)=="hey" || search_source(s).starts_with("gmail:") {"Refresh labels"} else {"Refresh folders"},.Fill,.Hug,control(mut v,p,false),.RefreshFolders)}
             if can_create_folder(search_source(s)) {v.button_box("new-folder","New folder…",.Fill,.Hug,control(mut v,p,false),.NewFolder(.Open))}
             for box in mailbox_folders(s) {
+                if box.starts_with("Gmail label ") {continue}
                 let selected = s.folder == box
                 let style = v.style(ui.Style {bg:.Some(if selected {blend(p.bg,p.accent,0.18)} else {blend(p.bg,p.surface,0.55)}),
                     color:.Some(if selected {p.accent} else {p.text}),font:ui.Font {size_pt:14.0},pad:ui.Insets.xy(12.0,8.0),
                     text_align:.Some(.Left),radius:6.0,hover_bg:.Some(p.surface)})
                 v.button_box(box,clipped(folder_title(s,box),18),.Fill,.Fixed {pt:36.0},style,.Box(box.clone()))
+            }
+            let tree=gmail_tree(s)
+            let disclosure=v.style(ui.Style {bg:.Some(p.surface),color:.Some(p.text),font:ui.Font {size_pt:15.0},pad:ui.Insets.xy(2.0,3.0),radius:6.0,text_align:.Some(.Center),hover_bg:.Some(blend(p.surface,p.text,0.15))})
+            if !tree.is_empty() {v.text("label-title","  LABELS",small)}
+            for i in 0..tree.len() {
+                let item=tree[i]
+                let parent=i+1<tree.len() && tree[i+1].name.starts_with("${item.name}/")
+                let folded=s.folded.contains(item.folder)
+                let names=item.name.split("/")
+                let name=names[names.len()-1]
+                let indent=std.num.min(3u64,names.len()-1).to_f32()*8.0
+                let style=control(mut v,p,s.folder==item.folder)
+                v.row("label-${i}",ui.Box {w:.Fill,align:.Center,gap:3.0}) {mut v =>
+                    if indent>0.0 {v.spacer("indent",.Fixed {pt:indent},.Hug)}
+                    if parent || folded {
+                        v.button_box("toggle",if folded {"+"} else {"−"},.Fixed {pt:30.0},.Fixed {pt:32.0},disclosure,.FoldBranch(item.folder.clone()))
+                    }
+                    v.button_box("open",clipped(name,12),.Fill,.Fixed {pt:32.0},style,.Box(item.folder.clone()))
+                }
             }
         }
         v.button_box("calendar","BloodCal",.Fill,.Hug,control(mut v,p,false),.Calendar)
@@ -273,6 +301,7 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
 
 fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
     let p = s.theme
+    let reader_width = v.width() - 44.0 - (if wide {334.0} else {0.0}) - (if v.width() >= 670.0 && s.sidebar {174.0} else {0.0})
     let hero = ink(mut v,p.text,22.0,true)
     let body = ink(mut v,p.text,s.zoom.to_f32(),false)
     let detail = ink(mut v,blend(p.text,p.bg,0.23),13.0,false)
@@ -312,6 +341,13 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
             }
             v.scroll("message-${s.rows[s.selected]}",ui.Box {w:.Fill,h:.Fill,gap:14.0}) { mut v =>
                 v.text_box("subject",if m.subject.is_empty() {"(No subject)"} else {m.subject.clone()},.Fill,.Hug,hero)
+                if !s.scans.agent.is_empty() && s.scans.key==merge_key(m) && s.scans.event is .Some(candidate) {
+                    v.text_box("suggestion","${candidate.title}    ${candidate.date}  ${candidate.start}",.Fill,.Hug,label)
+                    v.row("suggestion-actions",ui.Box {w:.Fill,gap:7.0}) {mut v =>
+                        v.button_box("review","Review event",.Hug,.Hug,selected,.EventScan("review"))
+                        v.button_box("dismiss","Dismiss",.Hug,.Hug,btn,.EventScan("dismiss"))
+                    }
+                }
                 for offset in 0..s.mail.messages.len() {
                     let i=(s.rows[s.selected]+offset)%s.mail.messages.len()
                     let item = s.mail.messages[i]
@@ -331,7 +367,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                             v.button_box("format",if s.plain {"Show formatting"} else {"Plain text"},.Hug,.Hug,btn,.ToggleHtml)
                         }
                         if !item.html.is_empty() && !s.plain {
-                            formatted_body(mut v,item.html,p,s.zoom)
+                            formatted_body_width(mut v,item.html,p,s.zoom,reader_width)
                         } else {
                         let lines = item.body.lines()
                         for j in 0..lines.len() {
@@ -359,7 +395,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
 fn dialog(s: State, mut v: ui.View<Msg>) {
     let p = s.theme
     let head = ink(mut v,p.text,20.0,true)
-    let hint = ink(mut v,p.accent,13.0,false)
+    let hint = ink(mut v,blend(p.text,p.surface,0.18),13.0,false)
     let btn = control(mut v,p,false)
     let primary = control(mut v,p,true)
     let field = v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),pad:ui.Insets.xy(10.0,8.0),radius:6.0,font:ui.Font {size_pt:14.0}})
@@ -378,6 +414,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     v.text_box("panel",if s.panel=="Month" && s.month.mode=="week" {"Week"} else if s.panel=="Month" && s.month.mode=="day" {"Day"} else {s.panel.clone()},.Fill,.Hug,head)
                     if s.panel=="Compose" && v.width()>400.0 {v.button_box("ask","Ask…",.Hug,.Hug,btn,.AskDraft)}
                     if s.panel=="Compose" && !s.detached {v.button_box("detach","New window",.Hug,.Hug,btn,.DetachWindow)}
+                    if s.panel=="Accounts" {v.button_box("prefs","Preferences",.Hug,.Hug,btn,.Act("Preferences"))}
                     v.button_box("close","Esc",.Hug,.Hug,btn,.Close)
                 }
                 if s.panel=="Compose" {
@@ -399,9 +436,15 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     let heading=ink(mut v,p.text,17.0,true)
                     let bold=ink(mut v,p.text,15.0,true)
                     let code=v.style(ui.Style {color:.Some(p.text),font:ui.Font {size_pt:14.0,explicit_face:true,face:ui.FACE_MONO}})
+                    let usable=std.num.max(100.0f32,v.width()-84.0-(if s.detached {0.0f32} else {2.0*panel_margin(v.width(),width)}))
                     v.scroll("body",ui.Box {w:.Fill,h:.Fill,style:paper,gap:2.0}) {mut v =>
                         for i in 0..s.lines.len() {
-                            v.text_field("line-${i}",if i==0 {"Write a message"} else {""},s.lines[i],ui.FieldSpec {style:if s.styles[i]=="Heading" {heading} else if s.styles[i]=="Bold" {bold} else if s.styles[i]=="Code" {code} else if s.styles[i]=="Quote" {hint} else {line},h:.Fixed {pt:23.0}},{move c => Msg.Paragraph(i,move c)})
+                            let style=if s.styles[i]=="Heading" {heading} else if s.styles[i]=="Bold" {bold} else if s.styles[i]=="Code" {code} else if s.styles[i]=="Quote" {hint} else {line}
+                            let font=if s.styles[i]=="Heading" {ui.Font {size_pt:17.0,explicit_face:true,face:ui.FACE_SEMIBOLD}}
+                                else if s.styles[i]=="Bold" {ui.Font {size_pt:15.0,explicit_face:true,face:ui.FACE_SEMIBOLD}}
+                                else if s.styles[i]=="Code" {ui.Font {size_pt:14.0,explicit_face:true,face:ui.FACE_MONO}}
+                                else {ui.Font {size_pt:15.0}}
+                            wrapped_paragraph(mut v,i,s.lines[i],style,font,usable)
                         }
                     }
                     if !s.body_quote.is_empty() {
@@ -463,9 +506,10 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                 } else if s.panel=="Mailboxes" {
                     v.scroll("nav",ui.Box {w:.Fill,h:.Fill,gap:5.0}) { mut v =>
                         v.button_box("settings","Accounts",.Fill,.Hug,field,.Act("Accounts"))
+                        v.button_box("preferences","Preferences",.Fill,.Hug,field,.Act("Preferences"))
                         v.button_box("commands","Commands",.Fill,.Hug,field,.Act("Commands"))
                         v.button_box("calendar","BloodCal",.Fill,.Hug,field,.Calendar)
-                        if supports_folders(search_source(s)) {v.button_box("refresh-folders","Refresh folders",.Fill,.Hug,field,.RefreshFolders)}
+                        if supports_folders(search_source(s)) || search_source(s).starts_with("gmail:") {v.button_box("refresh-folders","Refresh folders",.Fill,.Hug,field,.RefreshFolders)}
                         for box in mailbox_folders(s) { v.button_box(box,clipped(folder_title(s,box),18),.Fill,.Hug,field,.Box(box.clone())) }
                     }
                 } else if s.panel.starts_with("Connect ") {connect_view(s,mut v,field,primary,hint)
@@ -478,6 +522,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     v.button_box("enable","Set as default and enable hotkeys",.Fill,.Hug,primary,.DefaultMail("enable"))
                     v.button_box("undo","Undo BloodMail defaults",.Fill,.Hug,btn,.DefaultMail("undo"))
                 } else if s.panel=="Mailbox settings" || s.panel=="Disconnect mailbox?" {account_settings(s,mut v,field,primary,hint)
+                } else if s.panel=="Preferences" {preferences_view(s,mut v,btn,primary,field,hint)
                 } else if s.panel=="Accounts" {
                     if s.accounts.contains("Demo") {
                         v.text_box("offline","Demo mail stays offline. Open BloodMail without --demo to connect an account.",.Fill,.Hug,hint)
@@ -504,17 +549,18 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                                     else {v.button_box("refresh","Refresh",.Hug,.Hug,btn,.Sync(name.clone()))}
                                 }
                             }
-                            for account in ["imap","outlook","graph","jmap","hey"] {
-                                if !s.accounts.contains(account) {
-                                    v.button_box(account,"Refresh configured ${account_title(s,account)}",.Fill,.Hug,field,.Sync(account.clone()))
-                                }
+                            if !has_server_mail(s) {
+                                v.text_box("no-accounts","Choose a provider above to connect your first mailbox.",.Fill,.Hug,hint)
                             }
                         }
-                        v.button_box("notifications","Notification settings",.Fill,.Hug,btn,.Act("Notification settings"))
+                        v.row("options",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                            v.button_box("notifications","Notifications",.Fill,.Hug,field,.Act("Notification settings"))
+                            v.button_box("defaults","Mail defaults",.Fill,.Hug,field,.DefaultMail("status"))
+                        }
                         v.row("more",ui.Box {w:.Fill,gap:6.0}) {mut v =>
                             v.button_box("books","Contacts",.Fill,.Hug,btn,.Contacts(.OpenBooks))
                             v.button_box("about","About",.Fill,.Hug,btn,.About(.Open))
-                            v.button_box("defaults","Mail defaults",.Fill,.Hug,btn,.DefaultMail("status"))
+                            v.button_box("help","Shortcuts",.Fill,.Hug,btn,.Act("Help"))
                         }
                         v.text_box("account-status",s.notice,.Fill,.Hug,hint)
                     }

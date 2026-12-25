@@ -29,6 +29,7 @@ struct DavResult {
 }
 
 struct DavState {
+    account: str = ""
     server: str = ""
     user: str = ""
     result: DavResult = DavResult {}
@@ -69,7 +70,7 @@ struct GoogleBook {
 }
 
 struct ContactsState {
-    dav: DavState = DavState {}
+    dav: Vec<DavState> = []
     google: Vec<GoogleBook> = []
     entries: Vec<ContactEntry> = []
     account: str = ""
@@ -285,18 +286,28 @@ fn dav_host_valid(host: str) -> bool {
     true
 }
 
-fn dav_profile() -> Option<Profile> needs { std.sys.Fs, std.sys.Env } {
-    let .Some(profile)=saved_profile("imap") else {return .None}
+fn dav_profile(account: str) -> Option<Profile> needs { std.sys.Fs, std.sys.Env } {
+    if !is_imap(account) {return .None}
+    let .Some(profile)=saved_profile(account) else {return .None}
     let address=lower(profile.fromAddress)
     if profile.disabled || !dav_host_valid(lower(profile.host)) || profile.user.is_empty() ||
         address.ends_with("@icloud.com") || address.ends_with("@me.com") || address.ends_with("@mac.com") {return .None}
     .Some(profile)
 }
 
-fn dav_command(operation: str) -> Option<DavResult> needs { std.sys.Env, std.sys.Process } {
+fn dav_index(s: State, account: str) -> Option<u64> {
+    for i in 0..s.contacts.dav.len() {
+        if s.contacts.dav[i].account==account {return .Some(i)}
+    }
+    .None
+}
+
+fn dav_command(operation: str, account: str) -> Option<DavResult> needs { std.sys.Env, std.sys.Process } {
+    if !is_imap(account) {return .None}
     let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
     let cmd=std.sys.command("${root}/contacts/carddav")
     std.sys.arg(mut cmd,operation)
+    std.sys.arg(mut cmd,account)
     std.sys.timeout(mut cmd,3000000000u64)
     try {
         let out=std.sys.Process.run(cmd)?
@@ -305,20 +316,29 @@ fn dav_command(operation: str) -> Option<DavResult> needs { std.sys.Env, std.sys
     } catch { _ => .None }
 }
 
-fn load_dav(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    if !s.accounts.contains("imap") || s.accounts.contains("Demo") {return}
-    let profile=dav_profile()
+fn load_dav_book(mut s: State, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let account=s.contacts.dav[i].account.clone()
+    let profile=dav_profile(account)
     let server=if profile is .Some(p) {lower(p.host)} else {""}
     let user=if profile is .Some(p) {p.user.clone()} else {""}
-    if server!=s.contacts.dav.server || user!=s.contacts.dav.user {s.contacts.dav.discard=true}
-    s.contacts.dav.server=server
-    s.contacts.dav.user=user
-    s.contacts.dav.result=dav_command("read") ?? DavResult {error:"contacts_unavailable"}
-    if !s.contacts.dav.result.error.is_empty() {s.contacts.dav.notice=dav_error(s.contacts.dav.result.error)}
-    if s.contacts.dav.server.is_empty() {s.contacts.dav.result=DavResult {}}
-    s.contacts.dav.next_check=std.time.wall_ns()/1000000000+30
-    if s.contacts.dav.result.enabled {
-        s.contacts.dav.next_refresh=std.num.max(s.contacts.dav.next_refresh,s.contacts.dav.result.fetchedAt+1800)
+    if server!=s.contacts.dav[i].server || user!=s.contacts.dav[i].user {s.contacts.dav[i].discard=true}
+    s.contacts.dav[i].server=server
+    s.contacts.dav[i].user=user
+    s.contacts.dav[i].result=dav_command("read",account) ?? DavResult {error:"contacts_unavailable"}
+    if !s.contacts.dav[i].result.error.is_empty() {s.contacts.dav[i].notice=dav_error(s.contacts.dav[i].result.error)}
+    if s.contacts.dav[i].server.is_empty() {s.contacts.dav[i].result=DavResult {}}
+    s.contacts.dav[i].next_check=std.time.wall_ns()/1000000000+30
+    if s.contacts.dav[i].result.enabled {
+        s.contacts.dav[i].next_refresh=std.num.max(s.contacts.dav[i].next_refresh,s.contacts.dav[i].result.fetchedAt+1800)
+    }
+}
+
+fn load_dav(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if s.accounts.contains("Demo") {return}
+    for account in s.accounts {
+        if !is_imap(account) || dav_index(s,account).is_some() {continue}
+        s.contacts.dav.push(DavState {account:account.clone()})
+        load_dav_book(mut s,s.contacts.dav.len()-1)
     }
 }
 
@@ -337,62 +357,73 @@ fn dav_error(code: str) -> str {
 }
 
 fn start_dav(mut s: State, operation: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    if !s.contacts.dav.job.is_empty() || s.contacts.dav.server.is_empty() {return}
-    if operation=="refresh" && !s.contacts.dav.result.enabled {return}
-    let .Some(profile)=dav_profile() else {load_dav(mut s);return}
-    if lower(profile.host)!=s.contacts.dav.server || profile.user!=s.contacts.dav.user {load_dav(mut s);return}
-    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {s.contacts.dav.notice="CardDAV is unavailable.";return}
+    let .Some(i)=dav_index(s,s.contacts.account) else {return}
+    let dav=s.contacts.dav[i]
+    if !dav.job.is_empty() || dav.server.is_empty() {return}
+    if operation=="refresh" && !dav.result.enabled {return}
+    let .Some(profile)=dav_profile(dav.account) else {load_dav_book(mut s,i);return}
+    if lower(profile.host)!=dav.server || profile.user!=dav.user {load_dav_book(mut s,i);return}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {s.contacts.dav[i].notice="CardDAV is unavailable.";return}
     let token="${std.time.wall_ns()}"
     let cmd=std.sys.command("setsid")
-    for arg in ["-f","${root}/contacts/carddav","job",token.clone(),operation.clone(),s.contacts.dav.server.clone(),s.contacts.dav.user.clone()] {
+    for arg in ["-f","${root}/contacts/carddav","job",token.clone(),operation.clone(),dav.account.clone(),dav.server.clone(),dav.user.clone()] {
         std.sys.arg(mut cmd,arg.clone())
     }
     std.sys.timeout(mut cmd,2000000000u64)
     let started=try {let out=std.sys.Process.run(cmd)?;!out.timed_out && (out.status is .Code {code:0})} catch { _ => false }
-    if !started {s.contacts.dav.notice="Cannot start CardDAV discovery.";return}
-    s.contacts.dav.job=token
-    s.contacts.dav.started=std.time.wall_ns()/1000000000
-    s.contacts.dav.next_refresh=s.contacts.dav.started+1800
-    s.contacts.dav.discard=false
-    s.contacts.dav.notice=""
+    if !started {s.contacts.dav[i].notice="Cannot start CardDAV discovery.";return}
+    s.contacts.dav[i].job=token
+    s.contacts.dav[i].started=std.time.wall_ns()/1000000000
+    s.contacts.dav[i].next_refresh=s.contacts.dav[i].started+1800
+    s.contacts.dav[i].discard=false
+    s.contacts.dav[i].notice=""
 }
 
 fn forget_dav(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let .Some(result) = dav_command("forget") else {s.contacts.dav.notice="Could not stop using address books.";return}
-    if !result.error.is_empty() {s.contacts.dav.notice="Could not stop using address books.";return}
-    s.contacts.dav.result=DavResult {}
-    s.contacts.dav.discard=true
-    s.contacts.dav.notice="Stopped using address books."
+    let .Some(i)=dav_index(s,s.contacts.account) else {return}
+    let .Some(result)=dav_command("forget",s.contacts.dav[i].account) else {s.contacts.dav[i].notice="Could not stop using address books.";return}
+    if !result.error.is_empty() {s.contacts.dav[i].notice="Could not stop using address books.";return}
+    s.contacts.dav[i].result=DavResult {}
+    s.contacts.dav[i].discard=true
+    s.contacts.dav[i].notice="Stopped using address books."
 }
 
 fn poll_contacts(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     poll_google(mut s)
-    if s.accounts.contains("Demo") || !s.accounts.contains("imap") {return}
+    if s.accounts.contains("Demo") {return}
+    load_dav(mut s)
     let now=std.time.wall_ns()/1000000000
-    if !s.contacts.dav.job.is_empty() {
-        let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
-        let path="${dir}/dav-job-${s.contacts.dav.job}.ready"
-        let exists=try {std.sys.Fs.exists(path)?} catch { _ => false }
-        if !exists && now-s.contacts.dav.started<75 {return}
-        let result: Option<DavResult> = if exists {
-            try {
-                let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?
-                .Some(std.json.decode<DavResult>(raw)?)
-            } catch { _ => .None }
-        } else {.None}
-        if exists {try {std.sys.Fs.remove(path)?} catch { _ => {} }}
-        let discarded=s.contacts.dav.discard
-        s.contacts.dav.job=""
-        s.contacts.dav.discard=false
-        load_dav(mut s)
-        if !discarded {
-            s.contacts.dav.notice=if result is .Some(r) {dav_error(r.error)} else {"CardDAV discovery timed out or failed."}
+    for i in 0..s.contacts.dav.len() {
+        let account=s.contacts.dav[i].account.clone()
+        if !s.accounts.contains(account) {continue}
+        if !s.contacts.dav[i].job.is_empty() {
+            let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {continue}
+            let path="${dir}/dav-job-${s.contacts.dav[i].job}.ready"
+            let exists=try {std.sys.Fs.exists(path)?} catch { _ => false }
+            if !exists && now-s.contacts.dav[i].started<75 {continue}
+            let result: Option<DavResult> = if exists {
+                try {
+                    let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?
+                    .Some(std.json.decode<DavResult>(raw)?)
+                } catch { _ => .None }
+            } else {.None}
+            if exists {try {std.sys.Fs.remove(path)?} catch { _ => {} }}
+            let discarded=s.contacts.dav[i].discard
+            s.contacts.dav[i].job=""
+            s.contacts.dav[i].discard=false
+            load_dav_book(mut s,i)
+            if !discarded {
+                s.contacts.dav[i].notice=if result is .Some(r) {dav_error(r.error)} else {"CardDAV discovery timed out or failed."}
+            }
+            continue
         }
-        return
-    }
-    if now>=s.contacts.dav.next_check {load_dav(mut s)}
-    if !s.detached && s.contacts.dav.result.enabled && now>=s.contacts.dav.next_refresh {
-        start_dav(mut s,"refresh")
+        if now>=s.contacts.dav[i].next_check {load_dav_book(mut s,i)}
+        if !s.detached && s.contacts.dav[i].result.enabled && now>=s.contacts.dav[i].next_refresh {
+            let previous=s.contacts.account.clone()
+            s.contacts.account=account
+            start_dav(mut s,"refresh")
+            s.contacts.account=previous
+        }
     }
 }
 
@@ -498,8 +529,8 @@ fn contacts_rows(s: State, account: str, query: str) -> Vec<ContactRow> {
             contact_row_add(mut all,mut seen,person.name,person.email,false,0)
         }
     }
-    if account=="imap" && s.contacts.dav.result.enabled {
-        for person in s.contacts.dav.result.contacts {
+    if dav_index(s,account) is .Some(i) && s.contacts.dav[i].result.enabled {
+        for person in s.contacts.dav[i].result.contacts {
             contact_row_add(mut all,mut seen,person.name,person.email,false,0)
         }
     }
@@ -627,7 +658,7 @@ fn handle_contacts(mut s: State, msg: ContactsMsg) needs { std.sys.Fs, std.sys.E
         .OpenBooks => {
             s.contacts.picking=false;s.contacts.account=contacts_default_account(s)
             s.contacts.page="Books";s.contacts.query.set("");s.contacts.notice="";s.panel="Contacts"
-            if s.contacts.dav.job.is_empty() {load_dav(mut s)}
+            load_dav(mut s)
         }
         .NextAccount => {
             if s.contacts.picking || s.accounts.is_empty() {return}
@@ -728,7 +759,7 @@ fn handle_contacts(mut s: State, msg: ContactsMsg) needs { std.sys.Fs, std.sys.E
 }
 
 fn contacts_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.StyleId, primary: ui.StyleId, hint: ui.StyleId) {
-    v.text_box("account","Address book    ${mailbox_name(s.contacts.account)}",.Fill,.Hug,hint)
+    v.text_box("account","Address book    ${account_title(s,s.contacts.account)}",.Fill,.Hug,hint)
     if s.contacts.page=="Picker" || s.contacts.page=="Books" {
         if !s.contacts.picking && s.accounts.len()>1 {v.button_box("account-next","Change account",.Fill,.Hug,btn,.Contacts(.NextAccount))}
         v.text_field("query","Search contacts",s.contacts.query,ui.FieldSpec {style:field},{move c => Msg.Contacts(.Query(move c))})
@@ -751,8 +782,8 @@ fn contacts_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.Style
                 }
             }
         }
-        if !s.contacts.picking && s.contacts.account=="imap" && !s.contacts.dav.server.is_empty() {
-            let dav=s.contacts.dav
+        if !s.contacts.picking && dav_index(s,s.contacts.account) is .Some(i) && !s.contacts.dav[i].server.is_empty() {
+            let dav=s.contacts.dav[i]
             v.text_box("dav-title","Address books on ${dav.server}",.Fill,.Hug,hint)
             if dav.result.enabled {
                 let names=Vec.new<str>()
@@ -831,6 +862,28 @@ test "contact search combines saved addresses and account mail without exposing 
     assert contacts_rows(state,"work","adspam").is_empty()
     assert contacts_rows(state,"personal","adam").is_empty()
     assert contact_recipient_matches(state,"work","ada@example.org, ad").len()==1
+}
+
+test "CardDAV suggestions stay within the selected named IMAP profile" {
+    let first="imap:aaaaaaaaaaaaaaaa"
+    let second="imap:bbbbbbbbbbbbbbbb"
+    let mail=Mailbox {messages:[
+        Letter {id:"same",account:first.clone(),sender:"one@example.org",subject:"",body:""},
+        Letter {id:"same",account:second.clone(),sender:"two@example.org",subject:"",body:""}
+    ]}
+    let state=State {theme:dark_palette(),path:"unused",mail,contacts:ContactsState {dav:[
+        DavState {account:first.clone(),server:"mail.example.org",result:DavResult {enabled:true,
+            contacts:[DavPerson {name:"First",email:"first@example.org"}]}},
+        DavState {account:second.clone(),server:"mail.example.org",result:DavResult {enabled:true,
+            contacts:[DavPerson {name:"Second",email:"second@example.org"}]}}
+    ]}}
+    assert contacts_rows(state,first,"first").len()==1
+    assert contacts_rows(state,first,"second").is_empty()
+    assert contacts_rows(state,second,"first").is_empty()
+    assert contacts_rows(state,second,"second").len()==1
+    assert contact_recipient_matches(state,first,"se").is_empty()
+    assert contact_recipient_matches(state,second,"se").len()==1
+    assert contacts_rows(state,"imap","").is_empty()
 }
 
 test "contact picker appends to each recipient field without duplicates and returns to compose" {

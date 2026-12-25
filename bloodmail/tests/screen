@@ -69,7 +69,7 @@ MOCK
 set -eu
 case "$*" in
   'gmail --account reader@example.test draft'|'graph draft'|'jmap draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted"; echo '{"id":"draft-7"}' ;;
-  'gmail --account reader@example.test labels') echo '{"labels":[{"id":"Label_7","name":"Receipts"}]}' ;;
+  'gmail --account reader@example.test labels') echo '{"labels":[{"id":"Label_7","name":"Receipts"},{"id":"Label_9","name":"Receipts/Hotel"}]}' ;;
   'gmail --account reader@example.test create-label Work plans') [[ $# == 5 ]] && touch "$HOME/created"; echo '{"id":"Label_8","name":"Work plans"}' ;;
   'gmail --account reader@example.test disconnect CONFIRM') touch "$HOME/signed-out"; echo '{"disconnected":true}' ;;
   'gmail --account reader@example.test send-as') echo '[{"email":"writer@example.test","displayName":"Studio","replyToAddress":"replies@example.test"}]' ;;
@@ -112,6 +112,21 @@ MOCK
         fi ;;
     *) exit 2 ;;
 esac
+if [[ -n ${SCAN_CASE:-} ]]; then
+    [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" && -z ${LOCAL_CALENDAR:-} ]]
+    mkdir -p "$BLOODMAIL_ROOT/assistant"
+    jq --arg date "$(date +%F)" '.messages[0] |= (.sender="Maya <maya@example.test>" | .subject="Lunch tomorrow at 1pm" | .date=$date | .unread=false | .body="See you there!")' "$tmp/mail.json" > "$tmp/input"
+    mv "$tmp/input" "$tmp/mail.json"
+    if [[ $SCAN_CASE == on ]]; then echo '{"eventAgent":"opencode"}' > "$tmp/mail.json.settings"; fi
+    cat > "$BLOODMAIL_ROOT/assistant/worker" <<'MOCK'
+#!/bin/bash
+set -eu
+jq -e '.agent=="opencode" and .consent and .history==[] and .body=="See you there!" and .sender=="Maya <maya@example.test>"' "$1.request" >>"$HOME/scans"
+rm -f "$1.request"
+echo '{"answer":"Lunch","event":{"title":"Lunch","date":"2026-12-24","start":"13:00","end":"14:00"}}' >"$1.ready"
+MOCK
+    chmod +x "$BLOODMAIL_ROOT/assistant/worker"
+fi
 if [[ ${DATA:-} == mailto ]]; then
     "$PREFIX/bin/bloodmail" 'mailto:reader@example.test?subject=Review&body=First%0ASecond' &
 else
@@ -124,6 +139,8 @@ export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
         second-profile) wtype -s 200 -M alt -k 2 -m alt -s 400 ;;
+        preferences) wtype -s 200 -M ctrl -M shift -k comma -m shift -m ctrl -s 300 ;;
+        light) wtype -s 150 -k 3 -s 300; jq -e ' .appearance=="Light"' "$tmp/mail.json.settings" ;;
         suggest-servers) wtype -s 150 -d 45 "alex@icloud.com" -s 180 -M alt -k s -m alt -s 400 ;;
         disable-notices) wtype -s 180 -k space -s 400; jq -e ".newMail==false" "$BLOODMAIL_DIR/notification-settings.json" ;;
         verify-account)
@@ -178,6 +195,28 @@ for k in "${@:2}"; do
             wtype -k e -s 500
             test ! -e "$HOME/actions"
             cmp "$tmp/before-disconnect.json" "$tmp/mail.json" ;;
+        scan-message)
+            test ! -e "$HOME/scans"
+            wtype -s 200 -k Return -s 2300 -k Escape -s 300 -k Return -s 1200
+            if [[ $SCAN_CASE == on ]]; then
+                [[ $(cat "$HOME/scans") == true ]]
+                test "$(find "$BLOODMAIL_DIR/assistant" -name event.json | wc -l)" == 1
+            else test ! -e "$HOME/scans"; fi ;;
+        event-suggestion)
+            [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" && -z ${LOCAL_CALENDAR:-} ]]
+            mkdir -p "$BLOODMAIL_ROOT/assistant"
+            cat > "$BLOODMAIL_ROOT/assistant/worker" <<'MOCK'
+#!/bin/bash
+set -eu
+jq -e '.consent and (.question|startswith("Find a calendar event"))' "$1.request" >"$HOME/suggestion"
+echo '{"answer":"A planning meeting.","event":{"title":"Studio planning","date":"2027-03-15","start":"09:30","end":"10:30","location":"Room B"}}' >"$1.ready"
+MOCK
+            chmod +x "$BLOODMAIL_ROOT/assistant/worker"
+            wtype -s 150 -M alt -k g -m alt -s 300 -M alt -k e -m alt -s 400
+            test ! -e "$HOME/suggestion"
+            wtype -s 200 -M ctrl -k Return -m ctrl -s 2300
+            grep -Fxq true "$HOME/suggestion"
+            wtype -s 100 -M alt -k e -m alt -s 500 ;;
         assistant) wtype -s 200 -M alt -k g -m alt -s 250 ;;
         month) wtype -s 180 -M alt -k m -m alt -s 400 ;;
         attach)
@@ -246,6 +285,12 @@ for k in "${@:2}"; do
             ;;
         bold) wtype -s 180 -M ctrl -k b -m ctrl -s 250 ;;
         format) wtype -s 180 -M alt -k f -m alt -s 250 ;;
+        edit-wrap) wtype -s 150 -k Left -s 150 -d 55 "!" -s 250 ;;
+        undo-edit) wtype -s 150 -M ctrl -k z -m ctrl -s 350 ;;
+        paste-body)
+            printf 'Hello\n\n世界 from the clipboard' | wl-copy --paste-once
+            wtype -s 250 -k c -s 220 -k Tab -s 100 -k Tab -s 250 -M ctrl -k v -m ctrl -s 550 ;;
+        wrap) wtype -s 180 -k c -s 220 -d 35 "mail@example.test" -k Tab -s 120 "News" -k Tab -s 160 -d 32 "The first sentence has a few words to wrap onto a second line. This second sentence is still part of the original paragraph." -s 250 ;;
         paragraphs) wtype -s 180 -k c -s 220 -d 55 "mail@example.test" -k Tab -s 120 "News" -k Tab -s 160 "First" -k Return -s 230 "Second" -s 200 ;;
         save) wtype -s 150 -M ctrl -k s -m ctrl -s 300 ;;
         draft) wtype -s 180 -k c -s 300 -d 70 "mail@example.test" -k Tab -s 160 "News" -k Tab -s 160 "Hello" -s 300 -k Escape -s 400 -k Return -s 400 ;;

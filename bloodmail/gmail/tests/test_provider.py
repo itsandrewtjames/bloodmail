@@ -299,9 +299,10 @@ class ProviderTest(unittest.TestCase):
             "starred": True, "folder": "Inbox", "thread": "thread1",
             "recipient": "", "cc": "", "replyTo": "reply@example.com",
             "messageId": "<message@example.com>", "references": "<previous@example.com>",
-            "bcc": "", "html": "", "draftId": "", "draftUnsafe": False, "inReplyTo": ""
+            "bcc": "", "html": "", "draftId": "", "draftUnsafe": False, "inReplyTo": "", "hasAttachments": True
         })
         self.assertFalse(messages[1]["unread"])
+        self.assertTrue(messages[1]["hasAttachments"])
         self.assertEqual(json.loads(self.cli("get", "m1").stdout), messages[0])
         store = self.root / "state" / "account-me@example.com.json"
         state = json.loads(store.read_text())
@@ -382,6 +383,8 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(json.loads(self.requests()[-1]["body"])["addLabelIds"], ["Label_1"])
         self.cli("label", "m1", "remove", "Label_1")
         self.assertEqual(json.loads(self.requests()[-1]["body"])["removeLabelIds"], ["Label_1"])
+        self.cli("sync", "Label_1")
+        self.assertTrue(any("labelIds=Label_1" in r["url"] for r in self.requests()))
         self.cli("sync", "trash")
         self.assertTrue(any("includeSpamTrash=true" in r["url"] and "labelIds=TRASH" in r["url"] for r in self.requests()))
         self.cli("send", data=json.dumps({"recipient": "a@example.com", "cc": "c@example.com",

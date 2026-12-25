@@ -61,20 +61,20 @@ case "$2" in
                 echo '{"disconnected":true}' >"$path.tmp" ;;
             imap|imap:*|jmap|jmap:*)
                 ./account-helper remove "$account"
-                echo '{"disconnected":true}' >"$path.tmp" ;;
+                if [[ $kind == imap ]] && ! ./contacts/carddav forget "$account" >/dev/null; then
+                    echo '{"disconnected":true,"contactsCleared":false}' >"$path.tmp"
+                else
+                    echo '{"disconnected":true}' >"$path.tmp"
+                fi ;;
             *) exit 2 ;;
         esac ;;
     unsubscribe)
         ./providers/bloodmail-provider unsubscribe <"$path.request" | jq -ce 'select(.accepted==true)' >"$path.tmp"
         rm -f "$path.request" ;;
-    setup|remove)
+    setup)
         [[ $kind == imap || $kind == jmap ]] || exit 2
-        if [[ $2 == setup ]]; then
-            ./account-helper setup "$account" < "$path.request"
-            rm -f "$path.request"
-        else
-            ./account-helper remove "$account"
-        fi
+        ./account-helper setup "$account" < "$path.request"
+        rm -f "$path.request"
         printf '{}' > "$path.tmp" ;;
     login)
         if [[ $account == gmail ]]; then
@@ -139,8 +139,15 @@ case "$2" in
     sync-box|hey-box-*|search|sync|sync-drafts|sync-sent|sync-spam|sync-trash|sync-starred|sync-archive|sync-all)
         args=(sync)
         if [[ $2 == sync-box ]]; then
-            [[ $kind =~ ^(jmap|graph|imap|outlook)$ && -s $path.request ]] || exit 2
-            args=(sync-box "$(<"$path.request")")
+            [[ -s $path.request ]] || exit 2
+            if [[ $account == gmail:* ]]; then
+                label=$(<"$path.request")
+                [[ $label =~ ^Label_[a-zA-Z0-9_-]+$ ]] || exit 2
+                args=(sync "$label")
+            else
+                [[ $kind =~ ^(jmap|graph|imap|outlook)$ ]] || exit 2
+                args=(sync-box "$(<"$path.request")")
+            fi
             rm -f "$path.request"
         elif [[ $2 == hey-box-* ]]; then
             [[ $account == hey && ${2#hey-box-} =~ ^(imbox|feedbox|asidebox|laterbox|trailbox|bubblebox|drafts|trash|label:[0-9]+)$ ]] || exit 2

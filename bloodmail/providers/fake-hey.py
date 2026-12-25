@@ -52,6 +52,8 @@ elif args[:2] == ["threads", "35"]:
     data = [{"body":"Second body"}]
 elif args[:2] == ["threads", "34"]:
     data = [{"body":"First"}, {"body":"Second"}]
+    if (root / "hey-attachment").exists():
+        data[1]["attachments"] = [{"filename":"report.pdf"}]
 elif args[0] == "compose":
     data = {}
 elif args[0] in ("seen", "unseen", "trash", "spam", "move"):

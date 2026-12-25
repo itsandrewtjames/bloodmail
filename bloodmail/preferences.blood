@@ -1,0 +1,82 @@
+namespace bloodmail
+
+fn appearance_modes() -> Vec<str> {["Omarchy","System","Light","Dark"]}
+
+fn system_light() -> bool needs {std.sys.Env,std.sys.Process} {
+    let command=std.sys.command("gsettings")
+    for arg in ["get","org.gnome.desktop.interface","color-scheme"] {std.sys.arg(mut command,arg.clone())}
+    std.sys.timeout(mut command,300000000u64)
+    let reply=try {std.sys.Process.run(command)?} catch {_=>return false}
+    if reply.timed_out || !(reply.status is .Code {code:0}) {return false}
+    reply.stdout.contains("prefer-light") || (reply.stdout.contains("default") && !lower(std.sys.Env.var("GTK_THEME") ?? "").contains("dark"))
+}
+
+fn refresh_appearance(mut s:State) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    if s.appearance=="System" {
+        let now=std.time.wall_ns()/1000000000
+        if now>=s.theme_due {
+            s.theme_due=now+60
+            s.theme=if system_light() {day_palette()} else {dark_palette()}
+        }
+    } else if s.appearance=="Dark" {s.theme=dark_palette()}
+    else if s.appearance=="Light" {s.theme=day_palette()}
+    else {s.theme=palette()}
+}
+
+fn preferences_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId,field:ui.StyleId,hint:ui.StyleId) {
+    let heading=ink(mut v,s.theme.text,15.0,true)
+    v.scroll("preferences",ui.Box {w:.Fill,h:.Fill,gap:9.0}) {mut v =>
+        v.text_box("theme","Appearance",.Fill,.Hug,heading)
+        let modes=appearance_modes()
+        for i in 0..2u64 {
+            v.row("modes-${i}",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                for j in 0..2u64 {
+                    let mode=modes[i*2+j]
+                    v.button_box(mode,mode,.Fill,.Hug,if s.appearance==mode {primary} else {btn},.Appearance(mode.clone()))
+                }
+            }
+        }
+        v.button_box("sidebar",if s.sidebar {"Mailbox sidebar    On"} else {"Mailbox sidebar    Off"},.Fill,.Hug,field,.Sidebar)
+        v.text_box("reader","Reading",.Fill,.Hug,heading)
+        v.row("reading",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+            v.button_box("formatted","Reader",.Fill,.Hug,if !s.plain {primary} else {btn},.ReadPlain(false))
+            v.button_box("plain","Plain text",.Fill,.Hug,if s.plain {primary} else {btn},.ReadPlain(true))
+        }
+        v.row("size",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+            v.text_box("zoom","Message text    ${s.zoom} pt",.Fill,.Hug,hint)
+            v.button_box("smaller","−",.Hug,.Hug,btn,.Zoom(-1))
+            v.button_box("reset","Reset",.Hug,.Hug,btn,.Zoom(0))
+            v.button_box("bigger","+",.Hug,.Hug,btn,.Zoom(1))
+        }
+        v.text_box("writing","Sending",.Fill,.Hug,heading)
+        v.row("delay",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+            v.text_box("time",if s.delay==0 {"Undo send    Off"} else {"Undo send    ${s.delay} seconds"},.Fill,.Hug,hint)
+            v.button_box("less","−",.Hug,.Hug,btn,.Delay(-1))
+            v.button_box("more","+",.Hug,.Hug,btn,.Delay(1))
+        }
+        v.text_box("events","Calendar suggestions",.Fill,.Hug,heading)
+        if s.scans.agent.is_empty() {
+            v.text_box("scope","When you open a recent personal message that mentions a date or time, share its sender, subject and body once with the selected assistant. This may cost tokens. You review events before saving.",.Fill,.Hug,hint)
+            if s.assistant.settings_loaded && s.assistant.agent!="system" {
+                v.button_box("enable","Allow sharing with ${s.assistant.agent}",.Fill,.Hug,field,.EventScan("enable"))
+            } else {v.text_box("choose","Choose a specific agent in the assistant first.",.Fill,.Hug,hint)}
+        } else {
+            v.button_box("disable","Stop sharing with ${s.scans.agent}",.Fill,.Hug,field,.EventScan("disable"))
+        }
+        v.text_box("privacy","BloodMail collects no usage analytics. External images require approval.",.Fill,.Hug,hint)
+        if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
+    }
+}
+
+
+fn day_palette() -> ui.Theme {
+    ui.Theme {
+        bg:ui.Color.srgb(250,251,254,1.0),
+        surface:ui.Color.srgb(235,239,247,1.0),
+        text:ui.Color.srgb(28,38,63,1.0),
+        border:ui.Color.srgb(195,204,224,1.0),
+        muted:ui.Color.srgb(89,101,131,1.0),
+        subtle:ui.Color.srgb(213,221,240,1.0),
+        accent:ui.Color.srgb(43,84,167,1.0),
+    }
+}

@@ -30,6 +30,30 @@ test "HEY topic extraction stops at the first non-digit" {
     assert hey_topic("https://app.hey.com/topics/not-an-id").is_none()
 }
 
+test "Graph and JMAP attachment indicators use existing message metadata" {
+    let graph = GraphMessage { id:"m1", hasAttachments:.Some(true) }
+    assert graph_message(graph, "Inbox", false).hasAttachments
+    assert !graph_message(GraphMessage {id:"m2"}, "Inbox", false).hasAttachments
+    let inline = try {
+        std.json.decode<Email>("{\"id\":\"m1\",\"threadId\":\"t1\",\"mailboxIds\":{},\"keywords\":{},\"attachments\":[{\"type\":\"image/png\",\"disposition\":\"inline\",\"cid\":\"logo@example\"}] }")?
+    } catch { _ => { assert false; return } }
+    assert !jmap_has_attachments(inline.clone(), "<img src=\"cid:logo%40example\">")
+    assert jmap_has_attachments(inline, "<img src=\"cid:logo2@example\">")
+    let file = try {
+        std.json.decode<Email>("{\"id\":\"m2\",\"threadId\":\"t2\",\"mailboxIds\":{},\"keywords\":{},\"attachments\":[{\"type\":\"application/pdf\",\"name\":\"report.pdf\"}] }")?
+    } catch { _ => { assert false; return } }
+    assert jmap_has_attachments(file, "")
+}
+
+test "HEY attachment indicators accept explicit metadata only" {
+    let with_flag = std.json.Cursor.new(std.bytes.of_str("{\"has_attachments\":true}"))
+    let with_file = std.json.Cursor.new(std.bytes.of_str("{\"attachments\":[{\"filename\":\"report.pdf\"}]}"))
+    let plain = std.json.Cursor.new(std.bytes.of_str("{\"body\":\"See report.pdf\",\"attachments\":[]}"))
+    assert hey_attachment_metadata(with_flag)
+    assert hey_attachment_metadata(with_file)
+    assert !hey_attachment_metadata(plain)
+}
+
 test "JMAP download substitution cannot change the credential origin" {
     let part = ProviderPart {
         info: PartInfo { part: "p1", name: "file", contentType: "application/octet-stream", size: 1 },

@@ -1,0 +1,239 @@
+namespace bloodmail
+
+fn event_word_byte(c:u8) -> bool {
+    (c>=97 && c<=122) || (c>=65 && c<=90) || (c>=48 && c<=57) || c==95
+}
+
+fn event_digit(c:u8) -> bool {c>=48 && c<=57}
+
+fn event_space(c:u8) -> bool {c==32 || c==9 || c==10 || c==13 || c==12 || c==11}
+
+fn event_word_at(text:str,at:u64,word:str) -> bool {
+    if at>=text.len() || !text[at..].starts_with(word) {return false}
+    let end=at+word.len()
+    end==text.len() || !event_word_byte(text.byte(end))
+}
+
+fn event_digits_end(text:str,at:u64) -> u64 {
+    let end=at
+    while end<text.len() && event_digit(text.byte(end)) {end+=1}
+    end
+}
+
+fn event_spaces_end(text:str,at:u64) -> u64 {
+    let end=at
+    while end<text.len() && event_space(text.byte(end)) {end+=1}
+    end
+}
+
+fn event_month_at(text:str,at:u64) -> str {
+    for word in ["january","february","march","april","may","june","july","august","september","october","november","december",
+                 "jan","feb","mar","apr","jun","jul","aug","sep","sept","oct","nov","dec"] {
+        if event_word_at(text,at,word) {return word.clone()}
+    }
+    ""
+}
+
+fn event_weekday_at(text:str,at:u64) -> str {
+    for word in ["monday","tuesday","wednesday","thursday","friday","saturday","sunday",
+                 "mon","tue","tues","wed","thu","thur","thurs","fri","sat","sun"] {
+        if event_word_at(text,at,word) {return word.clone()}
+    }
+    ""
+}
+
+fn event_numeric_hint(text:str,at:u64) -> bool {
+    let end=event_digits_end(text,at)
+    let length=end-at
+    if length==0 || length>4 {return false}
+    if end<text.len() {
+        let separator=text.byte(end)
+        if separator==47 || separator==46 || separator==45 {
+            let second=event_digits_end(text,end+1)
+            let n=second-end-1
+            if n>=1 && n<=2 && second<text.len() {
+                let sep=text.byte(second)
+                if sep==47 || sep==46 || sep==45 {
+                    let last=event_digits_end(text,second+1)
+                    let tail=last-second-1
+                    let boundary=last==text.len() || !event_word_byte(text.byte(last))
+                    if boundary && ((length<=2 && tail>=2 && tail<=4) ||
+                        (length==4 && separator==45 && n==2 && sep==45 && tail==2)) {return true}
+                }
+            }
+        }
+        if length<=2 && separator==58 {
+            let minutes=event_digits_end(text,end+1)
+            if minutes==end+3 && (minutes==text.len() || !event_word_byte(text.byte(minutes))) {return true}
+        }
+    }
+    if length>2 {return false}
+    let meridian=if end<text.len() && event_space(text.byte(end)) {end+1} else {end}
+    if event_word_at(text,meridian,"am") || event_word_at(text,meridian,"pm") {return true}
+    let suffix=end
+    for ordinal in ["st","nd","rd","th"] {
+        if suffix<text.len() && text[suffix..].starts_with(ordinal) {suffix+=2;break}
+    }
+    let after=event_spaces_end(text,suffix)
+    after>suffix && !event_month_at(text,after).is_empty()
+}
+
+fn event_text_hint(raw:str) -> bool {
+    let text=lower(raw)
+    for at in 0..text.len() {
+        let c=text.byte(at)
+        if !event_word_byte(c) || (at>0 && event_word_byte(text.byte(at-1))) {continue}
+        if event_digit(c) {
+            if event_numeric_hint(text,at) {return true}
+            continue
+        }
+        let month=event_month_at(text,at)
+        if !month.is_empty() {
+            let end=at+month.len()
+            let dot=if end<text.len() && text.byte(end)==46 {end+1} else {end}
+            let number=event_spaces_end(text,dot)
+            let last=event_digits_end(text,number)
+            if number>dot && last>number && last-number<=2 &&
+                (last==text.len() || !event_word_byte(text.byte(last))) {return true}
+        }
+        let weekday=event_weekday_at(text,at)
+        if !weekday.is_empty() {
+            let end=at+weekday.len()
+            let dot=if end<text.len() && text.byte(end)==46 {end+1} else {end}
+            let comma=if dot<text.len() && text.byte(dot)==44 {dot+1} else {dot}
+            let next=event_spaces_end(text,comma)
+            if next>comma && next<text.len() {
+                let last=event_digits_end(text,next)
+                if last>next && last-next<=2 && (last==text.len() || !event_word_byte(text.byte(last))) {return true}
+                for word in ["at","morning","afternoon","evening","night"] {
+                    if event_word_at(text,next,word) {return true}
+                }
+            }
+        }
+        for word in ["on","next","this","every","by","until","till","before"] {
+            if !event_word_at(text,at,word) {continue}
+            let end=at+word.len()
+            let next=event_spaces_end(text,end)
+            if next>end && !event_weekday_at(text,next).is_empty() {return true}
+        }
+        for phrase in ["tomorrow","tonight","next week","next month","this week","this weekend",
+                       "this evening","this afternoon","this morning"] {
+            if event_word_at(text,at,phrase) {return true}
+        }
+    }
+    false
+}
+
+fn event_sender_address(raw:str) -> str {
+    let value=raw.trim().clone()
+    if value.is_empty() || value.len()>512 || value.contains("\r") || value.contains("\n") ||
+        value.contains("\t") {return ""}
+    for i in 0..value.len() {if value.byte(i)<32 || value.byte(i)==127 {return ""}}
+    let address=value.clone()
+    if value.contains("<") || value.contains(">") {
+        let parts=value.split("<")
+        if parts.len()!=2 || parts[0].contains("@") || parts[0].contains(">") ||
+            parts[0].contains(":") || parts[0].contains(";") || !parts[1].ends_with(">") {return ""}
+        let tail=parts[1].split(">")
+        if tail.len()!=2 || !tail[1].is_empty() {return ""}
+        address=tail[0].trim().clone()
+    }
+    if !contact_email_valid(address) {return ""}
+    let local=address.split("@")[0].clone()
+    if local.starts_with(".") || local.ends_with(".") || local.contains("..") {return ""}
+    for i in 0..local.len() {
+        let c=local.byte(i)
+        if !((c>=65 && c<=90) || (c>=97 && c<=122) || event_digit(c) ||
+            c==46 || c==95 || c==43 || c==45 || c==39) {return ""}
+    }
+    lower(address)
+}
+
+fn event_automated(address:str) -> bool {
+    for marker in ["no-reply","noreply","donotreply","do-not-reply","notifications@","notification@","mailer-daemon","bounce"] {
+        if address.contains(marker) {return true}
+    }
+    for prefix in ["no-reply","noreply","do-not-reply","do-notreply","donot-reply","donotreply","mailer-daemon","postmaster","bounce","bounces",
+                   "notification","notifications","alert","alerts","newsletter","newsletters","digest","digests","update","updates",
+                   "news","info","marketing","support","billing","receipt","receipts","order","orders"] {
+        if !address.starts_with(prefix) {continue}
+        let end=prefix.len()
+        if end==address.len() {return true}
+        let c=address.byte(end)
+        if c==64 || c==46 || c==43 || c==95 || c==45 {return true}
+    }
+    false
+}
+
+fn event_excluded_folder(value:str) -> bool {
+    let folder=lower(value.trim())
+    for name in ["spam","trash","draft","drafts","sent","sent items","sent mail","junk","junk email","junk e-mail",
+                 "deleted","deleted items","deleted messages","outbox","scheduled"] {
+        if folder==name {return true}
+    }
+    false
+}
+
+fn event_provider(account:str) -> bool {
+    if account.starts_with("gmail:") {
+        return contact_email_valid(account[6..].clone())
+    }
+    account=="hey" || is_imap(account) || is_jmap(account) || is_graph(account) || is_outlook(account)
+}
+
+fn event_eligible(m:Letter,today:i64) -> bool {
+    if today<=0 || !event_provider(m.account) || m.id.trim().is_empty() || m.id.starts_with("local:") ||
+        m.id.starts_with("draft:") || !m.draftId.is_empty() || m.folder.trim().is_empty() ||
+        event_excluded_folder(m.folder) || !m.listUnsubscribe.trim().is_empty() {return false}
+    for label in m.labelIds {
+        let name=lower(label.trim())
+        if event_excluded_folder(name) || name=="category_promotions" || name=="category_updates" ||
+            name=="category_forums" || name=="category_social" {return false}
+    }
+    let address=event_sender_address(m.sender)
+    if address.is_empty() || event_automated(address) {return false}
+    let .Some(day)=search_message_day(m.date) else {return false}
+    if day<=0 || (today>day && today-day>60) {return false}
+    let text=m.subject.clone()
+    text.push("\n")
+    text.push(m.body)
+    event_text_hint(text)
+}
+
+test "Event eligibility requires recent provider mail from a person with a date hint" {
+    let today=std.time.days_from_civil(try {std.time.parse_date("2026-12-25")?} catch { _ => return })
+    let m=Letter {id:"123",account:"gmail:reader@example.test",sender:"Ada <ada@example.test>",
+        subject:"Project review",body:"Meet next Monday at 9am",date:"2026-12-25",folder:"Inbox"}
+    assert event_eligible(m,today)
+    assert event_eligible(Letter {date:"2026-10-26",..m.clone()},today)
+    assert !event_eligible(Letter {date:"2026-10-25",..m.clone()},today)
+    assert !event_eligible(Letter {date:"unknown",..m.clone()},today)
+    assert !event_eligible(Letter {account:"Local",..m.clone()},today)
+    assert !event_eligible(Letter {id:"local:/tmp/message",..m.clone()},today)
+    assert !event_eligible(Letter {sender:"Ada",..m.clone()},today)
+    assert !event_eligible(Letter {sender:"Ada <ada@example.test>, Bob <bob@example.test>",..m.clone()},today)
+    assert !event_eligible(Letter {sender:"Alerts <alerts@example.test>",..m.clone()},today)
+    assert !event_eligible(Letter {sender:"System <do-notreply@example.test>",..m.clone()},today)
+    assert !event_eligible(Letter {sender:"Group: Ada <ada@example.test>",..m.clone()},today)
+    assert !event_eligible(Letter {listUnsubscribe:"<mailto:leave@example.test>",..m.clone()},today)
+    for folder in ["Spam","Trash","Drafts","Sent","Junk Email","Deleted Items"] {
+        assert !event_eligible(Letter {folder:folder.clone(),..m.clone()},today)
+    }
+    for label in ["CATEGORY_PROMOTIONS","CATEGORY_UPDATES","CATEGORY_FORUMS","CATEGORY_SOCIAL","SENT","DRAFT","SPAM","TRASH"] {
+        let labels=Vec.new<str>()
+        labels.push(label.clone())
+        assert !event_eligible(Letter {labelIds:labels,..m.clone()},today)
+    }
+    assert !event_eligible(Letter {subject:"May news",body:"See you",..m.clone()},today)
+    assert event_eligible(Letter {subject:"March",body:"4 is the date",..m.clone()},today)
+}
+
+test "Event date hints distinguish plans from ordinary words" {
+    for text in ["May 4","Sept. 12","4th March","next Tuesday","Thursday, morning","2026-12-25",
+                 "12/25/2026","9:30","7pm","tomorrow","next week","this weekend"] {
+        assert event_text_hint(text)
+    }
+    for text in ["May","March","Sunday","Marching orders","next Tuesdayish","room 123456","version 3.14"] {
+        assert !event_text_hint(text)
+    }
+}

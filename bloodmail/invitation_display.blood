@@ -1,0 +1,195 @@
+namespace bloodmail
+
+fn invitation_plain(value: str) -> str {
+    value.replace("\r"," ").replace("\n"," ").trim()
+}
+
+fn invitation_person(name: str, address: str) -> str {
+    let mail=invitation_plain(address)
+    let clean=if lower(mail).starts_with("mailto:") {mail[7..].clone()} else {mail}
+    let display=invitation_plain(name)
+    if display.is_empty() || lower(display)==lower(clean) {return clean}
+    if clean.is_empty() {return display}
+    "${display} <${clean}>"
+}
+
+fn invitation_guest_status(status: str) -> str {
+    let value=lower(status)
+    if value=="accepted" {return "Yes"}
+    if value=="declined" {return "No"}
+    if value=="tentative" {return "Maybe"}
+    if value=="delegated" {return "Delegated"}
+    "Awaiting"
+}
+
+fn invitation_guest_label(guest: AttachmentGuest) -> str {
+    let person=invitation_person(guest.name,guest.address)
+    let optional=if lower(guest.role)=="opt-participant" {" (optional)"} else {""}
+    let resource=if lower(guest.cutype)=="resource" {" (resource)"} else {""}
+    "${person} — ${invitation_guest_status(guest.partstat)}${optional}${resource}"
+}
+
+fn invitation_join(parts: Vec<str>, separator: str) -> str {
+    let result=""
+    for i in 0..parts.len() {
+        if i>0 {result.push(separator)}
+        result.push(parts[i])
+    }
+    result
+}
+
+fn invitation_guest_summary(guests: Vec<AttachmentGuest>) -> str {
+    let yes=0u64
+    let maybe=0u64
+    let no=0u64
+    let awaiting=0u64
+    for guest in guests {
+        let status=lower(guest.partstat)
+        if status=="accepted" {yes+=1}
+        else if status=="tentative" {maybe+=1}
+        else if status=="declined" {no+=1}
+        else {awaiting+=1}
+    }
+    let out=if guests.len()==1 {"1 guest"} else {"${guests.len()} guests"}
+    let pieces=Vec.new<str>()
+    if yes>0 {pieces.push("${yes} yes")}
+    if maybe>0 {pieces.push("${maybe} maybe")}
+    if no>0 {pieces.push("${no} no")}
+    if awaiting>0 {pieces.push("${awaiting} awaiting")}
+    if !pieces.is_empty() {out.push(" · "); out.push(invitation_join(pieces,", "))}
+    out
+}
+
+fn invitation_headline(event: AttachmentEvent) -> str {
+    let method=lower(event.method)
+    if method=="cancel" || lower(event.status)=="cancelled" {return "Cancelled event"}
+    if method=="reply" {return "Reply to an invitation"}
+    if method=="counter" {return "Proposed new time"}
+    if method=="request" {
+        let sequence=try {std.num.parse_i64(event.sequence)?} catch { _ => 0 }
+        if sequence>0 {return "Updated invitation"}
+        return "Invitation"
+    }
+    "Event"
+}
+
+fn invitation_when(event: AttachmentEvent) -> str {
+    let start=invitation_time(event.start)
+    let end=invitation_time(event.end)
+    if start.is_empty() {return ""}
+    if event.start.len()==8 && event.end.len()==8 {
+        let date=if event.end.len()==8 {
+            try {std.time.parse_date(end)?} catch { _ => return "${start} – ${end} (all day)" }
+        } else {return start}
+        let last=std.time.format_date(std.time.add_days(date,-1))
+        if last==start {return "${start} (all day)"}
+        if last>start {return "${start} – ${last} (all day)"}
+        return "${start} – ${end} (all day)"
+    }
+    let zone=invitation_plain(event.timezone)
+    let end_zone=invitation_plain(event.endTimezone)
+    let start_zone=if event.start.ends_with("Z") {""} else {zone}
+    if !end_zone.is_empty() && end_zone!=start_zone {
+        let label=if start_zone.is_empty() {start} else {"${start} (${start_zone})"}
+        return "${label} – ${end} (${end_zone})"
+    }
+    let range=if end.is_empty() {start} else {"${start} – ${end}"}
+    if !start_zone.is_empty() {return "${range} (${start_zone})"}
+    if !event.start.ends_with("Z") {return "${range} (floating time)"}
+    range
+}
+
+fn invitation_weekday(code: str) -> str {
+    let c=lower(code)
+    if c=="su" {return "Sun"}
+    if c=="mo" {return "Mon"}
+    if c=="tu" {return "Tue"}
+    if c=="we" {return "Wed"}
+    if c=="th" {return "Thu"}
+    if c=="fr" {return "Fri"}
+    if c=="sa" {return "Sat"}
+    ""
+}
+
+fn invitation_rule_equals(part: str) -> u64 {
+    for i in 0..part.len() {if part.byte(i)==61 {return i}}
+    part.len()
+}
+
+fn invitation_recurrence(rule: str) -> str {
+    let frequency=""
+    let interval=1i64
+    let count=0i64
+    let until=""
+    let byday=""
+    for part in rule.split(";") {
+        let eq=invitation_rule_equals(part)
+        if eq==part.len() {continue}
+        let key=lower(part[0..eq].clone())
+        let value=part[(eq+1)..].clone()
+        if key=="freq" {frequency=lower(value)}
+        else if key=="interval" {interval=try {std.num.parse_i64(value)?} catch { _ => 1 }}
+        else if key=="count" {count=try {std.num.parse_i64(value)?} catch { _ => 0 }}
+        else if key=="until" {until=value}
+        else if key=="byday" {byday=value}
+    }
+    let name=""
+    let unit=""
+    if frequency=="daily" {name="Daily"; unit="days"}
+    else if frequency=="weekly" {name="Weekly"; unit="weeks"}
+    else if frequency=="monthly" {name="Monthly"; unit="months"}
+    else if frequency=="yearly" {name="Yearly"; unit="years"}
+    else {return "Repeats"}
+    let out=if interval>1 {"Every ${interval} ${unit}"} else {name}
+    if !byday.is_empty() && (frequency=="weekly" || frequency=="monthly") {
+        let days=Vec.new<str>()
+        for entry in byday.split(",") {
+            let day=invitation_weekday(entry)
+            if !day.is_empty() {days.push(day)}
+        }
+        if !days.is_empty() {out.push(" on "); out.push(invitation_join(days,", "))}
+    }
+    if count>0 {out.push(", ${count} times")}
+    else if !until.is_empty() {out.push(", until "); out.push(invitation_time(until))}
+    out
+}
+
+fn invitation_rule_detail(rule: str) -> bool {
+    for part in rule.split(";") {
+        let eq=invitation_rule_equals(part)
+        if eq==part.len() {return true}
+        let key=lower(part[0..eq].clone())
+        if key=="byday" {
+            let value=part[(eq+1)..].clone()
+            for day in value.split(",") {
+                if invitation_weekday(day).is_empty() {return true}
+            }
+        } else if key!="freq" && key!="interval" && key!="count" && key!="until" {return true}
+    }
+    false
+}
+
+test "Invitation card displays people status and recurrence" {
+    let guests=Vec.new<AttachmentGuest>()
+    guests.push(AttachmentGuest {name:"Ada",address:"MAILTO:ada@example.test",partstat:"ACCEPTED"})
+    guests.push(AttachmentGuest {name:"Lin",address:"mailto:lin@example.test",partstat:"TENTATIVE",role:"OPT-PARTICIPANT"})
+    guests.push(AttachmentGuest {address:"mailto:room@example.test",cutype:"RESOURCE"})
+    assert invitation_guest_label(guests[0])=="Ada <ada@example.test> — Yes"
+    assert invitation_guest_label(guests[1])=="Lin <lin@example.test> — Maybe (optional)"
+    assert invitation_guest_label(guests[2])=="room@example.test — Awaiting (resource)"
+    assert invitation_guest_summary(guests)=="3 guests · 1 yes, 1 maybe, 1 awaiting"
+    assert invitation_recurrence("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=4")=="Every 2 weeks on Mon, Wed, 4 times"
+    assert !invitation_rule_detail("FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4")
+    assert invitation_rule_detail("FREQ=MONTHLY;BYDAY=1MO")
+    assert invitation_rule_detail("FREQ=YEARLY;BYMONTH=3")
+}
+
+test "Invitation card distinguishes all day named zones and updates" {
+    let event=AttachmentEvent {method:"REQUEST",sequence:"2",start:"20261228",end:"20261230"}
+    assert invitation_headline(event)=="Updated invitation"
+    assert invitation_when(event)=="2026-12-28 – 2026-12-29 (all day)"
+    assert invitation_when(AttachmentEvent {start:"20261228",end:"20261229",..event.clone()})=="2026-12-28 (all day)"
+    assert invitation_when(AttachmentEvent {start:"20261228T140000",end:"20261228T150000",timezone:"Europe/London",endTimezone:"Europe/London"})=="2026-12-28  14:00 – 2026-12-28  15:00 (Europe/London)"
+    assert invitation_headline(AttachmentEvent {method:"CANCEL"})=="Cancelled event"
+    assert invitation_when(AttachmentEvent {start:"20261228T140000Z",end:"20261228T150000Z"})=="2026-12-28  14:00 UTC – 2026-12-28  15:00 UTC"
+}

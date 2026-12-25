@@ -50,7 +50,18 @@ class ImportTests(unittest.TestCase):
             self.assertEqual(message["thread"], "<a@example.test>")
             self.assertTrue(message["unread"])
             self.assertFalse(message["starred"])
+            self.assertFalse(message["hasAttachments"])
             self.assertEqual(message["folder"], "Inbox")
+
+    def test_import_attachment_indicator_from_mime_headers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "message.eml"
+            path.write_text("From: a@example.test\nContent-Type: multipart/mixed; boundary=x\n\n"
+                            "--x\nContent-Type: text/plain\n\nHello\n"
+                            "--x\nContent-Type: application/pdf\n"
+                            "Content-Disposition: attachment; filename=report.pdf\n\n"
+                            "synthetic\n--x--\n")
+            self.assertTrue(self.run_import(path)[0]["hasAttachments"])
 
     def test_maildir_flags_and_thread(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -476,7 +487,10 @@ class AttachmentTests(unittest.TestCase):
             source.write_text("From: a@example.test\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\n"
                               "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:meeting-1\r\n"
                               "SUMMARY:Lunch\r\nDTSTART;TZID=Europe/London:20261225T120000\r\n"
-                              "ATTENDEE:mailto:ada@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+                              "DTEND;TZID=Europe/London:20261225T130000\r\nSEQUENCE:2\r\n"
+                              'ORGANIZER;CN="Doe; Jane":mailto:jane@example.test\r\n'
+                              'ATTENDEE;CN="Ada, A";ROLE=OPT-PARTICIPANT;PARTSTAT=ACCEPTED:mailto:ada@example.test\r\n'
+                              "RRULE:FREQ=WEEKLY;BYDAY=FR;COUNT=4\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
             env = dict(os.environ, BLOODMAIL_DIR=directory)
             worker = BINARY.parent / "parts-worker"
             subprocess.run([worker, "123", "Local", "inspect", "local:" + str(source), "", ""],
@@ -484,7 +498,14 @@ class AttachmentTests(unittest.TestCase):
             result = json.loads((root / "parts-123.ready").read_text())
             self.assertEqual(result["events"][0]["summary"], "Lunch")
             self.assertEqual(result["events"][0]["timezone"], "Europe/London")
+            self.assertEqual(result["events"][0]["endTimezone"], "Europe/London")
+            self.assertEqual(result["events"][0]["organizerName"], "Doe; Jane")
+            self.assertEqual(result["events"][0]["sequence"], "2")
+            self.assertEqual(result["events"][0]["recurrence"], "FREQ=WEEKLY;BYDAY=FR;COUNT=4")
             self.assertEqual(result["events"][0]["attendees"], ["mailto:ada@example.test"])
+            self.assertEqual(result["events"][0]["guests"][0], {
+                "address": "mailto:ada@example.test", "name": "Ada, A", "role": "OPT-PARTICIPANT",
+                "partstat": "ACCEPTED", "cutype": ""})
             self.assertEqual(result["attachments"][0]["contentType"], "text/calendar")
 
     def test_raw_latin1_body_and_quoted_filename(self):

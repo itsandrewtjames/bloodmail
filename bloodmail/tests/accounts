@@ -59,7 +59,7 @@ root = pathlib.Path(os.environ["TEST_ROOT"])
 kind = "imap" if "bloodmail-imap" in sys.argv[0] else "jmap"
 valid = ((sys.argv[1:] == ["mailboxes"] and os.environ.get("BLOODMAIL_IMAP_PASSWORD") == os.environ["TEST_EXPECT"])
          if kind == "imap" else
-         (sys.argv[1:] == ["jmap", "sync"] and os.environ.get("BLOODMAIL_JMAP_TOKEN") == os.environ["TEST_PIN"]))
+         (sys.argv[1:] == ["jmap", "sync"] and os.environ.get("BLOODMAIL_JMAP_TOKEN") == os.environ.get("TEST_EXPECT_JMAP", os.environ["TEST_PIN"])))
 with (root / "provider-calls").open("a") as f:
     f.write(json.dumps({"kind":kind,"valid":valid,"args":sys.argv[1:]}) + "\n")
 sys.exit(0 if valid and not os.environ.get("TEST_PROVIDER_FAIL") else 1)
@@ -117,28 +117,44 @@ class JMAPPeer(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def authorized(self):
+        secret = getattr(self.server, "secret", FAKE_SECRET)
+        expected = ("Basic " + base64.b64encode(("ada@example.test:" + secret).encode()).decode()
+                    if getattr(self.server, "scheme", "bearer") == "basic" else "Bearer " + secret)
+        return self.headers.get("Authorization") == expected
+
     def do_GET(self):
-        authorized = self.headers.get("Authorization") == "Bearer " + getattr(self.server, "secret", FAKE_SECRET)
+        authorized = self.authorized()
         self.server.calls.append((self.path, authorized))
         if not authorized:
             self.send_error(401)
             return
         account = "acct2" if self.server.other_account else "acct1"
-        self.reply({"apiUrl":self.server.api, "primaryAccounts":{
-            "urn:ietf:params:jmap:mail":account, "urn:ietf:params:jmap:submission":account}})
+        core, mail, submission = ("urn:ietf:params:jmap:" + key for key in ("core", "mail", "submission"))
+        can_send = getattr(self.server, "can_send", True)
+        caps = {core:{}, mail:{}}
+        account_caps = {mail:{"emailQuerySortOptions":["receivedAt"]}}
+        if can_send:
+            caps[submission] = account_caps[submission] = {}
+        self.reply({"username":getattr(self.server, "username", "ada@example.test"),
+                    "apiUrl":self.server.api, "capabilities":caps, "accounts":{account:{"accountCapabilities":account_caps}},
+                    "primaryAccounts":{mail:account, **({submission:account} if can_send else {})}})
 
     def do_POST(self):
-        authorized = self.headers.get("Authorization") == "Bearer " + getattr(self.server, "secret", FAKE_SECRET)
+        authorized = self.authorized()
         self.server.calls.append((self.path, authorized))
         if not authorized:
             self.send_error(401)
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if [x[0] for x in body["methodCalls"]] != ["Identity/get", "Mailbox/get"]:
+        methods = [x[0] for x in body["methodCalls"]]
+        if methods not in (["Mailbox/get", "Identity/get"], ["Mailbox/get"]):
             self.send_error(400)
             return
-        self.reply({"methodResponses":[["Identity/get", {"list":[{"id":"ident","email":"ada@example.test"}]}, "0"],
-                                       ["Mailbox/get", {"list":[{"role":"drafts"},{"role":"sent"}]}, "1"]]})
+        responses = [["Mailbox/get", {"list":[{"role":"drafts"},{"role":"sent"}]}, "0"]]
+        if "Identity/get" in methods:
+            responses.append(["Identity/get", {"list":[{"id":"ident","email":"ada@example.test"}]}, "1"])
+        self.reply({"methodResponses":responses})
 
 
 class JMAPServer(http.server.ThreadingHTTPServer):
@@ -368,6 +384,58 @@ class Accounts(unittest.TestCase):
         self.assertEqual(self.call(["run", first, "/bin/true"]).returncode, 0)
         self.assertNotEqual(self.call(["run", second, "/bin/true"]).returncode, 0)
         self.assertTrue(all(ok for _, ok in server.calls))
+
+    def test_jmap_basic_and_receive_only(self):
+        server = JMAPServer(("127.0.0.1", 0), JMAPPeer)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, self.key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.api = f"https://localhost:{server.server_port}/api"
+        server.calls, server.other_account, server.can_send, server.scheme = [], False, False, "basic"
+        self.server(server)
+        cfg = {"url":f"https://localhost:{server.server_port}/session",
+               "user":"ada@example.test", "authScheme":"auto"}
+        account = "jmap:" + "a" * 16
+        token = base64.b64encode(("ada@example.test:" + FAKE_SECRET).encode()).decode()
+        result = self.call(["setup", account], cfg, {"TEST_EXPECT_JMAP":token})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        profile = json.loads((self.data / (account + ".profile")).read_bytes())
+        self.assertEqual((profile["authScheme"], profile["canSend"], profile["identityId"]), ("basic", False, ""))
+        child = ("import os,json; print(json.dumps([os.environ['BLOODMAIL_JMAP_AUTH'],"
+                 "os.environ['BLOODMAIL_JMAP_ACCOUNT'],os.environ['BLOODMAIL_JMAP_CAN_SEND'],"
+                 "os.environ['BLOODMAIL_JMAP_TOKEN']]))")
+        result = self.call(["run", account, sys.executable, "-c", child])
+        self.assertEqual(json.loads(result.stdout), ["basic", "acct1", "0", token])
+        self.assertTrue(all(ok for _, ok in server.calls))
+        profile_path = self.data / (account + ".profile")
+        before = profile_path.read_bytes()
+        server.username = "different@example.test"
+        self.assertNotEqual(self.call(["setup", account], cfg, {"TEST_EXPECT_JMAP":token}).returncode, 0)
+        self.assertEqual(profile_path.read_bytes(), before)
+        server.username = "ada@example.test"
+        server.can_send = True
+        self.assertEqual(self.call(["setup", account], cfg, {"TEST_EXPECT_JMAP":token}).returncode, 0)
+        upgraded = json.loads(profile_path.read_bytes())
+        self.assertEqual((upgraded["canSend"], upgraded["identityId"]), (True, "ident"))
+
+    def test_jmap_discovery_probe_and_typed_server(self):
+        helper = runpy.run_path(str(ROOT / "account-helper"))
+        discover, typed = helper["discover_jmap"], helper["typed_session_url"]
+        calls = []
+        def probe(url, authorization=None, body=None):
+            calls.append((url, authorization, body))
+            if len(calls) == 1:
+                return 302, "https://api.example.test/session", b""
+            return 401, None, b"No Authorization header"
+        with patch.dict(discover.__globals__, {"jmap_http":probe}):
+            self.assertEqual(discover("ada@example.test"), "https://api.example.test/session")
+        self.assertEqual(calls, [("https://example.test/.well-known/jmap", None, None),
+                                 ("https://api.example.test/session", None, None)])
+        self.assertEqual(typed("mail.example.test:8443"), "https://mail.example.test:8443/jmap/session")
+        self.assertEqual(typed("https://mail.example.test/custom"), "https://mail.example.test/custom")
+        with patch.dict(discover.__globals__, {"jmap_http":lambda *_: (302, "http://evil.test/session", b"")}):
+            with self.assertRaises(helper["HelperError"]):
+                discover("ada@example.test")
 
     def test_attachment_worker_routes_local_and_named_accounts(self):
         worker = runpy.run_path(str(ROOT / "imap" / "parts-worker"))

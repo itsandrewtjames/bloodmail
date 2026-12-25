@@ -95,7 +95,7 @@ fn complete_recipient(mut s: State, index: u64) {
 }
 
 @derive(std.Json)
-struct Preferences {checkUpdates:bool=false,hourHeight:i64=56,delay:i64=10,signatures:Vec<Signature> = [], zoom:i64=15, sidebar:bool=true, plain:bool=false, autoSync:bool=false}
+struct Preferences {eventAgent:str="",eventModel:str="",appearance:str="Omarchy",checkUpdates:bool=false,hourHeight:i64=56,delay:i64=10,signatures:Vec<Signature> = [], zoom:i64=15, sidebar:bool=true, plain:bool=false, autoSync:bool=false}
 
 fn prefs_file(s:State) -> str {
     if s.detached && s.path.ends_with(".window") {
@@ -106,7 +106,7 @@ fn prefs_file(s:State) -> str {
 }
 
 fn save_preferences(mut s: State) needs { std.sys.Fs } {
-    let data=std.json.encode(Preferences {checkUpdates:s.info.check_on_launch,hourHeight:s.hour_height,delay:s.delay,signatures:s.signatures.clone(),zoom:s.zoom,sidebar:s.sidebar,plain:s.plain,autoSync:s.auto_sync})
+    let data=std.json.encode(Preferences {eventAgent:s.scans.agent.clone(),eventModel:s.scans.model.clone(),appearance:s.appearance.clone(),checkUpdates:s.info.check_on_launch,hourHeight:s.hour_height,delay:s.delay,signatures:s.signatures.clone(),zoom:s.zoom,sidebar:s.sidebar,plain:s.plain,autoSync:s.auto_sync})
     try {std.sys.Fs.write_atomic(prefs_file(s),std.bytes.of_str(data))?} catch { _ => {s.notice="Settings could not be saved."} }
 }
 
@@ -115,10 +115,15 @@ fn load_preferences(mut s: State) needs { std.sys.Fs } {
         let file=std.sys.Fs.read_regular_bounded_nofollow(prefs_file(s),65536)?
         std.json.decode<Preferences>(file.to_str()?)?
     } catch { _ => return }
+    if assistant_agent_valid(prefs.eventAgent) && prefs.eventAgent!="system" && assistant_model_valid(prefs.eventModel) {
+        s.scans.agent=prefs.eventAgent.clone()
+        s.scans.model=prefs.eventModel.clone()
+    }
     s.signatures=prefs.signatures.clone()
     s.hour_height=std.num.clamp(prefs.hourHeight,28i64,132i64)
     s.delay=undo_seconds(prefs.delay)
-    s.zoom=std.num.clamp(prefs.zoom,11i64,30i64)
+    s.zoom=std.num.clamp(prefs.zoom,12i64,38i64)
+    if appearance_modes().contains(prefs.appearance) {s.appearance=prefs.appearance.clone()}
     s.sidebar=prefs.sidebar
     s.plain=prefs.plain
     s.auto_sync=prefs.autoSync
@@ -149,11 +154,11 @@ fn keyboard_guide(s: State, mut v: ui.View<Msg>, heading: ui.StyleId) {
     let cap=v.style(ui.Style {bg:.Some(s.theme.bg),color:.Some(s.theme.text),radius:5.0,font:ui.Font {size_pt:13.0},pad:ui.Insets.xy(6.0,5.0),text_align:.Some(.Center)})
     let groups=["Inbox","Conversation","Compose","Calendar","General"]
     let entries: Vec<Vec<str>>=[
-        ["J / K|Next or previous conversation","Enter / O|Open selection","Space / X|Select message","Shift ↑ / ↓|Extend selection","Ctrl A|Select all","/|Search cached mail","Ctrl Enter|Search current server","Ctrl 1–9|Switch folder","Alt 1–9|Switch account","Alt 0|All accounts","Alt A|Cycle accounts"],
+        ["J / K|Next or previous conversation","Enter / O|Open selection","Space / X|Select message","Shift ↑ / ↓|Extend selection","Ctrl A|Select all","/|Search cached mail","Ctrl Enter|Search current server","Ctrl 1–9|Switch folder","Alt 1–9|Switch account","Alt 0|All accounts","Alt A|Cycle accounts","Shift F5|Refresh folders","Ctrl Shift N|Create IMAP folder"],
         ["N / P|Next or previous message","R / A|Reply or reply all","F|Forward","I|Attachments and invitations","Shift I / U|Mark read or unread","E|Archive or restore","S|Star or unstar","D|Trash or restore","Z|Undo last change","B|Open web message","L|Review links","V|Gmail labels","M|Server actions","Alt G|Ask assistant","Ctrl + / −|Adjust text size","Ctrl 0|Reset text size"],
         ["C|Compose","Enter|Split paragraph","Ctrl J|Join with previous paragraph","Alt ↑ / ↓|Edit adjacent paragraph","Ctrl O|Attach files","Alt D|Detach composer","Alt P|Pick a contact","Alt S|Sender and Reply-To","Alt G|Ask about this draft","Alt Q|Toggle original","Alt F|Format and signature","Ctrl B|Bold paragraph","Ctrl S|Save locally","Ctrl Shift S|Save online","Ctrl Enter|Review, then confirm","Alt Z|Cancel pending send"],
         ["Alt C|Agenda","Alt M|Month view","D / W / M|Day, week or month","H / L|Previous or next period","J / K|Next or previous event","Enter|Open selected event","Ctrl + / −|Adjust hour height","T|Today","C|Create an event"],
-        ["Ctrl ,|Accounts","F5|Refresh","[|Toggle sidebar","Ctrl K|Commands","Esc|Back or close"]
+        ["Ctrl ,|Accounts","Ctrl Shift ,|Preferences","F5|Refresh","[|Toggle sidebar","Ctrl K|Commands","Esc|Back or close"]
     ]
     v.scroll("guide",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
         for i in 0..groups.len() {

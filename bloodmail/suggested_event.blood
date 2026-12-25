@@ -1,0 +1,139 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct EventCandidate {
+    title:str="",date:str="",start:str="",end:str="",location:str="",allDay:bool=false
+}
+
+fn candidate_valid(event:EventCandidate) -> bool {
+    if event.title.trim().is_empty() || event.title.len()>512 || event.location.len()>1024 || event.date.len()!=10 {return false}
+    for text in [event.title.clone(),event.location.clone()] {
+        for i in 0..text.len() {if text.byte(i)<32 || text.byte(i)==127 {return false}}
+    }
+    let day=try {std.time.parse_date(event.date)?} catch {_=>return false}
+    if std.time.format_date(day)!=event.date {return false}
+    if event.allDay {return event.start.is_empty() && event.end.is_empty()}
+    let from=calendar_minute(event.start)
+    let until=calendar_minute(event.end)
+    from>=0 && from<until && until<1440
+}
+
+fn suggest_event(mut s:State,review:bool) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if s.panel!="Assistant" || !s.assistant.job.is_empty() || s.editor_context.is_some() {return}
+    let .Some(m)=assistant_context(s) else {return}
+    let .Some(record)=s.assistant.record else {return}
+    if !assistant_matches(record,m) {return}
+    if !review {
+        if !s.assistant.question.value.is_empty() {return}
+        s.assistant.question.set("Find a calendar event in this message. Only suggest it if the date and local times are clear. Today is ${std.time.format_date(local_day())}.")
+        s.notice="Review the question before sharing the message."
+        return
+    }
+    let .Some(event)=s.assistant.event.clone() else {return}
+    review_candidate(mut s,event)
+}
+
+fn review_candidate(mut s:State,event:EventCandidate) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if !candidate_valid(event) {s.notice="Check the date and time in the original message.";return}
+    let day=try {std.time.parse_date(event.date)?} catch {_=>return}
+    month_open(mut s,day)
+    event_form(mut s,s.month.rows.len())
+    month_field(mut s,0,event.title)
+    month_field(mut s,1,event.date)
+    if !event.allDay {
+        month_field(mut s,2,event.start)
+        month_field(mut s,3,event.end)
+    }
+    month_field(mut s,4,event.location)
+    s.month.allDay=event.allDay
+    s.month.error="Suggested from mail. Verify the time and calendar before saving."
+}
+
+test "calendar suggestions require an unambiguous date and same-day time range" {
+    let item=EventCandidate {title:"Review",date:"2026-12-24",start:"13:00",end:"14:00"}
+    assert candidate_valid(item)
+    assert !candidate_valid(EventCandidate {date:"2026-02-30",..item.clone()})
+    assert !candidate_valid(EventCandidate {end:"12:50",..item.clone()})
+    assert !candidate_valid(EventCandidate {title:"New\nEvent",..item.clone()})
+    assert candidate_valid(EventCandidate {title:"Holiday",date:"2026-12-25",allDay:true})
+}
+
+// Automatic checks never include chat history, draft text or attachments.
+// Pin consent to a particular provider and model, including across restarts.
+struct EventScans {
+    agent:str="",model:str="",key:str="",result:str="",job:str="",pending_key:str="",pending_path:str=""
+    event:Option<EventCandidate> = .None
+}
+
+fn event_scan_action(mut s:State,action:str) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if action=="enable" || action=="disable" {
+        if s.panel!="Preferences" {return}
+        if action=="enable" {
+            if !s.assistant.settings_loaded || s.assistant.agent=="system" || !assistant_agent_valid(s.assistant.agent) {return}
+            s.scans.agent=s.assistant.agent.clone()
+            s.scans.model=s.assistant.model.clone()
+        } else {
+            s.scans.agent=""
+            s.scans.model=""
+            s.scans.event=.None
+            if !s.scans.job.is_empty() {
+                try {std.sys.Fs.write_atomic("${s.scans.job}.cancel",std.bytes.of_str(""))?} catch {_=>s.notice="Could not stop the current check."}
+            }
+        }
+        save_preferences(mut s)
+        return
+    }
+    if s.scans.agent.is_empty() || !s.panel.is_empty() || s.rows.is_empty() || s.scans.key!=merge_key(s.mail.messages[s.rows[s.selected]]) {return}
+    if action=="review" && s.scans.event is .Some(event) {review_candidate(mut s,event)}
+    if action=="dismiss" {
+        try {std.sys.Fs.remove(s.scans.result)?} catch {_=>{s.notice="Could not dismiss suggestion.";return}}
+        s.scans.event=.None
+    }
+}
+
+fn consider_event(mut s:State,pos:u64) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if s.scans.agent.is_empty() || s.detached {return}
+    let m=s.mail.messages[s.rows[pos]]
+    s.scans.key=merge_key(m)
+    s.scans.event=.None
+    if s.offline.contains(m.account) || !event_eligible(m,std.time.days_from_civil(local_day())) {return}
+    let .Some(dir)=assistant_dir() else {return}
+    let mark="${assistant_record_path(dir,m.account,m.id)}.look"
+    let result="${mark}/event.json"
+    s.scans.result=result.clone()
+    if try {std.sys.Fs.exists(mark)?} catch {_=>true} {
+        let event=try {std.json.decode<EventCandidate>(std.sys.Fs.read_regular_bounded_nofollow(result,8192)?.to_str()?)?} catch {_=>return}
+        if candidate_valid(event) {s.scans.event=.Some(event)}
+        return
+    }
+    if !s.scans.job.is_empty() || !s.assistant.job.is_empty() {return}
+    let .Some(prefs)=read_assistant_preferences(dir) else {return}
+    if prefs.agent!=s.scans.agent || prefs.model!=s.scans.model {return}
+    let request=AssistantRequest {agent:prefs.agent.clone(),model:prefs.model.clone(),consent:true,history:[],
+        sender:m.sender.clone(),subject:m.subject.clone(),body:m.body.clone(),
+        question:"Find a calendar event only if the date and local times are clear. Today is ${std.time.format_date(local_day())}."}
+    try {std.sys.Fs.create_dir_mode(mark,448)?} catch {_=>return}
+    let .Some(path)=start_assistant_job(mut s,request) else {return}
+    s.scans.pending_key=s.scans.key.clone()
+    s.scans.pending_path=result.clone()
+    s.scans.job=path
+}
+
+fn poll_event_scan(mut s:State) needs {std.sys.Fs} {
+    if s.scans.job.is_empty() {return}
+    let path=s.scans.job.clone()
+    for suffix in ["ready","failed","cancelled","unconfirmed"] {
+        let file="${path}.${suffix}"
+        if !(try {std.sys.Fs.exists(file)?} catch {_=>false}) {continue}
+        s.scans.job=""
+        let answer:Option<AssistantAnswer> = try { .Some(std.json.decode<AssistantAnswer>(std.sys.Fs.read_regular_bounded_nofollow(file,1048576)?.to_str()?)?) } catch {_=>.None}
+        try {std.sys.Fs.remove(file)?} catch {_=>{}}
+        if s.scans.agent.is_empty() || suffix!="ready" {return}
+        let .Some(reply)=answer else {return}
+        let .Some(event)=reply.event else {return}
+        if !candidate_valid(event) {return}
+        try {std.sys.Fs.write_atomic(s.scans.pending_path,std.bytes.of_str(std.json.encode(event)))?} catch {_=>return}
+        if s.scans.pending_key==s.scans.key {s.scans.event=.Some(event)}
+        return
+    }
+}

@@ -28,6 +28,7 @@ class AssistantTest(unittest.TestCase):
                 "    f.write(json.dumps({'args': sys.argv, 'cwd': os.getcwd(), 'input': payload, 'config': os.environ.get('OPENCODE_CONFIG_CONTENT'), 'mode': os.stat('.').st_mode & 0o777}) + '\\n')\n"
                 "if os.environ.get('FAKE_FAIL'): sys.exit(3)\n"
                 "answer = json.dumps({'answer': 'Synthetic answer', 'draft': {'subject': 'Re: Test', 'body': 'Hello'}})\n"
+                "if os.environ.get('EVENT_ONLY'): answer = json.dumps({'answer': 'Meeting', 'event': {'title': 'Office hours', 'date': '2026-12-24', 'start': '13:00', 'end': '14:00'}})\n"
                 "print(json.dumps({'type': 'text', 'part': {'type': 'text', 'text': answer}}) if os.path.basename(sys.argv[0]) == 'opencode' else answer)\n"
             )
             executable.chmod(0o755)
@@ -69,6 +70,18 @@ class AssistantTest(unittest.TestCase):
             else:
                 self.assertEqual(call["args"][call["args"].index("--tools") + 1], "")
                 self.assertIn("--strict-mcp-config", call["args"])
+
+    def test_event_is_a_proposal_from_the_exact_request(self):
+        self.env["EVENT_ONLY"] = "1"
+        request = dict(self.request, question="Find a calendar event", history=[])
+        result = self.ask(request)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answer = json.loads(result.stdout)
+        self.assertEqual(answer["event"]["title"], "Office hours")
+        self.assertEqual(answer["event"]["date"], "2026-12-24")
+        self.assertFalse(answer.get("draft"))
+        self.assertEqual(len(self.calls()), 1)
+        self.assertNotIn(self.request["body"], " ".join(self.calls()[0]["args"]))
 
     def test_refuses_without_consent_or_supported_agent(self):
         for request in (dict(self.request, consent=False), dict(self.request, agent="unknown"),

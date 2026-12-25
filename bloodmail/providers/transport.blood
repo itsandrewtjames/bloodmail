@@ -43,8 +43,10 @@ fn transport_checked(method: str, url: str, token: str, body: str, prefer: str, 
         "\nsilent\nmax-time = 30\nmax-filesize = 33554432\nwrite-out = \"\\n%{http_code}\"\n"
     ], "")
     if !token.is_empty() {
+        let basic = std.sys.Env.var("BLOODMAIL_JMAP_AUTH") == .Some("basic") &&
+            std.sys.Env.var("BLOODMAIL_JMAP_TOKEN") == .Some(token.clone())
         config.push("header = ")
-        config.push(std.json.encode(std.text.join(["Authorization: Bearer ", token.clone()], "")))
+        config.push(std.json.encode(std.text.join([if basic { "Authorization: Basic " } else { "Authorization: Bearer " }, token.clone()], "")))
         config.push("\n")
     }
     if !etag.is_empty() {

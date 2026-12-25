@@ -1,0 +1,308 @@
+namespace bloodmail
+
+struct SearchWord { field:str="", value:str="", negative:bool=false, alternative:bool=false }
+
+fn search_fold(value:str) -> str {
+    if std.text.is_ascii(value) {return std.text.ascii_lower_str(value)}
+    let result=""
+    for c in std.text.chars(value) {std.text.push_char(mut result,std.text.fold_char(c))}
+    result
+}
+
+fn search_field(value:str) -> bool {
+    for field in ["from","to","cc","bcc","subject","body","in","label","is","has","before","after","on"] {
+        if value==field {return true}
+    }
+    false
+}
+
+fn search_word(raw:str,colon:Option<u64>,quoted:bool,first_quoted:bool) -> SearchWord {
+    if raw=="OR" && !quoted {return SearchWord {alternative:true}}
+    let negative=!first_quoted && raw.starts_with("-") && raw.len()>1
+    let start=if negative {1u64} else {0u64}
+    if colon is .Some(at) && at>start && at+1<raw.len() {
+        let field=search_fold(raw[start..at].clone())
+        if search_field(field) {
+            return SearchWord {field,value:search_fold(raw[at+1..].clone()),negative}
+        }
+    }
+    SearchWord {value:search_fold(raw[start..].clone()),negative}
+}
+
+fn search_words(query:str) -> Option<Vec<SearchWord>> {
+    if query.len()>32768 {return .None}
+    let words=Vec.new<SearchWord>()
+    let word=""
+    let colon:Option<u64> = .None
+    let quoted=false
+    let had_quote=false
+    let first_quoted=false
+    let escape=false
+    for c in std.text.chars(query) {
+        if escape {
+            if c!=34 && c!=92 {std.text.push_char(mut word,std.text.Char(92))}
+            std.text.push_char(mut word,c)
+            escape=false
+        } else if quoted && c==92 {escape=true}
+        else if c==34 {
+            if word.is_empty() && !quoted {first_quoted=true}
+            quoted=!quoted
+            had_quote=true
+        } else if !quoted && std.text.is_whitespace(c) {
+            if word.is_empty() {continue}
+            let prefix=if word.starts_with("-") {word[1..].clone()} else {word.clone()}
+            if colon.is_some() && prefix.ends_with(":") && search_field(search_fold(prefix[0..prefix.len()-1].clone())) {continue}
+            words.push(search_word(word,colon,had_quote,first_quoted))
+            if words.len()>256 {return .None}
+            word=""
+            colon=.None
+            had_quote=false
+            first_quoted=false
+        } else {
+            if !quoted && c==58 && colon.is_none() {colon=.Some(word.len())}
+            std.text.push_char(mut word,c)
+        }
+    }
+    if escape {std.text.push_char(mut word,std.text.Char(92))}
+    if !word.is_empty() {words.push(search_word(word,colon,had_quote,first_quoted))}
+    if words.len()>256 {return .None}
+    .Some(words)
+}
+
+fn search_contains(text:str,value:str) -> bool {
+    search_fold(text).contains(value)
+}
+
+fn search_address_byte(c:u8) -> bool {
+    (c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) ||
+        c==46 || c==64 || c==43 || c==45 || c==95
+}
+
+fn search_has_address(text:str,address:str) -> bool {
+    if address.is_empty() {return false}
+    let folded=search_fold(text)
+    let wanted=search_fold(address)
+    let start=0u64
+    while start<folded.len() {
+        let at=try {folded.find_from(wanted,start)?} catch { _ => return false }
+        let end=at+wanted.len()
+        if (at==0 || !search_address_byte(folded.byte(at-1))) &&
+            (end==folded.len() || !search_address_byte(folded.byte(end))) {return true}
+        start=end
+    }
+    false
+}
+
+fn search_label(m:Letter,value:str) -> bool {
+    if value=="starred" {return m.starred}
+    if value=="unread" {return m.unread}
+    if value=="draft" || value=="drafts" {return m.folder=="Drafts"}
+    for label in m.labelIds {if search_fold(label)==value {return true}}
+    search_fold(m.folder)==value
+}
+
+fn search_in(m:Letter,value:str) -> bool {
+    if value=="anywhere" || value=="all" || value=="all mail" {return true}
+    if value=="unread" {return m.unread}
+    if value=="starred" {return m.starred}
+    if value=="draft" || value=="drafts" {return m.folder=="Drafts"}
+    if value=="archive" || value=="archived" {return m.folder=="Archive"}
+    if value=="sent" {return search_label(m,value)}
+    search_fold(m.folder)==value
+}
+
+fn search_day(value:str) -> Option<i64> {
+    if value.len()!=10 {return .None}
+    for i in 0..10 {
+        let c=value.byte(i)
+        if i==4 || i==7 {
+            if c!=45 && c!=47 {return .None}
+        } else if c<48 || c>57 {return .None}
+    }
+    let day=try {std.time.parse_date(value.replace("/","-"))?} catch { _ => return .None }
+    let valid=try {std.time.date(day.year,day.month,day.day)?} catch { _ => return .None }
+    .Some(std.time.days_from_civil(valid))
+}
+
+fn search_message_day(value:str) -> Option<i64> {
+    if value.len()==13 {
+        let digits=true
+        for i in 0..value.len() {if value.byte(i)<48 || value.byte(i)>57 {digits=false}}
+        if digits {
+            let ms=try {std.num.parse_i64(value)?} catch { _ => return .None }
+            return .Some(ms/86400000)
+        }
+    }
+    if value.len()>=10 {
+        let ascii=true
+        for i in 0..10 {if value.byte(i)>=128 {ascii=false}}
+        if ascii {
+            if search_day(value[0..10]) is .Some(day) {return .Some(day)}
+        }
+    }
+    let parts=std.text.split_whitespace(value)
+    if parts.is_empty() {return .None}
+    let start=if parts[0].ends_with(",") {1u64} else {0u64}
+    if parts.len()<start+3 {return .None}
+    let day=parts[start]
+    let month=search_fold(parts[start+1])
+    let year=parts[start+2]
+    if day.len()<1 || day.len()>2 || year.len()!=4 {return .None}
+    let months=["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"]
+    for i in 0..months.len() {
+        if months[i]==month {
+            let mm=if i<9 {"0${i+1}"} else {"${i+1}"}
+            let dd=if day.len()==1 {"0${day}"} else {day.clone()}
+            return search_day("${year}-${mm}-${dd}")
+        }
+    }
+    .None
+}
+
+fn search_word_matches(m:Letter,word:SearchWord) -> bool {
+    let value=word.value
+    let field=word.field
+    if field=="from" {
+        if value=="me" {
+            return search_fold(m.sender)=="me" || search_has_address(m.sender,m.fromAddress) ||
+                (m.account.starts_with("gmail:") && search_has_address(m.sender,m.account[6..].clone()))
+        }
+        return search_contains(m.sender,value)
+    }
+    if field=="to" {
+        if value=="me" {
+            if !m.account.starts_with("gmail:") {return false}
+            let email=m.account[6..].clone()
+            return search_has_address(m.recipient,email) || search_has_address(m.cc,email) || search_has_address(m.bcc,email)
+        }
+        return search_contains(m.recipient,value) || search_contains(m.cc,value) || search_contains(m.bcc,value)
+    }
+    if field=="cc" {return search_contains(m.cc,value)}
+    if field=="bcc" {return search_contains(m.bcc,value)}
+    if field=="subject" {return search_contains(m.subject,value)}
+    if field=="body" {return search_contains(m.body,value)}
+    if field=="in" {return search_in(m,value)}
+    if field=="label" {return search_label(m,value)}
+    if field=="has" {
+        if value=="attachment" || value=="attachments" {return m.hasAttachments || !m.localFiles.is_empty()}
+        return false
+    }
+    if field=="is" {
+        if value=="read" {return !m.unread}
+        if value=="unread" {return m.unread}
+        if value=="starred" {return m.starred}
+        if value=="important" {return search_label(m,"important")}
+        if value=="draft" || value=="sent" || value=="spam" || value=="trash" || value=="inbox" || value=="archived" {
+            return search_in(m,value)
+        }
+        return false
+    }
+    if field=="before" || field=="after" || field=="on" {
+        let .Some(wanted)=search_day(value) else {return false}
+        let .Some(actual)=search_message_day(m.date) else {return false}
+        if field=="before" {return actual<wanted}
+        if field=="after" {return actual>=wanted}
+        return actual==wanted
+    }
+    search_contains(m.subject,value) || search_contains(m.sender,value) || search_contains(m.recipient,value) ||
+        search_contains(m.cc,value) || search_contains(m.bcc,value) || search_contains(m.body,value)
+}
+
+fn search_matches(m:Letter,query:str) -> bool {
+    if query.is_empty() {return true}
+    let .Some(words)=search_words(query) else {return false}
+    search_matches_words(m,words)
+}
+
+fn search_matches_words(m:Letter,words:Vec<SearchWord>) -> bool {
+    if words.is_empty() {return true}
+    let group=true
+    let has_term=false
+    for word in words {
+        if word.alternative {
+            if has_term && group {return true}
+            group=true
+            has_term=false
+        } else {
+            has_term=true
+            if group {
+                let matched=search_word_matches(m,word)
+                group=if word.negative {!matched} else {matched}
+            }
+        }
+    }
+    has_term && group
+}
+
+fn search_scope_allows(words:Vec<SearchWord>,folder:str) -> bool {
+    let wanted=search_fold(folder)
+    for word in words {
+        if word.negative || word.alternative {continue}
+        if word.field=="in" && (word.value==wanted || word.value=="anywhere" || word.value=="all" || word.value=="all mail") {return true}
+        if (word.field=="label" || word.field=="is") && word.value==wanted {return true}
+    }
+    false
+}
+
+test "search matches Unicode phrases and quoted field values" {
+    let m=Letter {id:"1",sender:"Élodie <elodie@example.org>",subject:"Привет 世界",body:"Ος and café review",
+        recipient:"Team <team@example.org>",cc:"Ada <ada@example.org>"}
+    assert matches(m,"from:ÉLODIE subject:ПРИВЕТ")
+    assert matches(m,"from: \"ÉLODIE\" subject:\"привет 世界\"")
+    assert matches(m,"\"CAFÉ review\" οσ")
+    assert matches(m,"to:ada@example.org cc:ADA")
+    assert !matches(m,"subject:\"世界 Привет\"")
+    assert !matches(m,"from:someone")
+    assert matches(Letter {subject:"literal from:alice",..m.clone()},"\"from:alice\"")
+}
+
+test "search combines alternatives, exclusions and recipient fields" {
+    let m=Letter {id:"1",sender:"Alice <alice@example.org>",subject:"Quarterly report",
+        body:"Approved",recipient:"team@example.org",cc:"boss@example.org",bcc:"audit@example.org",
+        unread:false,starred:true}
+    assert matches(m,"from:alice subject:report is:read is:starred")
+    assert matches(m,"from:bob OR from:alice subject:quarterly")
+    assert !matches(m,"from:bob OR subject:missing is:read")
+    assert matches(m,"-subject:invoice body:approved bcc:audit")
+    assert !matches(m,"report -from:alice")
+    assert !matches(m,"cc:team")
+    assert matches(m,"to:audit")
+    assert matches(m,"from:\"Alice <alice@example.org>\"")
+}
+
+test "search recognizes attachment flags labels and calendar dates" {
+    let m=Letter {id:"1",sender:"Me",subject:"Report",body:"Text",account:"gmail:me@example.org",
+        recipient:"me@example.org",date:"2024-02-29T09:00:00Z",folder:"Archive",unread:false,
+        hasAttachments:true,labelIds:["IMPORTANT","Label_12"]}
+    assert matches(m,"has:attachment is:important label:Label_12")
+    assert matches(m,"from:me to:me in:archive")
+    assert !matches(Letter {recipient:"notme@example.org",..m.clone()},"to:me")
+    assert !matches(Letter {sender:"notme@example.org",..m.clone()},"from:me")
+    assert matches(m,"after:2024/02/29 before:2024-03-01 on:2024/02/29")
+    assert !matches(m,"before:2024/02/29")
+    assert !matches(m,"after:2024/03/01")
+    assert !matches(m,"on:2024/02/30")
+    assert !matches(m,"on:2024/13/01")
+    assert !matches(Letter {hasAttachments:false,..m.clone()},"has:attachment")
+    assert matches(Letter {hasAttachments:false,localFiles:["/tmp/example"],..m.clone()},"has:attachment")
+    assert matches(Letter {date:"1709164800000",..m.clone()},"on:2024/02/29")
+    assert matches(Letter {date:"Thu, 29 Feb 2024 09:00:00 +0000",..m.clone()},"on:2024/02/29")
+    assert matches(Letter {date:"1 Mar 2024 09:00:00 +0000",..m.clone()},"after:2024/03/01")
+    assert !matches(Letter {date:"Thu, 31 Feb 2024 09:00:00 +0000",..m.clone()},"on:2024/03/02")
+}
+
+test "search scopes spam and trash positively without leaking accounts" {
+    let common=Letter {id:"in",sender:"Alice",subject:"Report",body:"Text",account:"gmail:a@example.org"}
+    let mail=Mailbox {messages:[common.clone(),Letter {id:"spam",folder:"Spam",..common.clone()},
+        Letter {id:"trash",folder:"Trash",..common.clone()},
+        Letter {id:"other",account:"gmail:b@example.org",folder:"Trash",..common.clone()}]}
+    let account="gmail:a@example.org"
+    assert visible(mail,"Inbox","report",account).len()==1
+    assert visible(mail,"Inbox","report -in:trash",account).len()==1
+    assert visible(mail,"Inbox","report -label:spam",account).len()==1
+    assert visible(mail,"Inbox","in:spam",account).len()==1
+    assert visible(mail,"Inbox","is:trash",account).len()==1
+    assert visible(mail,"Inbox","label:trash",account).len()==1
+    assert visible(mail,"Inbox","in:anywhere",account).len()==3
+    assert visible(mail,"Spam","report",account).len()==2
+}

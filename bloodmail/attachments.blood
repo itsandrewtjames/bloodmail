@@ -9,6 +9,15 @@ struct AttachmentPart {
 }
 
 @derive(std.Json)
+struct AttachmentGuest {
+    address: str = ""
+    name: str = ""
+    partstat: str = ""
+    role: str = ""
+    cutype: str = ""
+}
+
+@derive(std.Json)
 struct AttachmentEvent {
     uid: str = ""
     method: str = ""
@@ -16,12 +25,17 @@ struct AttachmentEvent {
     start: str = ""
     end: str = ""
     timezone: str = ""
+    endTimezone: str = ""
     location: str = ""
     description: str = ""
     organizer: str = ""
+    organizerName: str = ""
     attendees: Vec<str> = []
+    guests: Vec<AttachmentGuest> = []
     recurrence: str = ""
     recurrenceId: str = ""
+    recurrenceIdZone: str = ""
+    sequence: str = ""
     status: str = ""
 }
 
@@ -208,12 +222,32 @@ fn render_attachments(s: State, mut v: ui.View<Msg>) {
         }
         for i in 0..s.attachments.events.len() {
             let event = s.attachments.events[i]
-            v.text_box("invite-${i}",if event.summary.is_empty() { "Calendar invitation" } else { event.summary.clone() },.Fill,.Hug,label)
-            v.text_box("time-${i}","${invitation_time(event.start)}  –  ${invitation_time(event.end)}    ${event.timezone}",.Fill,.Hug,text)
+            v.text_box("invite-kind-${i}",invitation_headline(event),.Fill,.Hug,hint)
+            v.text_box("invite-${i}",if event.summary.is_empty() { "(no title)" } else { event.summary.clone() },.Fill,.Hug,label)
+            v.text_box("time-${i}",invitation_when(event),.Fill,.Hug,text)
+            if !event.recurrence.is_empty() {
+                v.text_box("recurrence-${i}",invitation_recurrence(event.recurrence),.Fill,.Hug,hint)
+                if invitation_rule_detail(event.recurrence) {
+                    v.text_box("recurrence-rule-${i}","Repeat rule    ${event.recurrence}",.Fill,.Hug,hint)
+                }
+            }
+            if !event.recurrenceId.is_empty() {
+                v.text_box("occurrence-${i}","Occurrence    ${invitation_time(event.recurrenceId)} ${event.recurrenceIdZone}",.Fill,.Hug,hint)
+            }
             if !event.location.is_empty() { v.text_box("location-${i}",event.location,.Fill,.Hug,text) }
-            if !event.organizer.is_empty() { let host=event.organizer.replace("mailto:",""); v.text_box("organizer-${i}","Organizer    ${host}",.Fill,.Hug,text) }
-            for j in 0..event.attendees.len() {
-                let guest=event.attendees[j].replace("mailto:",""); v.text_box("attendee-${i}-${j}","Guest    ${guest}",.Fill,.Hug,text)
+            if !event.organizer.is_empty() { v.text_box("organizer-${i}","Organizer    ${invitation_person(event.organizerName,event.organizer)}",.Fill,.Hug,text) }
+            if !event.guests.is_empty() {
+                v.text_box("guests-${i}",invitation_guest_summary(event.guests),.Fill,.Hug,text)
+                for j in 0..event.guests.len() {
+                    if j>=6 { break }
+                    v.text_box("attendee-${i}-${j}",invitation_guest_label(event.guests[j]),.Fill,.Hug,hint)
+                }
+                if event.guests.len()>6 { v.text_box("more-guests-${i}","and ${event.guests.len()-6} more",.Fill,.Hug,hint) }
+            } else {
+                for j in 0..event.attendees.len() {
+                    if j>=6 { break }
+                    let guest=invitation_person("",event.attendees[j]); v.text_box("attendee-${i}-${j}","Guest    ${guest}",.Fill,.Hug,text)
+                }
             }
             if !event.description.is_empty() { v.text_box("description-${i}",event.description,.Fill,.Hug,text) }
             if invite_eligible(event,s.attachments.account) && !s.attachments.uncertain && !(s.attachments.review is .Some(_)) {
@@ -265,8 +299,8 @@ test "Attachment lookup loads files and invitation details" {
 fn invitation_time(raw: str) -> str {
     if raw.len()!=8 && raw.len()!=15 && raw.len()!=16 { return raw.clone() }
     for i in 0..raw.len() {
-        if i==8 && raw.byte(i)==84 { continue }
-        if i==15 && raw.byte(i)==90 { continue }
+        if i==8 { if raw.byte(i)!=84 {return raw.clone()}; continue }
+        if i==15 { if raw.byte(i)!=90 {return raw.clone()}; continue }
         if raw.byte(i)<48 || raw.byte(i)>57 { return raw.clone() }
     }
     let day="${raw[0..4]}-${raw[4..6]}-${raw[6..8]}"

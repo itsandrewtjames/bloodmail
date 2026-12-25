@@ -17,6 +17,10 @@ fn provider_folder(s:State,account:str,folder:str) -> str {
 
 fn request_folders(mut s:State) needs {std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Fs} {
     let source=search_source(s)
+    if source.starts_with("gmail:") {
+        if !launch(mut s,"labels",source) {s.notice="Could not load labels."}
+        return
+    }
     if !supports_folders(source) {return}
     if !launch(mut s,"folders",source) {s.notice="Check the connection or wait for the current task."}
 }
@@ -48,6 +52,11 @@ fn mailbox_folders(s:State) -> Vec<str> {
     if source!="hey" {
         for index in s.mail.indexes {
             if index.account!=source {continue}
+            if source.starts_with("gmail:") {
+                let all=folders()
+                for label in index.boxes {all.push(label.folder.clone())}
+                return all
+            }
             let names:Vec<str> = ["Inbox","Unread","Starred","Snoozed","Drafts"]
             for box in index.boxes {if !names.contains(box.folder) {names.push(box.folder.clone())}}
             names.push("All mail")

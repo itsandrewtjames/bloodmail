@@ -11,6 +11,7 @@ struct Letter {
     listUnsubscribePost:str = ""
     bodyQuote:str = ""
     includeQuote:bool = false
+    hasAttachments:bool = false
     labelIds: Vec<str> = []
     sendToken:str = ""
     sendDue:i64 = 0
@@ -61,6 +62,11 @@ fn lower(s: str) -> str {
 }
 
 fn folder_match(m: Letter, box: str) -> bool {
+    if box.starts_with("Gmail label ") {
+        if m.folder=="Spam" || m.folder=="Trash" {return false}
+        for id in m.labelIds {if gmail_box(m.account,id)==box {return true}}
+        return false
+    }
     if box.starts_with("HEY label ") {
         return m.account=="hey" && m.folder!="Trash" && (m.folder==box || m.labelIds.contains(hey_label_box_id(box)))
     }
@@ -73,21 +79,7 @@ fn folder_match(m: Letter, box: str) -> bool {
 }
 
 fn matches(m: Letter, query: str) -> bool {
-    if query.is_empty() { return true }
-    for word in lower(query).split(" ") {
-        if word.is_empty() { continue }
-        if word == "is:starred" { if !m.starred { return false } }
-        else if word == "is:unread" { if !m.unread { return false } }
-        else if word=="is:read" { if m.unread { return false } }
-        else if word.starts_with("subject:") { if !lower(m.subject).contains(word[8..]) {return false} }
-        else if word.starts_with("to:") { if !lower(m.recipient).contains(word[3..]) && !lower(m.cc).contains(word[3..]) {return false} }
-        else if word.starts_with("in:") { if lower(m.folder)!=word[3..] {return false} }
-        else if word.starts_with("from:") {
-            if !lower(m.sender).contains(word[5..]) { return false }
-        } else if !lower(m.subject).contains(word) && !lower(m.sender).contains(word) &&
-            !lower(m.body).contains(word) && !lower(m.recipient).contains(word) { return false }
-    }
-    true
+    search_matches(m,query)
 }
 
 fn related(a: Letter, b: Letter) -> bool {
@@ -101,14 +93,15 @@ fn visible(mail: Mailbox, box: str, query: str, account: str) -> Vec<u64> {
 fn visible_with_read(mail:Mailbox,box:str,query:str,account:str,kept:Set<str>) -> Vec<u64> {
     let seen = Set.new<str>()
     let out = Vec.new<u64>()
+    let .Some(words)=search_words(query) else {return out}
     for i in 0..mail.messages.len() {
         let m = mail.messages[i]
         if !account.is_empty() && m.account != account { continue }
         if query.is_empty() {
             if !folder_match(m,box) && !(box=="Unread" && m.folder=="Inbox" && kept.contains(merge_key(m))) {continue}
         } else {
-            if (m.folder=="Spam" || m.folder=="Trash") && !lower(query).contains("in:") && box!=m.folder {continue}
-            if !matches(m,query) {continue}
+            if (m.folder=="Spam" || m.folder=="Trash") && box!=m.folder && !search_scope_allows(words,m.folder) {continue}
+            if !search_matches_words(m,words) {continue}
         }
         if !m.thread.is_empty() {
             let key = "${m.account.len()}:${m.account}${m.thread}"

@@ -1,0 +1,152 @@
+namespace bloodmail
+
+// Visual boundaries are byte offsets into one editable paragraph. Soft breaks
+// never enter the draft, quoted content, or outgoing MIME body.
+fn row_ends(value:str,columns:u64) -> Vec<u64> {
+    let ends=Vec.new<u64>()
+    let at=0u64
+    while at<value.len() {
+        let prior=at
+        let _=ui.tokens.next_wrapped_line(value,columns,mut at)
+        if at<=prior || at>=value.len() {break}
+        ends.push(at)
+    }
+    ends.push(value.len())
+    ends
+}
+
+fn wrap_field(f:ui.TextField,start:u64,end:u64) -> ui.TextField {
+    let anchor=std.num.clamp(f.selection.anchor,start,end)-start
+    let caret=std.num.clamp(f.selection.caret,start,end)-start
+    ui.TextField {value:f.value[start..end].clone(),rev:f.rev,selection:ui.FieldSelection {anchor,caret}}
+}
+
+fn paragraph_change(mut f:ui.TextField,offset:u64,c:ui.FieldChange) {
+    if offset>f.value.len() || c.selection.anchor>f.value.len()-offset || c.selection.caret>f.value.len()-offset {return}
+    let selection=ui.FieldSelection {anchor:c.selection.anchor+offset,caret:c.selection.caret+offset}
+    let _=f.apply_change(ui.FieldChange {selection,operation:c.operation,text:c.text.clone(),basis:c.basis,time_ns:c.time_ns})
+}
+
+// Keep Unicode line breaking in the renderer. Measure candidates in the
+// actual face so a run of wide letters cannot overflow a narrow editor.
+fn measured_rows(mut v:ui.View<Msg>,value:str,font:ui.Font,width:f32) -> Vec<u64> {
+    let ends=Vec.new<u64>()
+    let start=0u64
+    while start<value.len() {
+        let low=1u64
+        let high=(width/3.0).to_u64()+1
+        let best=start
+        while low<=high {
+            let cols=low+(high-low)/2
+            let at=start
+            let _=ui.tokens.next_wrapped_line(value,cols,mut at)
+            let end=std.num.min(at,value.len())
+            if end<=start {break}
+            if v.measure_text(value[start..end],font)<=width {
+                best=std.num.max(best,end)
+                if end==value.len() {break}
+                low=cols+1
+            } else {high=cols-1}
+        }
+        if best<=start {best=value.next_grapheme(start)}
+        ends.push(best)
+        start=best
+    }
+    if ends.is_empty() {ends.push(0)}
+    ends
+}
+
+fn wrapped_paragraph(mut v:ui.View<Msg>,i:u64,f:ui.TextField,style:ui.StyleId,font:ui.Font,width:f32) {
+    let stops=measured_rows(mut v,f.value,font,width)
+    let start=0u64
+    for end in stops {
+        let offset=start
+        let active=f.selection.caret>=offset && (f.selection.caret<end || end==f.value.len())
+        let key=if active {"line-${i}"} else {"wrap-${i}-${offset}"}
+        let part=wrap_field(f,offset,end)
+        v.text_field(key,if i==0 && offset==0 {"Write a message"} else {""},part,ui.FieldSpec {style,h:.Fixed {pt:23.0}},{move c => Msg.Paragraph(i,offset,move c)})
+        start=end
+    }
+}
+
+test "soft wrapping keeps Unicode intact and edits in paragraph coordinates" {
+    let value="Café 你好   hello this is a long line."
+    let ends=row_ends(value,8)
+    assert ends.len()>2
+    let f=ui.TextField {}
+    f.set(value)
+    let offset=ends[0]
+    let part=wrap_field(f,offset,ends[1])
+    let rebuilt=""
+    let start=0u64
+    for end in ends {rebuilt.push(value[start..end]);start=end}
+    assert rebuilt==value
+    paragraph_change(mut f,offset,ui.FieldChange {operation:.Type,selection:ui.FieldSelection {},text:"!",basis:.Some(part.rev)})
+    assert f.value=="${value[0..offset]}!${value[offset..]}"
+}
+
+struct ParagraphPaste {
+    before:Vec<ui.TextField>
+    styles:Vec<str>
+    start:u64
+    finish:u64
+    after:str
+}
+
+fn paste_paragraphs(mut s:State,index:u64,offset:u64,change:ui.FieldChange) -> bool {
+    if index>=s.lines.len() {return false}
+    if change.operation is .Undo && s.pasted is .Some(record) {
+        if index==record.finish && body_text(s)==record.after {
+            s.lines=record.before.clone()
+            s.styles=record.styles.clone()
+            s.line=record.start
+            s.pasted=.None
+            s.dirty=true
+            return true
+        }
+    }
+    if !(change.operation is .Paste) {return false}
+    let text=change.text.replace("\r\n","\n").replace("\r","\n").replace(" ","\n").replace(" ","\n")
+    if !text.contains("\n") {return false}
+    let current=s.lines[index]
+    if change.basis is .Some(rev) && rev!=current.rev {return false}
+    if offset>current.value.len() || change.selection.end()>current.value.len()-offset {return false}
+    let prefix=current.value[0..offset+change.selection.start()].clone()
+    let suffix=current.value[offset+change.selection.end()..].clone()
+    let chunks=text.split("\n")
+    let lines=Vec.new<ui.TextField>()
+    let styles=Vec.new<str>()
+    for i in 0..s.lines.len() {
+        if i!=index {lines.push(s.lines[i].clone());styles.push(s.styles[i].clone());continue}
+        for j in 0..chunks.len() {
+            let part=ui.TextField {}
+            let left=if j==0 {prefix.clone()} else {""}
+            let right=if j+1==chunks.len() {suffix.clone()} else {""}
+            part.set("${left}${chunks[j]}${right}")
+            let pos=part.value.len()-right.len()
+            part.select(pos,pos)
+            lines.push(move part)
+            styles.push(if j==0 {s.styles[i].clone()} else {"Normal"})
+        }
+    }
+    let old=s.lines.clone()
+    let old_styles=s.styles.clone()
+    s.lines=move lines
+    s.styles=move styles
+    s.line=index+chunks.len()-1
+    s.dirty=true
+    s.pasted=.Some(ParagraphPaste {before:move old,styles:move old_styles,start:index,finish:s.line,after:body_text(s)})
+    true
+}
+
+test "multiline paste splits only hard breaks and supports undo" {
+    let state=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    body_set(mut state,"Before after")
+    state.styles[0]="Bold"
+    let change=ui.FieldChange {operation:.Paste,text:"one\r\n\r\n世界 ",selection:ui.FieldSelection {anchor:7,caret:7}}
+    assert paste_paragraphs(mut state,0,0,change)
+    assert body_text(state)=="Before one\n\n世界 after"
+    assert state.line==2 && state.lines[2].selection.caret==7
+    assert paste_paragraphs(mut state,2,0,ui.FieldChange {operation:.Undo,selection:ui.FieldSelection {}})
+    assert body_text(state)=="Before after" && state.styles[0]=="Bold"
+}

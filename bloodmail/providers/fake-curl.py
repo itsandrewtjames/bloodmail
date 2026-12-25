@@ -142,7 +142,8 @@ elif "/in/messages?" in url:
     result = {"value":[{"id":"m1","conversationId":"t1","subject":"Hello",
         "from":{"emailAddress":{"name":"Ada","address":"ada@example.org"}},
         "body":{"contentType":"text","content":"Hi 雪"},"receivedDateTime":"2026-01-01T12:00:00Z",
-        "isRead":False,"flag":{"flagStatus":"flagged"}}]}
+        "isRead":False,"flag":{"flagStatus":"flagged"},
+        **({"hasAttachments":True} if (root / "attachment-flag").exists() else {})}]}
     if os.path.exists(os.path.join(os.path.dirname(__file__), "evil")):
         result["@odata.nextLink"] = "https://evil.example/steal"
     if (root / "html-body").exists():

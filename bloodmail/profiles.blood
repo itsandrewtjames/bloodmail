@@ -12,12 +12,15 @@ struct Profile {
     identity:str = ""
     account:str = ""
     identityEmail:str = ""
+    canSend:bool = true
+    authScheme:str = "auto"
     disabled:bool = false
 }
 
 struct SetupForm {
     provider:str = ""
     fields:Vec<ui.TextField> = []
+    auth:str = "auto"
     connected:bool = false
     disconnect:bool = false
 }
@@ -34,7 +37,7 @@ fn open_setup(mut s:State,provider:str) needs {std.sys.Env,std.sys.Fs} {
     if s.accounts.contains("Demo") {return}
     let saved=saved_profile(provider)
     let p=saved ?? Profile {}
-    let form=SetupForm {provider:provider.clone(),connected:saved.is_some() && !p.disabled}
+    let form=SetupForm {provider:provider.clone(),auth:p.authScheme.clone(),connected:saved.is_some() && !p.disabled}
     for value in [p.host,p.port,p.user,p.smtpHost,p.smtpPort,p.fromAddress,p.url,p.identity] {
         let field=ui.TextField {}
         field.set(value)
@@ -47,18 +50,22 @@ fn open_setup(mut s:State,provider:str) needs {std.sys.Env,std.sys.Fs} {
 
 @derive(std.Json)
 struct SetupRequest {
-    host:str="",port:str="",user:str="",smtpHost:str="",smtpPort:str="",fromAddress:str="",url:str="",identity:str=""
+    host:str="",port:str="",user:str="",smtpHost:str="",smtpPort:str="",fromAddress:str="",url:str="",identity:str="",authScheme:str=""
 }
 
 fn profile_data(form:SetupForm) -> SetupRequest {
     let f=form.fields
-    if is_jmap(form.provider) {return SetupRequest {url:f[6].value.trim().clone(),identity:f[7].value.trim().clone()}}
+    if is_jmap(form.provider) {return SetupRequest {user:f[2].value.trim().clone(),authScheme:form.auth.clone(),url:f[6].value.trim().clone(),identity:f[7].value.trim().clone()}}
     SetupRequest {host:f[0].value.trim().clone(),port:f[1].value.trim().clone(),user:f[2].value.trim().clone(),
         smtpHost:f[3].value.trim().clone(),smtpPort:f[4].value.trim().clone(),fromAddress:f[5].value.trim().clone()}
 }
 
 fn submit_setup(mut s:State,action:str) needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
     if s.accounts.contains("Demo") || s.setup.fields.len()!=8 {return}
+    if is_jmap(s.setup.provider) && (action=="auto" || action=="basic" || action=="bearer") {
+        s.setup.auth=action.clone()
+        return
+    }
     if action=="suggest" {suggest_servers(mut s);return}
     if action=="ask" || action=="cancel" {s.setup.disconnect=action=="ask";return}
     if !s.job.is_empty() || s.pending.is_some() || !s.window_id.is_empty() {s.notice="Finish the current task before changing accounts.";return}
@@ -71,34 +78,33 @@ fn submit_setup(mut s:State,action:str) needs {std.sys.Fs,std.sys.Process,std.sy
             s.notice="Enter an incoming server, username and address."
             return
         }
-        if is_jmap(account) && !p.url.starts_with("https://") {s.notice="Enter an HTTPS session URL.";return}
+        if is_jmap(account) {
+            if p.url.is_empty() && !p.user.contains("@") {s.notice="Enter your email address or an HTTPS session URL.";return}
+            if !p.url.is_empty() && !p.url.starts_with("https://") {s.notice="Enter an HTTPS session URL.";return}
+            if p.authScheme=="basic" && p.user.is_empty() {s.notice="Enter the username for your app password.";return}
+        }
     } else {return}
-    if launch(mut s,action,account) {
+    if launch(mut s,if action=="remove" {"logout"} else {action.clone()},account) {
         s.notice=if action=="setup" {"Complete the secure prompt to verify your account."} else {"Disconnecting…"}
     } else {s.notice="Account setup could not start."}
 }
 
 fn finish_setup(mut s:State,ok:bool) needs {std.sys.Fs,std.sys.Env} {
     if !ok {
-        s.notice=if s.job_op=="remove" {"Disconnect failed. Check your keyring."} else {"Setup canceled or failed. Check the server, credentials and keyring."}
+        s.notice="Setup canceled or failed. Check the server, credentials and keyring."
         return
     }
-    if s.job_op=="setup" {
-        if saved_profile(s.job_account) is .Some(saved) {remember_profile(mut s,s.job_account,saved)}
-        let _=s.offline.remove(s.job_account)
-        if !s.accounts.contains(s.job_account) {s.accounts.push(s.job_account.clone())}
-        s.notice="Verified. Choose the mailbox to refresh."
-    } else {
-        let _=s.offline.insert(s.job_account.clone())
-        s.notice="Disconnected. Cached mail remains on this device."
-    }
+    if saved_profile(s.job_account) is .Some(saved) {remember_profile(mut s,s.job_account,saved)}
+    let _=s.offline.remove(s.job_account)
+    if !s.accounts.contains(s.job_account) {s.accounts.push(s.job_account.clone())}
+    s.notice=if s.receive_only.contains(s.job_account) {"Verified for reading only. Choose the mailbox to refresh."} else {"Verified. Choose the mailbox to refresh."}
     if s.panel=="Connect IMAP" || s.panel=="Connect JMAP" {s.panel="Accounts"}
     s.setup=SetupForm {}
 }
 
 fn profile_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,hint:ui.StyleId) {
     let imap=is_imap(s.setup.provider)
-    let labels=["Incoming server","IMAP TLS port","Username","Outgoing server (blank for receive only)","SMTP TLS port","From address","JMAP session URL","Sending identity (optional)"]
+    let labels=["Incoming server","IMAP TLS port","Username","Outgoing server (blank for receive only)","SMTP TLS port","From address","Session URL (optional with email)","Sending identity (optional)"]
     let examples=["imap.example.com","993","name@example.com","smtp.example.com","465","name@example.com","https://mail.example.com/.well-known/jmap","Default identity"]
     if s.setup.disconnect {
         v.text_box("confirm","Remove the saved credential from the keyring? Cached messages and server settings stay on this device.",.Fill,.Hug,hint)
@@ -107,12 +113,21 @@ fn profile_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,hint:
     } else {
         v.scroll("profile",ui.Box {w:.Fill,h:.Fill,gap:5.0}) {mut v =>
             for i in [5u64,2u64,0u64,1u64,3u64,4u64,6u64,7u64] {
-                if (i<6)!=imap {continue}
-                v.text_box("label-${i}",labels[i],.Fill,.Hug,hint)
+                if (i<6)!=imap && i!=2 {continue}
+                v.text_box("label-${i}",if !imap && i==2 {"Email or username"} else {labels[i]},.Fill,.Hug,hint)
                 v.text_field("input-${i}",examples[i],s.setup.fields[i],ui.FieldSpec {style:field},{move c => Msg.ProfileEdit(i,move c)})
                 if i==5 {v.button_box("suggest","Fill server settings    Alt+S",.Fill,.Hug,field,.ProfileAction("suggest"))}
             }
-            v.text_box("explain",if imap {"SMTP uses the same login when enabled. Enter the password in the secure prompt."} else {"Use your provider’s trusted session URL. Enter the API token in the secure prompt."},.Fill,.Hug,hint)
+            if !imap {
+                v.text_box("method","Sign in with",.Fill,.Hug,hint)
+                v.row("methods",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                    for method in ["auto","basic","bearer"] {
+                        let name=if method=="auto" {"Auto"} else if method=="basic" {"Password"} else {"Token"}
+                        v.button_box(method,name,.Fill,.Hug,if s.setup.auth==method {btn} else {field},.ProfileAction(method.clone()))
+                    }
+                }
+            }
+            v.text_box("explain",if imap {"SMTP uses the same login when enabled. Enter the password in the secure prompt."} else {"Leave the URL blank to discover your server. Enter your app password or token in the secure prompt."},.Fill,.Hug,hint)
         }
         if !named_profile(s.setup.provider) && (s.setup.connected || s.accounts.contains(s.setup.provider)) {v.button_box("additional","Add another mailbox",.Fill,.Hug,field,.AdditionalProfile)}
         v.button_box("verify","Verify and save to keyring",.Fill,.Hug,btn,.ProfileAction("setup"))
@@ -165,4 +180,19 @@ test "IMAP suggestions stay local and cover provider aliases and custom domains"
     assert b.host=="imap.example.test" && b.smtpHost=="smtp.example.test"
     assert imap_preset("bad@example.test/path").is_none()
     assert imap_preset("user@pm.me").is_none()
+}
+
+test "JMAP discovery keeps the username separate from the sending identity" {
+    let form=SetupForm {provider:"jmap",auth:"basic"}
+    for value in ["","993"," mailbox@example.test ","","465","","",""] {
+        form.fields.push(ui.TextField {value:value.clone()})
+    }
+    let data=profile_data(form)
+    assert data.user=="mailbox@example.test" && data.url.is_empty() && data.identity.is_empty()
+    assert data.authScheme=="basic" && data.port.is_empty() && data.smtpPort.is_empty()
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    remember_profile(mut s,"jmap",Profile {user:data.user.clone(),canSend:false})
+    assert s.receive_only.contains("jmap") && account_title(s,"jmap").contains("Read only")
+    remember_profile(mut s,"jmap",Profile {user:data.user.clone(),canSend:true})
+    assert !s.receive_only.contains("jmap")
 }

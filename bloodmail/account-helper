@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Manage IMAP and JMAP credentials without putting secrets on disk or argv."""
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -22,7 +23,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent
 FIELDS = ("host", "port", "user", "smtpHost", "smtpPort", "fromAddress", "url", "identity")
-META = ("disabled", "credentialId", "accountId", "identityId", "identityEmail")
+META = ("disabled", "credentialId", "accountId", "identityId", "identityEmail", "authScheme", "sessionUser", "canSend")
 ACCOUNT = re.compile(r"(imap|jmap)(?::([a-f0-9]{16,32}))?\Z")
 
 
@@ -99,9 +100,11 @@ def read_profile(fd, provider):
             fail("The account profile is invalid.")
     if not isinstance(obj, dict) or set(obj) - set(FIELDS + META):
         fail("The account profile is invalid.")
-    if any(not isinstance(obj.get(k, ""), str) for k in FIELDS + META[1:]):
+    if any(not isinstance(obj.get(k, ""), str) for k in FIELDS + META[1:-1]):
         fail("The account profile is invalid.")
-    if not isinstance(obj.get("disabled"), bool):
+    if not isinstance(obj.get("disabled"), bool) or not isinstance(obj.get("canSend", True), bool):
+        fail("The account profile is invalid.")
+    if obj.get("authScheme", "bearer") not in ("basic", "bearer"):
         fail("The account profile is invalid.")
     return obj
 
@@ -173,6 +176,21 @@ def https_url(value):
     return value
 
 
+def typed_session_url(value):
+    if not text(value, 4096) or not value.strip():
+        fail("Enter a valid HTTPS JMAP server.")
+    value = value.strip()
+    if "://" not in value:
+        value = "https://" + value
+    try:
+        url = urllib.parse.urlsplit(value)
+    except ValueError:
+        fail("Enter a valid HTTPS JMAP server.")
+    if url.path in ("", "/") and not url.query and not url.fragment:
+        value = urllib.parse.urlunsplit((url.scheme, url.netloc, "/jmap/session", "", ""))
+    return https_url(value)
+
+
 def config_input(provider):
     raw = sys.stdin.buffer.read(16385)
     if len(raw) > 16384:
@@ -181,10 +199,12 @@ def config_input(provider):
         obj = json.loads(raw)
     except (ValueError, UnicodeError):
         fail("Invalid account settings.")
-    if not isinstance(obj, dict) or set(obj) - set(FIELDS) or any(not text(v) for v in obj.values()):
+    if not isinstance(obj, dict) or set(obj) - set(FIELDS + ("authScheme",)) or any(not text(v) for v in obj.values()):
         fail("Invalid account settings.")
     cfg = {k: obj.get(k, "") for k in FIELDS}
     if provider == "imap":
+        if obj.get("authScheme"):
+            fail("IMAP settings contain unused fields.")
         cfg["host"] = host(cfg["host"])
         cfg["port"] = port(cfg["port"])
         if cfg["smtpHost"]:
@@ -195,11 +215,19 @@ def config_input(provider):
         if not cfg["user"] or not email(cfg["fromAddress"]) or cfg["url"] or cfg["identity"]:
             fail("Enter an IMAP username and a valid sender address.")
     else:
-        cfg["url"] = https_url(cfg["url"])
-        if any(cfg[k] for k in FIELDS[:6]):
+        if cfg["url"]:
+            cfg["url"] = typed_session_url(cfg["url"])
+        if any(cfg[k] for k in ("host", "port", "smtpHost", "smtpPort", "fromAddress")):
             fail("JMAP settings contain unused fields.")
+        if not cfg["url"] and not email(cfg["user"]):
+            fail("Enter your JMAP email address to discover the server.")
+        if not text(cfg["user"], 254) or ":" in cfg["user"]:
+            fail("Enter a valid JMAP username.")
         if not text(cfg["identity"], 255):
             fail("Invalid JMAP identity.")
+        cfg["authScheme"] = obj.get("authScheme") or ("auto" if cfg["user"] else "bearer")
+        if cfg["authScheme"] not in ("auto", "basic", "bearer") or (cfg["authScheme"] == "basic" and not cfg["user"]):
+            fail("Choose a valid JMAP authentication method and username.")
     return cfg
 
 
@@ -228,6 +256,9 @@ def key_attrs(provider, credential_id, profile):
     if not re.fullmatch(r"[0-9a-f]{32}", credential_id or ""):
         fail("The stored credential reference is invalid.")
     fields = {k: profile.get(k, "") for k in FIELDS + ("accountId", "identityId", "identityEmail")}
+    for key in ("authScheme", "sessionUser", "canSend"):
+        if key in profile:
+            fields[key] = profile[key]
     binding = hashlib.sha256(json.dumps(fields, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
     return ["application", "bloodmail", "provider", provider, "account-binding", binding,
             "credential-id", credential_id]
@@ -271,8 +302,18 @@ def provider_env(provider, cfg, secret):
         if not cfg["smtpHost"]:
             env = {k: v for k, v in env.items() if not k.startswith("BLOODMAIL_SMTP_")}
     else:
-        env.update(BLOODMAIL_JMAP_URL=cfg["url"], BLOODMAIL_JMAP_TOKEN=secret,
+        scheme = cfg.get("authScheme", "bearer")
+        token = jmap_authorization(secret, scheme, cfg.get("user", "")).split(" ", 1)[1]
+        env.update(BLOODMAIL_JMAP_URL=cfg["url"], BLOODMAIL_JMAP_TOKEN=token,
                    BLOODMAIL_JMAP_IDENTITY=cfg.get("identityId") or cfg["identity"])
+        if scheme == "basic":
+            env["BLOODMAIL_JMAP_AUTH"] = "basic"
+        if cfg.get("accountId"):
+            env["BLOODMAIL_JMAP_ACCOUNT"] = cfg["accountId"]
+        if cfg.get("sessionUser"):
+            env["BLOODMAIL_JMAP_SESSION_USER"] = cfg["sessionUser"]
+        if not cfg.get("canSend", True):
+            env["BLOODMAIL_JMAP_CAN_SEND"] = "0"
     return env
 
 
@@ -300,25 +341,91 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def jmap_request(url, secret, body=None):
-    if not re.fullmatch(r"[!-~]+", secret):
-        fail("The JMAP token is invalid.")
-    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"Authorization": "Bearer " + secret, "Accept": "application/json",
-                                          **({"Content-Type": "application/json"} if body is not None else {})})
+class JmapUnauthorized(Exception):
+    pass
+
+
+def jmap_http(url, authorization=None, body=None):
+    https_url(url)
+    headers = {"Accept": "application/json"}
+    if authorization is not None:
+        headers["Authorization"] = authorization
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, headers=headers)
     opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     try:
-        with opener.open(req, timeout=20) as response:
+        try:
+            response = opener.open(req, timeout=20)
+        except urllib.error.HTTPError as response_error:
+            response = response_error
+        with response:
             raw = response.read(2097153)
             if len(raw) > 2097152:
                 fail("The JMAP response is too large.")
-            return json.loads(raw)
+            return response.status, response.headers.get("Location"), raw
     except (OSError, ValueError, urllib.error.URLError):
         fail("JMAP connection or authentication failed.")
 
 
+def discover_jmap(address):
+    if not email(address):
+        fail("Enter your JMAP email address to discover the server.")
+    domain = address.rsplit("@", 1)[1].lower()
+    endpoint = https_url("https://" + domain + "/.well-known/jmap")
+    for attempt in range(2):
+        status, location, raw = jmap_http(endpoint)
+        if status in (301, 302, 303, 307, 308) and attempt == 0 and location:
+            endpoint = https_url(urllib.parse.urljoin(endpoint, location))
+            continue
+        try:
+            document = json.loads(raw)
+        except (ValueError, UnicodeError):
+            document = {}
+        caps = document.get("capabilities") if isinstance(document, dict) else None
+        core = caps.get("urn:ietf:params:jmap:core") if isinstance(caps, dict) else None
+        kind = document.get("type", "") if isinstance(document, dict) else ""
+        if ((status == 200 and isinstance(core, dict)) or
+                (status == 401 and (raw.strip() == b"No Authorization header" or
+                                    isinstance(kind, str) and kind.startswith("urn:ietf:params:jmap:error:")))):
+            return endpoint
+        break
+    fail("No JMAP server answered discovery. Enter the server yourself.")
+
+
+def jmap_authorization(secret, scheme, user):
+    if scheme == "basic":
+        if not user or ":" in user:
+            fail("Enter a valid JMAP username.")
+        token = base64.b64encode((user + ":" + secret).encode()).decode("ascii")
+        return "Basic " + token
+    if scheme != "bearer" or not re.fullmatch(r"[!-~]+", secret):
+        fail("The JMAP token is invalid.")
+    return "Bearer " + secret
+
+
+def jmap_request(url, secret, body=None, scheme="bearer", user=""):
+    status, _, raw = jmap_http(url, jmap_authorization(secret, scheme, user), body)
+    if status == 401:
+        raise JmapUnauthorized()
+    if status != 200:
+        fail("JMAP connection or authentication failed.")
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeError):
+        fail("Invalid JMAP response.")
+
+
 def validate_jmap(cfg, secret):
-    session = jmap_request(cfg["url"], secret)
+    schemes = (("basic", "bearer") if cfg["user"] else ("bearer",)) if cfg["authScheme"] == "auto" else (cfg["authScheme"],)
+    for scheme in schemes:
+        try:
+            session = jmap_request(cfg["url"], secret, scheme=scheme, user=cfg["user"])
+            break
+        except JmapUnauthorized:
+            continue
+    else:
+        fail("The JMAP server rejected that password or token.")
     if not isinstance(session, dict):
         fail("Invalid JMAP session.")
     api = session.get("apiUrl")
@@ -327,31 +434,57 @@ def validate_jmap(cfg, secret):
     https_url(api)
     if urllib.parse.urlsplit(api).netloc != urllib.parse.urlsplit(cfg["url"]).netloc:
         fail("JMAP API must use the configured session origin.")
+    core, mail, submission = ("urn:ietf:params:jmap:" + x for x in ("core", "mail", "submission"))
+    capabilities = session.get("capabilities")
     accounts = session.get("primaryAccounts")
+    if not isinstance(capabilities, dict) or not isinstance(capabilities.get(core), dict) or not isinstance(capabilities.get(mail), dict):
+        fail("Invalid JMAP session capabilities.")
     if not isinstance(accounts, dict):
         fail("Invalid JMAP account information.")
-    account = accounts.get("urn:ietf:params:jmap:mail")
-    if not text(account, 255) or not account or accounts.get("urn:ietf:params:jmap:submission") != account:
-        fail("JMAP needs matching mail and submission accounts.")
-    calls = [["Identity/get", {"accountId": account}, "0"],
-             ["Mailbox/get", {"accountId": account}, "1"]]
-    reply = jmap_request(api, secret, {"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
-                                                 "urn:ietf:params:jmap:submission"], "methodCalls": calls})
+    account = accounts.get(mail)
+    if not text(account, 255) or not account:
+        fail("The JMAP server has no mail account.")
+    session_user = session.get("username")
+    if not text(session_user, 255) or not session_user:
+        fail("Invalid JMAP session username.")
+    details = session.get("accounts", {}).get(account, {}) if isinstance(session.get("accounts"), dict) else {}
+    account_caps = details.get("accountCapabilities", {}) if isinstance(details, dict) else {}
+    if not isinstance(account_caps, dict) or not isinstance(account_caps.get(mail), dict):
+        fail("The JMAP server has no mail account.")
+    if "receivedAt" not in (account_caps[mail].get("emailQuerySortOptions") or []):
+        fail("The JMAP server cannot sort mail by date.")
+    can_send = (isinstance(capabilities.get(submission), dict) and isinstance(account_caps.get(submission), dict)
+                and details.get("isReadOnly") is not True)
+    calls = [["Mailbox/get", {"accountId": account}, "0"]]
+    if can_send:
+        calls.append(["Identity/get", {"accountId": account}, "1"])
+    try:
+        reply = jmap_request(api, secret, {"using": [core, mail] + ([submission] if can_send else []),
+                                          "methodCalls": calls}, scheme, cfg["user"])
+    except JmapUnauthorized:
+        fail("The JMAP server rejected that password or token.")
     responses = reply.get("methodResponses") if isinstance(reply, dict) else None
-    if not isinstance(responses, list) or len(responses) != 2:
+    if not isinstance(responses, list) or len(responses) != len(calls):
         fail("Invalid JMAP identity response.")
     results = {}
     for response in responses:
         if not isinstance(response, list) or len(response) != 3 or not isinstance(response[1], dict):
             fail("Invalid JMAP identity response.")
         results[(response[0], response[2])] = response[1]
-    identities = results.get(("Identity/get", "0"), {}).get("list")
-    boxes = results.get(("Mailbox/get", "1"), {}).get("list")
-    if not isinstance(identities, list) or not isinstance(boxes, list):
+    boxes = results.get(("Mailbox/get", "0"), {}).get("list")
+    if not isinstance(boxes, list):
         fail("Invalid JMAP identity response.")
     roles = {box.get("role") for box in boxes if isinstance(box, dict)}
-    if not {"drafts", "sent"} <= roles:
-        fail("JMAP needs Drafts and Sent mailboxes.")
+    can_send = can_send and {"drafts", "sent"} <= roles
+    if not can_send:
+        return {"accountId": account, "identityId": "", "identityEmail": "", "authScheme": scheme,
+                "sessionUser": session_user, "canSend": False}
+    identities = results.get(("Identity/get", "1"), {}).get("list")
+    if not isinstance(identities, list):
+        fail("Invalid JMAP identity response.")
+    if not identities:
+        return {"accountId": account, "identityId": "", "identityEmail": "", "authScheme": scheme,
+                "sessionUser": session_user, "canSend": False}
     selected = [item for item in identities if isinstance(item, dict) and
                 (not cfg["identity"] or item.get("id") == cfg["identity"])]
     if len(selected) != 1:
@@ -359,7 +492,8 @@ def validate_jmap(cfg, secret):
     identity_id, identity_email = selected[0].get("id"), selected[0].get("email")
     if not text(identity_id, 255) or not identity_id or not email(identity_email):
         fail("Invalid JMAP identity.")
-    return {"accountId": account, "identityId": identity_id, "identityEmail": identity_email}
+    return {"accountId": account, "identityId": identity_id, "identityEmail": identity_email,
+            "authScheme": scheme, "sessionUser": session_user, "canSend": True}
 
 
 def validate(provider, cfg, secret):
@@ -382,8 +516,15 @@ def validate(provider, cfg, secret):
 def same_account(provider, old, cfg, meta):
     if provider == "imap":
         return all(old.get(k) == cfg[k] for k in ("host", "port", "user"))
-    return old.get("url") == cfg["url"] and all(old.get(k) == meta[k]
-        for k in ("accountId", "identityId", "identityEmail"))
+    if old.get("url") != cfg["url"] or old.get("accountId") != meta.get("accountId"):
+        return False
+    if old.get("sessionUser"):
+        if old["sessionUser"] != meta.get("sessionUser"):
+            return False
+        # The same verified principal can gain or lose submission access.
+        if not old.get("identityId") or not meta.get("identityId"):
+            return True
+    return all(old.get(k) == meta.get(k) for k in ("identityId", "identityEmail"))
 
 
 def has_cached_mail(fd, provider):
@@ -407,6 +548,8 @@ def has_cached_mail(fd, provider):
 def setup(fd, account):
     provider = provider_for(account)
     cfg = config_input(provider)
+    if provider == "jmap" and not cfg["url"]:
+        cfg["url"] = discover_jmap(cfg["user"])
     old = read_profile(fd, account)
     cached = has_cached_mail(fd, account)
     pinned = cached or (account != provider and old is not None)

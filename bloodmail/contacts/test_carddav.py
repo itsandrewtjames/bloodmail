@@ -101,6 +101,66 @@ class CarddavTests(unittest.TestCase):
         self.assertFalse(carddav.operate("read")["enabled"])
         self.assertEqual(carddav.operate("read")["contacts"], [])
 
+    def test_named_profiles_isolate_consent_cache_refresh_and_forget(self):
+        first, second = "imap:" + "a" * 16, "imap:" + "b" * 16
+        for account in (first, second):
+            path = self.base / (account + ".profile")
+            path.write_text(json.dumps(self.profile))
+            path.chmod(0o600)
+        self.assertNotEqual(carddav.profile(first)[2], carddav.profile(second)[2])
+        self.assertFalse(carddav.operate("read", account=first)["enabled"])
+        self.assertFalse(carddav.operate("refresh", "mail.example.org", "me@example.org", account=second)["enabled"])
+        def fetch(host, user, binding, account):
+            self.assertEqual((host, user, binding), (*carddav.profile(account)[:2], carddav.profile(account)[2]))
+            return {"enabled": True, "books": [], "contacts": [{"name": account, "email":
+                    "first@example.org" if account == first else "second@example.org"}],
+                    "fetchedAt": 123, "error": ""}
+        for account in (first, second):
+            result = carddav.operate("find", "mail.example.org", "me@example.org", fetch, account)
+            self.assertTrue(result["enabled"])
+        self.assertEqual(carddav.operate("read", account=first)["contacts"][0]["email"], "first@example.org")
+        self.assertEqual(carddav.operate("read", account=second)["contacts"][0]["email"], "second@example.org")
+        self.assertFalse(carddav.operate("read")["enabled"])
+        carddav.operate("forget", account=first)
+        self.assertFalse(carddav.operate("read", account=first)["enabled"])
+        self.assertEqual(carddav.operate("refresh", "mail.example.org", "me@example.org", fetch, second)
+                         ["contacts"][0]["email"], "second@example.org")
+        with self.assertRaises(carddav.Failure):
+            carddav.operate("read", account="imap:../../escape")
+        with mock.patch.object(carddav.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, json.dumps(carddav.empty()).encode())
+            carddav.fetch_with_keyring("mail.example.org", "me@example.org", carddav.profile(second)[2], second)
+            self.assertEqual(run.call_args.args[0][1:3], ["run", second])
+
+    def test_forget_one_profile_during_fetch_preserves_other_profile(self):
+        first, second = "imap:" + "a" * 16, "imap:" + "b" * 16
+        for account in (first, second):
+            path = self.base / (account + ".profile")
+            path.write_text(json.dumps(self.profile))
+            path.chmod(0o600)
+        began, release = threading.Event(), threading.Event()
+        def fetch(*_):
+            return {"enabled": True, "books": [], "contacts": [{"email": "ada@example.org"}],
+                    "fetchedAt": 123, "error": ""}
+        carddav.operate("find", "mail.example.org", "me@example.org", fetch, second)
+        def slow(*args):
+            began.set()
+            if not release.wait(5):
+                raise RuntimeError("test timed out")
+            return fetch(*args)
+        results = []
+        thread = threading.Thread(target=lambda: results.append(
+            carddav.operate("find", "mail.example.org", "me@example.org", slow, first)))
+        thread.start()
+        self.assertTrue(began.wait(5))
+        carddav.operate("forget", account=first)
+        release.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(results[0]["enabled"])
+        self.assertFalse(carddav.operate("read", account=first)["enabled"])
+        self.assertTrue(carddav.operate("read", account=second)["enabled"])
+
     def test_unsupported_hosts_and_cross_origin_hrefs(self):
         for host in ("localhost", "x.localhost", "127.0.0.1", "0x7f000001", "::1", "user@host"):
             self.assertFalse(carddav.named_host(host))

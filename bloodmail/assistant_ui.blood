@@ -7,7 +7,7 @@ struct AssistantTurn { role: str, text: str }
 struct AssistantDraft { subject: str, body: str }
 
 @derive(std.Json)
-struct AssistantAnswer { answer: str, draft: Option<AssistantDraft> = .None }
+struct AssistantAnswer { answer: str, event:Option<EventCandidate> = .None, draft: Option<AssistantDraft> = .None }
 
 @derive(std.Json)
 struct AssistantRequest {
@@ -51,6 +51,7 @@ struct AssistantState {
     started: i64 = 0
     pending_question: str = ""
     draft: Option<AssistantDraft> = .None
+    event:Option<EventCandidate> = .None
     history_index: u64 = 0
     canceling: bool = false
 }
@@ -208,7 +209,8 @@ fn open_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs } {
         if assistant_matches(record, m) { return }
     }
     s.assistant.record = .None
-    s.assistant.draft = .None
+    s.assistant.draft=.None
+    s.assistant.event=.None
     s.assistant.page = ""
     s.assistant.diagnostic = ""
     s.assistant.question.set("")
@@ -233,6 +235,7 @@ fn update_assistant_preferences(mut s: State, agent: str, model: str) needs { st
     s.assistant.model_field.set(model)
     s.assistant.revision=revision
     s.assistant.draft=.None
+    s.assistant.event=.None
     s.assistant.page=""
     if s.assistant.record is .Some(record) {
         let next=fresh_chat(record,agent,s.assistant.model,revision,"")
@@ -268,7 +271,8 @@ fn assistant_command(mut s: State, question: str) -> bool needs { std.sys.Env, s
         let next = fresh_chat(record, s.assistant.agent,s.assistant.model,s.assistant.revision,"")
         if !write_assistant_record(dir, next) { s.notice = "Cannot save private assistant history."; return true }
         s.assistant.record = .Some(next)
-        s.assistant.draft = .None
+        s.assistant.draft=.None
+        s.assistant.event=.None
         s.assistant.page = ""
         s.assistant.question.set("")
         s.notice = "Started a fresh chat. Earlier chats remain in history."
@@ -312,6 +316,7 @@ fn assistant_resume_history(mut s: State) needs {std.sys.Env,std.sys.Fs} {
     s.assistant.record=.Some(next)
     s.assistant.page=""
     s.assistant.draft=.None
+    s.assistant.event=.None
     s.notice="Continued the saved chat as a new branch."
 }
 
@@ -353,28 +358,11 @@ fn ask_mail(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
         agent: provider.clone(), model: s.assistant.model.clone(), sender: m.sender.clone(), subject: m.subject.clone(),
         body: m.body.clone(), question: question.clone(), consent: true, history: history.clone()
     }
-    let raw = std.json.encode(request)
-    if raw.len() > 1048576 { s.notice = "Message exceeds the assistant limit."; return }
-    let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { s.notice = "Assistant is unavailable."; return }
-    let .Some(dir) = assistant_dir() else { s.notice = "Assistant storage is unavailable."; return }
-    let token = "${std.time.wall_ns()}"
-    let path = std.path.join(dir, "turn-${token}")
-    let file = try { std.sys.AtomicFile.create("${path}.request", 384)? } catch { _ => { s.notice = "Cannot prepare assistant request."; return } }
-    try { file.write_all(std.bytes.of_str(raw))? } catch { _ => { file.abort(); s.notice = "Cannot prepare assistant request."; return } }
-    let committed = try { file.commit()?; true } catch { _ => false }
-    if !committed { s.notice = "Cannot prepare assistant request."; return }
-    let cmd = std.sys.command("setsid")
-    for arg in ["-f", "${root}/assistant/worker", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
-    std.sys.timeout(mut cmd, 2000000000u64)
-    let started = try { let out = std.sys.Process.run(cmd)?; !out.timed_out && (out.status is .Code { code: 0 }) } catch { _ => false }
-    if !started {
-        try { std.sys.Fs.remove("${path}.request")? } catch { _ => {} }
-        s.notice = "Cannot start assistant."
-        return
-    }
+    let .Some(path)=start_assistant_job(mut s,request) else {return}
     s.assistant.record = .Some(active)
     s.assistant.pending_question = question
-    s.assistant.draft = .None
+    s.assistant.draft=.None
+    s.assistant.event=.None
     s.assistant.page = ""
     s.assistant.question.set("")
     s.assistant.job = path
@@ -414,6 +402,7 @@ fn poll_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
                 next.chats[last].turns.push(AssistantTurn { role: "assistant", text: answer.answer.clone() })
                 s.assistant.record = .Some(next.clone())
                 s.assistant.draft = answer.draft.clone()
+                if answer.event is .Some(event) && candidate_valid(event) {s.assistant.event=.Some(event.clone())}
                 let saved = if assistant_dir() is .Some(dir) { write_assistant_record(dir, next) } else { false }
                 s.notice = if saved { "Assistant replied." } else { "Assistant replied, but private history could not be saved." }
             }
@@ -529,6 +518,13 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
             v.button_box("ask",label,.Fill,.Hug,selected,.AssistantAsk)
         }
         if s.assistant.record is .Some(record) {
+            if assistant_matches(record,m) && s.editor_context.is_none() && s.assistant.page.is_empty() {
+                if s.assistant.event is .Some(event) {
+                    v.button_box("review-event","Review event    ${event.date}    ${clipped(event.title,30)}",.Fill,.Hug,btn,.SuggestEvent(true))
+                } else if s.assistant.question.value.is_empty() {
+                    v.button_box("suggest-event","Ask about a calendar event…",.Fill,.Hug,btn,.SuggestEvent(false))
+                }
+            }
             if assistant_matches(record, m) && s.assistant.draft.is_some() {
                 v.button_box("draft","Review proposed draft",.Fill,.Hug,btn,.AssistantApply)
             }
@@ -752,4 +748,27 @@ test "stopping an assistant suppresses a racing response" {
             assert chat.turns.is_empty()
         }
     }
+}
+
+fn start_assistant_job(mut s:State,request:AssistantRequest) -> Option<str> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    let raw = std.json.encode(request)
+    if raw.len() > 1048576 { s.notice = "Message exceeds the assistant limit."; return .None }
+    let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { s.notice = "Assistant is unavailable."; return .None }
+    let .Some(dir) = assistant_dir() else { s.notice = "Assistant storage is unavailable."; return .None }
+    let token = "${std.time.wall_ns()}"
+    let path = std.path.join(dir, "turn-${token}")
+    let file = try { std.sys.AtomicFile.create("${path}.request", 384)? } catch { _ => { s.notice = "Cannot prepare assistant request."; return .None } }
+    try { file.write_all(std.bytes.of_str(raw))? } catch { _ => { file.abort(); s.notice = "Cannot prepare assistant request."; return .None } }
+    let committed = try { file.commit()?; true } catch { _ => false }
+    if !committed { s.notice = "Cannot prepare assistant request."; return .None }
+    let cmd = std.sys.command("setsid")
+    for arg in ["-f", "${root}/assistant/worker", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 2000000000u64)
+    let started = try { let out = std.sys.Process.run(cmd)?; !out.timed_out && (out.status is .Code { code: 0 }) } catch { _ => false }
+    if !started {
+        try { std.sys.Fs.remove("${path}.request")? } catch { _ => {} }
+        s.notice = "Cannot start assistant."
+        return .None
+    }
+    .Some(path)
 }

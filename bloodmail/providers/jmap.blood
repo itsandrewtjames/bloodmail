@@ -22,7 +22,8 @@ struct Address { name: Option<str> = .None, email: str }
 
 @derive(std.Json)
 struct Part {
-    partId: Option<str> = .None, r#type: str = "", name: Option<str> = .None, disposition: Option<str> = .None
+    partId: Option<str> = .None, r#type: str = "", name: Option<str> = .None, disposition: Option<str> = .None,
+    cid: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -102,6 +103,34 @@ fn jmap_folder_name(box: Mailbox, boxes: Vec<Mailbox>) -> str {
 
 struct JmapContext { api: str, token: str, account: str, boxes: Vec<Mailbox> }
 
+fn jmap_account_matches(account: str) -> bool needs { std.sys.Env } {
+    if account.is_empty() { return false }
+    let expected = std.sys.Env.var("BLOODMAIL_JMAP_ACCOUNT") ?? ""
+    expected.is_empty() || account == expected
+}
+
+fn jmap_session_matches(raw: str, account: str) -> bool needs { std.sys.Env } {
+    if !jmap_account_matches(account) { return false }
+    let expected = std.sys.Env.var("BLOODMAIL_JMAP_SESSION_USER") ?? ""
+    if expected.is_empty() { return true }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(raw))
+    try { cursor.field("username")?.as_str()? == expected } catch { _ => false }
+}
+
+fn jmap_can_submit(raw: str, account: str) -> bool needs { std.sys.Env } {
+    if (std.sys.Env.var("BLOODMAIL_JMAP_CAN_SEND") ?? "") == "0" || !jmap_session_matches(raw, account) { return false }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(raw))
+    try {
+        let capability = "urn:ietf:params:jmap:submission"
+        let info = cursor.field("accounts")?.field(account)?
+        let read_only = info.opt_bool("isReadOnly")?
+        if read_only ?? false { return false }
+        let global = cursor.field("capabilities")?.field(capability)?.kind()?
+        let local = info.field("accountCapabilities")?.field(capability)?.kind()?
+        global == .Object && local == .Object
+    } catch { _ => false }
+}
+
 fn jmap_context() -> Option<JmapContext> needs { std.sys.Env, std.sys.Process } {
     let url = std.sys.Env.var("BLOODMAIL_JMAP_URL") ?? ""
     let token = std.sys.Env.var("BLOODMAIL_JMAP_TOKEN") ?? ""
@@ -110,6 +139,7 @@ fn jmap_context() -> Option<JmapContext> needs { std.sys.Env, std.sys.Process } 
     let session = try { std.json.decode<Session>(session_raw)? } catch { _ => return .None }
     if (origin(session.apiUrl) ?? "") != base { return .None }
     let .Some(account) = session.primaryAccounts.lookup("urn:ietf:params:jmap:mail") else { return .None }
+    if !jmap_session_matches(session_raw, account) { return .None }
     let .Some(raw_boxes) = jmap_call(session.apiUrl, token, "Mailbox/get", std.json.encode(AccountArgs { accountId: account.clone() })) else { return .None }
     let .Some(response) = jmap_response<Mailboxes>(raw_boxes, "Mailbox/get") else { return .None }
     let seen = Set.new<str>()
@@ -174,6 +204,35 @@ fn jmap_editable(email: Email, recipients_complete: bool) -> bool {
     !value.isTruncated && !value.isEncodingProblem
 }
 
+fn jmap_cid_in_html(cid: str, html: str) -> bool {
+    if cid.is_empty() { return false }
+    let needle = "cid:${cid}"
+    let at = 0u64
+    for _ in 0..64 {
+        let found = try { html.find_from(needle, at)? } catch { _ => return false }
+        if found == html.len() { return false }
+        let end = found + needle.len()
+        if end == html.len() { return true }
+        let c = html.byte(end)
+        if c <= 32 || c == 34 || c == 39 || c == 41 || c == 62 || c == 93 { return true }
+        at = end
+    }
+    false
+}
+
+fn jmap_has_attachments(email: Email, html: str) -> bool {
+    let .Some(parts) = email.attachments else { return false }
+    let normalized_html = std.text.ascii_lower_str(html).replace("%40", "@")
+    for part in parts {
+        let disposition = std.text.ascii_lower_str(part.disposition ?? "")
+        let cid = std.text.ascii_lower_str((part.cid ?? "").trim()).replace("<", "").replace(">", "")
+        if disposition != "attachment" && std.text.ascii_lower_str(part.r#type).starts_with("image/") &&
+            jmap_cid_in_html(cid, normalized_html) { continue }
+        return true
+    }
+    false
+}
+
 fn jmap_message(email: Email, boxes: Vec<Mailbox>, recipients_complete: bool, unsubscribe: str, post: str) -> Option<Message> {
     let drafts = mailbox_role(boxes, "drafts") ?? ""
     let in_drafts = !drafts.is_empty() && (email.mailboxIds.lookup(drafts) ?? false)
@@ -217,6 +276,7 @@ fn jmap_message(email: Email, boxes: Vec<Mailbox>, recipients_complete: bool, un
         draftUnsafe: (flagged_draft || in_drafts) &&
             (!flagged_draft || !in_drafts || email.mailboxIds.len() != 1 || !jmap_editable(email, recipients_complete)),
         subject: (email.subject ?? "").clone(), body: body, html: html, date: email.receivedAt.clone(),
+        hasAttachments: jmap_has_attachments(email, html),
         unread: !(email.keywords.lookup("$$seen") ?? false),
         starred: email.keywords.lookup("$$flagged") ?? false,
         folder: if flagged_draft || in_drafts { "Drafts" } else { folder_for(email, boxes) }
@@ -367,8 +427,7 @@ fn jmap_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sy
     let session = try { std.json.decode<Session>(raw)? } catch { _ => return failed() }
     if (origin(session.apiUrl) ?? "") != base { return failed() }
     let mail_account = session.primaryAccounts.lookup("urn:ietf:params:jmap:mail") ?? ""
-    let submission_account = session.primaryAccounts.lookup("urn:ietf:params:jmap:submission") ?? ""
-    if mail_account.is_empty() || mail_account != submission_account { return failed() }
+    if !jmap_can_submit(raw, mail_account) { return failed() }
     let args = std.json.encode(AccountArgs { accountId: mail_account.clone() })
     let .Some(raw_boxes) = jmap_call(session.apiUrl, token, "Mailbox/get", args) else { return failed() }
     let .Some(boxes) = jmap_response<Mailboxes>(raw_boxes, "Mailbox/get") else { return failed() }
@@ -487,8 +546,7 @@ fn jmap_compose(action: str, input: SendInput, files: Vec<Attachment>, stamp: Op
     let session = try { std.json.decode<Session>(raw)? } catch { _ => return failed() }
     if (origin(session.apiUrl) ?? "") != base { return failed() }
     let account = session.primaryAccounts.lookup("urn:ietf:params:jmap:mail") ?? ""
-    if account.is_empty() || (action == "draft-send" &&
-        (session.primaryAccounts.lookup("urn:ietf:params:jmap:submission") ?? "") != account) { return failed() }
+    if !jmap_can_submit(raw, account) { return failed() }
     let args = std.json.encode(AccountArgs { accountId: account.clone() })
     let .Some(raw_boxes) = jmap_call(session.apiUrl, token, "Mailbox/get", args) else { return failed() }
     let .Some(boxes) = jmap_response<Mailboxes>(raw_boxes, "Mailbox/get") else { return failed() }

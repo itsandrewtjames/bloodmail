@@ -45,9 +45,14 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
             return
         self.reply({
+            "username": "ada@example.test",
             "apiUrl": self.server.api_url,
             "uploadUrl": self.server.upload_url,
             "downloadUrl": self.server.download_url,
+            "capabilities": {"urn:ietf:params:jmap:core":{}, "urn:ietf:params:jmap:mail":{},
+                             **({} if getattr(self.server, "receive_only", False) else {"urn:ietf:params:jmap:submission":{}})},
+            "accounts": {"acct":{"isReadOnly":False,"accountCapabilities":{"urn:ietf:params:jmap:mail":{"emailQuerySortOptions":["receivedAt"]},
+                         **({} if getattr(self.server, "receive_only", False) else {"urn:ietf:params:jmap:submission":{}})}}},
             "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct", "urn:ietf:params:jmap:submission": "acct"},
         })
 
@@ -137,6 +142,8 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
             if getattr(self.server, "unsubscribe", False):
                 data["list"][0].update({"header:List-Unsubscribe:asRaw":" <https://news.example.org/leave>",
                                         "header:List-Unsubscribe-Post:asRaw":" List-Unsubscribe=One-Click"})
+            if getattr(self.server, "attachment_flag", False):
+                data["list"][0]["attachments"] = [{"partId":"p2", "type":"application/pdf", "name":"report.pdf"}]
             if getattr(self.server, "search_pages", False):
                 data["list"] = [row for row in data["list"] if row["id"] in args["ids"]]
                 for row in data["list"]:
@@ -380,6 +387,34 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 ]})
                 self.assertTrue(all(call[1] == "Bearer synthetic-token" for call in server.calls))
                 self.assertTrue(any(call[0] == "/api" for call in server.calls))
+                server.calls.clear()
+                basic = base64.b64encode(b"ada:synthetic").decode()
+                basic_env = dict(env, BLOODMAIL_JMAP_AUTH="basic", BLOODMAIL_JMAP_TOKEN=basic,
+                                 BLOODMAIL_JMAP_ACCOUNT="acct")
+                result = self.run_cli(["jmap", "sync"], basic_env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(all(call[1] == "Basic " + basic for call in server.calls))
+                server.calls.clear()
+                result = self.run_cli(["jmap", "sync"], dict(basic_env, BLOODMAIL_JMAP_ACCOUNT="other"))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(len(call) == 3 for call in server.calls))
+                server.calls.clear()
+                result = self.run_cli(["jmap", "sync"], dict(basic_env, BLOODMAIL_JMAP_SESSION_USER="different"))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(len(call) == 3 for call in server.calls))
+                server.receive_only = True
+                result = self.run_cli(["jmap", "sync"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                server.calls.clear()
+                result = self.run_cli(["jmap", "send"], env, json.dumps({"recipient":"a@example.org","body":"Hello"}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(len(call) == 3 for call in server.calls))
+                server.receive_only = False
+                server.attachment_flag = True
+                result = self.run_cli(["jmap", "sync"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(json.loads(result.stdout)["messages"][0]["hasAttachments"])
+                server.attachment_flag = False
                 server.folder_mode = True
                 result = self.run_cli(["jmap", "mailboxes"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -645,6 +680,11 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertTrue(calls)
             self.assertTrue(all(not c["leaked"] for c in calls))
             self.assertTrue(all("Authorization: Bearer synthetic-token" in c["headers"] for c in calls))
+            (root / "attachment-flag").touch()
+            result = self.run_cli(["graph", "sync"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(json.loads(result.stdout)["messages"][0]["hasAttachments"])
+            (root / "attachment-flag").unlink()
             (root / "localized").touch()
             result = self.run_cli(["graph", "sync"], env)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -713,6 +753,11 @@ print("302" if (root / "redirect").exists() else "204", end="")
                  "body":"First\n\n---\n\nSecond","date":"2026-01-01",
                  "unread":True,"starred":False,"folder":"Inbox","thread":"34"}
             ]})
+            (root / "hey-attachment").touch()
+            result = self.run_cli(["hey", "sync"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(json.loads(result.stdout)["messages"][0]["hasAttachments"])
+            (root / "hey-attachment").unlink()
             calls_path = root / "hey-calls.jsonl"
             calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
             self.assertTrue(all(not call["leaked"] for call in calls))

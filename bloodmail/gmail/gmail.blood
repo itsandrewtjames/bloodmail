@@ -57,7 +57,8 @@ struct View {
     unread: bool, starred: bool, folder: str, thread: str,
     recipient: str, cc: str, replyTo: str, messageId: str, references: str,
     bcc: str = "", html: str = "", draftId: str = "", draftUnsafe: bool = false, inReplyTo: str = "",
-    listUnsubscribe: str = "", listUnsubscribePost: str = "", fromAddress: str = ""
+    listUnsubscribe: str = "", listUnsubscribePost: str = "", fromAddress: str = "",
+    hasAttachments: bool = false
 }
 
 @derive(std.Json)
@@ -295,7 +296,8 @@ fn unfolded_header(p: Part, name: str) -> str {
 }
 
 fn views_json(raw: str) -> str {
-    raw.replace(",\"listUnsubscribe\":\"\"","").replace(",\"listUnsubscribePost\":\"\"","")
+    raw.replace(",\"hasAttachments\":false","")
+        .replace(",\"listUnsubscribe\":\"\"","").replace(",\"listUnsubscribePost\":\"\"","")
         .replace("\"listUnsubscribe\":\"\",","").replace("\"listUnsubscribePost\":\"\",","")
         .replace(",\"fromAddress\":\"\"","").replace("\"fromAddress\":\"\",","")
 }
@@ -309,15 +311,48 @@ fn sender_address(raw: str) -> str {
     if safe_email(address) { address } else { "" }
 }
 
+fn cid_in_html(cid: str, html: str) -> bool {
+    if cid.is_empty() { return false }
+    let needle = "cid:${cid}"
+    let at = 0u64
+    for _ in 0..64 {
+        let found = word_position(html, needle, at)
+        if found == html.len() { return false }
+        let end = found + needle.len()
+        if end == html.len() { return true }
+        let c = html.byte(end)
+        if c <= 32 || c == 34 || c == 39 || c == 41 || c == 62 || c == 93 { return true }
+        at = end
+    }
+    false
+}
+
+fn payload_has_attachments(p: Part, html: str, depth: u64) -> bool {
+    if depth > 32 { return false }
+    if !p.parts.is_empty() {
+        for child in p.parts {
+            if payload_has_attachments(child, html, depth+1) { return true }
+        }
+        return false
+    }
+    let disposition = lower(header(p, "content-disposition").split(";")[0].trim())
+    if disposition == "attachment" { return true }
+    let cid = lower(header(p, "content-id").trim()).replace("<", "").replace(">", "")
+    let embedded = lower(p.mimeType).starts_with("image/") && (disposition == "inline" || !cid.is_empty())
+    if embedded && cid_in_html(cid, html) { return false }
+    embedded || !p.filename.is_empty()
+}
+
 fn view(m: Message) -> View {
     let p = m.payload ?? Part {}
+    let html = html_body(p, 0) ?? ""
     View {
         id: m.id.clone(), sender: header(p, "from"),
         fromAddress: if m.labelIds.contains("DRAFT") { sender_address(header(p, "from")) } else { "" },
         recipient:header(p,"to"),cc:header(p,"cc"),bcc:header(p,"bcc"),replyTo:header(p,"reply-to"),
         inReplyTo:header(p,"in-reply-to"),
         listUnsubscribe:unfolded_header(p,"list-unsubscribe"),listUnsubscribePost:unfolded_header(p,"list-unsubscribe-post"),
-        html: html_body(p, 0) ?? "",
+        html: html, hasAttachments: payload_has_attachments(p, lower(html).replace("%40", "@"), 0),
         labelIds:m.labelIds.clone(),draftUnsafe: m.labelIds.contains("DRAFT") && !editable_draft(p),
         messageId:header(p,"message-id"),references:header(p,"references"),subject: decoded_subject(header(p, "subject")),
         body: plain_body(p, 0) ?? m.snippet, date: if m.internalDate.is_empty() { header(p, "date") } else { m.internalDate.clone() },
@@ -664,6 +699,7 @@ fn sync_drafts(store: Store) -> Option<Inbox> needs { std.sys.Process } {
 }
 
 fn folder_label(folder: str) -> Option<str> {
+    if folder.starts_with("Label_") && folder.len()>6 && safe_id(folder) {return .Some(folder.clone())}
     if folder == "inbox" { return .Some("INBOX") }
     if folder == "sent" { return .Some("SENT") }
     if folder == "drafts" { return .Some("DRAFT") }
@@ -1543,4 +1579,17 @@ test "Gmail retains unfolded list unsubscribe headers and omits absent ones" {
     assert mapped.listUnsubscribePost=="List-Unsubscribe=One-Click"
     let absent=views_json(std.json.encode(view(Message {id:"m2"})))
     assert !absent.contains("listUnsubscribe")
+}
+
+test "Gmail attachment indicators use payload metadata and exclude referenced images" {
+    let html = "<img src=\"cid:logo@example\">"
+    let inline = Part { mimeType:"image/png", filename:"logo.png",
+        headers:[Header {name:"Content-Disposition",value:"inline; filename=logo.png"},
+                 Header {name:"Content-ID",value:"<logo@example>"}] }
+    let file = Part { mimeType:"application/pdf", filename:"report.pdf" }
+    let plain = Part { mimeType:"text/plain" }
+    assert !payload_has_attachments(inline.clone(), html.clone(), 0)
+    assert payload_has_attachments(inline, "<img src=\"cid:logo2@example\">", 0)
+    assert payload_has_attachments(Part { mimeType:"multipart/mixed", parts:[plain,file] }, html, 0)
+    assert !view(Message { id:"empty" }).hasAttachments
 }

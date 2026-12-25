@@ -136,7 +136,7 @@ fn finish_create_label(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
     if s.remote is .Some(m) && m.account==s.job_account {
         let found=false
         for current in s.labels {if current.id==label.id {found=true;break}}
-        if !found {s.labels.push(label.clone())}
+        if !found {s.labels.push(label.clone());index_labels(mut s)}
         if s.panel=="New Gmail label" {s.panel="Gmail labels"}
         s.notice="Created ${label.name}"
     }
@@ -150,7 +150,9 @@ fn finish_labels(mut s: State, ready:str, ok:bool) needs {std.sys.Fs} {
             let raw=std.sys.Fs.read_regular_bounded_nofollow(ready,4194304)?
             std.json.decode<GmailLabels>(raw.to_str()?)?
         } catch { _ => return }
+        s.labels=[]
         for label in labels.labels {if label.id.starts_with("Label_") {s.labels.push(label.clone())}}
+        index_labels(mut s)
         s.notice=if s.labels.is_empty() {"No custom Gmail labels."} else {""}
         return
     }
@@ -197,4 +199,67 @@ test "Gmail label browser orders nested labels and validates names" {
     state.label_parent=""
     state.label_name.set("INBOX")
     assert !label_problem(state).is_empty()
+}
+
+fn gmail_box(account:str,id:str) -> str {
+    "Gmail label ${account.len()}:${account}:${id}"
+}
+
+fn index_labels(mut s:State) needs {std.sys.Fs} {
+    if !s.job_account.starts_with("gmail:") {return}
+    let boxes=Vec.new<ProviderMailbox>()
+    let seen=Set.new<str>()
+    for i in label_order(s) {
+        let label=s.labels[i]
+        if !label.id.starts_with("Label_") || label.name.trim().is_empty() || !seen.insert(label.id.clone()) {continue}
+        boxes.push(ProviderMailbox {id:label.id.clone(),name:label.name.clone(),folder:gmail_box(s.job_account,label.id),kind:"label"})
+    }
+    let before=s.mail.clone()
+    let indexes=Vec.new<FolderIndex>()
+    for index in before.indexes {if index.account!=s.job_account {indexes.push(index.clone())}}
+    indexes.push(FolderIndex {account:s.job_account.clone(),boxes:move boxes})
+    s.mail.indexes=move indexes
+    if persist(mut s,before) {
+        if s.folder.starts_with("Gmail label ") && !mailbox_folders(s).contains(s.folder) {s.folder="Inbox";refresh(mut s)}
+    }
+}
+
+fn toggle_branch(mut s:State,key:str) {
+    let next=Vec.new<str>()
+    for item in s.folded {if item!=key {next.push(item.clone())}}
+    if next.len()==s.folded.len() {next.push(key.clone())}
+    s.folded=move next
+}
+
+fn gmail_tree(s:State) -> Vec<ProviderMailbox> {
+    let result=Vec.new<ProviderMailbox>()
+    let account=search_source(s)
+    if !account.starts_with("gmail:") {return result}
+    for index in s.mail.indexes {
+        if index.account!=account {continue}
+        let hidden=""
+        for item in index.boxes {
+            if !hidden.is_empty() && item.name.starts_with(hidden) {continue}
+            hidden=if s.folded.contains(item.folder) {"${item.name}/"} else {""}
+            result.push(item.clone())
+        }
+    }
+    result
+}
+
+test "collapsing Gmail labels leaves siblings, selection and other accounts intact" {
+    let account="gmail:one@example.test"
+    let boxes=Vec.new<ProviderMailbox>()
+    for name in ["Work","Work/Travel","Work/Travel/Receipts","Workshop"] {
+        boxes.push(ProviderMailbox {id:name.clone(),folder:gmail_box(account,name),kind:"label",name:name.clone()})
+    }
+    let s=State {theme:dark_palette(),path:"",account:account.clone(),mail:Mailbox {indexes:[FolderIndex {account:account.clone(),boxes}]}}
+    let key=gmail_box(account,"Work")
+    toggle_branch(mut s,key)
+    assert gmail_tree(s).len()==2 && gmail_tree(s)[1].name=="Workshop" && s.folder=="Inbox"
+    toggle_branch(mut s,key)
+    assert gmail_tree(s).len()==4
+    let letter=Letter {account:account.clone(),sender:"",id:"m",subject:"",body:"",labelIds:["Work"]}
+    assert folder_match(letter,key)
+    assert !folder_match(letter,gmail_box("gmail:two@example.test","Work"))
 }

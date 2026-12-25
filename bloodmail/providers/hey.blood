@@ -73,7 +73,18 @@ fn hey_action(action: str, id: str) -> u8 needs { std.sys.Env, std.sys.Process, 
     unconfirmed()
 }
 
-fn hey_thread(topic: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+struct HeyThread { body: str, hasAttachments: bool = false }
+
+fn hey_attachment_metadata(row: std.json.Cursor) -> bool {
+    if (try { row.opt_bool("has_attachments")? } catch { _ => .None }) ?? false { return true }
+    let parts = try { row.field("attachments")? } catch { _ => return false }
+    if (try { parts.kind()? } catch { _ => return false }) != .Array { return false }
+    let first = try { parts.index(0)? } catch { _ => return false }
+    let kind = try { first.kind()? } catch { _ => return false }
+    kind == .Object && (!hey_field(first, "filename").is_empty() || !hey_field(first, "name").is_empty())
+}
+
+fn hey_thread(topic: str) -> Option<HeyThread> needs { std.sys.Env, std.sys.Process } {
     let .Some(raw) = hey_read(["threads", topic.clone(), "--json"]) else { return .None }
     let bytes = std.bytes.of_str(raw)
     let root = std.json.Cursor.new(bytes)
@@ -81,8 +92,10 @@ fn hey_thread(topic: str) -> Option<str> needs { std.sys.Env, std.sys.Process } 
     let kind = try { data.kind()? } catch { _ => return .None }
     if kind != .Array { return .None }
     let body = ""
+    let has_attachments = false
     for i in 0..10000 {
-        let row = try { data.index(i)? } catch { _ => return .Some(body) }
+        let row = try { data.index(i)? } catch { _ => return .Some(HeyThread {body,hasAttachments:has_attachments}) }
+        if hey_attachment_metadata(row) { has_attachments = true }
         let value = hey_field(row, "body")
         if !value.is_empty() {
             if !body.is_empty() { body.push("\n\n---\n\n") }
@@ -157,9 +170,10 @@ fn hey_postings(box: str, folder: str) -> Option<Messages> needs { std.sys.Env, 
                 let subject = hey_field(row, "subject")
                 if subject.is_empty() { subject = hey_field(row, "name") }
                 let read = try { row.opt_bool("seen")? } catch { _ => .None }
-                let .Some(body) = hey_thread(topic) else { return .None }
+                let .Some(thread) = hey_thread(topic) else { return .None }
                 messages.push(Message {
-                    id: id, sender: sender, subject: subject, body: body, date: date,
+                    id: id, sender: sender, subject: subject, body: thread.body, date: date,
+                    hasAttachments: thread.hasAttachments || hey_attachment_metadata(row),
                     unread: !(read ?? false), starred: false, folder: folder.clone(), thread: topic
                 })
             }
@@ -267,8 +281,9 @@ fn hey_find(query: str, trash: bool) -> Option<Messages> needs { std.sys.Env, st
             }
             let subject = if hey_field(row, "subject").is_empty() { hey_field(row, "name") } else { hey_field(row, "subject") }
             let date = hey_field(newest, "created_at")
-            let .Some(body) = hey_thread(topic) else { return .None }
-            let message = Message { id, thread: topic, sender, subject, body, date, unread: false, starred: false, folder: if trash { "Trash" } else { "Mail" } }
+            let .Some(thread) = hey_thread(topic) else { return .None }
+            let message = Message { id, thread: topic, sender, subject, body:thread.body, date, unread: false, starred: false,
+                hasAttachments:thread.hasAttachments || hey_attachment_metadata(row), folder: if trash { "Trash" } else { "Mail" } }
             size += search_row_size(message)
             if size > 50331648 || messages.len() >= 10000 { return .None }
             messages.push(message)
@@ -362,7 +377,8 @@ fn hey_drafts() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
                 id: std.text.join(["draft:", id], ""), sender: "Draft", subject: subject,
                 body: hey_field(draft, "body"), date: date, unread: false, starred: false,
                 folder: "Drafts", thread: "", recipient: hey_addresses(draft, "to"),
-                cc: hey_addresses(draft, "cc"), bcc: hey_addresses(draft, "bcc"), draftUnsafe: true
+                cc: hey_addresses(draft, "cc"), bcc: hey_addresses(draft, "bcc"), draftUnsafe: true,
+                hasAttachments:hey_attachment_metadata(draft)
             })
         }
         if !completed { return .None }

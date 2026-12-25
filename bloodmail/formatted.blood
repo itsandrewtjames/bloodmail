@@ -1,14 +1,38 @@
 namespace bloodmail
 
+struct MailSpan { text: str, flags: u64 }
 struct MailBlock {
     text: str
     kind: u64
+    spans: Vec<MailSpan> = []
+    row: u64 = 0
+    column: u64 = 0
+    header: bool = false
+}
+struct MailList { ordered: bool, next: u64 }
+struct MailFlow {
+    blocks: Vec<MailBlock> = []
+    spans: Vec<MailSpan> = []
+    text: str = ""
+    prefix: str = ""
+    kind: u64 = 0
+    flags: u64 = 0
+    space: bool = false
+    styles: Vec<(str,u64)> = []
+    kinds: Vec<(str,u64)> = []
+    lists: Vec<MailList> = []
+    tables: Vec<bool> = []
+    row: u64 = 0
+    column: u64 = 0
+    cell: bool = false
+    header: bool = false
 }
 
 fn mail_tag_end(html: str, start: u64) -> u64 {
     let i = start
     let quote = 0u8
-    while i < html.len() {
+    let limit=std.num.min(html.len(),120001u64)
+    while i < limit {
         let c = html.byte(i)
         if quote != 0u8 {
             if c == quote { quote = 0u8 }
@@ -19,152 +43,545 @@ fn mail_tag_end(html: str, start: u64) -> u64 {
     html.len()
 }
 
-fn mail_entities(s: str) -> str {
-    s.replace("&nbsp;", " ").replace("&#160;", " ").replace("&lt;", "<")
-     .replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
-     .replace("&apos;", "'").replace("&ndash;", "–").replace("&mdash;", "—")
-     .replace("&hellip;", "…").replace("&copy;", "©").replace("&amp;", "&")
+fn mail_space(c: u8) -> bool {c==32 || c==9 || c==10 || c==13}
+
+fn mail_tag_name(tag: str) -> str {
+    let start=if tag.starts_with("/") {1u64} else {0u64}
+    let end=start
+    while end<tag.len() && !mail_space(tag.byte(end)) && tag.byte(end)!=47 {end+=1}
+    std.text.ascii_lower_str(tag[start..end].clone())
 }
 
-fn add_mail_block(mut blocks: Vec<MailBlock>, text: str, kind: u64) {
-    let cleaned = text.trim()
-    if !cleaned.is_empty() && blocks.len() < 512 {
-        blocks.push(MailBlock {text:cleaned, kind})
+fn mail_attr(tag: str, wanted: str) -> Option<str> {
+    if tag.len()>8192 {return .None}
+    let i=0u64
+    while i<tag.len() && !mail_space(tag.byte(i)) && tag.byte(i)!=47 {i+=1}
+    while i<tag.len() {
+        while i<tag.len() && (mail_space(tag.byte(i)) || tag.byte(i)==47) {i+=1}
+        let start=i
+        while i<tag.len() && !mail_space(tag.byte(i)) && tag.byte(i)!=61 && tag.byte(i)!=47 {i+=1}
+        if i==start {return .None}
+        let key=std.text.ascii_lower_str(tag[start..i].clone())
+        while i<tag.len() && mail_space(tag.byte(i)) {i+=1}
+        let value=""
+        if i<tag.len() && tag.byte(i)==61 {
+            i+=1
+            while i<tag.len() && mail_space(tag.byte(i)) {i+=1}
+            let quote=if i<tag.len() && (tag.byte(i)==34 || tag.byte(i)==39) {tag.byte(i)} else {0u8}
+            if quote!=0 {i+=1}
+            let first=i
+            while i<tag.len() && (if quote!=0 {tag.byte(i)!=quote} else {!mail_space(tag.byte(i))}) {i+=1}
+            value=mail_entities(tag[first..i].clone())
+            if quote!=0 && i<tag.len() {i+=1}
+        }
+        if key==wanted {return .Some(value)}
     }
+    .None
+}
+
+fn mail_number(value: str) -> u64 {
+    let n=0u64
+    if value.is_empty() || value.len()>6 {return 0}
+    for i in 0..value.len() {
+        let c=value.byte(i)
+        if c<48 || c>57 {return 0}
+        n=n*10+(c-48).to_u64()
+    }
+    n
+}
+
+fn mail_table_data(html: str, start: u64, tag: str) -> bool {
+    if mail_attr(tag,"role") is .Some(role) && (std.text.ascii_lower_str(role)=="presentation" || std.text.ascii_lower_str(role)=="none") {return false}
+    let i=start
+    let depth=1u64
+    let nested=false
+    let header=false
+    let rows=0u64
+    let cells=0u64
+    let numbers=0u64
+    let cell=false
+    let cell_text=""
+    let limit=std.num.min(html.len(),120000u64)
+    while i<limit && depth>0 {
+        let at=try {html.find_from("<",i)?} catch { _ => limit }
+        if at>=limit {break}
+        if cell && depth==1 {cell_text.push(html[i..at])}
+        let end=mail_tag_end(html,at+1)
+        if end>=limit {break}
+        let raw=html[at+1..end].trim()
+        let closing=raw.starts_with("/")
+        let name=mail_tag_name(raw)
+        if name=="table" {
+            if closing {depth-=1} else {depth+=1;nested=true}
+        } else if depth==1 {
+            if !closing && (name=="th" || name=="thead" || name=="caption") {header=true}
+            if !closing && name=="tr" {rows+=1}
+            if !closing && name=="td" {cell=true;cell_text=""}
+            if closing && name=="td" && cell {
+                cell=false
+                cells+=1
+                let value=mail_entities(cell_text).trim()
+                let numeric=!value.is_empty()
+                let digit=false
+                for j in 0..value.len() {
+                    let c=value.byte(j)
+                    if c>=48 && c<=57 {digit=true}
+                    else if c!=32 && c!=44 && c!=46 && c!=45 && c!=43 && c!=37 {numeric=false}
+                }
+                if numeric && digit {numbers+=1}
+            }
+        }
+        i=end+1
+    }
+    !nested && (header || (rows>=2 && cells>=rows*2 && numbers*2>=cells))
+}
+
+fn mail_flush(mut flow: MailFlow) {
+    let cleaned=if flow.kind==3 {flow.text.clone()} else {flow.text.trim().clone()}
+    if cleaned.is_empty() && !flow.cell {
+        flow.text=""
+        flow.spans=[]
+        flow.space=false
+        return
+    }
+    if flow.blocks.len()<512 {
+        let spans=flow.spans.clone()
+        let text=if flow.prefix.is_empty() {cleaned.clone()} else {"${flow.prefix}${cleaned}"}
+        if !flow.prefix.is_empty() {
+            let prefixed=Vec.new<MailSpan>()
+            prefixed.push(MailSpan {text:flow.prefix.clone(),flags:0})
+            for span in spans {prefixed.push(span.clone())}
+            spans=prefixed
+        }
+        flow.blocks.push(MailBlock {text,kind:if flow.cell {5} else {flow.kind},spans,
+            row:if flow.cell {flow.row} else {0},column:flow.column,header:flow.header})
+    }
+    flow.text=""
+    flow.spans=[]
+    flow.prefix=""
+    flow.space=false
+}
+
+fn mail_append(mut flow: MailFlow, chunk: str) {
+    let normalized=""
+    if flow.kind==3 {
+        normalized=chunk.clone()
+    } else {
+        let i=0u64
+        while i<chunk.len() {
+            let end=i+1
+            while end<chunk.len() && !chunk.is_char_boundary(end) {end+=1}
+            if mail_space(chunk.byte(i)) {
+                flow.space=!flow.text.is_empty() || !normalized.is_empty()
+            } else {
+                if flow.space {normalized.push(" ");flow.space=false}
+                normalized.push(chunk[i..end])
+            }
+            i=end
+        }
+    }
+    if normalized.is_empty() {return}
+    flow.text.push(normalized)
+    if !flow.spans.is_empty() && flow.spans[flow.spans.len()-1].flags==flow.flags {
+        let last=flow.spans.len()-1
+        flow.spans[last].text.push(normalized)
+    } else if flow.spans.len()<512 {
+        flow.spans.push(MailSpan {text:normalized,flags:flow.flags})
+    }
+}
+
+fn mail_style_flag(name: str) -> u64 {
+    if name=="b" || name=="strong" || name=="th" {1}
+    else if name=="i" || name=="em" || name=="cite" {2}
+    else if name=="code" || name=="tt" || name=="kbd" || name=="samp" {4}
+    else if name=="s" || name=="del" || name=="strike" {8}
+    else if name=="u" {16}
+    else if name=="mark" {32}
+    else if name=="small" || name=="sup" || name=="sub" {64}
+    else {0}
+}
+
+fn mail_css_flags(tag: str) -> u64 {
+    let flags=0u64
+    if mail_attr(tag,"style") is .Some(style) {
+        for declaration in std.text.ascii_lower_str(style).split(";") {
+            let parts=declaration.split(":")
+            if parts.len()!=2 {continue}
+            let property=parts[0].trim()
+            let value=parts[1].trim().replace("!important","").trim()
+            if property=="font-weight" && (value=="bold" || value=="bolder" || value=="600" || value=="700" || value=="800" || value=="900") {flags=flags | 1}
+            else if property=="font-style" && (value=="italic" || value=="oblique") {flags=flags | 2}
+            else if property=="font-family" && value.contains("monospace") {flags=flags | 4}
+            else if property=="text-decoration" || property=="text-decoration-line" {
+                if value.contains("underline") {flags=flags | 16}
+                if value.contains("line-through") {flags=flags | 8}
+            }
+        }
+    }
+    flags
+}
+
+fn mail_quote_class(tag: str) -> bool {
+    if mail_attr(tag,"class") is .Some(classes) {
+        for name in std.text.ascii_lower_str(classes).split(" ") {
+            if name=="gmail_quote" || name=="yahoo_quoted" || name=="protonmail_quote" || name=="moz-cite-prefix" {return true}
+        }
+    }
+    false
+}
+
+fn mail_void(name: str) -> bool {
+    name=="img" || name=="br" || name=="hr" || name=="input" || name=="meta" || name=="link" ||
+    name=="base" || name=="area" || name=="embed" || name=="source" || name=="track" || name=="param" || name=="wbr"
 }
 
 fn mail_blocks(html: str) -> Vec<MailBlock> {
-    let blocks = Vec.new<MailBlock>()
-    let stack = Vec.new<(str, u64)>()
-    let text = ""
-    let kind = 0u64
-    let hidden = ""
-    let i = 0u64
-    let space = false
-    let bullet = false
-    let limit = html.floor_char_boundary(std.num.min(html.len(), 120000u64))
-    while i < limit && blocks.len() < 512 {
-        if html.byte(i) == 60u8 {
-            if html[i..].starts_with("<!--") {
-                let end = try { html.find_from("-->", i + 4)? } catch { _ => limit }
-                if end >= limit { break }
-                i = end + 3
+    let flow=MailFlow {}
+    let hidden=""
+    let hidden_depth=0u64
+    let i=0u64
+    let limit=html.floor_char_boundary(std.num.min(html.len(),120000u64))
+    while i<limit && flow.blocks.len()<512 {
+        if html.byte(i)!=60 {
+            let end=i
+            while end<limit && html.byte(end)!=60 {end+=1}
+            if hidden.is_empty() {mail_append(mut flow,mail_entities(html[i..end].clone()))}
+            i=end
+            continue
+        }
+        if html[i..].starts_with("<!--") {
+            let end=try {html.find_from("-->",i+4)?} catch { _ => limit }
+            if end>=limit {break}
+            i=end+3
+            continue
+        }
+        let end=mail_tag_end(html,i+1)
+        if end>=limit {break}
+        let tag=html[i+1..end].trim()
+        let closing=tag.starts_with("/")
+        let name=mail_tag_name(tag)
+        i=end+1
+        if !hidden.is_empty() {
+            if name==hidden {
+                if closing {hidden_depth-=1}
+                else if !tag.ends_with("/") {hidden_depth+=1}
+                if hidden_depth==0 {hidden=""}
+            }
+            continue
+        }
+        if !closing && (name=="script" || name=="style" || name=="head" || name=="template" ||
+            name=="iframe" || name=="object" || name=="svg" || name=="math" || name=="noscript" ||
+            name=="form" || name=="textarea" || name=="canvas" || name=="title" ||
+            name=="select" || name=="button" || name=="audio" || name=="video" || name=="picture") {
+            if !tag.ends_with("/") {hidden=name;hidden_depth=1}
+            continue
+        }
+        if !closing {
+            if mail_void(name) && name!="br" && name!="hr" {continue}
+            let style=if mail_attr(tag,"style") is .Some(value) {
+                std.text.ascii_lower_str(value).replace(" ","").replace("\t","").replace("\n","").replace("\r","")
+            } else {""}
+            if mail_attr(tag,"hidden").is_some() || style.contains("display:none") || style.contains("visibility:hidden") {
+                if !tag.ends_with("/") && !mail_void(name) {hidden=name;hidden_depth=1}
                 continue
             }
-            let end = mail_tag_end(html, i + 1)
-            if end >= limit { break }
-            let tag = html[(i + 1)..end].trim()
-            let closing = tag.starts_with("/")
-            let start = if closing { 1u64 } else { 0u64 }
-            let n = start
-            while n < tag.len() {
-                let c = tag.byte(n)
-                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 47u8 { break }
-                n += 1
+        }
+        if name=="table" {
+            mail_flush(mut flow)
+            if !closing && flow.tables.len()<32 {flow.tables.push(mail_table_data(html,i,tag))}
+            else if closing && !flow.tables.is_empty() {let _=flow.tables.pop() ?? false}
+            continue
+        }
+        let data=if flow.tables.is_empty() {false} else {flow.tables[flow.tables.len()-1]}
+        if data && name=="tr" {
+            if !closing {mail_flush(mut flow);flow.row+=1;flow.column=0}
+            else if flow.cell {mail_flush(mut flow);flow.cell=false}
+            continue
+        }
+        if data && (name=="td" || name=="th") {
+            if !closing {
+                if flow.cell {mail_flush(mut flow);flow.column+=1}
+                else {mail_flush(mut flow)}
+                flow.cell=true
+                flow.header=name=="th"
+            } else if flow.cell {
+                mail_flush(mut flow)
+                flow.cell=false
+                flow.header=false
+                flow.column+=1
             }
-            let name = std.text.ascii_lower_str(tag[start..n].clone())
-            i = end + 1
-            if !hidden.is_empty() {
-                if closing && name == hidden { hidden = "" }
-                continue
-            }
-            if !closing && (name == "script" || name == "style" || name == "head" ||
-                name == "template" || name == "iframe" || name == "object" || name == "svg" ||
-                name == "noscript") {
-                hidden = name
-                continue
-            }
-            let special = name == "h1" || name == "h2" || name == "h3" ||
-                name == "h4" || name == "h5" || name == "h6" || name == "pre" || name == "blockquote"
-            let boundary = special || name == "p" || name == "div" || name == "br" ||
-                name == "li" || name == "tr" || name == "section" || name == "hr"
-            if boundary {
-                if bullet && !text.trim().is_empty() { text = "• ${text.trim()}" }
-                add_mail_block(mut blocks, text, kind)
-                text = ""
-                space = false
-                bullet = name == "li" && !closing
-            }
-            if special {
-                if !closing && stack.len() < 64 {
-                    stack.push((name.clone(), kind))
-                    kind = if name == "pre" {3} else if name == "blockquote" {4}
-                        else if name == "h1" || name == "h2" {1} else {2}
-                } else if closing {
-                    let j = stack.len()
-                    while j > 0 {
-                        j -= 1
-                        if stack[j].0 == name {
-                            kind = stack[j].1
-                            while stack.len() > j { let _ = stack.pop() ?? ("", 0u64) }
-                            break
-                        }
+            continue
+        }
+        if name=="ul" || name=="ol" {
+            if !flow.cell {mail_flush(mut flow)}
+            if !closing && flow.lists.len()<32 {
+                let next=if mail_attr(tag,"start") is .Some(value) {mail_number(value)} else {1}
+                flow.lists.push(MailList {ordered:name=="ol",next:if next>0 {next} else {1}})
+            } else if closing && !flow.lists.is_empty() {let _=flow.lists.pop() ?? MailList {ordered:false,next:1}}
+            continue
+        }
+        if name=="li" {
+            if !flow.cell {mail_flush(mut flow)}
+            if !closing {
+                let marker="• "
+                if !flow.lists.is_empty() {
+                    let last=flow.lists.len()-1
+                    if flow.lists[last].ordered {
+                        let n=if mail_attr(tag,"value") is .Some(value) {mail_number(value)} else {flow.lists[last].next}
+                        marker="${n}. "
+                        flow.lists[last].next=n+1
+                    }
+                    for _ in 1..flow.lists.len() {marker="  ${marker}"}
+                }
+                flow.prefix=marker
+            } else {flow.prefix=""}
+            continue
+        }
+        let quote_div=false
+        if name=="div" {
+            quote_div=if !closing && mail_quote_class(tag) {true} else {false}
+            for entry in flow.kinds {if entry.0=="div" {quote_div=true}}
+        }
+        let special=name=="h1" || name=="h2" || name=="h3" || name=="h4" || name=="h5" || name=="h6" || name=="pre" || name=="blockquote" || quote_div
+        let boundary=special || name=="p" || name=="div" || name=="br" || name=="section" ||
+            name=="article" || name=="header" || name=="footer" || name=="tr" || name=="td" || name=="th" ||
+            name=="hr" || name=="caption" || name=="dt" || name=="dd" || name=="figure" || name=="figcaption"
+        if boundary {
+            if flow.cell {flow.space=!flow.text.is_empty()}
+            else {mail_flush(mut flow)}
+        }
+        if special {
+            if !closing && flow.kinds.len()<64 {
+                flow.kinds.push((name.clone(),flow.kind))
+                flow.kind=if name=="pre" {3} else if name=="blockquote" || quote_div {4}
+                    else if name=="h1" || name=="h2" {1} else {2}
+            } else if closing {
+                let j=flow.kinds.len()
+                while j>0 {
+                    j-=1
+                    if flow.kinds[j].0==name {
+                        flow.kind=flow.kinds[j].1
+                        while flow.kinds.len()>j {let _=flow.kinds.pop() ?? ("",0u64)}
+                        break
                     }
                 }
             }
-            if (name == "td" || name == "th") && closing && !text.is_empty() {
-                text.push(" · ")
-                space = false
-            }
-        } else {
-            let end = i
-            while end < limit && html.byte(end) != 60u8 { end += 1 }
-            let chunk = mail_entities(html[i..end].clone())
-            if hidden.is_empty() {
-                let at = 0u64
-                while at < chunk.len() {
-                    let next = at + 1
-                    while next < chunk.len() && !chunk.is_char_boundary(next) { next += 1 }
-                    let c = chunk.byte(at)
-                    if kind == 3 {
-                        text.push(chunk[at..next])
-                    } else if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
-                        space = !text.is_empty()
-                    } else {
-                        if space { text.push(" "); space = false }
-                        text.push(chunk[at..next])
-                    }
-                    at = next
+            continue
+        }
+        let flag=(if name=="a" {
+            if mail_attr(tag,"href") is .Some(url) && !link_host(url).is_empty() {128u64} else {0u64}
+        } else {mail_style_flag(name)}) | (if closing {0u64} else {mail_css_flags(tag)})
+        if !closing && !mail_void(name) && flag!=0 && flow.styles.len()<64 {
+            flow.styles.push((name.clone(),flow.flags))
+            flow.flags=flow.flags | flag
+        } else if closing {
+            let j=flow.styles.len()
+            while j>0 {
+                j-=1
+                if flow.styles[j].0==name {
+                    flow.flags=flow.styles[j].1
+                    while flow.styles.len()>j {let _=flow.styles.pop() ?? ("",0u64)}
+                    break
                 }
             }
-            i = end
         }
     }
-    if bullet && !text.trim().is_empty() { text = "• ${text.trim()}" }
-    add_mail_block(mut blocks, text, kind)
-    if (i < html.len() && hidden.is_empty()) || blocks.len() >= 512 {
-        blocks.push(MailBlock {text:"Message content truncated.", kind:4})
+    if flow.cell {mail_flush(mut flow);flow.cell=false}
+    else {mail_flush(mut flow)}
+    if (i<html.len() && hidden.is_empty()) || flow.blocks.len()>=512 {
+        flow.blocks.push(MailBlock {text:"Message content truncated.",kind:4})
     }
-    blocks
+    flow.blocks
+}
+
+fn mail_font(kind: u64, flags: u64, size: f32) -> ui.Font {
+    let face=if flags & 4 != 0 {ui.FACE_MONO} else if flags & 1 != 0 || kind==1 || kind==2 {ui.FACE_BOLD}
+        else if flags & 2 != 0 {ui.FACE_LIGHT} else {ui.FACE_REGULAR}
+    let scale=if kind==1 {size+6.0} else if kind==2 {size+3.0} else if flags & 64 != 0 {size*0.88} else {size}
+    ui.Font.sized(scale,face)
+}
+
+fn mail_style(mut v: ui.View<Msg>, kind: u64, flags: u64, theme: ui.Theme, size: f32) -> ui.StyleId {
+    let color=if flags & 128 != 0 {theme.accent} else if kind==4 || flags & 8 != 0 {blend(theme.text,theme.bg,0.25)} else {theme.text}
+    let bg:Option<ui.Color>=if flags & 4 != 0 || kind==3 || flags & 32 != 0 { .Some(blend(theme.surface,theme.accent,if flags & 32 != 0 {0.18} else {0.04})) } else {.None}
+    v.style(ui.Style {color:.Some(color),bg,font:mail_font(kind,flags,size),clip_children:true})
+}
+
+struct MailRun { text: str, flags: u64, width: f32 }
+struct MailLine { runs: Vec<MailRun>, width: f32 }
+
+fn mail_add_run(mut line: MailLine, text: str, flags: u64, width: f32) {
+    if !line.runs.is_empty() && line.runs[line.runs.len()-1].flags==flags {
+        let last=line.runs.len()-1
+        line.runs[last].text.push(text)
+        line.runs[last].width+=width
+    } else {line.runs.push(MailRun {text:text.clone(),flags,width})}
+    line.width+=width
+}
+
+fn mail_lines(mut v: ui.View<Msg>, block: MailBlock, size: f32, width: f32) -> Vec<MailLine> {
+    let lines=Vec.new<MailLine>()
+    let line=MailLine {runs:[],width:0.0}
+    let words=0u64
+    for span in block.spans {
+        let at=0u64
+        while at<span.text.len() {
+            let space=at
+            while at<span.text.len() && span.text.byte(at)==32 {at+=1}
+            let first=at
+            while at<span.text.len() && span.text.byte(at)!=32 {at+=1}
+            if first==at {break}
+            words+=1
+            if words>160 || at-first>240 {return []}
+            let token=span.text[first..at].clone()
+            let with_space=if first>space && line.width>0.0 {" ${token}"} else {token.clone()}
+            let font=mail_font(block.kind,span.flags,size)
+            let measured=v.measure_text(with_space,font)
+            if line.width>0.0 && line.width+measured+3.0>width {
+                lines.push(line)
+                line=MailLine {runs:[],width:0.0}
+                let w=v.measure_text(token,font)
+                if w+3.0>width {return []}
+                mail_add_run(mut line,token,span.flags,w)
+            } else {
+                if measured+3.0>width {return []}
+                mail_add_run(mut line,with_space,span.flags,measured)
+            }
+        }
+    }
+    if !line.runs.is_empty() {lines.push(line)}
+    lines
+}
+
+fn mail_render_block(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool) {
+    let base_flags=if header {1u64} else {0u64}
+    let decorated=block.spans.len()==1 && (block.spans[0].flags & 152 != 0)
+    let rich=(block.spans.len()>1 || decorated) && block.text.len()<=8192 && block.kind!=3
+    let lines=if rich {mail_lines(mut v,block,size,width)} else {[]}
+    if lines.is_empty() {
+        let flags=if block.spans.len()==1 {block.spans[0].flags | base_flags} else {base_flags}
+        let style=mail_style(mut v,block.kind,flags,theme,size)
+        v.text_box(key,block.text,.Fill,.Hug,style)
+        return
+    }
+    v.col(key,ui.Box {w:.Fill,gap:0.0}) {mut v =>
+        for i in 0..lines.len() {
+            let line=lines[i]
+            v.row("line-${i}",ui.Box {w:.Fill,gap:0.0,align:.Center}) {mut v =>
+                for j in 0..line.runs.len() {
+                    let run=line.runs[j]
+                    let flags=run.flags | base_flags
+                    let style=mail_style(mut v,block.kind,flags,theme,size)
+                    let w=run.width+1.5
+                    if flags & 8 != 0 {
+                        v.stack("run-${j}",ui.Box {w:.Fixed {pt:w},h:.Hug}) {mut v =>
+                            v.text_box("text",run.text,.Fill,.Hug,style)
+                            v.col("strike-layer",ui.Box {w:.Fill,h:.Hug}) {mut v =>
+                                v.spacer("offset",.Fill,.Fixed {pt:size*0.72})
+                                let rule=v.style(ui.Style {bg:.Some(theme.text)})
+                                v.col("strike",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:rule}) {mut _v =>}
+                            }
+                        }
+                    } else if flags & 16 != 0 || flags & 128 != 0 {
+                        v.col("run-${j}",ui.Box {w:.Fixed {pt:w},gap:0.0}) {mut v =>
+                            v.text_box("text",run.text,.Fill,.Hug,style)
+                            let rule=v.style(ui.Style {bg:.Some(if flags & 128 != 0 {theme.accent} else {theme.text})})
+                            v.col("underline",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:rule}) {mut _v =>}
+                        }
+                    } else {v.text_box("run-${j}",run.text,.Fixed {pt:w},.Hug,style)}
+                }
+            }
+        }
+    }
 }
 
 fn formatted_body(mut v: ui.View<Msg>, html: str, theme: ui.Theme, zoom: i64) {
-    let size = zoom.to_f32()
-    let normal = v.style(ui.Style {color:.Some(theme.text), font:ui.Font {size_pt:size}, clip_children:true})
-    let heading = v.style(ui.Style {color:.Some(theme.text), font:ui.Font {size_pt:size + 6.0, explicit_face:true, face:ui.FACE_BOLD}, clip_children:true})
-    let subheading = v.style(ui.Style {color:.Some(theme.text), font:ui.Font {size_pt:size + 3.0, explicit_face:true, face:ui.FACE_SEMIBOLD}, clip_children:true})
-    let code = v.style(ui.Style {color:.Some(theme.text), bg:.Some(theme.surface), font:ui.Font {size_pt:size, explicit_face:true, face:ui.FACE_MONO}, pad:ui.Insets.xy(8.0,5.0), radius:4.0, clip_children:true})
-    let quote = v.style(ui.Style {color:.Some(blend(theme.text,theme.bg,0.2)), font:ui.Font {size_pt:size}, pad:ui.Insets.xy(10.0,2.0), clip_children:true})
-    let blocks = mail_blocks(html)
-    for i in 0..blocks.len() {
-        let block = blocks[i]
-        let style = if block.kind == 1 {heading} else if block.kind == 2 {subheading}
-            else if block.kind == 3 {code} else if block.kind == 4 {quote} else {normal}
-        v.text_box("formatted-${i}",block.text,.Fill,.Hug,style)
-        if i + 1 < blocks.len() { v.spacer("formatted-gap-${i}",.Fill,.Fixed {pt:5.0}) }
+    let viewport=v.width()
+    let width=std.num.max(100.0f32,std.num.min(480.0f32,viewport -
+        (if viewport>=990.0 {552.0} else if viewport>=670.0 {218.0} else {60.0})))
+    formatted_body_width(mut v,html,theme,zoom,width)
+}
+
+fn formatted_body_width(mut v: ui.View<Msg>, html: str, theme: ui.Theme, zoom: i64, available: f32) {
+    let size=zoom.to_f32()
+    let width=std.num.max(100.0f32,std.num.min(1400.0f32,available-12.0))
+    let quote=v.style(ui.Style {border_w:1.0,border:.Some(blend(theme.text,theme.bg,0.65)),
+        pad:ui.Insets.xy(10.0,5.0),radius:3.0,clip_children:true})
+    let cell=v.style(ui.Style {bg:.Some(theme.surface),pad:ui.Insets.xy(5.0,4.0),clip_children:true})
+    let plain_cell=v.style(ui.Style {pad:ui.Insets.xy(5.0,4.0),clip_children:true})
+    let blocks=mail_blocks(html)
+    let i=0u64
+    while i<blocks.len() {
+        let block=blocks[i]
+        if block.kind==5 {
+            let end=i+1
+            while end<blocks.len() && blocks[end].kind==5 && blocks[end].row==block.row {end+=1}
+            let count=end-i
+            if count<=8 && width/count.to_f32()>=45.0 {
+                v.row("table-row-${i}",ui.Box {w:.Fill,gap:2.0}) {mut v =>
+                    for j in i..end {
+                        let item=blocks[j]
+                        v.col("cell-${j}",ui.Box {w:.Fill,style:if item.header {cell} else {plain_cell}}) {mut v =>
+                            mail_render_block(mut v,item,theme,size,width/count.to_f32()-14.0,"content",item.header)
+                        }
+                    }
+                }
+            } else {
+                for j in i..end {
+                    mail_render_block(mut v,blocks[j],theme,size,width,"table-cell-${j}",blocks[j].header)
+                }
+            }
+            i=end
+        } else {
+            if block.kind==4 {
+                v.col("quote-${i}",ui.Box {w:.Fill,style:quote}) {mut v =>
+                    mail_render_block(mut v,block,theme,size,width-22.0,"quote-text",false)
+                }
+            } else {mail_render_block(mut v,block,theme,size,width,"formatted-${i}",false)}
+            i+=1
+        }
+        if i<blocks.len() {v.spacer("formatted-gap-${i}",.Fill,.Fixed {pt:5.0})}
     }
 }
 
 test "Formatted mail preserves visible structure and ignores active resources" {
-    let blocks = mail_blocks("<head><title>Hidden</title></head><h1>News &amp; notes</h1><p>Hello <a href='https://example.test/a>b'>reader</a></p><script>alert(1)</script><style>bad</style><ul><li>First</li><li>Second</li></ul><img src='https://example.test/pixel' alt='tracker'>")
-    assert blocks.len() == 4
-    assert blocks[0].text == "News & notes" && blocks[0].kind == 1
-    assert blocks[1].text == "Hello reader"
-    assert blocks[2].text == "• First" && blocks[3].text == "• Second"
+    let blocks=mail_blocks("<head><title>Hidden</title></head><h1>News &amp; notes</h1><p>Hello <a href='https://example.test/a>b'>reader</a></p><script>alert(1)</script><style>bad</style><ul><li>First</li><li>Second</li></ul><img src='https://example.test/pixel' alt='tracker'>")
+    assert blocks.len()==4
+    assert blocks[0].text=="News & notes" && blocks[0].kind==1
+    assert blocks[1].text=="Hello reader"
+    assert blocks[2].text=="• First" && blocks[3].text=="• Second"
 }
 
 test "Malformed active markup never becomes a resource" {
-    let blocks = mail_blocks("<p>Safe &lt;img&gt;</p><script>bad <p>also hidden")
-    assert blocks.len() == 1
-    assert blocks[0].text == "Safe <img>"
+    let blocks=mail_blocks("<p>Safe &lt;img&gt;</p><script>bad <p>also hidden")
+    assert blocks.len()==1 && blocks[0].text=="Safe <img>"
+}
+
+test "Formatted mail retains inline styles, ordered lists, quotes and data cells" {
+    let blocks=mail_blocks("<p>A <strong>bold <code>code</code></strong> end</p><ol start='3'><li>Third</li><li>Fourth</li></ol><blockquote><p>Quoted</p></blockquote><table><tr><th>Name</th><th>Count</th></tr><tr><td>Books</td><td>12</td></tr></table>")
+    assert blocks.len()==8
+    assert blocks[0].text=="A bold code end"
+    assert blocks[0].spans.len()>=3
+    assert blocks[0].spans[1].flags==1
+    assert blocks[0].spans[2].flags==5
+    assert blocks[1].text=="3. Third" && blocks[2].text=="4. Fourth"
+    assert blocks[3].kind==4 && blocks[3].text=="Quoted"
+    assert blocks[4].kind==5 && blocks[4].header && blocks[5].row==blocks[4].row
+    assert blocks[6].row!=blocks[4].row && blocks[7].text=="12" && blocks[7].column==1
+}
+
+test "Layout tables flatten and hidden text stays hidden" {
+    let blocks=mail_blocks("<table role='presentation'><tr><td><p>One</p></td><td><p>Two</p></td></tr></table><p hidden>Secret</p><div style='display: none'>Hidden</div><p>Visible</p>")
+    assert blocks.len()==3
+    assert blocks[0].text=="One" && blocks[1].text=="Two" && blocks[2].text=="Visible"
+    assert blocks[0].kind!=5
+}
+
+test "Mail CSS formatting and quoted containers are limited to safe presentation" {
+    let blocks=mail_blocks("<input hidden><p><span style='font-weight:700;text-decoration:underline'>Important</span></p><div class='gmail_quote'><div>Old message</div></div><p>Current</p><span style='font-family:monospace;font-style:italic'>code</span>")
+    assert blocks.len()==4
+    assert blocks[0].spans[0].flags==17
+    assert blocks[1].kind==4 && blocks[1].text=="Old message"
+    assert blocks[2].kind==0 && blocks[2].text=="Current"
+    assert blocks[3].spans[0].flags==6
 }

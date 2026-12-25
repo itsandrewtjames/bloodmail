@@ -61,6 +61,45 @@ fn attachment_name(disposition: str, content: str) -> str {
     result
 }
 
+fn cid_in_html(cid: str, html: str) -> bool {
+    if cid.is_empty() { return false }
+    let needle = "cid:${cid}"
+    let at = 0u64
+    for _ in 0..64 {
+        let found = from_position(html, needle, at)
+        if found == html.len() { return false }
+        let end = found + needle.len()
+        if end == html.len() { return true }
+        let c = html.byte(end)
+        if c <= 32 || c == 34 || c == 39 || c == 41 || c == 62 || c == 93 { return true }
+        at = end
+    }
+    false
+}
+
+fn mime_has_attachments(raw: [u8], html: str, depth: u64) -> bool {
+    if depth > 16 { return false }
+    let .Some(sep) = mime_separator(raw) else { return false }
+    let headers = std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n", "\n")
+    let content = header_value(headers, "content-type")
+    let kind = lower(content.split(";")[0].trim())
+    let disposition = header_value(headers, "content-disposition")
+    let mode = lower(disposition.split(";")[0].trim())
+    if mode == "attachment" { return true }
+    if kind.starts_with("multipart/") {
+        for range in multipart_ranges(raw[sep.1..], parameter(content, "boundary")) {
+            let body = raw[sep.1..]
+            if mime_has_attachments(body[range.0..range.1], html, depth+1) { return true }
+        }
+        return false
+    }
+    let cid = lower(header_value(headers, "content-id")).replace("<", "").replace(">", "")
+    if kind.starts_with("image/") && (mode == "inline" || !cid.is_empty()) && cid_in_html(cid, html) { return false }
+    !parameter(disposition, "filename").is_empty() || !parameter(disposition, "filename*").is_empty() ||
+        !parameter(content, "name").is_empty() || kind == "text/calendar" ||
+        (!kind.is_empty() && !kind.starts_with("text/"))
+}
+
 fn collect_attachments(raw: [u8], prefix: str, depth: u64, mut out: Vec<Attachment>) {
     if depth > 16 { return }
     let .Some(sep) = mime_separator(raw) else { return }

@@ -26,6 +26,15 @@ test "HTML attachments never become message bodies" {
     let mail = parse_mail("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=page.html\r\n\r\n<p>Attachment</p>\r\n--x\r\nContent-Type: text/plain\r\n\r\nVisible\r\n--x--\r\n", "id", "Inbox", false, false)
     assert mail.body == "Visible"
     assert mail.html.is_empty()
+    assert mail.hasAttachments
+}
+
+test "Attachment indicators distinguish inline HTML images from files" {
+    let base = "Content-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo%40example\">\r\n--x\r\nContent-Type: image/png; name=logo.png\r\nContent-Disposition: inline; filename=logo.png\r\nContent-ID: <logo@example>\r\n\r\nAAAA\r\n--x--\r\n"
+    assert !parse_mail(base, "id", "Inbox", false, false).hasAttachments
+    let file = base.replace("<logo@example>", "<logo2@example>")
+    assert parse_mail(file, "id", "Inbox", false, false).hasAttachments
+    assert !parse_mail("Content-Type: text/plain\r\n\r\nHello", "id", "Inbox", false, false).hasAttachments
 }
 
 test "Message identities retain colons in folder names" {
@@ -87,4 +96,25 @@ test "Calendar invitations unfold descriptions and ignore alarms" {
     assert events[0].method == "REQUEST"
     assert events[0].timezone == "Europe/London"
     assert events[0].description == "First\nSecondcontinued"
+}
+
+test "Calendar invitation retains guest parameters and separate zones" {
+    let events=Vec.new<Invitation>()
+    let data="BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:abc\r\nSEQUENCE:2\r\nDTSTART;TZID=Europe/London:20261225T120000\r\nDTEND;TZID=Europe/Paris:20261225T140000\r\nORGANIZER;CN=\"Doe; Jane\":mailto:jane@example.test\r\nATTENDEE;CN=\"Lin, A\";ROLE=OPT-PARTICIPANT;PARTSTAT=ACCEPTED:mailto:lin@example.test\r\nATTENDEE;CN=Room^^A;CUTYPE=RESOURCE:mailto:room@example.test\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4\r\nRECURRENCE-ID;TZID=Europe/London:20261225T120000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    parse_invitations(std.bytes.of_str(data),mut events)
+    assert events.len()==1
+    let event=events[0]
+    assert event.organizerName=="Doe; Jane"
+    assert event.organizer=="mailto:jane@example.test"
+    assert event.timezone=="Europe/London"
+    assert event.endTimezone=="Europe/Paris"
+    assert event.sequence=="2"
+    assert event.recurrenceIdZone=="Europe/London"
+    assert event.recurrence=="FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4"
+    assert event.attendees[0]=="mailto:lin@example.test"
+    assert event.guests[0].name=="Lin, A"
+    assert event.guests[0].role=="OPT-PARTICIPANT"
+    assert event.guests[0].partstat=="ACCEPTED"
+    assert event.guests[1].name=="Room^A"
+    assert event.guests[1].cutype=="RESOURCE"
 }

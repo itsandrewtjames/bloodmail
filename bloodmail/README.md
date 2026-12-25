@@ -26,7 +26,7 @@ Accounts → Gmail accepts an absolute path to a desktop client JSON file or reu
 
 Open Accounts with Ctrl+, to set up a provider. Gmail uses a Google desktop OAuth client. Outlook uses IMAP and SMTP with XOAUTH2, while Microsoft 365 uses Graph. Both Microsoft options need a public client application ID, your sign-in address and approval of a device code. HEY uses the official HEY CLI and its browser login.
 
-The IMAP and JMAP forms use a graphical pinentry prompt and Secret Service via `secret-tool`. For IMAP, enter your address and press Alt+S for suggested servers. Check their names before entering a password. IMAP and SMTP use the same login. Leave the outgoing server blank to receive mail only. JMAP needs the trusted HTTPS session URL. A disconnected account retains its nonsecret profile and cached mail. Gmail supports multiple accounts. Other providers currently have one profile each.
+The IMAP and JMAP forms use a graphical pinentry prompt and Secret Service via `secret-tool`. For IMAP, enter your address and press Alt+S for suggested servers. Check their names before entering a password. IMAP and SMTP use the same login. Leave the outgoing server blank to receive mail only. For JMAP, enter an email address for discovery or provide a trusted HTTPS session URL. Choose Auto, Password or Token. A mail-only account appears as read only. A disconnected account retains its nonsecret profile and cached mail. Gmail, IMAP, JMAP, Outlook and Microsoft 365 support multiple profiles. HEY uses the account in its CLI.
 
 For provider setup, follow [Gmail](gmail/README.md), [IMAP and SMTP](imap/README.md), or [Graph, JMAP and HEY](providers/README.md). For example, after creating a Gmail desktop client, run these commands from this directory.
 
@@ -51,7 +51,23 @@ Ctrl+O opens the attachment picker. Drafts store paths, so the file content at s
 
 The [optional assistant](assistant/README.md) supports Codex, Claude, OpenCode and a compatible Omarchy default. It shares selected message content and conversation with an external CLI only when you submit a question. Review any suggested reply yourself. Chat records are private plaintext files in the data directory. /history displays prior chats and /clear starts a new one while retaining old conversations.
 
+## Finding mail and changing preferences
+
+Select a Gmail account and press Shift+F5 to refresh its labels. Use the triangle beside a parent label to hide or reveal its children. Selecting the name opens cached mail. F5 refreshes that label from Gmail.
+
+Cached search accepts quoted phrases, exclusions and OR. Try `from:alex has:attachment -subject:"old copy"` or `on:2026-12-23`. Attachment matches depend on cached provider metadata. Refresh older mail before relying on that filter.
+
+Ctrl+Shift+, opens Preferences. Choose Omarchy for the current desktop palette, System for the desktop light or dark preference, or a fixed Light or Dark theme. Reader size, plain text, sidebar visibility and undo time are saved locally.
+
 ## Reading and replying
+
+The composer wraps long paragraphs without inserting line breaks. Paste multiple paragraphs with Ctrl+V and undo the paste with Ctrl+Z. The reader draws supported emphasis, lists, quotes and tables natively. Complex layouts may fall back to plain text.
+
+Automatic calendar suggestions are off by default. In Preferences, Allow sharing authorizes sending the sender, subject and body of eligible mail to the named agent when you open it. This can spend tokens. The app skips messages over 60 days old, known mailing lists and likely automated mail. Filtering is heuristic. Switch sharing off before changing the selected agent or model and enable it again to authorize the new selection.
+
+In a message assistant chat, Alt+E prepares an event request. Review the request before sharing with Ctrl+Enter. Use Alt+E on a returned suggestion to review the calendar form. Saving the event is a separate step. Stop interrupts a running assistant process. Use `/history` to reopen previous chats.
+
+See the [command-line guide](cli/README.md) for previews and confirmation requirements.
 
 Use L to review links before opening them and B to view a supported Gmail or HEY message on the web. Remote images stay unloaded until you approve loading in the gallery. Loading can reveal your IP address and that you opened the email. Unsubscribe options depend on the message headers. Email requests open a draft for review. A confirmed one-click request contacts the list directly.
 

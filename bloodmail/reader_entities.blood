@@ -1,0 +1,74 @@
+namespace bloodmail
+
+fn mail_named_entity(name: str) -> str {
+    if name=="amp" {"&"} else if name=="quot" {"\""} else if name=="apos" {"'"}
+    else if name=="lt" {"<"} else if name=="gt" {">"} else if name=="sol" {"/"} else if name=="colon" {":"}
+    else if name=="nbsp" {" "} else if name=="ensp" {" "} else if name=="emsp" {" "} else if name=="thinsp" {" "}
+    else if name=="mdash" {"—"} else if name=="ndash" {"–"} else if name=="hellip" {"…"} else if name=="bull" {"•"}
+    else if name=="lsquo" {"‘"} else if name=="rsquo" {"’"} else if name=="ldquo" {"“"} else if name=="rdquo" {"”"}
+    else if name=="middot" {"·"} else if name=="copy" {"©"} else if name=="reg" {"®"} else if name=="trade" {"™"}
+    else if name=="deg" {"°"} else if name=="times" {"×"} else if name=="laquo" {"«"} else if name=="raquo" {"»"}
+    else if name=="euro" {"€"} else if name=="pound" {"£"} else if name=="yen" {"¥"} else if name=="cent" {"¢"}
+    else if name=="sect" {"§"} else if name=="zwnj" {"‌"} else if name=="zwj" {"‍"} else {""}
+}
+
+fn mail_entity_digit(c: u8, radix: u64) -> u64 {
+    let n=if c>=48 && c<=57 {(c-48).to_u64()}
+        else if c>=65 && c<=70 {(c-65).to_u64()+10}
+        else if c>=97 && c<=102 {(c-97).to_u64()+10} else {radix}
+    if n<radix {n} else {radix}
+}
+
+fn mail_entities(input: str) -> str {
+    let out=""
+    let i=0u64
+    while i<input.len() {
+        if input.byte(i)!=38 {
+            let end=i+1
+            while end<input.len() && !input.is_char_boundary(end) {end+=1}
+            out.push(input[i..end])
+            i=end
+            continue
+        }
+        let start=i+1
+        let at=start
+        let decoded=""
+        if at<input.len() && input.byte(at)==35 {
+            at+=1
+            let radix=10u64
+            if at<input.len() && (input.byte(at)==120 || input.byte(at)==88) {radix=16;at+=1}
+            let first=at
+            let value=0u64
+            while at<input.len() && at-first<8 {
+                let digit=mail_entity_digit(input.byte(at),radix)
+                if digit==radix {break}
+                value=value*radix+digit
+                at+=1
+            }
+            if at>first && value<=0x10ffff && !(value>=0xd800 && value<=0xdfff) &&
+                (value>=32 || value==9 || value==10 || value==13) && value!=127 {
+                decoded=std.text.from_scalar(value.to_u32())
+            }
+        } else {
+            while at<input.len() && at-start<32 {
+                let c=input.byte(at)
+                if !((c>=65 && c<=90) || (c>=97 && c<=122)) {break}
+                at+=1
+            }
+            if at>start {decoded=mail_named_entity(std.text.ascii_lower_str(input[start..at].clone()))}
+        }
+        if decoded.is_empty() {out.push("&");i+=1}
+        else {
+            out.push(decoded)
+            if at<input.len() && input.byte(at)==59 {at+=1}
+            i=at
+        }
+    }
+    out
+}
+
+test "Mail entities decode once and reject invalid numeric scalars" {
+    assert mail_entities("A &amp;lt; &#65; &#x1f642; &euro; &unknown;")=="A &lt; A 🙂 € &unknown;"
+    assert mail_entities("&#0; &#xD800; &#1114112;")=="&#0; &#xD800; &#1114112;"
+    assert mail_entities("&nbsp;&mdash;&copy;")==" —©"
+}
