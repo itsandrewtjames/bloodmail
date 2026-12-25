@@ -56,13 +56,16 @@ fn finish_disconnect(mut s:State,ok:bool,path:str) needs {std.sys.Fs,std.sys.Env
         std.json.decode<DisconnectResult>(file.to_str()?)?
     } catch { _ => return }
     if !receipt.disconnected {return}
+    let removed_roles=jmap_forget_index(mut s,s.job_account)
+    let roles_saved=if removed_roles {write_box(s.path,s.mail)} else {true}
     let names_cleared=mailbox_identity_forget(mut s,s.job_account.clone())
     notification_forget(mut s.notification_watches,s.job_account)
     s.known_senders.insert(s.job_account.clone(),[])
     if s.panel=="Connect IMAP" || s.panel=="Connect JMAP" {s.panel="Accounts"}
     let _=s.offline.insert(s.job_account.clone())
     if receipt.keyringCleared {let _=s.cleanup.remove(s.job_account)} else {let _=s.cleanup.insert(s.job_account.clone())}
-    s.notice=if !names_cleared {"Disconnected. Saved mailbox names could not be cleared."}
+    s.notice=if !roles_saved {"Disconnected. Cached mailbox capabilities could not be cleared from disk."}
+        else if !names_cleared {"Disconnected. Saved mailbox names could not be cleared."}
         else if !receipt.contactsCleared {"Disconnected. Remove the saved address book in Contacts."}
         else if !receipt.revoked && receipt.keyringCleared {"Disconnected locally. Revoke the grant with the provider."}
         else if !receipt.keyringCleared {"Disconnected locally. Retry keyring cleanup in mailbox settings."}

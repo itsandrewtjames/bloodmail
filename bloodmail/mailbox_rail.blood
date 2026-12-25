@@ -1,7 +1,7 @@
 namespace bloodmail
 
 @derive(std.Json)
-struct FolderIndex {account:str, boxes:Vec<ProviderMailbox>}
+struct FolderIndex {account:str, boxes:Vec<ProviderMailbox>,readOnly:bool=false}
 
 fn supports_folders(account:str) -> bool {
     is_graph(account) || is_jmap(account) || account=="hey" || is_imap(account) || is_outlook(account)
@@ -26,6 +26,7 @@ fn request_folders(mut s:State) needs {std.sys.Env,std.sys.Clock,std.sys.Process
 }
 
 fn update_folders(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
+    if !jmap_accept_folder_result(s,s.job_account) {return}
     if s.job_account=="hey" {update_hey_labels(mut s,ok,path);return}
     s.notice="Could not refresh folders."
     if !ok || !supports_folders(s.job_account) {return}
@@ -33,13 +34,14 @@ fn update_folders(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
         let raw=std.sys.Fs.read_regular_bounded_nofollow(path,4194304)?
         std.json.decode<ProviderMailboxes>(raw.to_str()?)?
     } catch {_ => return}
-    if decoded.mailboxes.is_empty() {return}
+    if decoded.mailboxes.is_empty() && (!is_jmap(s.job_account) || !decoded.readOnly) {return}
     let seen=Set.new<str>()
     let ids=Set.new<str>()
     for box in decoded.mailboxes {
         if box.id.is_empty() || box.id.len()>4096 || !ids.insert(box.id.clone()) || box.folder.is_empty() || !seen.insert(box.folder.clone()) || box.name.trim().is_empty() {return}
     }
     let before=s.mail.clone()
+    let checked=s.checked.clone()
     let prior_folder=s.folder.clone()
     if search_source(s)==s.job_account {
         for index in before.indexes {
@@ -54,10 +56,10 @@ fn update_folders(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
     }
     let indexes=Vec.new<FolderIndex>()
     for index in before.indexes {if index.account!=s.job_account {indexes.push(index.clone())}}
-    indexes.push(FolderIndex {account:s.job_account.clone(),boxes:decoded.mailboxes.clone()})
+    indexes.push(FolderIndex {account:s.job_account.clone(),boxes:decoded.mailboxes.clone(),readOnly:decoded.readOnly})
     s.mail.indexes=move indexes
     if search_source(s)==s.job_account && !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
-    if persist(mut s,before) {s.notice="Updated folders.";s.undo=.None}
+    if persist(mut s,before) {preserve_checks(mut s,before,checked);s.notice="Updated folders.";s.undo=.None}
     else {s.folder=prior_folder;refresh(mut s)}
 }
 
@@ -66,6 +68,7 @@ fn mailbox_folders(s:State) -> Vec<str> {
     if source!="hey" {
         for index in s.mail.indexes {
             if index.account!=source {continue}
+            if is_jmap(source) && index.boxes.is_empty() {return folders()}
             if source.starts_with("gmail:") {
                 let all=folders()
                 for label in index.boxes {all.push(label.folder.clone())}

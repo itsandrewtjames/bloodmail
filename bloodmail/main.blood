@@ -24,6 +24,7 @@ struct State {
     placed_signature_custom:bool=false
     label_monitor:LabelMonitor=LabelMonitor {}
     transfer_owned:Vec<TransferFile>=[]
+    transfer_epoch:u64=0
     compose_focus:u64=5
     compose_control:str="people"
     draft_copy:Option<DraftPlainReview>=.None
@@ -246,6 +247,7 @@ fn compose(mut s: State, kind: str) {
 
 fn compose_from(mut s: State,kind:str,restored:Option<Letter>) {
     s.transfer_owned=[]
+    s.transfer_epoch+=1
     s.proposal=ProposalReview {}
     s.placed_signature=PlacedText {}
     s.placed_quote=PlacedText {}
@@ -499,8 +501,11 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
     let changes=Changes {}
     let focused_star=op=="Star" && s.reading && s.checked.is_empty()
     let selection=menu_selection(s)
-    if op=="Spam" && !selection.allSpam && !selection.spam {
-        s.notice="Spam reporting isn’t supported by every selected mailbox."
+    if (op=="Spam" && !selection.spam) || (op=="Archive" && !selection.archive) ||
+        (op=="Trash" && !selection.trash) || ((op=="Read" || op=="Unread") && !selection.flags) ||
+        (op=="Star" && !selection.star) {
+        let reason=jmap_selection_refusal(s,selection,op)
+        s.notice=if reason.is_empty() {"This action isn’t supported by every selected mailbox."} else {reason}
         return
     }
     if focused_star {selection.allStarred=display_flags(s.mail.batch,before.messages[reader_index(s)]).starred}
@@ -519,6 +524,15 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
         let _=one.insert(reader_index(s))
         one
     } else {action_members(before,index,s.checked,verb)}
+    if !verb.is_empty() {
+        for i in 0..before.messages.len() {
+            let reason=jmap_action_refusal(s,before.messages[i],verb)
+            if targets.contains(i) && !reason.is_empty() {
+                s.notice=reason
+                return
+            }
+        }
+    }
     let online=false
     let offline=false
     for i in 0..s.mail.messages.len() {
@@ -562,7 +576,9 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { MailTransfer, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
-    if s.sender.saveAfterLookup && !(msg is .Tick) {
+    // Releasing Ctrl after Ctrl+Shift+S or finishing a row animation does
+    // not edit the draft. Keep the queued save through those notifications.
+    if s.sender.saveAfterLookup && !(msg is .Tick) && !(msg is .RailHints(_)) && !(msg is .RowSwipeFrame(_)) {
         s.sender.saveAfterLookup=false
         s.notice="Draft changed. Save online again when ready."
     }
@@ -1496,8 +1512,16 @@ pub fn main() -> u8 {
             register_message_fonts(mut win)
             state.image_host=win.host_handle()
             let scene = ui.Scene.new<Msg>(width,height)
-            ui.dispatch_with(mut scene, mut state, Msg.Tick, draw, { mut st, move msg, move cmd => on(mut st, move msg, move cmd) })
-            win.run_with(mut scene, mut state,16,draw,{ mut st, move msg, move cmd => on(mut st, move msg, move cmd) })
+            ui.dispatch_with(mut scene, mut state, Msg.Tick, draw, { mut st, move msg, move cmd =>
+                let result=on(mut st,move msg,move cmd)
+                compose_transfer_arm(st)
+                move result
+            })
+            win.run_with(mut scene, mut state,16,draw,{ mut st, move msg, move cmd =>
+                let result=on(mut st,move msg,move cmd)
+                compose_transfer_arm(st)
+                move result
+            })
             idle_stop(mut state)
             remote_images_clear(mut state)
             if state.panel=="Image preview" {preview_close(mut state)}

@@ -54,7 +54,7 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
             "capabilities": {"urn:ietf:params:jmap:core":{}, "urn:ietf:params:jmap:mail":{},
                              **({"urn:stalwart:jmap":{}} if getattr(self.server, "learns_junk", False) else {}),
                              **({} if getattr(self.server, "receive_only", False) else {"urn:ietf:params:jmap:submission":{}})},
-            "accounts": {"acct":{"isReadOnly":False,"accountCapabilities":{"urn:ietf:params:jmap:mail":{"emailQuerySortOptions":["receivedAt"]},
+            "accounts": {"acct":{"isReadOnly":getattr(self.server, "read_only", False),"accountCapabilities":{"urn:ietf:params:jmap:mail":{"emailQuerySortOptions":["receivedAt"]},
                          **({} if getattr(self.server, "receive_only", False) else {"urn:ietf:params:jmap:submission":{}})}}},
             "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct", "urn:ietf:params:jmap:submission": "acct"},
         })
@@ -75,6 +75,8 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
                              {"id": "junk", "name": "Junk", "role": "junk"},
                              {"id": "dr", "name": "Drafts", "role": "drafts"},
                              {"id": "se", "name": "Sent", "role": "sent"}]}
+            if hasattr(self.server, "boxes_override"):
+                data["list"] = self.server.boxes_override
             if getattr(self.server, "folder_mode", False):
                 data["list"].append({"id":"project", "parentId":"in", "name":"Projects"})
         elif method == "Email/query":
@@ -452,6 +454,34 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)["mailboxes"][-1],
                                  {"id":"project", "parentId":"in", "name":"Projects", "folder":"JMAP folder project", "kind":"folder"})
+                server.folder_mode = False
+                server.read_only = True
+                result = self.run_cli(["jmap", "mailboxes"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(json.loads(result.stdout)["readOnly"])
+                server.calls.clear()
+                for op in ["read", "star", "archive", "trash"]:
+                    result = self.run_cli(["jmap", "action", op, "m1"], env)
+                    self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(len(call) == 3 for call in server.calls))
+                server.read_only = False
+                server.boxes_override = [
+                    {"id":"in","name":"Inbox","role":"inbox"},
+                    {"id":"nested","name":"Archive","parentId":"in"},
+                    {"id":"ar","name":"All Mail"},
+                ]
+                result = self.run_cli(["jmap", "mailboxes"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                boxes = {b["id"]:b for b in json.loads(result.stdout)["mailboxes"]}
+                self.assertEqual(boxes["ar"]["folder"], "Archive")
+                self.assertEqual(boxes["nested"]["kind"], "folder")
+                server.calls.clear()
+                result = self.run_cli(["jmap", "action", "trash", "m1"], env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(len(call) == 3 and call[2]["methodCalls"][0][0] == "Email/set"
+                                     for call in server.calls))
+                del server.boxes_override
+                server.folder_mode = True
                 server.calls.clear()
                 result = self.run_cli(["jmap", "sync-box", "project"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)

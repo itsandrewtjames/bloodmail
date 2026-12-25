@@ -1,0 +1,183 @@
+namespace bloodmail
+
+// Unknown roles can be checked by the provider. Explicit read-only status
+// applies even if the server returned no visible folders.
+fn jmap_role_available(s:State,account:str,folder:str) -> bool {
+    if !is_jmap(account) {return true}
+    for index in s.mail.indexes {
+        if index.account!=account || index.boxes.is_empty() {continue}
+        for box in index.boxes {if box.kind=="role" && box.folder==folder {return true}}
+        return false
+    }
+    true
+}
+
+fn jmap_mail_writable(s:State,account:str) -> bool {
+    if !is_jmap(account) {return true}
+    for index in s.mail.indexes {
+        if index.account==account {return !index.readOnly}
+    }
+    true
+}
+
+fn jmap_refresh_after_sync(op:str,account:str,ok:bool) -> bool {
+    ok && is_jmap(account) && (op=="sync" || op=="sync-box")
+}
+
+fn jmap_forget_index(mut s:State,account:str) -> bool {
+    if !is_jmap(account) {return false}
+    let indexes=Vec.new<FolderIndex>()
+    let changed=false
+    for index in s.mail.indexes {
+        if index.account==account {changed=true}
+        else {indexes.push(index.clone())}
+    }
+    if changed {s.mail.indexes=move indexes}
+    changed
+}
+
+fn jmap_accept_folder_result(s:State,account:str) -> bool {
+    !is_jmap(account) || (!s.offline.contains(account) && s.accounts.contains(account))
+}
+
+fn jmap_action_refusal(s:State,m:Letter,verb:str) -> str {
+    if !is_jmap(m.account) || (m.folder=="Snoozed" && verb=="restore") {return ""}
+    if !jmap_mail_writable(s,m.account) {return "This JMAP mailbox is read only."}
+    match verb {
+        "archive" => if !jmap_role_available(s,m.account,"Archive") {"Archive mailbox unavailable."} else {""}
+        "trash" => if !jmap_role_available(s,m.account,"Trash") {"Trash mailbox unavailable."} else {""}
+        "spam" => if !jmap_role_available(s,m.account,"Spam") {"Junk mailbox unavailable."}
+            else if !can_report_spam(s,m.account) {"This account cannot learn from Junk."} else {""}
+        "restore" | "unarchive" | "unspam" => if !jmap_role_available(s,m.account,"Inbox") {"Inbox mailbox unavailable."} else {""}
+        _ => ""
+    }
+}
+
+fn jmap_action_allowed(s:State,m:Letter,verb:str) -> bool {
+    jmap_action_refusal(s,m,verb).is_empty()
+}
+
+fn jmap_selection_refusal(s:State,selection:MenuSelection,op:str) -> str {
+    if s.selected>=s.rows.len() {return ""}
+    let verb=match op {
+        "Archive" => if selection.allArchive {"restore"} else {"archive"}
+        "Trash" => if selection.allTrash {"restore"} else {"trash"}
+        "Spam" => if selection.allSpam {"restore"} else {"spam"}
+        "Read" => "read"
+        "Unread" => "unread"
+        "Star" => "star"
+        _ => ""
+    }
+    if verb.is_empty() {return ""}
+    let chosen=if s.checked.is_empty() {let one=Vec.new<u64>();one.push(s.rows[s.selected]);one} else {s.checked.clone()}
+    for index in chosen {
+        if index>=s.mail.messages.len() {continue}
+        let reason=jmap_action_refusal(s,s.mail.messages[index],verb)
+        if !reason.is_empty() {return reason}
+    }
+    ""
+}
+
+fn jmap_change_allowed(s:State,change:Change) -> bool {
+    if !is_jmap(change.account) {return true}
+    for m in s.mail.messages {
+        if m.account==change.account && m.id==change.id {return jmap_action_allowed(s,m,change.verb)}
+    }
+    false
+}
+
+test "JMAP actions respect account-local roles and read-only sessions" {
+    let a=Letter {id:"a",account:"jmap",sender:"",subject:"",body:""}
+    let b=Letter {id:"b",account:"jmap:0123456789abcdef",sender:"",subject:"",body:""}
+    let inbox=ProviderMailbox {id:"i",name:"Inbox",folder:"Inbox",kind:"role"}
+    let archive=ProviderMailbox {id:"a",name:"Archive",folder:"Archive",kind:"role"}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[a.clone(),b.clone()],
+        indexes:[FolderIndex {account:a.account.clone(),boxes:[inbox.clone()]},
+                 FolderIndex {account:b.account.clone(),boxes:[inbox.clone(),archive.clone()],readOnly:true}]}}
+    assert !jmap_action_allowed(s,a,"archive") && !jmap_action_allowed(s,a,"trash")
+    assert jmap_action_allowed(s,a,"read") && jmap_action_allowed(s,a,"restore")
+    assert !jmap_action_allowed(s,b,"read") && !jmap_action_allowed(s,b,"archive")
+    assert !jmap_change_allowed(s,Change {account:b.account.clone(),id:b.id.clone(),verb:"star"})
+    assert !jmap_change_allowed(s,Change {account:a.account.clone(),id:"missing",verb:"read"})
+    s.mail.indexes[1].readOnly=false
+    assert jmap_action_allowed(s,b,"archive") && !jmap_action_allowed(s,b,"trash")
+    s.mail.indexes[1].boxes=[]
+    s.mail.indexes[1].readOnly=true
+    assert !jmap_action_allowed(s,b,"star")
+    s.mail.indexes=[]
+    assert jmap_action_allowed(s,a,"archive") && jmap_action_allowed(s,a,"trash")
+}
+
+test "JMAP menu and gestures refuse absent roles without affecting other accounts" {
+    let one=Letter {id:"one",account:"jmap",sender:"",subject:"",body:"",folder:"Inbox"}
+    let two=Letter {id:"two",account:"jmap:0123456789abcdef",sender:"",subject:"",body:"",folder:"Inbox"}
+    let inbox=ProviderMailbox {id:"i",name:"Inbox",folder:"Inbox",kind:"role"}
+    let archive=ProviderMailbox {id:"a",name:"Archive",folder:"Archive",kind:"role"}
+    let trash=ProviderMailbox {id:"t",name:"Trash",folder:"Trash",kind:"role"}
+    let s=State {theme:dark_palette(),path:"",folder:"Inbox",rows:[0,1],mail:Mailbox {
+        messages:[one.clone(),two.clone()],
+        indexes:[FolderIndex {account:one.account.clone(),boxes:[inbox.clone()]},
+                 FolderIndex {account:two.account.clone(),boxes:[inbox.clone(),archive.clone(),trash.clone()]}]}}
+    let menu=menu_selection(s)
+    assert !menu.archive && !menu.trash && !menu.spam && menu.flags && menu.star
+    assert jmap_selection_refusal(s,menu,"Archive")=="Archive mailbox unavailable."
+    assert row_swipe_verb(s,0,true)=="Read" && row_swipe_verb(s,0,false)==""
+    assert row_drop_verb(s,row_menu_capture_at(s,0),"Archive")==""
+    assert row_swipe_verb(s,1,false)=="Trash"
+    assert row_drop_verb(s,row_menu_capture_at(s,1),"Archive")=="Archive"
+    s.checked=[0,1]
+    assert !menu_selection(s).archive && !menu_selection(s).trash
+    s.checked=[]
+    s.mail.indexes[0].readOnly=true
+    assert !menu_selection(s).flags && !menu_selection(s).star
+    assert row_swipe_verb(s,0,true)=="" && row_swipe_verb(s,0,false)==""
+    assert jmap_action_refusal(s,one,"read")=="This JMAP mailbox is read only."
+    assert jmap_action_allowed(s,two,"archive")
+}
+
+test "JMAP capability refresh and disconnected accounts reject stale folder results" {
+    let box=ProviderMailbox {id:"i",name:"Inbox",folder:"Inbox",kind:"role"}
+    let s=State {theme:dark_palette(),path:"",accounts:["jmap","jmap:0123456789abcdef"],
+        mail:Mailbox {indexes:[FolderIndex {account:"jmap",boxes:[box.clone()],readOnly:true},
+                              FolderIndex {account:"jmap:0123456789abcdef",boxes:[box.clone()]}]}}
+    assert jmap_refresh_after_sync("sync","jmap",true)
+    assert jmap_refresh_after_sync("sync-box","jmap:0123456789abcdef",true)
+    assert !jmap_refresh_after_sync("sync","jmap",false)
+    assert !jmap_refresh_after_sync("folders","jmap",true)
+    assert !jmap_refresh_after_sync("sync","graph",true)
+    assert jmap_accept_folder_result(s,"jmap")
+    s.offline.insert("jmap")
+    assert !jmap_accept_folder_result(s,"jmap")
+    assert jmap_forget_index(mut s,"jmap") && s.mail.indexes.len()==1
+    assert s.mail.indexes[0].account=="jmap:0123456789abcdef"
+    assert !jmap_forget_index(mut s,"jmap")
+    s.offline.remove("jmap")
+    assert jmap_accept_folder_result(s,"jmap") && jmap_role_available(s,"jmap","Archive")
+    assert !jmap_accept_folder_result(s,"jmap:fedcba9876543210")
+}
+
+test "JMAP folder receipts cannot restore roles after disconnect" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bloodmail_jmap_capabilities")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"folders.json")
+        let raw="{\"mailboxes\":[{\"id\":\"a\",\"name\":\"Archive\",\"folder\":\"Archive\",\"kind\":\"role\"}],\"readOnly\":true}"
+        std.sys.Fs.write_atomic(path,std.bytes.of_str(raw))?
+        let s=State {theme:dark_palette(),path:std.path.join(tmp.path(),"mail.json"),mail:Mailbox {},
+            accounts:["jmap"],job_account:"jmap",folder:"Inbox"}
+        s.offline.insert("jmap")
+        update_folders(mut s,true,path)
+        assert s.mail.indexes.is_empty()
+        s.offline.remove("jmap")
+        update_folders(mut s,true,path)
+        assert s.mail.indexes.len()==1 && s.mail.indexes[0].readOnly
+        assert jmap_forget_index(mut s,"jmap")
+        s.accounts=[]
+        update_folders(mut s,true,path)
+        assert s.mail.indexes.is_empty()
+        s.accounts=["jmap"]
+        std.sys.Fs.write_atomic(path,std.bytes.of_str("{\"mailboxes\":[],\"readOnly\":true}"))?
+        update_folders(mut s,true,path)
+        assert !jmap_mail_writable(s,"jmap") && jmap_role_available(s,"jmap","Archive")
+    }
+}

@@ -353,9 +353,12 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:111},ui.Mods {cmd:true},.Pick(s.selected))
     v.key(.Down,ui.Mods {cmd:true},.Pick(s.selected))
     if s.reading {v.key(.Left,plain,.Close);v.key(.Up,ui.Mods {cmd:true},.Close)}
-    v.key(.Backspace,ui.Mods {cmd:true},.Act("Trash"))
-    v.key(.Char {ch:105},ui.Mods {shift:true},.Act("Read"))
-    v.key(.Char {ch:73},ui.Mods {shift:true},.Act("Read"))
+    let actions=menu_selection(s)
+    if actions.trash {v.key(.Backspace,ui.Mods {cmd:true},.Act("Trash"))}
+    if actions.flags {
+        v.key(.Char {ch:105},ui.Mods {shift:true},.Act("Read"))
+        v.key(.Char {ch:73},ui.Mods {shift:true},.Act("Read"))
+    }
     v.key(.Char {ch:103},ui.Mods {opt:true},.Act("Assistant"))
     v.key(.Down,ui.Mods {shift:true},.Extend(1,viewport))
     v.key(.Up,ui.Mods {shift:true},.Extend(-1,viewport))
@@ -391,12 +394,14 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:114},plain,.Act("Reply"))
     v.key(.Char {ch:97},plain,.Act("Reply all"))
     v.key(.Char {ch:102},plain,.Act("Forward"))
-    v.key(.Char {ch:100},plain,.Act("Trash"))
-    v.key(.Char {ch:101},plain,.Act("Archive"))
-    v.key(.Char {ch:115},plain,.Act("Star"))
+    if actions.trash {v.key(.Char {ch:100},plain,.Act("Trash"))}
+    if actions.archive && !actions.allTrash {v.key(.Char {ch:101},plain,.Act("Archive"))}
+    if actions.star {v.key(.Char {ch:115},plain,.Act("Star"))}
     if s.reading {v.key(.Char {ch:117},plain,.Close)}
-    v.key(.Char {ch:85},ui.Mods {shift:true},.Act("Unread"))
-    v.key(.Char {ch:117},ui.Mods {shift:true},.Act("Unread"))
+    if actions.flags {
+        v.key(.Char {ch:85},ui.Mods {shift:true},.Act("Unread"))
+        v.key(.Char {ch:117},ui.Mods {shift:true},.Act("Unread"))
+    }
     v.key(.Char {ch:122},plain,.Act("Undo"))
     v.key(.Char {ch:107},ui.Mods {cmd:true},.Act("Commands"))
     v.key(.Char {ch:105},plain,.Parts(.Open))
@@ -579,13 +584,18 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                     v.text_box("offline","Cached mail",.Fill,.Hug,detail)
                     v.button_box("connect","Reconnect",.Hug,action_height,btn,.AccountAction(.Select(m.account.clone())))
                 } else {
+                if !jmap_mail_writable(s,m.account) {v.text_box("read-only","Read-only mailbox",.Fill,.Hug,detail)}
                 if m.account!="hey" {
+                if jmap_action_allowed(s,m,if m.folder=="Archive" || m.folder=="Snoozed" {"restore"} else {"archive"}) {
                 v.button_box("archive",if m.folder=="Archive" || m.folder=="Snoozed" {"Inbox"} else {"Archive"},.Hug,action_height,btn,.Act(if m.folder=="Snoozed" {"Inbox"} else {"Archive"}))
-                if room>=226.0 {v.button_box("star",if flags.starred {"Unstar"} else {"Star"},.Hug,action_height,btn,.Act("Star"))}
                 }
-                if room>=319.0 || m.account=="hey" { v.button_box("read",if flags.unread {"Mark read"} else {"Unread"},.Hug,action_height,btn,.Act(if flags.unread {"Read"} else {"Unread"})) }
+                if room>=226.0 && jmap_mail_writable(s,m.account) {v.button_box("star",if flags.starred {"Unstar"} else {"Star"},.Hug,action_height,btn,.Act("Star"))}
+                }
+                if (room>=319.0 || m.account=="hey") && jmap_mail_writable(s,m.account) { v.button_box("read",if flags.unread {"Mark read"} else {"Unread"},.Hug,action_height,btn,.Act(if flags.unread {"Read"} else {"Unread"})) }
                 if room>=416.0 { v.button_box("snooze","Snooze 1h",.Hug,action_height,btn,.Act("Snooze")) }
-                v.button_box("trash",if m.folder=="Trash" {"Restore"} else {"Trash"},.Hug,action_height,btn,.Act("Trash"))
+                if jmap_action_allowed(s,m,if m.folder=="Trash" {"restore"} else {"trash"}) {
+                    v.button_box("trash",if m.folder=="Trash" {"Restore"} else {"Trash"},.Hug,action_height,btn,.Act("Trash"))
+                }
                 }
             }
             v.scroll("message-${reader_index(s)}",ui.Box {w:.Fill,h:.Fill,gap:14.0}) { mut v =>
@@ -827,7 +837,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         v.scroll("actions",ui.Box {w:.Fill,h:.Fill,gap:6.0}) { mut v =>
                             if movable(m) {v.button_box("move","Move to folder…",.Fill,.Hug,field,.Folder(.Browse))}
                             for op in ["read","unread","star","unstar","archive","restore","trash","spam"] {
-                                if change_for(m,op).is_none() {continue}
+                                if !jmap_action_allowed(s,m,op) || change_for(m,op).is_none() {continue}
                                 v.button_box(op,"Apply    ${op}",.Fill,.Hug,field,.Remote(op.clone()))
                             }
                         }

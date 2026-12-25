@@ -363,7 +363,10 @@ case "$*" in
   'gmail --account reader@example.test read b') sleep 1.4; touch "$HOME/read-b" ;;
   'gmail --account reader@example.test archive b'|'gmail --account reader@example.test unarchive b') echo "$*" >> "$HOME/actions" ;;
   'gmail --account reader@example.test archive c') exit 6 ;;
-  'graph mailboxes'|'jmap mailboxes') echo '{"mailboxes":[{"id":"plan=7","kind":"folder","name":"Planning","folder":"Graph folder plan=7"}]}' ;;
+  'jmap mailboxes')
+      [[ ${JMAP_DISCOVERY:-0} == 1 && -f $HOME/first-sync ]] || exit 2
+      echo '{"readOnly":true,"mailboxes":[{"id":"in","name":"Inbox","folder":"Inbox","kind":"role"}]}' ;;
+  'graph mailboxes') echo '{"mailboxes":[{"id":"plan=7","kind":"folder","name":"Planning","folder":"Graph folder plan=7"}]}' ;;
   'graph sync-box plan=7') echo '{"messages":[{"id":"aa","sender":"Maya","subject":"Checkpoint","body":"Read comments","folder":"Graph folder plan=7","date":"2026-12-24"}]}' ;;
   'hey mailboxes') echo '{"mailboxes":[{"id":"label:12","kind":"label","name":"Travel","folder":"HEY label 12"}]}' ;;
   'hey sync-box feedbox') echo '{"messages":[{"id":"78:90","sender":"Maya","subject":"Preview","body":"Hello","folder":"Feed","date":"2026-12-24"}]}' ;;
@@ -390,6 +393,22 @@ case "$*" in
   'imap sync')
     if [[ -f $HOME/watch-fixture ]]; then echo sync >>"$HOME/full-sync"; exit 2; fi
     jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
+  'jmap watch-inbox')
+    [[ ${WATCH_CASE:-} == jmap-push && -f $HOME/watch-fixture ]] || exit 2
+    if [[ -f $HOME/watched ]]; then
+      echo '{"messages":[{"id":"new","subject":"Arrival","body":"Private content","sender":"New","folder":"Inbox","unread":true,"date":"2026-12-25T12:00:00Z"}]}'
+    else
+      echo '{"messages":[{"id":"old","subject":"Existing","body":"","sender":"Old","folder":"Inbox","unread":true,"date":"2026-12-25T11:00:00Z"}]}'
+    fi
+    touch "$HOME/watched" ;;
+  'jmap sync')
+    if [[ ${JMAP_DISCOVERY:-0} == 1 ]]; then
+      touch "$HOME/first-sync"
+      echo '{"messages":[{"id":"fresh","sender":"Ada","subject":"Mailbox permissions","body":"Read-only test","date":"2026-12-25","folder":"Inbox"}]}'
+      exit
+    fi
+    [[ ${WATCH_CASE:-} == jmap-push ]] || exit 2
+    echo sync >>"$HOME/full-sync"; exit 2 ;;
   'imap send') jq -e '.recipient=="mail@example.test" and .subject=="News" and .body=="Hello"' >> "$HOME/submitted" || exit 2; echo '{"ok":true}' ;;
   *) exit 2 ;;
 esac
@@ -427,6 +446,19 @@ MOCK
             jq '.messages=[(.messages[0]|.account="imap:1111111111111111"),(.messages[0]|.account="imap:2222222222222222")]' tests/demo.json >"$tmp/mail.json"
         elif [[ $DATA == cloud ]]; then
             jq --arg acc "${CLOUD_ACCOUNT:-gmail:reader@example.test}" '.messages |= map(.account=$acc) | .messages[0].sender="Maya Chen <maya@example.test>"' tests/demo.json >"$tmp/mail.json"
+            if [[ ${JMAP_LIMITED:-0} == 1 ]]; then
+                [[ $CLOUD_ACCOUNT == jmap && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+                jq '.indexes=[{account:"jmap",readOnly:true,boxes:[{id:"in",name:"Inbox",folder:"Inbox",kind:"role"}]}]' "$tmp/mail.json" >"$tmp/limited"
+                mv "$tmp/limited" "$tmp/mail.json"
+                cat >"$BLOODMAIL_ROOT/worker" <<'LIMITED'
+#!/bin/bash
+case "$2" in
+    action|batch|read|star|archive|trash|changes) touch "$HOME/unexpected-mutation" ;;
+esac
+exit 2
+LIMITED
+                chmod +x "$BLOODMAIL_ROOT/worker"
+            fi
             if [[ ${THREAD_CARD:-0} == 1 ]]; then
                 jq '.messages[0] |= (.thread="thread1" | .unread=false)' "$tmp/mail.json" > "$tmp/thread"
                 mv "$tmp/thread" "$tmp/mail.json"
@@ -501,6 +533,34 @@ if [[ ${WATCH_CASE:-} == oversized || ${WATCH_CASE:-} == idle* ]]; then
     cat >"$BLOODMAIL_ROOT/desktop/notify-worker" <<'MOCK'
 #!/bin/bash
 printf '%s|%s|%s|%s\n' "$@" >> "$HOME/notices"
+MOCK
+    chmod +x "$BLOODMAIL_ROOT/desktop/notify-worker"
+fi
+if [[ ${WATCH_CASE:-} == jmap-push ]]; then
+    [[ $DATA == cloud && $CLOUD_ACCOUNT == jmap && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+    export BLOODMAIL_NOTIFICATIONS=1 BLOODMAIL_AUTO_SYNC=1
+    touch "$tmp/watch-fixture"
+    echo '{"autoSync":true,"refreshIntervalSec":3600}' >"$tmp/mail.json.settings"
+    mkdir -p "$BLOODMAIL_ROOT/desktop"
+    cat >"$BLOODMAIL_ROOT/account-helper" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $# == 7 && $1 == run && $2 == jmap && $3 == /usr/bin/python3 && $4 == -B &&
+   $5 == ./cli/jmap_ui_push.py && $6 == jmap && $7 == "$BLOODMAIL_DIR"/job-*.idle && -f $7 ]] || exit 2
+for _ in {1..100}; do
+    [[ -f $7 ]] || exit 0
+    [[ -f $HOME/watched ]] && break
+    sleep .1
+done
+[[ -f $HOME/watched && -f $7 ]] || exit 2
+printf changed >"$7.signal"
+touch "$HOME/push-delivered"
+while [[ -f $7 ]]; do sleep .1; done
+MOCK
+    chmod +x "$BLOODMAIL_ROOT/account-helper"
+    cat >"$BLOODMAIL_ROOT/desktop/notify-worker" <<'MOCK'
+#!/bin/bash
+printf '%s|%s|%s|%s\n' "$@" >>"$HOME/notices"
 MOCK
     chmod +x "$BLOODMAIL_ROOT/desktop/notify-worker"
 fi
@@ -662,6 +722,32 @@ CHECK_BARS
             grep -Eq '^imap\|42\.2:Inbox\|' "$tmp/notices"
             ! grep -Fq 'Private content' "$tmp/notices"
             jq -e '(.messages|length)>1 and all(.messages[]; .id!="42.2:Inbox")' "$tmp/mail.json" ;;
+        jmap-discovery)
+            [[ $DATA == cloud && $CLOUD_ACCOUNT == jmap && $JMAP_DISCOVERY == 1 ]]
+            jq -e '(.indexes // [] | length)==0' "$tmp/mail.json"
+            wtype -s 300 -k F5
+            for _ in {1..100}; do
+                if jq -e 'any(.indexes[]?; .account=="jmap" and .readOnly)' "$tmp/mail.json" >/dev/null; then break; fi
+                sleep .1
+            done
+            jq -e 'any(.indexes[]?; .account=="jmap" and .readOnly and .boxes[0].id=="in") and any(.messages[]; .id=="fresh")' "$tmp/mail.json"
+            wtype -s 300 -k e -s 400
+            jq -e 'any(.messages[]; .id=="fresh" and .folder=="Inbox")' "$tmp/mail.json" ;;
+        jmap-limited)
+            [[ $DATA == cloud && $JMAP_LIMITED == 1 ]]
+            cp "$tmp/mail.json" "$tmp/prior"
+            wtype -s 300 -k e -s 250 -k d -s 250 -k s -s 1000
+            test ! -e "$HOME/unexpected-mutation"
+            jq -es '.[0].messages == .[1].messages' "$tmp/prior" "$tmp/mail.json" ;;
+        jmap-push)
+            [[ $DATA == cloud && $CLOUD_ACCOUNT == jmap && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            for _ in {1..100}; do
+                if [[ -f $HOME/push-delivered && -f $HOME/notices && -f $HOME/full-sync ]]; then break; fi
+                sleep .1
+            done
+            [[ -f $HOME/push-delivered && $(wc -l <"$HOME/notices") == 1 && -f $HOME/full-sync ]]
+            grep -Eq '^jmap\|new\|' "$HOME/notices"
+            ! grep -Fq 'Private content' "$HOME/notices" ;;
         calendar-login)
             [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 250 -k c -s 1200 -d 55 "reader@example.test" -s 250 -M ctrl -k Return -m ctrl -s 1800
@@ -1366,6 +1452,12 @@ MOCK
             sleep 1
             wtype -s 180 -k z -s 2300
             grep -q 'unarchive b' "$tmp/actions" ;;
+        edit-during-lookup)
+            [[ $DATA == cloud && $LATE_ALIAS == 1 && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 300 -k a -s 350 -M ctrl -M shift -k s -m shift -m ctrl -s 120 "Edited" -s 3200
+            test ! -e "$HOME/accepted"
+            wtype -s 300 -M ctrl -k s -m ctrl -s 600
+            jq -e '.messages[0].folder=="Drafts" and (.messages[0].body|startswith("Edited"))' "$tmp/mail.json" ;;
         save-during-lookup)
             [[ $DATA == cloud && $LATE_ALIAS == 1 && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 250 -k a -s 350 -M ctrl -M shift -k s -m shift -m ctrl -s 200

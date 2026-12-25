@@ -62,11 +62,16 @@ uint64_t blood_ui_mail_local(const uint8_t *path, uint64_t n) {
         if (next < 0) return 0;
         dir = next; part = slash + 1;
     }
+    struct stat before;
+    if (fstatat(dir, part, &before, AT_SYMLINK_NOFOLLOW) || !S_ISREG(before.st_mode)) {
+        close(dir); return 0;
+    }
     int fd = openat(dir, part, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     close(dir);
     if (fd < 0) return 0;
     struct stat st;
-    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 && st.st_size <= 20971520;
+    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_dev == before.st_dev &&
+        st.st_ino == before.st_ino && st.st_size >= 0 && st.st_size <= 20971520;
     close(fd);
     return ok ? 1 : 0;
 }

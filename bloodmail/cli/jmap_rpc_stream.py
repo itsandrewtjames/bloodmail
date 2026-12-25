@@ -102,7 +102,7 @@ def open_stream(stream_id, endpoint, cred, account="", state_path=""):
     return {"opened": True}
 
 
-def change(block, account, state_path):
+def change(block, account, state_path, known_states=None):
     if not account:
         return {"kind": "event", "block": block}
     event, data = "", []
@@ -115,11 +115,16 @@ def change(block, account, state_path):
         return None
     try:
         changes = json.loads("\n".join(data)).get("changed", {}).get(account, {})
-        known = read_state(state_path).get("known", {}) if state_path else {}
+        known = read_state(state_path).get("known", {}) if state_path else (known_states or {})
         def changed(kind):
             value = changes.get(kind)
             return isinstance(value, str) and bool(value.strip()) and known.get(kind) != value.strip()
         mail, boxes = changed("Email"), changed("Mailbox")
+        if known_states is not None:
+            for kind in ("Email", "Mailbox"):
+                value = changes.get(kind)
+                if isinstance(value, str) and value.strip() and clean(value, 4096):
+                    known_states[kind] = value.strip()
         if mail or boxes:
             return {"kind": "change", "plan": {"mail": mail, "mailboxes": boxes}}
     except (ValueError, AttributeError, TypeError, Failure):
@@ -147,7 +152,7 @@ def receive_events(config, events, stop):
     while not stop.is_set():
         conn = None
         try:
-            conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=25, context=ssl.create_default_context())
+            conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=40, context=ssl.create_default_context())
             target = (u.path or "/") + ("?" + u.query if u.query else "")
             conn.request("GET", target, headers={"Authorization": auth, "Accept": "text/event-stream"})
             response = conn.getresponse()
@@ -164,7 +169,8 @@ def receive_events(config, events, stop):
                     break
                 if line in (b"\n", b"\r\n"):
                     if block:
-                        event = change(block.decode("utf-8"), config.get("account", ""), config.get("state", ""))
+                        event = change(block.decode("utf-8"), config.get("account", ""), config.get("state", ""),
+                                       config.get("known"))
                         if event:
                             put(event)
                         block.clear()

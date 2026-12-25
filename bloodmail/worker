@@ -298,10 +298,14 @@ case "$2" in
         [[ $account == hey || $kind == graph || $kind == jmap || $kind == imap || $kind == outlook ]] || exit 2
         "${provider[@]}" mailboxes >"$path.tmp" ;;
     idle-inbox)
-        [[ $kind == imap || $kind == outlook ]] || exit 2
+        [[ $kind == imap || $kind == outlook || $kind == jmap ]] || exit 2
         [[ -f $path.idle && ! -L $path.idle ]] || exit 2
         trap 'rm -f "$path.tmp"; if [[ -f $path.idle ]]; then printf failed >"$path.failed"; fi' EXIT
-        change=$(timeout -k 3 160 "${provider[@]}" idle-inbox "$path.idle")
+        if [[ $kind == jmap ]]; then
+            change=$(timeout -k 3 3600 ./account-helper run "$account" /usr/bin/python3 -B ./cli/jmap_ui_push.py "$account" "$path.idle")
+        else
+            change=$(timeout -k 3 160 "${provider[@]}" idle-inbox "$path.idle")
+        fi
         [[ $change == changed || $change == renew || $change == unsupported ]] || exit 1
         if [[ ! -f $path.idle ]]; then trap - EXIT; exit 0; fi
         printf %s "$change" >"$path.tmp" ;;

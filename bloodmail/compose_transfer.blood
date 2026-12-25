@@ -1,6 +1,7 @@
 namespace bloodmail
 
 extern service MailTransfer {
+    fn arm(host:u64,epoch:u64) -> u64 = "blood_ui_mail_arm"
     fn transfer(host:u64,op:u64,mut out:[u8]) -> u64 = "blood_ui_mail_transfer"
     fn save(path:[u8],data:[u8]) -> i64 = "blood_ui_mail_save"
     fn local(path:[u8]) -> u64 = "blood_ui_mail_local"
@@ -72,9 +73,13 @@ fn transfer_add(mut s:State,raw:str) needs {MailTransfer,std.sys.Fs} {
     }
     let error=attachment_problem(combined,0,0)
     if !error.is_empty() {s.notice=error;return}
+    let added=combined.len()>s.picker.files.len()
     s.picker.files=move combined
     s.dirty=true
-    s.notice="Files attached."
+    if added && s.sender.saveAfterLookup {
+        s.sender.saveAfterLookup=false
+        s.notice="Files attached. Save online again to include them."
+    } else {s.notice="Files attached."}
 }
 
 fn transfer_image_valid(kind:u64,bytes:[u8]) -> bool {
@@ -221,4 +226,8 @@ test "clipboard cleanup keeps saved references and removes only its owned file" 
         assert s.transfer_owned.is_empty()
         assert MailTransfer.identity(std.bytes.of_str(file))==0
     }
+}
+
+fn compose_transfer_arm(s:State) needs {MailTransfer} {
+    let _=MailTransfer.arm(s.image_host,if s.panel=="Compose" {s.transfer_epoch} else {0u64})
 }

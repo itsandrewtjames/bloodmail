@@ -1,6 +1,6 @@
 namespace bloodmail
 
-// IDLE only schedules ordinary checks. The push connection never owns mail.
+// Push connections only schedule ordinary checks. They never own mail.
 struct InboxIdle {
     account:str
     path:str=""
@@ -12,7 +12,7 @@ struct InboxIdle {
 
 fn idle_cancel(path:str) needs {std.sys.Fs} {
     if path.is_empty() {return}
-    for suffix in [".idle",".ready",".failed"] {
+    for suffix in [".idle",".ready",".failed",".idle.signal"] {
         try {std.sys.Fs.remove("${path}${suffix}")?} catch {_=>{}}
     }
 }
@@ -65,7 +65,7 @@ fn idle_tick(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,st
     }
     for account in s.accounts {
         if retained.len()>=16 {break}
-        if (!is_imap(account) && !is_outlook(account)) || s.offline.contains(account) ||
+        if (!is_imap(account) && !is_outlook(account) && !is_jmap(account)) || s.offline.contains(account) ||
             (!s.job.is_empty() && s.job_account==account) {continue}
         let known=false
         for item in retained {if item.account==account {known=true;break}}
@@ -75,9 +75,17 @@ fn idle_tick(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,st
     for i in 0..retained.len() {
         let path=retained[i].path.clone()
         if !path.is_empty() {
+            if is_jmap(retained[i].account) {
+                let signal=try {std.sys.Fs.read_regular_bounded_nofollow("${path}.idle.signal",32)?.to_str()?.clone()} catch {_=>""}
+                if signal=="changed" {
+                    let consumed=try {std.sys.Fs.remove("${path}.idle.signal")?;true} catch {_=>false}
+                    if consumed {retained[i].changed=true}
+                }
+            }
             let status=try {std.sys.Fs.read_regular_bounded_nofollow("${path}.ready",32)?.to_str()?.clone()} catch {_=>""}
             let failed=try {std.sys.Fs.exists("${path}.failed")?} catch {_=>true}
-            if !status.is_empty() || failed || now>=retained[i].deadline || retained[i].deadline-now>180 {
+            let maximum=if is_jmap(retained[i].account) {3620} else {180}
+            if !status.is_empty() || failed || now>=retained[i].deadline || retained[i].deadline-now>maximum {
                 idle_cancel(path)
                 idle_result(mut retained[i],status,now)
             }
@@ -85,7 +93,10 @@ fn idle_tick(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,st
             started=true
             let launched=idle_start(retained[i].account)
             if launched.is_empty() {idle_result(mut retained[i],"",now)}
-            else {retained[i].path=launched;retained[i].deadline=now+175}
+            else {
+                retained[i].path=launched
+                retained[i].deadline=now+if is_jmap(retained[i].account) {3600} else {175}
+            }
         }
     }
     s.inbox_idle=move retained

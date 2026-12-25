@@ -83,10 +83,8 @@ fn jmap_call(url: str, token: str, method: str, args: str) -> Option<str> needs 
 
 fn folder_for(email: Email, boxes: Vec<Mailbox>) -> str {
     for role in ["inbox", "sent", "drafts", "archive", "trash", "junk"] {
-        for box in boxes {
-            if (box.role ?? "") == role && (email.mailboxIds.lookup(box.id) ?? false) {
-                return jmap_folder_name(box, boxes)
-            }
+        if mailbox_role(boxes,role) is .Some(id) && (email.mailboxIds.lookup(id) ?? false) {
+            return role_folder(role)
         }
     }
     for box in boxes {
@@ -95,15 +93,36 @@ fn folder_for(email: Email, boxes: Vec<Mailbox>) -> str {
     ""
 }
 
-fn jmap_folder_name(box: Mailbox, boxes: Vec<Mailbox>) -> str {
-    let role = box.role ?? ""
-    let count = 0u64
-    if !role.is_empty() { for other in boxes { if (other.role ?? "") == role { count += 1 } } }
-    let name = if count == 1 { role_folder(role) } else { "" }
-    if name.is_empty() { custom_folder("JMAP", box.id) } else { name }
+struct JmapFolderRole {id:str, folder:str}
+
+// Resolve each role once per folder list, including servers that rely on
+// fallback names. A large custom hierarchy should not rescan itself per row.
+fn jmap_folder_roles(boxes: Vec<Mailbox>) -> Vec<JmapFolderRole> {
+    let roles=Vec.new<JmapFolderRole>()
+    for role in ["inbox","sent","drafts","archive","trash","junk"] {
+        if mailbox_role(boxes,role) is .Some(id) {
+            roles.push(JmapFolderRole {id:id.clone(),folder:role_folder(role)})
+        }
+    }
+    roles
 }
 
-struct JmapContext { api: str, token: str, account: str, boxes: Vec<Mailbox> }
+fn jmap_folder_name(box: Mailbox, roles: Vec<JmapFolderRole>) -> str {
+    for entry in roles {
+        if entry.id==box.id {return entry.folder.clone()}
+    }
+    custom_folder("JMAP", box.id)
+}
+
+struct JmapContext { api: str, token: str, account: str, boxes: Vec<Mailbox>, readOnly:bool }
+
+@derive(std.Json)
+struct JmapBoxes {mailboxes:Vec<ProviderBox>,readOnly:bool}
+
+fn jmap_mail_read_only(raw:str,account:str) -> bool {
+    let cursor=std.json.Cursor.new(std.bytes.of_str(raw))
+    try {cursor.field("accounts")?.field(account)?.opt_bool("isReadOnly")? ?? false} catch {_=>false}
+}
 
 fn jmap_account_matches(account: str) -> bool needs { std.sys.Env } {
     if account.is_empty() { return false }
@@ -149,18 +168,20 @@ fn jmap_context() -> Option<JmapContext> needs { std.sys.Env, std.sys.Process } 
     for box in response.list {
         if !valid_message_id(box.id) || !seen.insert(box.id.clone()) { return .None }
     }
-    .Some(JmapContext { api: session.apiUrl, token: token, account: account, boxes: response.list })
+    .Some(JmapContext { api: session.apiUrl, token: token, account: account, boxes: response.list,
+        readOnly:jmap_mail_read_only(session_raw,account) })
 }
 
 fn jmap_boxes() -> Option<str> needs { std.sys.Env, std.sys.Process } {
     let .Some(ctx) = jmap_context() else { return .None }
     let boxes = Vec.new<ProviderBox>()
+    let roles=jmap_folder_roles(ctx.boxes)
     for box in ctx.boxes {
-        let folder = jmap_folder_name(box, ctx.boxes)
+        let folder = jmap_folder_name(box, roles)
         let kind = if folder.starts_with("JMAP folder ") { "folder" } else { "role" }
         boxes.push(ProviderBox { id: box.id.clone(), name: box.name.clone(), folder: folder, kind: kind, parentId:(box.parentId ?? "").clone() })
     }
-    .Some(std.json.encode(ProviderBoxes { mailboxes: boxes }))
+    .Some(std.json.encode(JmapBoxes { mailboxes: boxes, readOnly:ctx.readOnly }))
 }
 
 fn jmap_address_list(addresses: Option<Vec<Address>>) -> str {
@@ -435,7 +456,7 @@ fn jmap_messages_in(search: str, target: str) -> Option<Messages> needs { std.sy
     let boxes = ctx.boxes
     let target_folder = ""
     if !target.is_empty() {
-        for box in boxes { if box.id == target { target_folder = jmap_folder_name(box, boxes); break } }
+        for box in boxes { if box.id == target { target_folder = jmap_folder_name(box, jmap_folder_roles(boxes)); break } }
         if target_folder.is_empty() { return .None }
     }
     let excluded = Vec.new<str>()

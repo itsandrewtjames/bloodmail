@@ -78,7 +78,21 @@ fn jmap_updated(raw: str, id: str) -> bool {
 }
 
 fn mailbox_role(boxes: Vec<Mailbox>, role: str) -> Option<str> {
-    for box in boxes { if (box.role ?? "") == role { return .Some(box.id.clone()) } }
+    for box in boxes { if ascii_lower((box.role ?? "").trim()) == role { return .Some(box.id.clone()) } }
+    for box in boxes {
+        if !(box.parentId ?? "").trim().is_empty() {continue}
+        let name=ascii_lower(box.name.trim())
+        let matched=match role {
+            "sent" => name=="sent" || name=="sent mail" || name=="sent items" || name=="sent messages"
+            "trash" => name=="trash" || name=="deleted" || name=="deleted items" || name=="deleted messages"
+            "drafts" => name=="draft" || name=="drafts"
+            "archive" => name=="archive" || name=="all mail"
+            "junk" => name=="junk" || name=="junkemail" || name=="junk email" || name=="junk-email" ||
+                name=="junke-mail" || name=="junk e-mail" || name=="junk-e-mail" || name=="spam" || name=="bulk mail"
+            _ => false
+        }
+        if matched {return .Some(box.id.clone())}
+    }
     .None
 }
 
@@ -120,6 +134,7 @@ fn jmap_action(action: str, id: str) -> u8 needs { std.sys.Env, std.sys.Process,
     if (origin(session.apiUrl) ?? "") != base { return failed() }
     let .Some(account) = session.primaryAccounts.lookup("urn:ietf:params:jmap:mail") else { return failed() }
     if !jmap_session_matches(raw_session, account) { return failed() }
+    if jmap_mail_read_only(raw_session,account) {return failed()}
     if action=="spam" && !jmap_learns_junk(raw_session,account,session.apiUrl) {
         std.sys.Stdio.eprintln("This JMAP account cannot learn from Junk.")
         return failed()

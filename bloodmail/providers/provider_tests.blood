@@ -1,5 +1,30 @@
 namespace bloodmail_provider
 
+test "JMAP roles prefer explicit roles and guess only top-level role names" {
+    let entries=[
+        Mailbox {id:"nested",name:"Archive",parentId:.Some("parent")},
+        Mailbox {id:"guess",name:"All Mail"},
+        Mailbox {id:"actual",name:"Localized",role:.Some("archive")},
+        Mailbox {id:"junk",name:"Junk E-Mail"},
+        Mailbox {id:"in",name:"Inbox"}
+    ]
+    let boxes=Vec.new<Mailbox>()
+    for entry in entries {boxes.push(entry.clone())}
+    assert (mailbox_role(boxes,"archive") ?? "")=="actual"
+    assert (mailbox_role(boxes,"junk") ?? "")=="junk"
+    assert mailbox_role(boxes,"inbox").is_none()
+    assert jmap_folder_name(boxes[0],jmap_folder_roles(boxes)).starts_with("JMAP folder ")
+    assert jmap_folder_name(boxes[1],jmap_folder_roles(boxes)).starts_with("JMAP folder ")
+    assert jmap_folder_name(boxes[2],jmap_folder_roles(boxes))=="Archive"
+    let guessed=Vec.new<Mailbox>()
+    guessed.push(boxes[0].clone())
+    guessed.push(boxes[1].clone())
+    assert (mailbox_role(guessed,"archive") ?? "")=="guess"
+    assert jmap_folder_name(guessed[1],jmap_folder_roles(guessed))=="Archive"
+    let raw="{\"accounts\":{\"a\":{\"isReadOnly\":true},\"b\":{\"isReadOnly\":false}}}"
+    assert jmap_mail_read_only(raw,"a") && !jmap_mail_read_only(raw,"b")
+}
+
 test "Graph and JMAP retain folded and repeated unsubscribe headers" {
     let graph=GraphMessage {id:"m1",internetMessageHeaders:.Some([
         GraphHeader {name:"LiSt-UnSuBsCrIbE",value:"<https://news.example.org/leave>,\r\n <mailto:leave@example.org>"},

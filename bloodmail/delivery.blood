@@ -325,6 +325,11 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
         if s.job_account=="calendar" {s.access.status=s.notice.clone()}
     }
     try { std.sys.Fs.remove(if ok {ready} else {failed})? } catch { _ => {} }
+    // Sync already verified this account. Fetch its current roles before moving
+    // to the next mailbox in a unified refresh.
+    if s.job.is_empty() && jmap_refresh_after_sync(s.job_op,s.job_account,ok) {
+        if launch(mut s,"folders",s.job_account.clone()) {return}
+    }
     if !s.group.accounts.is_empty() {advance_refresh(mut s)}
 }
 

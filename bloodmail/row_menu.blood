@@ -191,11 +191,13 @@ fn row_quick_actions(s:State,pos:u64,mut v:ui.View<Msg>,style:ui.StyleId) {
     let m=s.mail.messages[s.rows[pos]]
     if m.folder=="Drafts" || !m.sendToken.is_empty() || s.offline.contains(m.account) {return}
     let flags=row_flags(s,m)
-    if m.account!="hey" {
+    if m.account!="hey" && jmap_action_allowed(s,m,if m.folder=="Archive" {"restore"} else {"archive"}) {
         v.button_box("quick-archive",if m.folder=="Archive" {"Inbox"} else {"Archive"},.Hug,.Fixed {pt:19.0},style,.RowQuick(pos,"Archive"))
     }
-    v.button_box("quick-trash",if m.folder=="Trash" {"Restore"} else {"Trash"},.Hug,.Fixed {pt:19.0},style,.RowQuick(pos,"Trash"))
-    if m.account!="hey" {
+    if jmap_action_allowed(s,m,if m.folder=="Trash" {"restore"} else {"trash"}) {
+        v.button_box("quick-trash",if m.folder=="Trash" {"Restore"} else {"Trash"},.Hug,.Fixed {pt:19.0},style,.RowQuick(pos,"Trash"))
+    }
+    if m.account!="hey" && jmap_mail_writable(s,m.account) {
         v.button_box("quick-star",if flags.starred {"Unstar"} else {"Star"},.Hug,.Fixed {pt:19.0},style,.RowQuick(pos,"Star"))
     }
 }
@@ -215,7 +217,7 @@ fn row_quick_handle(mut s:State,pos:u64,op:str) needs {std.sys.Process,std.sys.F
 struct MenuSelection {
     count:u64=0, allUnread:bool=true, allStarred:bool=true, allTrash:bool=true,
     allArchive:bool=true,allSpam:bool=true,archive:bool=true,star:bool=true,
-    offline:bool=false,drafts:bool=false,spam:bool=true
+    offline:bool=false,drafts:bool=false,spam:bool=true,trash:bool=true,flags:bool=true
 }
 
 fn menu_selection(s:State) -> MenuSelection {
@@ -231,12 +233,20 @@ fn menu_selection(s:State) -> MenuSelection {
         if !flags.unread {out.allUnread=false}
         if !flags.starred {out.allStarred=false}
         if m.folder!="Trash" {out.allTrash=false}
-        if !can_report_spam(s,m.account) {out.spam=false}
         if m.folder!="Spam" {out.allSpam=false}
         if m.folder!="Archive" {out.allArchive=false}
         if m.folder=="Drafts" {out.drafts=true}
         if m.account=="hey" {out.archive=false;out.star=false}
+        if !jmap_mail_writable(s,m.account) {out.flags=false;out.star=false}
         if s.offline.contains(m.account) {out.offline=true}
+    }
+    for index in chosen {
+        if index>=s.mail.messages.len() {continue}
+        let m=s.mail.messages[index]
+        if !jmap_action_allowed(s,m,if out.allArchive {"restore"} else {"archive"}) {out.archive=false}
+        if !jmap_action_allowed(s,m,if out.allTrash {"restore"} else {"trash"}) {out.trash=false}
+        if (!out.allSpam && !can_report_spam(s,m.account)) ||
+            !jmap_action_allowed(s,m,if out.allSpam {"restore"} else {"spam"}) {out.spam=false}
     }
     out
 }
@@ -259,6 +269,13 @@ fn row_menu(s:State,mut v:ui.View<Msg>,field:ui.StyleId,hint:ui.StyleId) {
         if selection.offline {
             v.text_box("offline","Reconnect offline mailboxes to change these messages.",.Fill,.Hug,hint)
         } else if !selection.drafts {
+            let reasons=Set.new<str>()
+            for op in ["Archive","Trash","Spam","Read"] {
+                let reason=jmap_selection_refusal(s,selection,op)
+                if !reason.is_empty() && reasons.insert(reason.clone()) {
+                    v.text_box("refusal-${op}",reason,.Fill,.Hug,hint)
+                }
+            }
             if selection.archive && !selection.allTrash {
                 v.button_box("archive",if selection.allArchive {"Move to Inbox    E"} else {"Archive    E"},.Fill,.Hug,field,.Act("Archive"))
             }
@@ -266,10 +283,12 @@ fn row_menu(s:State,mut v:ui.View<Msg>,field:ui.StyleId,hint:ui.StyleId) {
                 (!single && row_folder_pick_allowed(s,row_menu_capture(s)))) {
                 v.button_box("move","Move to…    V",.Fill,.Hug,field,.Act("Move to"))
             }
-            v.button_box("trash",if selection.allTrash {"Restore    D"} else {"Move to trash    D"},.Fill,.Hug,field,.Act("Trash"))
-            if selection.spam || selection.allSpam {v.button_box("spam",if selection.allSpam {"Move to Inbox"} else {"Move to Spam"},.Fill,.Hug,field,.Act("Spam"))}
-            if selection.allUnread {v.button_box("read","Mark as read    Shift I",.Fill,.Hug,field,.Act("Read"))}
-            else {v.button_box("unread","Mark as unread    Shift U",.Fill,.Hug,field,.Act("Unread"))}
+            if selection.trash {v.button_box("trash",if selection.allTrash {"Restore    D"} else {"Move to trash    D"},.Fill,.Hug,field,.Act("Trash"))}
+            if selection.spam {v.button_box("spam",if selection.allSpam {"Move to Inbox"} else {"Move to Spam"},.Fill,.Hug,field,.Act("Spam"))}
+            if selection.flags {
+                if selection.allUnread {v.button_box("read","Mark as read    Shift I",.Fill,.Hug,field,.Act("Read"))}
+                else {v.button_box("unread","Mark as unread    Shift U",.Fill,.Hug,field,.Act("Unread"))}
+            }
             if selection.star {
                 v.button_box("star",if selection.allStarred {"Unstar    S"} else {"Star    S"},.Fill,.Hug,field,.Act("Star"))
             }
@@ -312,9 +331,11 @@ fn row_menu_keys(s:State,mut v:ui.View<Msg>) {
         (selection.count>1 && row_folder_pick_allowed(s,row_menu_capture(s)))) {
         v.key(.Char {ch:118},plain,.Act("Move to"))
     }
-    v.key(.Char {ch:100},plain,.Act("Trash"))
-    for ch in [105u32,73u32] {v.key(.Char {ch},ui.Mods {shift:true},.Act("Read"))}
-    for ch in [117u32,85u32] {v.key(.Char {ch},ui.Mods {shift:true},.Act("Unread"))}
+    if selection.trash {v.key(.Char {ch:100},plain,.Act("Trash"))}
+    if selection.flags {
+        for ch in [105u32,73u32] {v.key(.Char {ch},ui.Mods {shift:true},.Act("Read"))}
+        for ch in [117u32,85u32] {v.key(.Char {ch},ui.Mods {shift:true},.Act("Unread"))}
+    }
 }
 
 test "a recycled row or changed selection cannot retarget an open menu" {

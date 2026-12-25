@@ -83,7 +83,9 @@ Press / and type to filter cached mail. Enter searches the selected account on i
 
 BloodMail remembers the last selected account. Automatic refresh starts off. When enabled it defaults to two minutes, with checks staggered across accounts at least 15 seconds apart. While the app is open, automatic refresh checks up to 50 unread inbox messages per account for notifications before the full refresh. The first check establishes a baseline. A failed refresh may leave a notified message unavailable in the reader.
 
-With automatic refresh on, up to 16 connected IMAP and Outlook accounts also listen for inbox changes while BloodMail is open. A change can trigger a check before the scheduled refresh, even if notifications are off. Timed checks continue when a server lacks IDLE support or a connection drops. Other accounts use scheduled checks.
+A successful JMAP sync also refreshes folder roles. A read-only mailbox keeps local actions available and hides provider changes. BloodMail uses explicit server roles first, then checks common top-level names such as All Mail for Archive.
+
+With automatic refresh on, up to 16 connected IMAP, Outlook and JMAP accounts listen for inbox changes while BloodMail is open. IMAP and Outlook use IDLE. JMAP uses the server’s event stream and checks for changes after connecting. A change can trigger a check before the scheduled refresh, even if notifications are off. Timed checks continue when a server lacks push support or a connection drops. Other accounts use scheduled checks.
 
 Ctrl+, opens Preferences. Ctrl+1 through Ctrl+4 select Reading, Mail, Assistant and About. F1 opens the shortcut guide. In Mail, Alt+G opens Google client setup and Alt+P expands the browser sign-in port controls. Choose Omarchy for the current desktop palette, System for the desktop light or dark preference, or a fixed Light or Dark theme. Reader size, plain text, sidebar visibility and undo time are saved locally.
 
