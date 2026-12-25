@@ -32,6 +32,7 @@ case ${DATA:-demo} in
     many) jq ' .messages=[range(0;80) as $i | .messages[0] | .id=($i|tostring) | .thread=.id | .subject=("Conversation "+.id)]' tests/demo.json >"$tmp/mail.json" ;;
     demo) cp tests/demo.json "$tmp/mail.json" ;;
     empty) echo '{"messages":[]}' >"$tmp/mail.json" ;;
+    heavy) jq '.messages[0].html=(("<br>"*2501)+"<strong>Formatted message</strong>")' tests/demo.json >"$tmp/mail.json" ;;
     extreme) jq '.messages[0] |= (.sender="Aleksandra Wiśniewska-Kowalczyk <alexandra@northwind-industries-holdings.example.com>" | .subject=("日曜日 • "+("W"*128)) | .body=("https://example.test/"+("a"*320)+"\nMixed text — Καλημέρα 🌅") | .date="2026-12-23T22:57:24Z") | .messages[1].subject="" | .messages[2].sender=""' tests/demo.json >"$tmp/mail.json" ;;
     mailto)
         export BLOODMAIL_DIR="$tmp/data/bloodmail"
@@ -45,6 +46,9 @@ case ${DATA:-demo} in
         jq '.messages[0].listUnsubscribe="<mailto:leave@example.test?subject=Stop&body=Remove%20me>, <https://example.test/unsubscribe>" | .messages[0].listUnsubscribePost="List-Unsubscribe=One-Click"' tests/demo.json > "$tmp/mail.json" ;;
     links)
         jq '.messages[0].html="<p>Read <a href=\"https://example.test/report\">this report</a>.</p><img src=\"https://example.test/pixel\">"' tests/demo.json >"$tmp/mail.json" ;;
+    original)
+        jq '.messages[0].html="<div align=\"center\"><h2 style=\"color:#162035;background-color:#c2d6ff\">Studio open house</h2><p>Friday at 6 pm</p></div><p style=\"color:#ffffff;background-color:#ffffff\">Bring a printed proof for the review.</p><table role=\"presentation\"><tr><td>Studio A</td><td>East gate</td></tr></table>"' tests/demo.json >"$tmp/mail.json"
+        if [[ ${INITIAL_ORIGINAL:-1} == 1 ]]; then echo '{"bodyMode":"Original"}' > "$tmp/mail.json.settings"; fi ;;
     rich)
         jq '.messages[0].html="<h1>Lakefront review</h1><p>Open the notes before the review.</p><h2>Next steps</h2><ul><li>Approve the proofs</li><li>Book the studio</li></ul><blockquote>Thanks for your help.</blockquote><script>Never display me</script><img src=\"https://example.test/pixel\">"' tests/demo.json >"$tmp/mail.json" ;;
     setup)
@@ -64,6 +68,19 @@ MOCK
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
         cp worker "$BLOODMAIL_ROOT/"
+        mkdir -p "$BLOODMAIL_ROOT/gcal"
+        cat >"$BLOODMAIL_ROOT/gcal/bloodmail-gcal" <<'CALENDAR'
+#!/bin/bash
+set -eu
+case "$1" in
+    accounts)
+        if [[ -s $HOME/calendar-grant ]]; then echo '{"accounts":["reader@example.test"]}'
+        else echo '{"accounts":[]}'; fi ;;
+    login) [[ $2 == reader@example.test ]]; printf '%s' "$2" >"$HOME/calendar-grant" ;;
+    *) exit 2 ;;
+esac
+CALENDAR
+        chmod +x "$BLOODMAIL_ROOT/gcal/bloodmail-gcal"
         cat >"$BLOODMAIL_ROOT/run-linux" <<'MOCK'
 #!/bin/bash
 set -eu
@@ -71,11 +88,22 @@ case "$*" in
   'imap draft'|'outlook draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted" || exit 2; echo '{"id":"44.83:Drafts","saved":true,"warning":""}' ;;
   'hey draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted" || exit 2; echo '{"id":"draft:77"}' ;;
   'gmail --account reader@example.test draft'|'graph draft'|'jmap draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted"; echo '{"id":"draft-7"}' ;;
+  'gmail --account reader@example.test search-page')
+    request=$(cat)
+    token=$(jq -er 'select(.query=="forest" and .pageSize==25) | .pageToken' <<<"$request")
+    if [[ -z $token ]]; then
+      echo '{"messages":[{"id":"r1","sender":"Avery","subject":"Forest walk","body":"First","date":"2026-12-23"}],"nextPageToken":"abc+123=","estimate":2}'
+      touch "$HOME/first-page"
+    elif [[ $token == "abc+123=" ]]; then
+      echo '{"messages":[{"id":"r1","sender":"Avery","subject":"Forest walk","body":"First","date":"2026-12-23"},{"id":"r2","sender":"Morgan","subject":"Forest map","body":"Second","date":"2026-12-22"}],"nextPageToken":"","estimate":2}'
+      touch "$HOME/last-page"
+    else exit 2; fi ;;
   'gmail --account reader@example.test move a1 Label_7 ') [[ $# == 7 && -z $7 ]] || exit 2; touch "$HOME/moved"; echo '{"ok":true,"id":"a1"}' ;;
   'gmail --account reader@example.test labels') echo '{"labels":[{"id":"Label_7","name":"Receipts"},{"id":"Label_9","name":"Receipts/Hotel"}]}' ;;
   'gmail --account reader@example.test create-label Work plans') [[ $# == 5 ]] && touch "$HOME/created"; echo '{"id":"Label_8","name":"Work plans"}' ;;
   'gmail --account reader@example.test disconnect CONFIRM') touch "$HOME/signed-out"; echo '{"disconnected":true}' ;;
   'gmail --account reader@example.test send-as'|'jmap send-as') echo '[{"email":"writer@example.test","displayName":"Studio","replyToAddress":"replies@example.test"}]' ;;
+  'gmail --account reader@example.test read b') sleep 1.4; touch "$HOME/read-b" ;;
   'gmail --account reader@example.test archive b'|'gmail --account reader@example.test unarchive b') echo "$*" >> "$HOME/actions" ;;
   'gmail --account reader@example.test archive c') exit 6 ;;
   'graph mailboxes'|'jmap mailboxes') echo '{"mailboxes":[{"id":"plan=7","kind":"folder","name":"Planning","folder":"Graph folder plan=7"}]}' ;;
@@ -142,6 +170,10 @@ kill -0 "$pid"
 export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
+        calendar-login)
+            [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 250 -k c -s 1200 -d 55 "reader@example.test" -s 250 -M ctrl -k Return -m ctrl -s 1800
+            [[ $(cat "$tmp/calendar-grant") == reader@example.test ]] ;;
         actions) wtype -s 180 -M shift -k F10 -m shift -s 300 ;;
         empty-review) wtype -s 180 -k c -s 300 -d 65 "mail@example.test" -k Tab -s 160 "Empty" -k Tab -s 150 -M ctrl -k Return -m ctrl -s 350 -M ctrl -k s -m ctrl -s 450 ;;
         all-refresh)
@@ -152,6 +184,15 @@ for k in "${@:2}"; do
                 sleep .2
             done ;;
         second-profile) wtype -s 200 -M alt -k 2 -m alt -s 400 ;;
+        zoom-restart)
+            wtype -s 200 -M ctrl -k equal -m ctrl -s 450
+            jq -e ".bodyPercent == 110" "$tmp/mail.json.settings"
+            kill -KILL "$pid"; wait "$pid" 2>/dev/null || true
+            ./bloodmail "$tmp/mail.json" &
+            pid=$!
+            sleep 1
+            wtype -s 200 -M ctrl -k equal -m ctrl -s 450
+            jq -e ".bodyPercent == 120" "$tmp/mail.json.settings" ;;
         preferences) wtype -s 200 -M ctrl -M shift -k comma -m shift -m ctrl -s 300 ;;
         light) wtype -s 150 -k 3 -s 300; jq -e ' .appearance=="Light"' "$tmp/mail.json.settings" ;;
         suggest-servers) wtype -s 150 -d 45 "alex@icloud.com" -s 180 -M alt -k s -m alt -s 400 ;;
@@ -269,7 +310,12 @@ MOCK
             fi ;;
         batch)
             wtype -s 160 -k j -s 140 -k x -s 140 -k j -s 140 -k x -s 140 -k e -s 2300
-            jq -e '.messages[1].folder=="Archive" and .messages[2].folder=="Inbox" and .reverse.items[0].verb=="unarchive"' "$tmp/mail.json" ;;
+            for i in {1..60}; do
+                if jq -e '.messages[1].folder=="Archive"' "$tmp/mail.json" >/dev/null; then break; fi
+                sleep .15
+            done
+            test -e "$HOME/read-b"
+            jq -e '.messages[1].unread==false and .messages[1].folder=="Archive" and .messages[2].folder=="Inbox" and .reverse.items[0].verb=="unarchive"' "$tmp/mail.json" ;;
         undo-restart)
             kill -KILL "$pid"
             wait "$pid" 2>/dev/null || true
@@ -307,6 +353,21 @@ MOCK
         format) wtype -s 180 -M alt -k f -m alt -s 250 ;;
         edit-wrap) wtype -s 150 -k Left -s 150 -d 55 "!" -s 250 ;;
         undo-edit) wtype -s 150 -M ctrl -k z -m ctrl -s 350 ;;
+        search-pages)
+            wtype -s 280 -k slash -s 350 -d 100 forest -s 350 -M ctrl -k Return -m ctrl -s 2200
+            if [[ ! -e $HOME/first-page ]]; then grim "$1"; exit 1; fi
+            jq -e 'any(.messages[]; .id=="r1")' "$tmp/mail.json"
+            wtype -s 250 -M ctrl -k Return -m ctrl -s 2100
+            if [[ ! -e $HOME/last-page ]]; then grim "$1"; exit 1; fi ;;
+        range-copy)
+            keys=()
+            for _ in {1..9}; do keys+=(-k Left -s 75); done
+            wtype -s 250 -M shift "${keys[@]}" -m shift -s 450 -M ctrl -k c -m ctrl -s 650 -d 50 x -s 700
+            timeout 3 wl-paste -n >"$tmp/selected"
+            printf 'st\nSecond' >"$tmp/expected"
+            cmp "$tmp/selected" "$tmp/expected" ;;
+        body-all)
+            wtype -s 300 -M ctrl -k a -m ctrl -s 400 -d 60 Replaced -s 550 ;;
         paste-body)
             printf 'Hello\n\n世界 from the clipboard' | wl-copy --paste-once
             wtype -s 250 -k c -s 220 -k Tab -s 100 -k Tab -s 250 -M ctrl -k v -m ctrl -s 550 ;;

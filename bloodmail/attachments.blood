@@ -87,11 +87,11 @@ fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.s
     s.attachments.job = job
     s.attachments.operation = operation.clone()
     s.attachments.started = std.time.wall_ns() / 1000000000
-    s.attachments.notice = if operation == "inspect" { "Loading attachments..." } else { "Saving attachment..." }
+    s.attachments.notice = if operation == "inspect" || operation == "reader-list" { "Loading attachments..." } else { "Saving attachment..." }
     true
 }
 
-fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock,std.sys.Fs } {
     match move msg {
         .InlineImages => { if !preview_open_inline(mut s) { s.attachments.notice = "Inline images unavailable." } }
         .Open => {
@@ -127,7 +127,7 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
                 s.attachments.notice=""
             } else {
                 s.attachments.responseIndex=.Some(i)
-                s.attachments.responseNote="No unique supported BloodCal event was found. Review this invitation in your calendar."
+                s.attachments.responseNote="No unique supported Google event was found. Review this invitation in your calendar."
             }
         }
         .InviteAnswer(answer) => {
@@ -145,6 +145,21 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
                 s.attachments.review=.None
                 s.attachments.responseIndex=.Some(review.index)
                 s.attachments.responseNote="The calendar event changed or is unavailable. Find it again before responding."
+                return
+            }
+            if google_calendar_id(review.event.sourceId).is_some() {
+                let .Some(job)=google_calendar_event_job(review.event,"respond") else {
+                    s.attachments.notice="Cannot identify this Google event."
+                    return
+                }
+                job.answer=review.answer.clone()
+                let identity="${s.attachments.account}\n${s.attachments.identity}"
+                if google_calendar_start(mut s,job,"invite",review.index,identity) {
+                    s.attachments.review=.None
+                    s.attachments.responseIndex=.Some(review.index)
+                    s.attachments.uncertain=true
+                    s.attachments.responseNote="Sending your response to Google Calendar..."
+                } else {s.attachments.notice="Google Calendar is busy or unavailable."}
                 return
             }
             let confirmed=invite_respond(review)
@@ -175,7 +190,7 @@ fn poll_attachments(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     let ok = try { std.sys.Fs.exists(ready)? } catch { _ => false }
     let bad = try { std.sys.Fs.exists(failed)? } catch { _ => false }
     if !ok && !bad && std.time.wall_ns() / 1000000000 - s.attachments.started < 240 { return }
-    if ok && s.attachments.operation == "inspect" {
+    if ok && (s.attachments.operation == "inspect" || s.attachments.operation == "reader-list") {
         let result = try {
             let data = std.sys.Fs.read_regular_bounded_nofollow(ready, 1048576)?
             std.json.decode<AttachmentResult>(data.to_str()?)?

@@ -299,17 +299,24 @@ fn toggle_branch(mut s:State,key:str) {
     s.folded=move next
 }
 
-fn gmail_tree(s:State) -> Vec<ProviderMailbox> {
-    let result=Vec.new<ProviderMailbox>()
+fn gmail_branches(s:State) -> Vec<MailboxRailRow> {
+    let result=Vec.new<MailboxRailRow>()
     let account=search_source(s)
     if !account.starts_with("gmail:") {return result}
     for index in s.mail.indexes {
         if index.account!=account {continue}
         let hidden=""
-        for item in index.boxes {
+        for i in 0..index.boxes.len() {
+            let item=index.boxes[i]
             if !hidden.is_empty() && item.name.starts_with(hidden) {continue}
-            hidden=if s.folded.contains(item.folder) {"${item.name}/"} else {""}
-            result.push(item.clone())
+            let prefix="${item.name}/"
+            let parent=i+1<index.boxes.len() && index.boxes[i+1].name.starts_with(prefix)
+            let open= !s.folded.contains(item.folder)
+            hidden=if parent && !open {prefix.clone()} else {""}
+            let parts=item.name.split("/")
+            let depth=parts.len()-1
+            result.push(MailboxRailRow {key:item.folder.clone(),folder:item.folder.clone(),name:parts[depth].clone(),
+                depth,hasChildren:parent,expanded:open,selectable:true})
         }
     }
     result
@@ -324,9 +331,11 @@ test "collapsing Gmail labels leaves siblings, selection and other accounts inta
     let s=State {theme:dark_palette(),path:"",account:account.clone(),mail:Mailbox {indexes:[FolderIndex {account:account.clone(),boxes}]}}
     let key=gmail_box(account,"Work")
     toggle_branch(mut s,key)
-    assert gmail_tree(s).len()==2 && gmail_tree(s)[1].name=="Workshop" && s.folder=="Inbox"
+    assert gmail_branches(s)[0].hasChildren && !gmail_branches(s)[0].expanded
+    assert gmail_branches(s).len()==2 && gmail_branches(s)[1].name=="Workshop" && s.folder=="Inbox"
     toggle_branch(mut s,key)
-    assert gmail_tree(s).len()==4
+    assert gmail_branches(s)[0].expanded && gmail_branches(s)[1].depth==1
+    assert gmail_branches(s).len()==4
     let letter=Letter {account:account.clone(),sender:"",id:"m",subject:"",body:"",labelIds:["Work"]}
     assert folder_match(letter,key)
     assert !folder_match(letter,gmail_box("gmail:two@example.test","Work"))

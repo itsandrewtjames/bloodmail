@@ -134,3 +134,31 @@ if "$tmp/run-linux" hey sync; then exit 1; fi
 "$tmp/worker" 704 login hey
 "$tmp/run-linux" hey sync >/dev/null
 echo "HEY profile binding and shared CLI sign-out checks passed."
+if BLOODMAIL_CLI_HEY_ACCOUNT=other@example.test "$tmp/run-linux" hey sync; then exit 1; fi
+BLOODMAIL_CLI_HEY_ACCOUNT=reader@example.test "$tmp/run-linux" hey sync >/dev/null
+mkdir -p "$tmp/gcal"
+cat >"$tmp/gcal/bloodmail-gcal" <<'MOCK'
+#!/bin/bash
+set -eu
+case $1 in
+    accounts) if [[ -f $HOME/linked ]]; then jq -n --arg user "$(cat "$HOME/linked")" '{accounts:[$user]}'; else echo '{"accounts":[]}'; fi ;;
+    setup) [[ $2 == "$HOME/calendar client.json" ]] && touch "$HOME/calendar-configured" ;;
+    login) test -e "$HOME/calendar-configured"; [[ $2 == reader@example.test ]]; printf '%s' "$2" >"$HOME/linked" ;;
+    logout) [[ $(cat "$HOME/linked") == "$2" ]]; mv "$HOME/linked" "$HOME/local-signout"; echo '{"disconnected":true,"revoked":false}' ;;
+    *) exit 1 ;;
+esac
+MOCK
+chmod +x "$tmp/gcal/bloodmail-gcal"
+touch "$HOME/calendar client.json"
+"$tmp/worker" 710 calendar-accounts calendar
+jq -e '.accounts==[]' "$dir/job-710.ready"
+jq -n --arg client "$HOME/calendar client.json" '{client:$client,email:"reader@example.test"}' >"$dir/job-711.request"
+"$tmp/worker" 711 calendar-login calendar
+jq -e '.accounts==["reader@example.test"]' "$dir/job-711.ready"
+echo '{"email":"reader@example.test","client":""}' >"$dir/job-712.request"
+"$tmp/worker" 712 calendar-logout calendar
+jq -e '.accounts==[] and .revoked==false' "$dir/job-712.ready"
+echo '{"email":"--invalid","client":""}' >"$dir/job-713.request"
+if "$tmp/worker" 713 calendar-login calendar; then exit 1; fi
+test -f "$dir/job-713.failed"
+echo "Isolated Google Calendar setup and incomplete revocation checks passed."

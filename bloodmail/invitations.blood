@@ -113,10 +113,15 @@ fn invite_instant(raw: str, zone: str) -> Option<i64> needs { std.sys.Process } 
 
 fn invite_matches(event: AttachmentEvent, account: str, row: MonthEvent, instant: Option<i64>) -> bool {
     if !invite_eligible(event,account) || row.title!=event.summary || row.location!=event.location ||
-        row.description!=event.description || row.recurring || !row.sourceId.starts_with("google:") || (!row.uid.is_empty() && row.uid!=event.uid) {return false}
-    let parts=row.sourceId.split(":")
-    if parts.len()!=5 || lower(parts[1])!=lower(invite_escape(invite_account(account))) ||
-        parts[2].is_empty() || parts[3].is_empty() || parts[4].is_empty() {return false}
+        row.description!=event.description || row.recurring || (!row.uid.is_empty() && row.uid!=event.uid) {return false}
+    if google_calendar_id(row.sourceId) is .Some(id) {
+        if lower(id.account)!=invite_account(account) || row.uid!=event.uid ||
+            lower(row.organizer)!=invite_address(event.organizer) || !row.canReply {return false}
+    } else {
+        let parts=row.sourceId.split(":")
+        if parts.len()!=5 || parts[0]!="google" || lower(parts[1])!=lower(invite_escape(invite_account(account))) ||
+            parts[2].is_empty() || parts[3].is_empty() || parts[4].is_empty() {return false}
+    }
     let .Some(start)=invite_wall(event.start) else {return false}
     let .Some(end)=invite_wall(event.end) else {return false}
     if end<=start {return false}
@@ -157,23 +162,33 @@ fn invite_identity_note(row: MonthEvent) -> str {
     else {"The invitation UID matches the calendar event."}
 }
 
-fn invite_find(event: AttachmentEvent, account: str) -> Option<MonthEvent> needs { std.sys.Process } {
+fn invite_find(event: AttachmentEvent, account: str) -> Option<MonthEvent> needs { std.sys.Process,std.sys.Fs,std.sys.Env } {
     if !invite_eligible(event,account) {return .None}
     let .Some(_) = invite_wall(event.start) else {return .None}
     let date=try {std.time.parse_date("${event.start[0..4]}-${event.start[4..6]}-${event.start[6..8]}")?} catch { _ => return .None }
     let instant=if event.start.len()==8 || (event.timezone.is_empty() && event.start.len()==15) {
         Option<i64>.None
     } else {invite_instant(event.start,event.timezone)}
-    let data=calendar_call(["events","list","--from",std.time.format_date(std.time.add_days(date,-1)),
-        "--to",std.time.format_date(std.time.add_days(date,1))])
-    let .Some(raw)=data else {return .None}
-    let rows=try {std.json.decode<Vec<MonthEvent>>(raw)?} catch { _ => return .None }
+    let rows=Vec.new<MonthEvent>()
+    let accounts=google_calendar_accounts()
+    if calendar_call(["events","list","--from",std.time.format_date(std.time.add_days(date,-1)),
+        "--to",std.time.format_date(std.time.add_days(date,1))]) is .Some(raw) {
+        let legacy=try {std.json.decode<Vec<MonthEvent>>(raw)?} catch { _ => [] }
+        for row in legacy {if !google_calendar_replaces(row,accounts) {rows.push(row.clone())}}
+    }
+    if google_calendar_read_cache() is .Some(cache) {
+        for row in cache.rows {
+            let .Some(id)=google_calendar_id(row.sourceId) else {continue}
+            for connected in accounts {if lower(connected)==lower(id.account) {rows.push(row.clone());break}}
+        }
+    }
     invite_unique(rows,event,account,instant)
 }
 
-fn invite_current(review: InviteReview, event: AttachmentEvent, account: str) -> bool needs { std.sys.Process } {
+fn invite_current(review: InviteReview, event: AttachmentEvent, account: str) -> bool needs { std.sys.Process,std.sys.Fs,std.sys.Env } {
     let .Some(found)=invite_find(event,account) else {return false}
     if !calendar_same_row(found,review.event) {return false}
+    if google_calendar_id(found.sourceId).is_some() {return true}
     let data=calendar_call(["events","show",review.event.sourceId.clone()])
     let .Some(raw)=data else {return false}
     let current=try {std.json.decode<MonthEvent>(raw)?} catch { _ => return false }

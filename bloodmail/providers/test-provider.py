@@ -491,6 +491,22 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
                 self.assertNotEqual(self.run_cli(["jmap", "attachment", "m1", "p2", str(destination)], env).returncode, 0)
                 self.assertEqual(destination.read_bytes(), server.blobs["blob-a"])
+                large = b"x" * (16 * 1024 * 1024 + 1)
+                server.blobs["blob-large"] = large
+                server.parts.append({"partId":"p-large", "blobId":"blob-large", "name":"large.bin",
+                                     "type":"application/octet-stream", "size":len(large)})
+                large_path = pathlib.Path(tmp) / "large.bin"
+                result = self.run_cli(["jmap", "attachment", "m1", "p-large", str(large_path)], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(large_path.read_bytes(), large)
+                server.parts[-1]["size"] = 32 * 1024 * 1024 + 1
+                server.calls.clear()
+                rejected_path = pathlib.Path(tmp) / "rejected.bin"
+                self.assertNotEqual(self.run_cli(["jmap", "attachment", "m1", "p-large", str(rejected_path)], env).returncode, 0)
+                self.assertFalse(rejected_path.exists())
+                self.assertFalse(any(isinstance(call, tuple) and call[0].startswith("/blob/") for call in server.calls))
+                server.parts.pop()
+                del server.blobs["blob-large"]
                 result = self.run_cli(["jmap", "invitation", "m1"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)["events"][0]["summary"], "Project review")
@@ -798,6 +814,11 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 self.assertEqual(result.returncode, 4, result.stderr)
             self.assertEqual([json.loads(line)["args"] for line in calls.read_text().splitlines()],
                              [["accounts", "list", "--json"]] * 4)
+            calls.unlink()
+            for action, message_id in [("star", "12:34"), ("archive", "12:34"), ("unspam", "12:34"),
+                                       ("read", "12:bad"), ("trash", "12:34:56")]:
+                self.assertEqual(self.run_cli(["hey", "action", action, message_id], env).returncode, 2)
+            self.assertFalse(calls.exists())
             result = self.run_cli(["hey", "profile"], env)
             self.assertEqual(json.loads(result.stdout), {"email":"other@example.org"})
 

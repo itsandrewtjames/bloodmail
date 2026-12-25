@@ -172,6 +172,15 @@ def fake_curl():
     elif "/messages?" in url:
         if os.environ.get("MOCK_LIST_DRAFTS"):
             result = {"messages": [{"id": item["message"]["id"]} for item in draft_store().values()]}
+        elif os.environ.get("MOCK_SEARCH_PAGE"):
+            second = "pageToken=" in url
+            result = {"messages": [{"id": "m2" if second else "m1"}], "resultSizeEstimate": 4}
+            if not second or os.environ.get("MOCK_PAGE_LOOP"):
+                result["nextPageToken"] = "page+2"
+            if os.environ.get("MOCK_PAGE_UNSAFE"):
+                result["nextPageToken"] = "unsafe\nheader"
+            if os.environ.get("MOCK_PAGE_DUPLICATE"):
+                result["messages"].append(result["messages"][0])
         elif "pageToken=" in url:
             result = {"messages": [{"id": "m2"}]}
         else:
@@ -568,6 +577,34 @@ class ProviderTest(unittest.TestCase):
         self.assertTrue(result["keyringCleared"])
         self.assertFalse(account.exists())
         self.assertEqual(list((self.root / "keyring").iterdir()), [])
+
+    def test_search_page_fetches_only_requested_page_and_rejects_bad_tokens(self):
+        self.connect()
+        self.env["MOCK_SEARCH_PAGE"] = "1"
+        query = "from:alice subject:世界 & invoice"
+        request = {"query": query, "pageToken": "", "pageSize": 2}
+        start = len(self.requests())
+        first = json.loads(self.cli("--account", "me@example.com", "search-page", data=json.dumps(request)).stdout)
+        self.assertEqual([m["id"] for m in first["messages"]], ["m1"])
+        self.assertEqual((first["nextPageToken"], first["estimate"]), ("page+2", 4))
+        calls = self.requests()[start:]
+        listings = [urllib.parse.parse_qs(urllib.parse.urlsplit(r["url"]).query)
+                    for r in calls if "/messages?" in r["url"]]
+        self.assertEqual(listings, [{"maxResults": ["2"], "q": [query]}])
+        second = json.loads(self.cli("--account", "me@example.com", "search-page",
+                                     data=json.dumps(dict(request, pageToken=first["nextPageToken"]))).stdout)
+        self.assertEqual([m["id"] for m in second["messages"]], ["m2"])
+        self.assertEqual(second["nextPageToken"], "")
+        self.assertTrue(any("pageToken=page%2B2" in r["url"] for r in self.requests()))
+        for flag in ("MOCK_PAGE_LOOP", "MOCK_PAGE_UNSAFE", "MOCK_PAGE_DUPLICATE"):
+            self.env[flag] = "1"
+            self.cli("search-page", data=json.dumps(dict(request, pageToken="page+2")), ok=False)
+            del self.env[flag]
+        before = len(self.requests())
+        for invalid in (dict(request, pageSize=0), dict(request, pageSize=101),
+                        dict(request, query="\ninvalid"), dict(request, pageToken="bad token")):
+            self.cli("search-page", data=json.dumps(invalid), ok=False)
+        self.assertEqual(len(self.requests()), before)
 
     def test_accounts_search_drafts_and_attachments(self):
         self.connect()

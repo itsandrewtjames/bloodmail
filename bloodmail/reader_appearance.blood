@@ -1,0 +1,58 @@
+namespace bloodmail
+
+struct SenderStyle {
+    align:str="left"
+    foreground:Option<ui.Color>=.None
+    background:Option<ui.Color>=.None
+}
+
+fn sender_style(tag:str,parent:SenderStyle) -> SenderStyle {
+    let style=parent.clone()
+    let align=mail_attr(tag,"align") ?? ""
+    let fg=mail_attr(tag,"color") ?? ""
+    let bg=mail_attr(tag,"bgcolor") ?? ""
+    if mail_attr(tag,"style") is .Some(css) {
+        for entry in css.split(";") {
+            let spec=entry.split(":")
+            if spec.len()!=2 {continue}
+            let property=lower(spec[0].trim())
+            if property=="text-align" {align=spec[1].trim().clone()}
+            if property=="color" {fg=spec[1].trim().clone()}
+            if property=="background-color" || property=="background" {bg=spec[1].trim().clone()}
+        }
+    }
+    let side=lower(align)
+    if side=="left" || side=="center" || side=="right" {style.align=side}
+    if fg.len()==7 && hex_color("'${fg}'") is .Some(c) {style.foreground=.Some(c)}
+    if bg.len()==7 && hex_color("'${bg}'") is .Some(c) {style.background=.Some(c)}
+    style
+}
+
+fn sender_contrast(fg:ui.Color,bg:ui.Color) -> bool {
+    let a=0.2126*fg.r+0.7152*fg.g+0.0722*fg.b+0.05
+    let b=0.2126*bg.r+0.7152*bg.g+0.0722*bg.b+0.05
+    a>=4.5*b || b>=4.5*a
+}
+
+fn reading_mode(name:str) -> str {
+    if name=="Original" || name=="Plain text" {name.clone()} else {"Reader"}
+}
+
+fn reading_modes(mut v:ui.View<Msg>,mode:str,btn:ui.StyleId,selected:ui.StyleId) {
+    v.row("reading",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+        for option in ["Reader","Original","Plain text"] {
+            v.button_box(option,option,.Fill,.Hug,if option==mode {selected} else {btn},.ReadMode(option.clone()))
+        }
+    }
+}
+
+test "original mode restores nested alignment and colors without fetching CSS" {
+    let html="<div align='right'><h2 style='text-align:center;color:#112233;background-color:#ffffff'>Welcome</h2><p>More</p></div><p>End</p>"
+    let rows=styled_blocks(html,true)
+    assert rows.len()==3 && rows[0].sender.align=="center" && rows[1].sender.align=="right" && rows[2].sender.align=="left"
+    assert rows[0].sender.foreground.is_some() && rows[0].sender.background.is_some()
+    assert rows[1].sender.foreground.is_none() && mail_blocks(html)[0].sender.align=="left"
+    assert sender_style("div style='background:url(https://example.test)'",SenderStyle {}).background.is_none()
+    assert !sender_contrast(ui.Color.srgb(255,255,255,1.0),ui.Color.srgb(253,253,253,1.0))
+    assert reading_mode("bad")=="Reader"
+}

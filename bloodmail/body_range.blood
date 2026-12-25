@@ -1,0 +1,138 @@
+namespace bloodmail
+
+// Offsets use the UTF-8 bytes of body_text, including one LF per hard break.
+struct BodyRange {
+    first:u64=0
+    last:u64=0
+    selection:ui.FieldSelection=ui.FieldSelection {}
+}
+
+fn body_start(s:State,index:u64) -> u64 {
+    let offset=0u64
+    for i in 0..index {offset+=s.lines[i].value.len()+1}
+    offset
+}
+
+fn clear_range(mut s:State) {
+    if s.range.first!=s.range.last {
+        for i in 0..s.lines.len() {
+            let caret=s.lines[i].selection.caret
+            s.lines[i].select(caret,caret)
+        }
+        s.range=BodyRange {}
+    }
+}
+
+fn project_range(mut s:State,anchor:u64,caret:u64) {
+    let start=0u64
+    let origin=0u64
+    for i in 0..s.lines.len() {
+        let end=start+s.lines[i].value.len()
+        if anchor>=start && anchor<=end {origin=i}
+        if caret>=start && caret<=end {s.line=i}
+        let local_a=std.num.clamp(anchor,start,end)-start
+        let local_b=std.num.clamp(caret,start,end)-start
+        s.lines[i].select(local_a,local_b)
+        start=end+1
+    }
+    s.range=BodyRange {first:std.num.min(origin,s.line),last:std.num.max(origin,s.line),
+        selection:ui.FieldSelection {anchor,caret}}
+}
+
+fn replace_range(mut s:State,text:str) {
+    let range=s.range
+    let first=range.first
+    let last=range.last
+    let before=s.lines.clone()
+    let styles=s.styles.clone()
+    let origin=s.line
+    let left=range.selection.start()-body_start(s,first)
+    let right=range.selection.end()-body_start(s,last)
+    let prefix=s.lines[first].value[0..left].clone()
+    let suffix=s.lines[last].value[right..].clone()
+    let chunks=text.replace("\r\n","\n").replace("\r","\n").replace(" ","\n").replace(" ","\n").split("\n")
+    let fields=Vec.new<ui.TextField>()
+    let formats=Vec.new<str>()
+    for i in 0..s.lines.len() {
+        if i<first || i>last {
+            fields.push(s.lines[i].clone())
+            formats.push(styles[i].clone())
+        } else if i==first {
+            for j in 0..chunks.len() {
+                let f=ui.TextField {}
+                let head=if j==0 {prefix.clone()} else {""}
+                let tail=if j+1==chunks.len() {suffix.clone()} else {""}
+                f.set("${head}${chunks[j]}${tail}")
+                let pos=f.value.len()-tail.len()
+                f.select(pos,pos)
+                fields.push(move f)
+                formats.push(if j==0 {styles[first].clone()} else {"Normal"})
+            }
+        }
+    }
+    s.lines=move fields
+    s.styles=move formats
+    s.line=first+chunks.len()-1
+    s.range=BodyRange {}
+    s.pasted=.Some(ParagraphPaste {before:move before,styles:move styles,start:origin,finish:s.line,after:body_text(s),range})
+    s.dirty=true
+}
+
+fn across_paragraphs(mut s:State,index:u64,offset:u64,c:ui.FieldChange) -> bool {
+    if index>=s.lines.len() {return false}
+    let f=s.lines[index].clone()
+    if c.basis is .Some(rev) && rev!=f.rev {return true}
+    if offset>f.value.len() || c.selection.end()>f.value.len()-offset {return true}
+    let active=s.range.first!=s.range.last && index==s.line
+    let local=paragraph_selection(f,offset,c)
+    if c.operation is .Select && c.text.starts_with("paragraph-nav:") && s.lines.len()>1 {
+        let start=body_start(s,index)
+        let sel=if active {s.range.selection} else {ui.FieldSelection {anchor:start+local.anchor,caret:start+local.caret}}
+        let full=ui.TextField {value:body_text(s),selection:sel}
+        if c.text.starts_with("paragraph-nav:line:") {
+            let end=if c.text.contains(":right:") {start+f.value.len()} else {start}
+            project_range(mut s,if c.text.ends_with(":shift") {sel.anchor} else {end},end)
+        } else if paragraph_navigate(mut full,sel,c.text) {
+            project_range(mut s,full.selection.anchor,full.selection.caret)
+        }
+        return true
+    }
+    if active {
+        if c.operation is .Type || c.operation is .Commit || c.operation is .Paste {replace_range(mut s,c.text);return true}
+        if c.operation is .Backspace || c.operation is .ForwardDelete || c.operation is .Cut {replace_range(mut s,"");return true}
+    }
+    clear_range(mut s)
+    if local.empty() && ((c.operation is .Backspace && local.caret==0 && index>0) ||
+       (c.operation is .ForwardDelete && local.caret==f.value.len() && index+1<s.lines.len())) {
+        let point=body_start(s,index)+local.caret
+        project_range(mut s,if c.operation is .Backspace {point-1} else {point+1},point)
+        replace_range(mut s,"")
+        return true
+    }
+    false
+}
+
+test "multi-paragraph edits replace across UTF-8 boundaries and undo without losing styles" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    body_set(mut s,"One\n\n雪 sky\nLast")
+    s.styles[2]="Bold"
+    project_range(mut s,8,2)
+    assert s.line==0 && s.range.last==2 && s.lines[2].selection.end()==3
+    replace_range(mut s,"ce\nBlue")
+    assert body_text(s)=="Once\nBlue sky\nLast" && s.line==1
+    assert paste_paragraphs(mut s,1,0,ui.FieldChange {operation:.Undo,selection:s.lines[1].selection})
+    assert body_text(s)=="One\n\n雪 sky\nLast" && s.styles[2]=="Bold" && s.range.last==2
+    replace_range(mut s,"")
+    assert body_text(s)=="On sky\nLast"
+}
+
+test "arrow navigation and backspace cross a hard break" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    body_set(mut s,"First\nSecond")
+    let start=ui.FieldSelection {}
+    assert across_paragraphs(mut s,1,0,ui.FieldChange {operation:.Select,selection:start,text:"paragraph-nav:grapheme:left:shift"})
+    assert s.line==0 && s.range.selection.start()==5 && s.range.selection.end()==6
+    clear_range(mut s)
+    assert across_paragraphs(mut s,1,0,ui.FieldChange {operation:.Backspace,selection:start})
+    assert body_text(s)=="FirstSecond" && s.lines[0].selection.caret==5
+}

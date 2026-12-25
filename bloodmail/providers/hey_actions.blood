@@ -1,0 +1,43 @@
+namespace bloodmail_provider
+
+// The CLI acts on the posting, while our identity also retains the topic.
+fn hey_action_args(action:str,id:str) -> Option<Vec<str>> {
+    let ids=id.split(":")
+    if ids.len()!=2 || !hey_number(ids[0]) || !hey_number(ids[1]) {return .None}
+    let verb=match action {
+        "read" => "seen"
+        "unread" => "unseen"
+        "trash" => "trash"
+        "spam" => "spam"
+        "restore" => "move"
+        _ => ""
+    }
+    if verb.is_empty() {return .None}
+    let args=Vec.new<str>()
+    args.push(verb)
+    args.push(ids[0].clone())
+    if action=="restore" {args.push("--to");args.push("imbox")}
+    args.push("--json")
+    .Some(args)
+}
+
+fn hey_action(action:str,id:str) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let .Some(args)=hey_action_args(action,id) else {return 2}
+    if hey_read(args).is_some() {return applied()}
+    unconfirmed()
+}
+
+test "HEY actions accept only the five supported verbs and posting-topic identities" {
+    assert (hey_action_args("read","12:34") ?? [])[0]=="seen"
+    assert (hey_action_args("unread","12:34") ?? [])[0]=="unseen"
+    assert (hey_action_args("trash","12:34") ?? [])[0]=="trash"
+    assert (hey_action_args("spam","12:34") ?? [])[0]=="spam"
+    let .Some(restore)=hey_action_args("restore","12:34") else {assert false;return}
+    assert restore==["move","12","--to","imbox","--json"]
+    for action in ["star","unstar","archive","unspam","later","aside","label:12"] {
+        assert hey_action_args(action,"12:34").is_none()
+    }
+    for id in ["12","12:",":34","12:34:56","--help:34","12:3\n","１２:34"] {
+        assert hey_action_args("trash",id).is_none()
+    }
+}

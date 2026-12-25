@@ -23,6 +23,7 @@ if [[ $account == *:* && $kind != gmail ]]; then
     [[ $account =~ ^(imap|jmap|graph|outlook):[a-f0-9]{16,32}$ ]] || exit 2
 fi
 case "$account" in
+    calendar) [[ $2 == calendar-accounts || $2 == calendar-login || $2 == calendar-logout ]] || exit 2 ;;
     application) [[ $2 == check-release ]] || exit 2 ;;
     gmail) [[ $2 == login ]] || exit 2; provider=(./run-linux gmail) ;;
     imap|imap:*|outlook|outlook:*|jmap|jmap:*|graph|graph:*|hey) provider=(./run-linux "$account") ;;
@@ -30,6 +31,28 @@ case "$account" in
     *) exit 2 ;;
 esac
 case "$2" in
+    calendar-accounts|calendar-login|calendar-logout)
+        [[ $account == calendar ]] || exit 2
+        revoked=true
+        if [[ $2 != calendar-accounts ]]; then
+            email=$(jq -er '.email | select(type=="string" and test("^[^- @[:cntrl:]][^ @[:cntrl:]]*@[^ @[:cntrl:]]+$"))' "$path.request")
+            if [[ $2 == calendar-login ]]; then
+                client=$(jq -er '.client|select(type=="string" and (test("[[:cntrl:]]")|not))' "$path.request")
+                if [[ -n $client ]]; then
+                    [[ $client == /* && -f $client ]] || exit 2
+                    ./gcal/bloodmail-gcal setup "$client"
+                fi
+                ./gcal/bloodmail-gcal login "$email"
+            else
+                result=$(./gcal/bloodmail-gcal logout "$email")
+                jq -e '.disconnected==true' <<<"$result" >/dev/null
+                if ! jq -e '.revoked==true' <<<"$result" >/dev/null; then revoked=false; fi
+            fi
+            rm -f "$path.request"
+        fi
+        ./gcal/bloodmail-gcal accounts | jq -sce --argjson revoked "$revoked" '
+            select(length==1) | .[0] | select(.accounts|type=="array" and all(.[];type=="string")) |
+            {accounts:[.accounts[]|ascii_downcase],revoked:$revoked}' >"$path.tmp" ;;
     check-release)
         [[ $account == application ]] || exit 2
         curl -q --proto '=https' --fail --silent --max-time 8 --max-filesize 2097152 \
@@ -187,6 +210,22 @@ case "$2" in
     folders)
         [[ $account == hey || $kind == graph || $kind == jmap || $kind == imap || $kind == outlook ]] || exit 2
         "${provider[@]}" mailboxes >"$path.tmp" ;;
+    search-page)
+        [[ $account == gmail:*@* && -s $path.request ]] || exit 2
+        request=$(jq -ce 'select(type=="object" and ((keys - ["query","pageToken","pageSize"])|length)==0) |
+            select((.query|type)=="string" and (.query|length)>0 and (.query|length)<=8192 and
+                   (.query|test("[[:cntrl:]]")|not) and (.pageToken|type)=="string" and
+                   (.pageToken|length)<=8192 and (.pageToken|test("^[!-~]*$") and (test("[[:cntrl:]]")|not)) and
+                   (.pageSize|type)=="number" and .pageSize>=1 and .pageSize<=100 and (.pageSize|floor)==.pageSize)
+        ' "$path.request")
+        printf '%s\n' "$request" | "${provider[@]}" search-page | jq -sce --arg account "$account" '
+            select(length==1) | .[0] |
+            select((.messages|type)=="array" and (.nextPageToken|type)=="string" and (.estimate|type)=="number") |
+            select(all(.messages[]; (.id|type)=="string" and .id!="")) |
+            .messages |= map(del(.localFiles,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) |
+              .account=$account | if (.date|test("^[0-9]{13}$")) then .date=(.date|tonumber / 1000|strflocaltime("%Y-%m-%d %H:%M")) else . end)
+        ' >"$path.tmp"
+        rm -f "$path.request" ;;
     sync-box|hey-box-*|search|sync|sync-drafts|sync-sent|sync-spam|sync-trash|sync-starred|sync-archive|sync-all)
         args=(sync)
         if [[ $2 == sync-box ]]; then
@@ -233,7 +272,16 @@ case "$2" in
                 graph|graph:*|jmap|jmap:*|hey) action=("$source" action) ;;
                 *) continue ;;
             esac
-            if [[ ${source%%:*} =~ ^(imap|outlook)$ && $verb =~ ^(archive|restore|trash|spam|unspam)$ ]]; then
+            if [[ $source == hey ]]; then
+                [[ $verb =~ ^(read|unread|trash|restore|spam)$ && $id =~ ^[0-9]{1,32}:[0-9]{1,32}$ ]] || continue
+                status=0
+                result=$(./run-linux "${action[@]}" "$verb" "$id" </dev/null) || status=$?
+                if ((status==0)) && jq -e 'select(.applied==true)' <<<"$result" >/dev/null 2>&1; then
+                    done_ids+=("$index")
+                elif ((status!=2 && status!=4)); then
+                    uncertain+=("$index")
+                fi
+            elif [[ ${source%%:*} =~ ^(imap|outlook)$ && $verb =~ ^(archive|restore|trash|spam|unspam)$ ]]; then
                 status=0
                 result=$(./run-linux "${action[@]}" "$verb" "$id" </dev/null) || status=$?
                 if ((status==0)) &&
@@ -263,6 +311,10 @@ case "$2" in
         fi
         rm -f "$path.request" ;;
     send)
+        if [[ $account == hey && -n ${BLOODMAIL_CLI_HEY_ACCOUNT:-} ]]; then
+            jq -e --arg address "$BLOODMAIL_CLI_HEY_ACCOUNT" '
+                .disabled!=true and (.account|ascii_downcase)==($address|ascii_downcase)' "$dir/hey.profile" >/dev/null
+        fi
         warning=""
         draft=$(jq -r '.draftId // ""' "$path.request")
         if [[ -n $draft && $kind != imap && $kind != outlook && $account != hey ]]; then

@@ -17,13 +17,23 @@ fn can_send(source: str) -> bool {
 
 fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     if s.offline.contains(account) && op!="setup" && op!="login" && op!="logout" {return false}
-    if !s.job.is_empty() || (!can_send(account) && !(op=="check-release" && account=="application") && !(op=="login" && account=="gmail")) { return false }
+    let calendar=account=="calendar" && (op=="calendar-login" || op=="calendar-logout" || op=="calendar-accounts")
+    if !s.job.is_empty() || (!calendar && !can_send(account) && !(op=="check-release" && account=="application") && !(op=="login" && account=="gmail")) { return false }
     let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
     let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
     let token = "${std.time.wall_ns()}"
     let path = "${dir}/job-${token}"
+    if calendar && op!="calendar-accounts" {
+        let data=CalendarAccessRequest {email:if op=="calendar-logout" {s.access.disconnect.clone()} else {lower(s.access.email.value.trim())},
+            client:if op=="calendar-login" {s.access.client.value.trim().clone()} else {""}}
+        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(data)))?} catch {_=>return false}
+    }
     if op=="unsubscribe" {
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(s.url))?} catch { _ => return false }
+    }
+    if op=="search-page" {
+        let .Some(request)=s.pages.request else {return false}
+        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(request)))?} catch { _ => return false }
     }
     if op=="search" {
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(s.search_query))?} catch { _ => return false }
@@ -151,14 +161,16 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     let failed = "${s.job}.failed"
     let ok = try { std.sys.Fs.exists(ready)? } catch { _ => false }
     let bad = try { std.sys.Fs.exists(failed)? } catch { _ => false }
-    let device=s.job_op=="login" || s.job_op=="graph-login"
+    let device=s.job_op=="calendar-login" || s.job_op=="login" || s.job_op=="graph-login"
     if !ok && !bad && now - s.job_start < (if device {1000} else if s.job_op=="batch" {3600} else {240}) {
         if device {check_device_code(mut s)}
         return
     }
     if device {try {std.sys.Fs.remove("${s.job}.code")?} catch { _ => {} }}
     s.job = ""
-    if s.job_op=="labels" || s.job_op=="label" {finish_labels(mut s,ready,ok)}
+    if s.job_account=="calendar" {finish_calendar_access(mut s,ok,ready)}
+    else if s.job_op=="search-page" {finish_search_page(mut s,ready,ok,now)}
+    else if s.job_op=="labels" || s.job_op=="label" {finish_labels(mut s,ready,ok)}
     else if s.job_op=="check-release" {release_result(mut s,ok,ready)}
     else if s.job_op=="create-folder" {finish_new_folder(mut s,ok,ready)}
     else if s.job_op=="move" && s.job_account.starts_with("gmail:") {finish_gmail_move(mut s,ok,ready)}
@@ -218,6 +230,7 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     } else if ok && read_box(ready) is .Some(fresh) {
         let before = s.mail.clone()
         let selected: Option<Letter> = if s.rows.is_empty() { .None } else { .Some(before.messages[s.rows[s.selected]].clone()) }
+        let checked=s.checked.clone()
         let member_key=if s.reading && s.focused_member.is_some() && !s.rows.is_empty() {merge_key(before.messages[reader_index(s)])} else {""}
         if s.job_op=="search" && s.searching && s.search_query==s.query.value && search_source(s)==s.job_account {
             s.hits=Set.new<str>()
@@ -228,6 +241,7 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
         s.mail = merge_snapshot(before,fresh,now,s.job_account,s.job_op)
         if persist(mut s,before) {
             if selected is .Some(previous) && s.job_op!="search" {restore_sync_cursor(mut s,previous,member_key)}
+            if s.job_op!="search" {preserve_checks(mut s,before,checked)}
             if !s.group.accounts.is_empty() {s.group.updated+=1}
             if !s.accounts.contains(s.job_account) {s.accounts.push(s.job_account.clone())}
             if s.job_op=="sync" {notify_new(before,fresh)}

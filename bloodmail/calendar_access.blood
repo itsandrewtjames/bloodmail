@@ -1,0 +1,109 @@
+namespace bloodmail
+
+struct CalendarAccessState {
+    email:ui.TextField=ui.TextField {}
+    client:ui.TextField=ui.TextField {}
+    linked:Vec<str> = []
+    disconnect:str=""
+    status:str=""
+    expected:str=""
+}
+
+@derive(std.Json)
+struct CalendarAccessReceipt { accounts:Vec<str>,revoked:bool=false }
+
+@derive(std.Json)
+struct CalendarAccessRequest { email:str,client:str }
+
+enum CalendarAccessAction { Open, Email(ui.FieldChange), Client(ui.FieldChange), SignIn, Remove(str), Confirm, Cancel }
+
+fn calendar_access_panel(panel:str) -> bool {
+    panel=="Google Calendar" || panel=="Disconnect calendar?"
+}
+
+fn calendar_access(mut s:State,move action:CalendarAccessAction) needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Env} {
+    if s.accounts.contains("Demo") {return}
+    if action is .Open {
+        s.panel="Google Calendar"
+        if s.job_account=="calendar" && !s.job.is_empty() {return}
+        s.access=CalendarAccessState {}
+        if !launch(mut s,"calendar-accounts","calendar") {s.access.status="Finish the current mailbox task, then reopen Google Calendar."}
+        return
+    }
+    if !calendar_access_panel(s.panel) {return}
+    if !s.job.is_empty() && s.job_account=="calendar" && s.job_op!="calendar-accounts" {return}
+    if action is .Cancel {s.panel="Google Calendar";s.access.disconnect="";return}
+    if s.panel=="Google Calendar" {
+        if action is .Email(c) {let _=s.access.email.apply_change(c);return}
+        if action is .Client(c) {let _=s.access.client.apply_change(c);return}
+    }
+    if !s.job.is_empty() {s.access.status="Wait for the current operation.";return}
+    if s.panel=="Disconnect calendar?" {
+        if action is .Confirm && s.access.linked.contains(s.access.disconnect) {
+            if launch(mut s,"calendar-logout","calendar") {s.access.expected=s.access.disconnect.clone();s.access.status="Disconnecting…"}
+            else {s.access.status="Could not start disconnection."}
+        }
+        return
+    }
+    if action is .Remove(email) && s.access.linked.contains(email) {
+        s.access.disconnect=email.clone()
+        s.access.status=""
+        s.panel="Disconnect calendar?"
+    }
+    if action is .SignIn {
+        let email=s.access.email.value.trim()
+        if !contact_email_valid(email) || email.starts_with("-") {s.access.status="Enter the email address of the Google account.";return}
+        let client=s.access.client.value.trim()
+        if !client.is_empty() && (!client.starts_with("/") || client.contains("\n") || client.contains("\r")) {
+            s.access.status="Use the full path to the desktop client JSON file.";return
+        }
+        if launch(mut s,"calendar-login","calendar") {s.access.expected=lower(s.access.email.value.trim());s.access.status="Approve calendar access in your browser."}
+        else {s.access.status="Could not start Google sign-in."}
+    }
+}
+
+fn finish_calendar_access(mut s:State,ok:bool,ready:str) needs {std.sys.Fs} {
+    let accounts=try {
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(ready,65536)?
+        std.json.decode<CalendarAccessReceipt>(bytes.to_str()?)?
+    } catch {_=>{s.access.status="Calendar access unconfirmed. Check your client and account.";s.notice=s.access.status.clone();return}}
+    let email=s.access.expected.clone()
+    let connected=s.job_op=="calendar-login"
+    let disconnected=s.job_op=="calendar-logout"
+    if !ok || (connected && !accounts.accounts.contains(email)) || (disconnected && accounts.accounts.contains(email)) {
+        s.access.status=if connected {"Sign-in unconfirmed. Check the account and desktop client."} else {"Calendar access could not be verified. Reopen to check."}
+    } else {
+        s.access.linked=accounts.accounts.clone()
+        if s.panel=="Disconnect calendar?" {s.panel="Google Calendar"}
+        s.access.disconnect=""
+        if connected {s.access.client.set("");s.access.email.set("")}
+        s.access.status=if connected {"Calendar connected."} else if disconnected && !accounts.revoked {"Disconnected locally. Remove the grant in Google Account settings."} else if disconnected {"Calendar disconnected."} else {""}
+    }
+    s.notice=s.access.status.clone()
+}
+
+fn calendar_access_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    if !s.access.status.is_empty() {v.text_box("status",s.access.status,.Fill,.Hug,hint)}
+    if s.panel=="Disconnect calendar?" && !s.job.is_empty() {return}
+    if s.panel=="Disconnect calendar?" {
+        v.text_box("summary","Disconnect ${s.access.disconnect} from BloodMail? BloodMail will ask Google to revoke access. Other grants from the same OAuth project can be affected.",.Fill,.Hug,hint)
+        v.button_box("keep","Keep connected",.Fill,.Hug,primary,.CalendarAccess(.Cancel))
+        if s.job.is_empty() {v.button_box("remove","Disconnect calendar",.Fill,.Hug,field,.CalendarAccess(.Confirm))}
+        return
+    }
+    v.scroll("sources",ui.Box {w:.Fill,h:.Fill,gap:9.0}) {mut v =>
+        for i in 0..s.access.linked.len() {
+            let email=s.access.linked[i]
+            v.row("row-${i}",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+                v.text_box("email",email,.Fill,.Hug,hint)
+                v.button_box("disconnect","Disconnect…",.Hug,.Hug,field,.CalendarAccess(.Remove(email.clone())))
+            }
+        }
+        v.text_box("scope","Connect your primary calendar to review invitations and manage guests. Calendar access needs separate Google approval.",.Fill,.Hug,hint)
+        v.text_box("address","Google account",.Fill,.Hug,hint)
+        v.text_field("email","you@example.com",s.access.email,ui.FieldSpec {style:field},{move c=>Msg.CalendarAccess(.Email(move c))})
+        v.text_box("client-label","Desktop OAuth client JSON path",.Fill,.Hug,hint)
+        v.text_field("client","Leave blank to use the saved client",s.access.client,ui.FieldSpec {style:field},{move c=>Msg.CalendarAccess(.Client(move c))})
+        if s.job.is_empty() {v.button_box("authorize","Continue with Google",.Fill,.Hug,primary,.CalendarAccess(.SignIn))}
+    }
+}

@@ -1,0 +1,43 @@
+namespace bloodmail
+
+fn hey_action_id(id:str) -> bool {
+    let parts=id.split(":")
+    if parts.len()!=2 {return false}
+    for part in parts {
+        if part.is_empty() || part.len()>32 {return false}
+        for i in 0..part.len() {if part.byte(i)<48 || part.byte(i)>57 {return false}}
+    }
+    true
+}
+
+fn hey_action_verb(op:str) -> bool {
+    op=="read" || op=="unread" || op=="trash" || op=="restore" || op=="spam"
+}
+
+fn hey_action_allowed(m:Letter,op:str) -> bool {
+    if m.account!="hey" || !hey_action_id(m.id) || !m.sendToken.is_empty() || m.folder=="Drafts" || !hey_action_verb(op) {return false}
+    if op=="restore" {return m.folder=="Trash"}
+    if op=="trash" {return m.folder!="Trash"}
+    if op=="spam" {return m.folder!="Spam"}
+    true
+}
+
+fn hey_action_uncertain(change:Change) -> bool {
+    change.account=="hey" && hey_action_id(change.id) && hey_action_verb(change.verb)
+}
+
+test "HEY actions use supported verbs and stable posting-topic IDs" {
+    let m=Letter {account:"hey",id:"12:34",sender:"Ada",subject:"",body:""}
+    for op in ["read","unread","trash","spam"] {assert hey_action_allowed(m,op)}
+    for op in ["star","unstar","archive","unspam","restore","later","aside"] {assert !hey_action_allowed(m,op)}
+    assert hey_action_allowed(Letter {folder:"Trash",..m.clone()},"restore")
+    assert !hey_action_allowed(Letter {folder:"Trash",..m.clone()},"trash")
+    assert !hey_action_allowed(Letter {folder:"Drafts",..m.clone()},"read")
+    assert !hey_action_allowed(Letter {sendToken:"123",..m.clone()},"read")
+    for id in ["12","12:34:56","12:bad","--help:34","12:3\n"] {
+        assert !hey_action_allowed(Letter {id:id.clone(),..m.clone()},"read")
+    }
+    assert hey_action_uncertain(Change {account:"hey",id:"12:34",verb:"spam"})
+    assert !hey_action_uncertain(Change {account:"hey",id:"12:34",verb:"archive"})
+    assert !hey_action_uncertain(Change {account:"gmail:a@b",id:"12:34",verb:"spam"})
+}

@@ -1,0 +1,999 @@
+namespace gcal
+
+@derive(std.Json)
+struct ClientFile { installed: Client }
+
+@derive(std.Json)
+struct Client { client_id: str, client_secret: str }
+
+@derive(std.Json)
+struct Store {
+    client_id: str = "", client_secret: str = "", access_token: str = "",
+    refresh_token: str = "", expires_at: i64 = 0, email: str = "", keyring: bool = false, disabled: bool = false
+}
+
+@derive(std.Json)
+struct Token {
+    access_token: str, expires_in: i64, refresh_token: Option<str> = .None, scope: str = ""
+}
+
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+fn hex(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { return .Some(c - 48) }
+    if c >= 65 && c <= 70 { return .Some(c - 55) }
+    if c >= 97 && c <= 102 { return .Some(c - 87) }
+    .None
+}
+
+fn escape(s: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126 {
+            out.push(s[i..i+1])
+        } else {
+            out.push("%")
+            let hi = c.to_u64() / 16
+            let lo = c.to_u64() % 16
+            out.push(digits[hi..hi+1])
+            out.push(digits[lo..lo+1])
+        }
+    }
+    out
+}
+
+fn unescape(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 37 {
+            if i + 2 >= s.len() { return .None }
+            let .Some(a) = hex(s.byte(i+1)) else { return .None }
+            let .Some(b) = hex(s.byte(i+2)) else { return .None }
+            out.push_byte(a * 16 + b)
+            i += 3
+        } else { out.push_byte(s.byte(i)); i += 1 }
+    }
+    try { .Some(out.to_str()?) } catch { _ => .None }
+}
+
+fn encode64(bytes: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = ""
+    let i = 0u64
+    while i < bytes.len() {
+        let a = bytes[i].to_u64()
+        let b = if i + 1 < bytes.len() { bytes[i+1].to_u64() } else { 0 }
+        let c = if i + 2 < bytes.len() { bytes[i+2].to_u64() } else { 0 }
+        let x = a / 4
+        let y = (a % 4) * 16 + b / 16
+        let z = (b % 16) * 4 + c / 64
+        let w = c % 64
+        out.push(alphabet[x..x+1])
+        out.push(alphabet[y..y+1])
+        if i + 1 < bytes.len() { out.push(alphabet[z..z+1]) }
+        if i + 2 < bytes.len() { out.push(alphabet[w..w+1]) }
+        i += 3
+    }
+    out
+}
+
+fn safe_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 8192 { return false }
+    for i in 0..s.len() { if s.byte(i) < 33 || s.byte(i) > 126 { return false } }
+    true
+}
+
+fn safe_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+fn now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000000 }
+
+fn state_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODMAIL_GCAL_DIR") is .Some(path) {
+        if path.starts_with("/") && path != "/" { return .Some(path) }
+        return .None
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(path) {
+        if path.starts_with("/") { return .Some(std.path.join(path, "bloodmail-gcal")) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home.starts_with("/") { return .Some(std.path.join(home, ".local/share/bloodmail-gcal")) }
+    }
+    .None
+}
+
+fn private_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let created = try {
+        if !std.sys.Fs.exists(dir)? {
+            let parent = try { std.path.parent(dir)? } catch { NotFound {} => return false }
+            std.sys.Fs.make_dir_all(parent)?
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        true
+    } catch { _ => false }
+    let _ = created
+    try {
+        let st = std.sys.Fs.lstat(dir)?
+        st.mode / 4096 == 4 && st.mode % 64 == 0
+    } catch { _ => false }
+}
+
+fn store_path(dir: str) -> str { std.path.join(dir, "account.json") }
+
+fn account_path(dir: str, email: str) -> str { std.path.join(dir, "account-${lower(email)}.json") }
+
+fn read_store(dir: str, path: str) -> Option<Store> needs { std.sys.Fs } {
+    if !private_dir(dir) { return .None }
+    let private_file = try {
+        let st = std.sys.Fs.lstat(path)?
+        st.mode / 4096 == 8 && st.mode % 64 == 0
+    } catch { _ => false }
+    if !private_file { return .None }
+    try {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?.to_str()?
+        .Some(std.json.decode<Store>(raw)?)
+    } catch { _ => .None }
+}
+
+fn load_file(dir: str, path: str) -> Option<Store> needs { std.sys.Fs } {
+    let .Some(store) = read_store(dir, path) else { return .None }
+    if store.disabled { .None } else { .Some(store) }
+}
+
+fn load(dir: str) -> Option<Store> needs { std.sys.Fs } { load_file(dir, store_path(dir)) }
+
+fn keyring_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .None { return false }
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in std.text.split(path, ":") {
+        if !dir.is_empty() && (try { std.sys.Fs.exists(std.path.join(dir, "secret-tool"))? } catch { _ => false }) { return true }
+    }
+    false
+}
+
+fn keyring_read(path: str) -> Option<Store> needs { std.sys.Process } {
+    let cmd = std.sys.command("secret-tool")
+    for arg in ["lookup", "application", "bloodmail", "gcal-store", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 10000000000u64)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return .None }
+    if result.timed_out || !(result.status is .Code { code: 0 }) || result.stdout.len() > 65536 { return .None }
+    try { .Some(std.json.decode<Store>(result.stdout.trim())?) } catch { _ => .None }
+}
+
+fn keyring_write(path: str, store: Store) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("secret-tool")
+    for arg in ["store", "--label=BloodMail Google Calendar", "application", "bloodmail", "gcal-store", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 10000000000u64)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => return false }
+    let wrote = try { child.write_all(std.bytes.of_str(std.json.encode(store)))?; true } catch { _ => false }
+    child.close_stdin()
+    let result = try { child.close()? } catch { _ => return false }
+    wrote && !result.timed_out && (result.status is .Code { code: 0 })
+}
+
+fn unlock(path: str, store: Store) -> Option<Store> needs { std.sys.Process } {
+    if store.keyring { keyring_read(path) } else { .Some(store.clone()) }
+}
+
+fn private_file_mode(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    for arg in ["600", "--", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 3000000000)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    !result.timed_out && (result.status is .Code { code: 0 })
+}
+
+fn save_file(dir: str, path: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !private_dir(dir) { return false }
+    let disk = store.clone()
+    if store.keyring || keyring_available() {
+        if !keyring_available() || !keyring_write(path, Store { keyring: true, ..store.clone() }) { return false }
+        disk = Store { client_secret: "", access_token: "", refresh_token: "", keyring: true, ..store.clone() }
+    }
+    let raw = std.json.encode(disk)
+    let written = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(raw))?; true } catch { _ => false }
+    if !written { return false }
+    private_file_mode(path)
+}
+
+fn save(dir: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } { save_file(dir, store_path(dir), store) }
+
+fn lock(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    if !private_dir(dir) { return .None }
+    let fd = try { std.sys.Fs.open(std.path.join(dir, "account.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return .None }
+    let ok = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    if !ok { std.sys.Fs.close_quiet(move fd); return .None }
+    .Some(move fd)
+}
+
+extern service MailSocket {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn bind(fd: i32, address: [u8]) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn accept(fd: i32, addr: i64, len: i64) -> i32 = "accept"
+    fn recv(fd: i32, mut data: [u8], flags: i32) -> i64 = "recv"
+    fn send(fd: i32, data: [u8], flags: i32) -> i64 = "send"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+struct MailListener { fd: i32, port: u64 }
+
+fn mail_listener() -> Option<MailListener> needs { MailSocket, std.sys.Random } {
+    for _ in 0..32 {
+        let port = try { std.rand.below(40000)? } catch { _ => return .None }
+        let port = port + 20000
+        let address = std.bytes.Bytes.new()
+        for b in [2u8, 0u8, (port / 256).to_u8(), (port % 256).to_u8(), 127u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] {
+            address.push_byte(b)
+        }
+        let fd = MailSocket.socket(2, 2049, 0)
+        if fd < 0 { return .None }
+        if MailSocket.bind(fd, address.view_of()) == 0 && MailSocket.listen(fd, 4) == 0 {
+            return .Some(MailListener { fd: fd, port: port })
+        }
+        let _ = MailSocket.close(fd)
+    }
+    .None
+}
+
+fn mail_callback(fd: i32, state: str) -> Option<str> needs { MailSocket, std.sys.Clock } {
+    for _ in 0..3000 {
+        let client = MailSocket.accept(fd, 0, 0)
+        if client < 0 {
+            std.time.sleep(std.time.Duration { ns: 100000000 })
+            continue
+        }
+        let buf = [0u8; 4096]
+        let n = -1i64
+        for _ in 0..50 {
+            n = MailSocket.recv(client, mut buf, 64)
+            if n >= 0 { break }
+            std.time.sleep(std.time.Duration { ns: 100000000 })
+        }
+        let code: Option<str> = .None
+        if n > 0 {
+            let request = try { std.bytes.to_str(buf[0..n.to_u64()])? } catch { _ => "" }
+            let line = std.text.split(request, "\r\n")
+            if !line.is_empty() {
+                let fields = std.text.split(line[0], " ")
+                if fields.len() == 3 && fields[0] == "GET" && fields[1].starts_with("/?") &&
+                   (query(fields[1], "state") ?? "") == state {
+                    code = query(fields[1], "code")
+                    if code.is_none() && query(fields[1], "error").is_some() { code = .Some("") }
+                }
+            }
+        }
+        let response = if code.is_some() {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<p>BloodMail authorization received. You may close this tab.</p>"
+        } else {
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nInvalid authorization response."
+        }
+        let _ = MailSocket.send(client, std.bytes.of_str(response), 16384)
+        let _ = MailSocket.close(client)
+        if code.is_some() { return code }
+    }
+    .None
+}
+
+
+fn query(url: str, key: str) -> Option<str> {
+    let parts = std.text.split(url, "?")
+    if parts.len() != 2 { return .None }
+    for item in std.text.split(parts[1], "&") {
+        let pair = std.text.split(item, "=")
+        if pair.len() == 2 && pair[0] == key { return unescape(pair[1]) }
+    }
+    .None
+}
+
+fn setup(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let private_file = try {
+        let st = std.sys.Fs.lstat(path)?
+        st.mode / 4096 == 8 && st.mode % 64 == 0
+    } catch { _ => false }
+    if !private_file { return false }
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?.to_str()? } catch { _ => return false }
+    let client = try { std.json.decode<ClientFile>(raw)? } catch { _ => return false }
+    if !safe_token(client.installed.client_id) || !safe_token(client.installed.client_secret) { return false }
+    let store = Store {}
+    if (try { std.sys.Fs.exists(store_path(dir))? } catch { _ => true }) {
+        let .Some(disk) = load(dir) else { return false }
+        let .Some(existing) = unlock(store_path(dir), disk) else { return false }
+        if existing.client_id != client.installed.client_id || existing.client_secret != client.installed.client_secret {
+            if !accounts(dir).accounts.is_empty() {return false}
+        }
+        store = existing
+    }
+    save(dir, Store { client_id: client.installed.client_id, client_secret: client.installed.client_secret, ..store })
+}
+
+
+
+fn safe_email(s: str) -> bool {
+    if s.len()>254 || s.is_empty() {return false}
+    let p=s.split("@")
+    if p.len()!=2 || p[0].is_empty() || !p[1].contains(".") {return false}
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) ||
+            c==64 || c==46 || c==43 || c==45 || c==95) {return false}
+    }
+    for label in p[1].split(".") {
+        if label.is_empty() || label.starts_with("-") || label.ends_with("-") {return false}
+    }
+    true
+}
+
+struct HttpResult {status:i64,body:str}
+
+fn http(method: str, url: str, bearer: str, body: str, form: bool, etag: str) -> Option<HttpResult> needs {std.sys.Process} {
+    if !(url.starts_with("https://www.googleapis.com/calendar/v3/calendars/primary/events") ||
+        url=="https://openidconnect.googleapis.com/v1/userinfo" ||
+        url=="https://oauth2.googleapis.com/token" || url=="https://oauth2.googleapis.com/revoke") {return .None}
+    if (!bearer.is_empty() && !safe_token(bearer)) || body.starts_with("@") {return .None}
+    if etag.contains("\r") || etag.contains("\n") || etag.len()>512 {return .None}
+    let config="url = ${std.json.encode(url)}\nrequest = ${std.json.encode(method)}\nsilent\nshow-error\nmax-time = 30\nmax-filesize = 16777216\nwrite-out = \"\\n%{http_code}\"\n"
+    if !bearer.is_empty() {config.push("header = ${std.json.encode("Authorization: Bearer ${bearer}")}\n")}
+    if !etag.is_empty() {config.push("header = ${std.json.encode("If-Match: ${etag}")}\n")}
+    if !body.is_empty() {
+        config.push("header = ${std.json.encode(if form {"Content-Type: application/x-www-form-urlencoded"} else {"Content-Type: application/json"})}\n")
+        config.push("data-binary = ${std.json.encode(body)}\n")
+    }
+    let cmd=std.sys.command("curl")
+    for arg in ["-q","--proto","=https","--config","-"] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,35000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch { _ => return .None }
+    let wrote=try {child.write_all(std.bytes.of_str(config))?;true} catch { _ => false }
+    child.close_stdin()
+    let result=try {child.close()?} catch { _ => return .None }
+    if !wrote || result.timed_out || !(result.status is .Code {code:0}) {return .None}
+    let raw=result.stdout
+    if raw.len()<4 || raw.len()>16777220 {return .None}
+    let end=raw.len()-4
+    if raw.byte(end)!=10 {return .None}
+    let status=try {std.num.parse_i64(raw[end+1..raw.len()])?} catch { _ => return .None }
+    .Some(HttpResult {status,body:raw[0..end].clone()})
+}
+
+fn http_ok(method: str, url: str, bearer: str, body: str, form: bool, etag: str) -> Option<str> needs {std.sys.Process} {
+    let .Some(r)=http(method,url,bearer,body,form,etag) else {return .None}
+    if r.status<200 || r.status>=300 {return .None}
+    .Some(r.body.clone())
+}
+
+fn token_request(body: str) -> Option<Token> needs {std.sys.Process} {
+    let .Some(raw)=http_ok("POST","https://oauth2.googleapis.com/token","",body,true,"") else {return .None}
+    try {.Some(std.json.decode<Token>(raw)?)} catch { _ => .None }
+}
+
+@derive(std.Json)
+struct Profile {email:str,email_verified:bool=false,sub:str=""}
+
+fn scope_has(scopes: str, scope: str) -> bool {
+    for item in scopes.split(" ") {if item==scope {return true}}
+    false
+}
+
+fn authorize(store: Store, expected: str) -> Option<Store> needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
+    if !safe_email(expected) || !safe_token(store.client_id) || !safe_token(store.client_secret) {return .None}
+    let a=try {std.rand.below(10000000000000000000u64)?} catch { _ => return .None }
+    let b=try {std.rand.below(10000000000000000000u64)?} catch { _ => return .None }
+    let c=try {std.rand.below(10000000000000000000u64)?} catch { _ => return .None }
+    let d=try {std.rand.below(10000000000000000000u64)?} catch { _ => return .None }
+    let verifier=encode64(std.crypto.sha256(std.bytes.of_str("${a}-${b}-${c}-${d}")))
+    let challenge=encode64(std.crypto.sha256(std.bytes.of_str(verifier)))
+    let state="${a}-${b}"
+    let code=""
+    let redirect=""
+    {
+        let .Some(listener)=mail_listener() else {return .None}
+        defer MailSocket.close(listener.fd)
+        redirect="http://127.0.0.1:${listener.port}/"
+        let scope="openid email https://www.googleapis.com/auth/calendar.events"
+        let url="https://accounts.google.com/o/oauth2/v2/auth?client_id=${escape(store.client_id)}&redirect_uri=${escape(redirect)}&response_type=code&scope=${escape(scope)}&access_type=offline&prompt=consent&state=${state}&code_challenge=${challenge}&code_challenge_method=S256&login_hint=${escape(expected)}"
+        std.sys.Stdio.eprintln("Open this URL to connect Google Calendar.\n${url}")
+        let cmd=std.sys.command("xdg-open")
+        std.sys.arg(mut cmd,url)
+        std.sys.timeout(mut cmd,5000000000)
+        let _=try {std.sys.Process.run(cmd)?;true} catch { _ => false }
+        let .Some(received)=mail_callback(listener.fd,state) else {return .None}
+        if received.is_empty() {return .None}
+        code=received
+    }
+    let body="client_id=${escape(store.client_id)}&client_secret=${escape(store.client_secret)}&code=${escape(code)}&redirect_uri=${escape(redirect)}&grant_type=authorization_code&code_verifier=${escape(verifier)}"
+    let .Some(token)=token_request(body) else {return .None}
+    let .Some(refresh)=token.refresh_token else {return .None}
+    if !safe_token(token.access_token) || !safe_token(refresh) || token.expires_in<=0 || token.expires_in>86400 ||
+        !scope_has(token.scope,"https://www.googleapis.com/auth/calendar.events") {return .None}
+    let .Some(raw)=http_ok("GET","https://openidconnect.googleapis.com/v1/userinfo",token.access_token,"",false,"") else {return .None}
+    let profile=try {std.json.decode<Profile>(raw)?} catch { _ => return .None }
+    if !profile.email_verified || !safe_email(profile.email) || lower(profile.email)!=lower(expected) {return .None}
+    .Some(Store {access_token:token.access_token,refresh_token:refresh,expires_at:now()+token.expires_in,email:lower(profile.email),..store.clone()})
+}
+
+fn active_store(dir: str, email: str) -> Option<Store> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    if !safe_email(email) {return .None}
+    let path=account_path(dir,email)
+    let .Some(disk)=load_file(dir,path) else {return .None}
+    let .Some(store)=unlock(path,disk) else {return .None}
+    if store.disabled || lower(store.email)!=lower(email) {return .None}
+    if store.expires_at>now()+60 && safe_token(store.access_token) {return .Some(store)}
+    if !safe_token(store.client_id) || !safe_token(store.client_secret) || !safe_token(store.refresh_token) {return .None}
+    let body="client_id=${escape(store.client_id)}&client_secret=${escape(store.client_secret)}&refresh_token=${escape(store.refresh_token)}&grant_type=refresh_token"
+    let .Some(token)=token_request(body) else {return .None}
+    if !safe_token(token.access_token) || token.expires_in<=0 || token.expires_in>86400 {return .None}
+    let updated=Store {access_token:token.access_token,refresh_token:token.refresh_token ?? store.refresh_token.clone(),expires_at:now()+token.expires_in,..store}
+    if !save_file(dir,path,updated) {return .None}
+    .Some(updated)
+}
+
+@derive(std.Json)
+struct Accounts {accounts:Vec<str>=[]}
+
+fn accounts(dir: str) -> Accounts needs {std.sys.Fs} {
+    let out=Accounts {}
+    let entries=try {std.sys.Fs.list(dir)?} catch { _ => return out }
+    for entry in entries {
+        let name=entry.name
+        if name.starts_with("account-") && name.ends_with(".json") && name.len()>13 {
+            let email=name[8..name.len()-5]
+            if safe_email(email) && read_store(dir,account_path(dir,email)) is .Some(disk) &&
+                !disk.disabled && lower(disk.email)==lower(email) {out.accounts.push(email.clone())}
+        }
+    }
+    out
+}
+
+fn keyring_clear(path: str) -> bool needs {std.sys.Process} {
+    let cmd=std.sys.command("secret-tool")
+    for arg in ["clear","application","bloodmail","gcal-store",path.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,10000000000u64)
+    let result=try {std.sys.Process.run(cmd)?} catch { _ => return false }
+    !result.timed_out && (result.status is .Code {code:0})
+}
+
+fn disable_store(path: str, disk: Store) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let disabled=Store {email:disk.email.clone(),keyring:disk.keyring,disabled:true}
+    let written=try {std.sys.Fs.write_atomic(path,std.bytes.of_str(std.json.encode(disabled)))?;true} catch { _ => false }
+    written && private_file_mode(path)
+}
+
+fn unlink_store(path: str) -> bool needs {std.sys.Process} {
+    let cmd=std.sys.command("rm")
+    for arg in ["-f","--",path.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,3000000000u64)
+    let result=try {std.sys.Process.run(cmd)?} catch { _ => return false }
+    !result.timed_out && (result.status is .Code {code:0})
+}
+
+@derive(std.Json)
+struct Disconnect {disconnected:bool,revoked:bool}
+
+fn disconnect(dir: str, email: str) -> Option<Disconnect> needs {std.sys.Fs,std.sys.Process} {
+    if !safe_email(email) {return .None}
+    let path=account_path(dir,email)
+    let .Some(disk)=read_store(dir,path) else {return .None}
+    if lower(disk.email)!=lower(email) {return .None}
+    let stored:Option<Store>=if disk.disabled {.None} else {unlock(path,disk)}
+    if !disable_store(path,disk) {return .None}
+    let revoked=false
+    if stored is .Some(store) && safe_token(store.refresh_token) {
+        revoked=http_ok("POST","https://oauth2.googleapis.com/revoke","","token=${escape(store.refresh_token)}",true,"").is_some()
+    }
+    if !disk.keyring || keyring_clear(path) {let _=unlink_store(path)}
+    .Some(Disconnect {disconnected:true,revoked})
+}
+
+@derive(std.Json)
+struct EventTime {date:str="",dateTime:str="",timeZone:str=""}
+
+@derive(std.Json)
+struct Guest {
+    email:str="",displayName:str="",responseStatus:str="",comment:str="",
+    optional:bool=false,resource:bool=false,additionalGuests:i64=0,r#self:bool=false,organizer:bool=false
+}
+
+@derive(std.Json)
+struct Event {
+    id:str,etag:str="",iCalUID:str="",summary:str="",description:str="",location:str="",
+    start:EventTime=EventTime {},end:EventTime=EventTime {},attendees:Vec<Guest>=[],
+    organizer:Guest=Guest {},attendeesOmitted:bool=false,guestsCanModify:bool=false,
+    status:str="",eventType:str="",recurringEventId:str="",recurrence:Vec<str>=[],locked:bool=false
+}
+
+@derive(std.Json)
+struct Page {items:Vec<Event>=[],nextPageToken:str=""}
+
+@derive(std.Json)
+struct CalendarGuest {
+    name:str="",email:str="",status:str="",optional:bool=false,isSelf:bool=false,isOrganizer:bool=false
+}
+
+@derive(std.Json)
+struct CalendarRow {
+    eventId:u64=0,sourceId:str,title:str,date:str,time:str,endTime:str,endDate:str,allDay:bool,
+    location:str,description:str,calendar:str,recurring:bool,startMs:Option<i64>,
+    uid:str,guests:str,organizer:str,canEdit:bool,canReply:bool,
+    canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[]
+}
+
+fn stamp(raw: str) -> Option<i64> {
+    if raw.len()<20 || raw.byte(10)!=84 || raw.byte(13)!=58 || raw.byte(16)!=58 {return .None}
+    for i in 0..raw.len() {if raw.byte(i)>127 || raw.byte(i)<43 {return .None}}
+    let d=try {std.time.parse_date(raw[0..10])?} catch { _ => return .None }
+    let h=try {std.num.parse_i64(raw[11..13])?} catch { _ => return .None }
+    let m=try {std.num.parse_i64(raw[14..16])?} catch { _ => return .None }
+    let sec=try {std.num.parse_i64(raw[17..19])?} catch { _ => return .None }
+    if h<0 || h>23 || m<0 || m>59 || sec<0 || sec>59 {return .None}
+    let pos=19u64
+    let millis=0i64
+    if raw.byte(pos)==46 {
+        pos+=1
+        let first=pos
+        while pos<raw.len() && raw.byte(pos)>=48 && raw.byte(pos)<=57 {
+            if pos-first<3 {millis=millis*10+(raw.byte(pos)-48).to_i64()}
+            pos+=1
+        }
+        if pos==first {return .None}
+        if pos-first<3 {for _ in (pos-first)..3u64 {millis*=10}}
+    }
+    let offset=0i64
+    if pos>=raw.len() {return .None}
+    if raw.byte(pos)==90 {
+        if pos+1!=raw.len() {return .None}
+    } else {
+        if (raw.byte(pos)!=43 && raw.byte(pos)!=45) || pos+6!=raw.len() || raw.byte(pos+3)!=58 {return .None}
+        let oh=try {std.num.parse_i64(raw[pos+1..pos+3])?} catch { _ => return .None }
+        let om=try {std.num.parse_i64(raw[pos+4..pos+6])?} catch { _ => return .None }
+        if oh<0 || oh>23 || om<0 || om>59 {return .None}
+        offset=(oh*60+om)*(if raw.byte(pos)==43 {1} else {-1})
+    }
+    .Some((std.time.days_from_civil(d)*86400+h*3600+m*60+sec-offset*60)*1000+millis)
+}
+
+fn safe_uid(s: str) -> bool {
+    !s.is_empty() && s.len()<=1024 && !s.contains("\r") && !s.contains("\n") && !s.contains("\0")
+}
+
+fn safe_etag(s: str) -> bool {
+    if s.is_empty() || s.len()>512 {return false}
+    for i in 0..s.len() {if s.byte(i)<33 || s.byte(i)>126 {return false}}
+    true
+}
+
+fn self_guest(e: Event, email: str) -> Option<Guest> {
+    let found:Option<Guest> = .None
+    for guest in e.attendees {
+        if !guest.r#self && lower(guest.email)!=lower(email) {continue}
+        if lower(guest.email)!=lower(email) || found is .Some(_) {return .None}
+        found=.Some(guest.clone())
+    }
+    found
+}
+
+fn can_edit(e: Event, email: str) -> bool {
+    !e.locked && e.status!="cancelled" && e.eventType!="fromGmail" && !e.attendeesOmitted &&
+        (e.organizer.r#self || lower(e.organizer.email)==lower(email) || e.guestsCanModify)
+}
+
+fn can_reply(e: Event, email: str) -> bool {
+    !e.locked && e.status!="cancelled" && !e.organizer.r#self &&
+        lower(e.organizer.email)!=lower(email) && self_guest(e,email) is .Some(_)
+}
+
+fn can_manage_guests(e: Event, email: str) -> bool {
+    if !can_edit(e,email) || !(e.organizer.r#self || lower(e.organizer.email)==lower(email)) || e.attendees.len()>200 {
+        return false
+    }
+    let seen=Set.new<str>()
+    for guest in e.attendees {
+        if !safe_email(guest.email) || !seen.insert(lower(guest.email)) {return false}
+    }
+    true
+}
+
+fn guest_status(status: str) -> str {
+    match lower(status) {
+        "accepted"=>"Accepted", "declined"=>"Declined", "tentative"=>"Maybe", _=>"Awaiting reply"
+    }
+}
+
+fn event_row(e: Event, email: str) -> Option<CalendarRow> {
+    if !safe_id(e.id) || !safe_uid(e.iCalUID) || !safe_etag(e.etag) || e.status=="cancelled" {return .None}
+    let all=!e.start.date.is_empty()
+    let date=""
+    let time=""
+    let endtime=""
+    let enddate=""
+    let ms:Option<i64> = .None
+    if all {
+        let first=try {std.time.parse_date(e.start.date)?} catch { _ => return .None }
+        let exclusive=try {std.time.parse_date(e.end.date)?} catch { _ => return .None }
+        let last=std.time.add_days(exclusive,-1)
+        if std.time.days_from_civil(last)<std.time.days_from_civil(first) {return .None}
+        date=std.time.format_date(first)
+        if std.time.days_from_civil(last)!=std.time.days_from_civil(first) {enddate=std.time.format_date(last)}
+    } else {
+        if e.start.dateTime.len()<16 || e.end.dateTime.len()<16 {return .None}
+        ms=stamp(e.start.dateTime)
+        let finish=stamp(e.end.dateTime)
+        if ms is .None || finish is .None || (finish ?? 0)<=(ms ?? 0) {return .None}
+        date=e.start.dateTime[0..10].clone()
+        time=e.start.dateTime[11..16].clone()
+        endtime=e.end.dateTime[11..16].clone()
+        let last=e.end.dateTime[0..10].clone()
+        if last!=date {enddate=last}
+    }
+    let guests=Vec.new<str>()
+    let guestRows=Vec.new<CalendarGuest>()
+    for guest in e.attendees {
+        if safe_email(guest.email) {guests.push(guest.email.clone())}
+        let own=guest.r#self || (!guest.email.is_empty() && lower(guest.email)==lower(email))
+        let host=guest.organizer || (!guest.email.is_empty() && lower(guest.email)==lower(e.organizer.email))
+        guestRows.push(CalendarGuest {name:if guest.displayName.is_empty() {guest.email.clone()} else {guest.displayName.clone()},
+            email:guest.email.clone(),status:guest_status(guest.responseStatus),optional:guest.optional,isSelf:own,isOrganizer:host})
+    }
+    .Some(CalendarRow {sourceId:"gcal:${escape(lower(email))}:${escape(e.id)}:${escape(e.etag)}",
+        title:if e.summary.is_empty() {"(No title)"} else {e.summary.clone()},date,time,endTime:endtime,endDate:enddate,
+        allDay:all,location:e.location.clone(),description:e.description.clone(),calendar:"Google · ${email}",
+        recurring:!e.recurringEventId.is_empty() || !e.recurrence.is_empty(),startMs:ms,uid:e.iCalUID.clone(),
+        guests:std.text.join(guests,", "),organizer:e.organizer.email.clone(),
+        canEdit:can_edit(e,email),canReply:can_reply(e,email),canManageGuests:can_manage_guests(e,email),guestRows})
+}
+
+fn get_event(store: Store, id: str) -> Option<Event> needs {std.sys.Process} {
+    if !safe_id(id) {return .None}
+    let .Some(raw)=http_ok("GET","https://www.googleapis.com/calendar/v3/calendars/primary/events/${escape(id)}",store.access_token,"",false,"") else {return .None}
+    let e=try {std.json.decode<Event>(raw)?} catch { _ => return .None }
+    if e.id!=id {return .None}
+    .Some(e)
+}
+
+fn list_events(store: Store, first: str, last: str) -> Option<Vec<CalendarRow>> needs {std.sys.Process} {
+    let a=try {std.time.parse_date(first)?} catch { _ => return .None }
+    let b=try {std.time.parse_date(last)?} catch { _ => return .None }
+    let span=std.time.days_from_civil(b)-std.time.days_from_civil(a)
+    if span<0 || span>366 {return .None}
+    let min=std.time.format_date(std.time.add_days(a,-1))
+    let max=std.time.format_date(std.time.add_days(b,2))
+    let base="https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&showDeleted=false&maxResults=2500&timeMin=${escape("${min}T00:00:00Z")}&timeMax=${escape("${max}T00:00:00Z")}"
+    let rows=Vec.new<CalendarRow>()
+    let token=""
+    for _ in 0..20 {
+        let url=base.clone()
+        if !token.is_empty() {url.push("&pageToken=${escape(token)}")}
+        let .Some(raw)=http_ok("GET",url,store.access_token,"",false,"") else {return .None}
+        let page=try {std.json.decode<Page>(raw)?} catch { _ => return .None }
+        for e in page.items {
+            let .Some(row)=event_row(e,store.email) else {continue}
+            let end=if row.endDate.is_empty() {row.date.clone()} else {row.endDate.clone()}
+            if row.date<=last && end>=first {rows.push(row)}
+            if rows.len()>20000 {return .None}
+        }
+        if page.nextPageToken.is_empty() {return .Some(rows)}
+        if page.nextPageToken==token {return .None}
+        token=page.nextPageToken.clone()
+    }
+    .None
+}
+
+@derive(std.Json)
+struct EventDetails {
+    title:str,date:str,time:str,endTime:str,endDate:str,location:str,description:str
+}
+
+@derive(std.Json)
+struct Job {
+    operation:str, account:str="", eventId:str="", etag:str="", uid:str="", organizer:str="",
+    guests:Vec<str>=[], notify:Option<bool>=.None, answer:str="", from:str="", to:str="",
+    details:Option<EventDetails>=.None,updateGuests:bool=true
+}
+
+@derive(std.Json)
+struct JobResult {ok:bool=false,rows:Vec<CalendarRow>=[],error:str=""}
+
+fn guest_json(g: Guest) -> str {
+    let body="{\"email\":${std.json.encode(g.email)},\"optional\":${g.optional},\"resource\":${g.resource},\"additionalGuests\":${g.additionalGuests}"
+    if !g.displayName.is_empty() {body.push(",\"displayName\":${std.json.encode(g.displayName)}")}
+    if !g.responseStatus.is_empty() {body.push(",\"responseStatus\":${std.json.encode(g.responseStatus)}")}
+    if !g.comment.is_empty() {body.push(",\"comment\":${std.json.encode(g.comment)}")}
+    body.push("}")
+    body
+}
+
+fn guests_payload(e: Event, wanted: Vec<str>) -> Option<str> {
+    if wanted.len()>200 || e.attendeesOmitted {return .None}
+    let seen=Set.new<str>()
+    let guests=Vec.new<str>()
+    for raw in wanted {
+        let email=raw.trim()
+        if !safe_email(email) || seen.contains(lower(email)) {return .None}
+        seen.insert(lower(email))
+        let match_guest:Option<Guest> = .None
+        for old in e.attendees {
+            if lower(old.email)!=lower(email) {continue}
+            if match_guest is .Some(_) {return .None}
+            match_guest=.Some(old.clone())
+        }
+        guests.push(guest_json(match_guest ?? Guest {email:email.clone()}))
+    }
+    .Some("{\"attendees\":[${std.text.join(guests,",")}]}")
+}
+
+fn valid_day(raw: str) -> Option<std.time.Date> {
+    if raw.len()!=10 {return .None}
+    let d=try {std.time.parse_date(raw)?} catch { _ => return .None }
+    if std.time.format_date(d)!=raw {return .None}
+    .Some(d)
+}
+
+fn valid_minute(raw: str) -> bool {
+    if raw.len()!=5 || raw.byte(2)!=58 {return false}
+    for i in [0u64,1u64,3u64,4u64] {if raw.byte(i)<48 || raw.byte(i)>57 {return false}}
+    let h=(raw.byte(0)-48).to_i64()*10+(raw.byte(1)-48).to_i64()
+    let m=(raw.byte(3)-48).to_i64()*10+(raw.byte(4)-48).to_i64()
+    h<24 && m<60
+}
+
+fn time_suffix(raw: str) -> Option<(str,str)> {
+    if stamp(raw) is .None {return .None}
+    for i in 19..raw.len() {
+        if raw.byte(i)==90 || raw.byte(i)==43 || raw.byte(i)==45 {
+            return .Some((raw[16..i].clone(),raw[i..raw.len()].clone()))
+        }
+    }
+    .None
+}
+
+fn changed_time(original: EventTime, date: str, minute: str) -> Option<str> {
+    let .Some(_) = valid_day(date) else {return .None}
+    if !valid_minute(minute) || original.dateTime.len()<16 {return .None}
+    let .Some((seconds,offset))=time_suffix(original.dateTime) else {return .None}
+    let tail=if original.dateTime[11..16]==minute {seconds} else {":00"}
+    if !original.timeZone.is_empty() {
+        return .Some("{\"dateTime\":${std.json.encode("${date}T${minute}${tail}")},\"timeZone\":${std.json.encode(original.timeZone)}}")
+    }
+    if original.dateTime[0..10]!=date && offset!="Z" && offset!="+00:00" && offset!="-00:00" {return .None}
+    .Some("{\"dateTime\":${std.json.encode("${date}T${minute}${tail}${offset}")}}")
+}
+
+fn details_payload(e: Event, d: EventDetails, email: str) -> Option<Vec<str>> {
+    let .Some(row)=event_row(e,email) else {return .None}
+    if d.title.trim().is_empty() || d.title.len()>1024 || d.location.len()>2048 || d.description.len()>65536 {return .None}
+    let fields=Vec.new<str>()
+    if d.title!=row.title {fields.push("\"summary\":${std.json.encode(d.title)}")}
+    if d.location!=row.location {fields.push("\"location\":${std.json.encode(d.location)}")}
+    if d.description!=row.description {fields.push("\"description\":${std.json.encode(d.description)}")}
+    if d.date!=row.date || d.time!=row.time || d.endTime!=row.endTime || d.endDate!=row.endDate {
+        let .Some(first)=valid_day(d.date) else {return .None}
+        let lastdate=if d.endDate.is_empty() {d.date.clone()} else {d.endDate.clone()}
+        let .Some(last)=valid_day(lastdate) else {return .None}
+        if std.time.days_from_civil(last)<std.time.days_from_civil(first) {return .None}
+        if row.allDay {
+            if !d.time.is_empty() || !d.endTime.is_empty() {return .None}
+            let exclusive=std.time.format_date(std.time.add_days(last,1))
+            fields.push("\"start\":{\"date\":${std.json.encode(d.date)}}")
+            fields.push("\"end\":{\"date\":${std.json.encode(exclusive)}}")
+        } else {
+            if !valid_minute(d.time) || !valid_minute(d.endTime) ||
+                (lastdate==d.date && d.endTime<=d.time) {return .None}
+            let .Some(start)=changed_time(e.start,d.date,d.time) else {return .None}
+            let .Some(end)=changed_time(e.end,lastdate,d.endTime) else {return .None}
+            fields.push("\"start\":${start}")
+            fields.push("\"end\":${end}")
+        }
+    }
+    .Some(fields)
+}
+
+fn mutation(store: Store, job: Job) -> JobResult needs {std.sys.Process} {
+    if !safe_id(job.eventId) || !safe_etag(job.etag) || !safe_uid(job.uid) || !safe_email(job.organizer) {
+        return JobResult {error:"Invalid event identity."}
+    }
+    let .Some(e)=get_event(store,job.eventId) else {return JobResult {error:"Event unavailable. Refresh the calendar."}}
+    if e.etag!=job.etag || e.iCalUID!=job.uid || lower(e.organizer.email)!=lower(job.organizer) {
+        return JobResult {error:"Event changed. Refresh before editing."}
+    }
+    let body=""
+    let notify=false
+    if job.operation=="patch" {
+        let .Some(choice)=job.notify else {return JobResult {error:"Choose whether to notify guests."}}
+        if !can_edit(e,store.email) {return JobResult {error:"Guest editing is not permitted."}}
+        let fields=Vec.new<str>()
+        if job.updateGuests {
+            if !can_manage_guests(e,store.email) {return JobResult {error:"Only the organizer can edit this guest list."}}
+            let .Some(payload)=guests_payload(e,job.guests) else {return JobResult {error:"Invalid or duplicate guest addresses."}}
+            fields.push(payload[1..payload.len()-1].clone())
+        }
+        if job.details is .Some(details) {
+            let .Some(changes)=details_payload(e,details,store.email) else {
+                return JobResult {error:"Invalid event details or ambiguous timezone. Check the date and time."}
+            }
+            for change in changes {fields.push(change.clone())}
+        }
+        if fields.is_empty() {return JobResult {error:"No changes to save."}}
+        body="{${std.text.join(fields,",")}}"
+        notify=choice
+    } else if job.operation=="respond" {
+        if !can_reply(e,store.email) {return JobResult {error:"This account cannot respond to the event."}}
+        let response=match job.answer {"yes"=>"accepted","maybe"=>"tentative","no"=>"declined",_=>return JobResult {error:"Invalid response."}}
+        let .Some(guest)=self_guest(e,store.email) else {return JobResult {error:"Cannot identify the invited attendee."}}
+        body="{\"attendeesOmitted\":true,\"attendees\":[{\"email\":${std.json.encode(guest.email)},\"responseStatus\":${std.json.encode(response)}}]}"
+        notify=true
+    } else {return JobResult {error:"Unsupported operation."}}
+    let url="https://www.googleapis.com/calendar/v3/calendars/primary/events/${escape(job.eventId)}?sendUpdates=${if notify {"all"} else {"none"}}"
+    let .Some(result)=http("PATCH",url,store.access_token,body,false,job.etag) else {
+        return JobResult {error:"Change unconfirmed. Refresh before trying again."}
+    }
+    if result.status==412 {return JobResult {error:"Event changed. Refresh before editing."}}
+    if result.status>=500 {return JobResult {error:"Change unconfirmed. Refresh before trying again."}}
+    if result.status<200 || result.status>=300 {return JobResult {error:"Calendar refused the change. Refresh before trying again."}}
+    let saved=try {std.json.decode<Event>(result.body)?} catch { _ => return JobResult {error:"Change unconfirmed. Refresh before trying again."} }
+    if saved.id!=e.id || saved.iCalUID!=e.iCalUID || saved.attendeesOmitted {
+        return JobResult {error:"Change unconfirmed. Refresh before trying again."}
+    }
+    if job.operation=="respond" {
+        let expected=match job.answer {"yes"=>"accepted","maybe"=>"tentative",_=>"declined"}
+        let .Some(guest)=self_guest(saved,store.email) else {return JobResult {error:"Response unconfirmed. Refresh before trying again."}}
+        if guest.responseStatus!=expected {return JobResult {error:"Response unconfirmed. Refresh before trying again."}}
+    } else {
+        if job.updateGuests {
+            if saved.attendees.len()!=job.guests.len() {return JobResult {error:"Guest change unconfirmed. Refresh before trying again."}}
+            for wanted in job.guests {
+                let found=false
+                for guest in saved.attendees {if lower(guest.email)==lower(wanted.trim()) {found=true}}
+                if !found {return JobResult {error:"Guest change unconfirmed. Refresh before trying again."}}
+            }
+        }
+        if job.details is .Some(details) {
+            let .Some(row)=event_row(saved,store.email) else {return JobResult {error:"Change unconfirmed. Refresh before trying again."}}
+            if row.title!=details.title || row.date!=details.date || row.time!=details.time ||
+                row.endTime!=details.endTime || row.endDate!=details.endDate ||
+                row.location!=details.location || row.description!=details.description {
+                return JobResult {error:"Change unconfirmed. Refresh before trying again."}
+            }
+        }
+    }
+    JobResult {ok:true}
+}
+
+fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    if job.operation=="sync" {
+        let rows=Vec.new<CalendarRow>()
+        for email in accounts(dir).accounts {
+            let .Some(store)=active_store(dir,email) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
+            let .Some(items)=list_events(store,job.from,job.to) else {return JobResult {error:"Cannot refresh Google Calendar."}}
+            for item in items {rows.push(item.clone())}
+        }
+        return JobResult {ok:true,rows}
+    }
+    if job.operation=="patch" || job.operation=="respond" {
+        let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
+        return mutation(store,job)
+    }
+    JobResult {error:"Unsupported operation."}
+}
+
+fn job_path(token: str, suffix: str) -> Option<str> needs {std.sys.Env} {
+    if token.is_empty() || token.len()>32 {return .None}
+    for i in 0..token.len() {if token.byte(i)<48 || token.byte(i)>57 {return .None}}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !dir.starts_with("/") || dir=="/" {return .None}
+    .Some(std.path.join(dir,"gcal-job-${token}.${suffix}"))
+}
+
+fn run_job(dir: str, token: str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    let .Some(request)=job_path(token,"request") else {return 2}
+    let .Some(result)=job_path(token,"result") else {return 2}
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(request,262144)?.to_str()?} catch { _ => return 1 }
+    let job=try {std.json.decode<Job>(raw)?} catch { _ => return 2 }
+    let out=if lock(dir) is .Some(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        execute(dir,job)
+    } else {JobResult {error:"Google Calendar storage is busy. Refresh before retrying."}}
+    let written=try {std.sys.Fs.write_atomic(result,std.bytes.of_str(std.json.encode(out)))?;true} catch { _ => false }
+    if !written || !private_file_mode(result) {return 1}
+    let _=unlink_store(request)
+    0
+}
+
+fn print_json(raw: str) -> bool needs {std.sys.Stdio} {
+    try {std.sys.Stdio.write_out(std.bytes.of_str("${raw}\n"))?;true} catch { _ => false }
+}
+
+fn main_run(args: Vec<str>) -> u8 needs {MailSocket,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Stdio,std.sys.Random} {
+    let .Some(dir)=state_dir() else {return 1}
+    if args.len()==2 && args[0]=="job" {return run_job(dir,args[1])}
+    if args.len()==1 && args[0]=="accounts" {
+        if !private_dir(dir) {return 1}
+        if print_json(std.json.encode(accounts(dir))) {return 0}
+        return 1
+    }
+    let .Some(fd)=lock(dir) else {std.sys.Stdio.eprintln("Google Calendar storage is busy or unavailable.");return 1}
+    defer std.sys.Fs.close_quiet(move fd)
+    if args.len()==2 && args[0]=="setup" {
+        if setup(dir,args[1]) {return 0}
+        std.sys.Stdio.eprintln("Google Calendar client setup failed. Check the private client file and linked accounts.")
+        return 1
+    }
+    if args.len()==2 && args[0]=="login" {
+        let .Some(disk)=load(dir) else {return 1}
+        let .Some(client)=unlock(store_path(dir),disk) else {return 1}
+        let .Some(account)=authorize(client,args[1]) else {
+            std.sys.Stdio.eprintln("Google Calendar authorization failed or was canceled.")
+            return 1
+        }
+        if save_file(dir,account_path(dir,account.email),account) {return 0}
+        return 1
+    }
+    if args.len()==2 && args[0]=="logout" {
+        let .Some(out)=disconnect(dir,args[1]) else {return 1}
+        if print_json(std.json.encode(out)) {return 0}
+        return 1
+    }
+    std.sys.Stdio.eprintln("Usage: bloodmail-gcal setup CLIENT.json | login EMAIL | logout EMAIL | accounts | job TOKEN")
+    2
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host,MailSocket} {main_run(std.os.args())}
+}
+
+test "Google timestamps retain offsets and milliseconds" {
+    assert (stamp("1970-01-01T00:00:00Z") ?? -1)==0
+    assert (stamp("1970-01-01T01:30:00.125+01:30") ?? -1)==125
+    assert (stamp("1970-01-01T00:00:00.5Z") ?? -1)==500
+    assert (stamp("1970-01-01T00:00:00.123456Z") ?? -1)==123
+    assert stamp("1970-01-01T00:00:00+99:00").is_none()
+    assert stamp("1970-01-01T00:00:00.1").is_none()
+}
+
+test "Guest edits preserve attendee responses and reject duplicate addresses" {
+    let event=Event {id:"event_1",iCalUID:"uid",etag:"rev",organizer:Guest {email:"reader@example.test",r#self:true},
+        attendees:[Guest {email:"guest@example.test",optional:true,responseStatus:"accepted"}]}
+    let .Some(body)=guests_payload(event,["GUEST@example.test","new@example.test"]) else {assert false;return}
+    assert body.contains("\"optional\":true") && body.contains("\"responseStatus\":\"accepted\"")
+    assert guests_payload(event,["guest@example.test","GUEST@example.test"]).is_none()
+    assert guests_payload(Event {attendeesOmitted:true,..event.clone()},[]).is_none()
+    assert can_edit(event,"reader@example.test") && !can_reply(event,"reader@example.test")
+}
+
+test "RSVP requires an unambiguous invited account" {
+    let event=Event {id:"event_2",organizer:Guest {email:"host@example.test"},
+        attendees:[Guest {email:"reader@example.test",r#self:true},Guest {email:"other@example.test"}]}
+    assert can_reply(event,"reader@example.test")
+    assert !can_reply(event,"uninvited@example.test")
+    let duplicate=Event {attendees:[Guest {email:"reader@example.test",r#self:true},
+        Guest {email:"reader@example.test"}],..event.clone()}
+    assert !can_reply(duplicate,"reader@example.test")
+    assert !safe_etag("rev\r\nInjected: true")
+}
+
+test "Calendar detail edits preserve time precision and reject ambiguous dates" {
+    let time=EventTime {dateTime:"2026-12-25T09:00:12.345-05:00"}
+    let .Some(same)=changed_time(time,"2026-12-25","09:30") else {assert false;return}
+    assert same.contains("2026-12-25T09:30:00-05:00")
+    let .Some(precise)=changed_time(time,"2026-12-25","09:00") else {assert false;return}
+    assert precise.contains("2026-12-25T09:00:12.345-05:00")
+    assert changed_time(time,"2026-12-26","09:00").is_none()
+    let .Some(zoned)=changed_time(EventTime {timeZone:"America/New_York",..time.clone()},"2026-12-26","09:00") else {assert false;return}
+    assert zoned.contains("America/New_York")
+    assert valid_day("2026-02-30").is_none()
+    assert !valid_minute("24:00") && !valid_minute("09:60") && valid_minute("23:59")
+}

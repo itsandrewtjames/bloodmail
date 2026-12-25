@@ -122,12 +122,12 @@ fn part_url(source: PartsSource, part: ProviderPart) -> Option<str> {
     .Some(url)
 }
 
-fn download_bytes(url: str, token: str, prefer: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn download_bytes(url: str, token: str, prefer: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let temp = try { std.fs_ops.TempFile.create("bloodmail-download")? } catch { _ => return .None }
     let response = transport_to("GET", url, token, "", prefer, false, "", "", temp.path())
     let bytes: Option<Vec<u8>> = if response is .Some(result) {
         if result.status >= 200 && result.status < 300 {
-            try { .Some(std.sys.Fs.read_regular_bounded_nofollow(temp.path(), 16777216)?.into_vec()) } catch { _ => .None }
+            try { .Some(std.sys.Fs.read_regular_bounded_nofollow(temp.path(), limit)?.into_vec()) } catch { _ => .None }
         } else { .None }
     } else { .None }
     temp.remove()
@@ -135,9 +135,10 @@ fn download_bytes(url: str, token: str, prefer: str) -> Option<Vec<u8>> needs { 
 }
 
 fn download_part(source: PartsSource, part: ProviderPart) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if part.info.size > 16777216 { return .None }
+    let limit = if source.graph {16777216u64} else {33554432u64}
+    if part.info.size > limit { return .None }
     let .Some(url) = part_url(source, part) else { return .None }
-    let bytes = download_bytes(url, source.token, if source.graph { "IdType=\"ImmutableId\"" } else { "" })
+    let bytes = download_bytes(url, source.token, if source.graph { "IdType=\"ImmutableId\"" } else { "" }, limit)
     if bytes is .Some(data) {
         if data.len() != part.info.size { return .None }
         return .Some(data)
@@ -207,7 +208,7 @@ fn provider_parts(provider: str, action: str, id: str, requested: str, destinati
     if provider == "graph" && action == "invitation" {
         let .Some(token) = graph_token() else { return failed() }
         let url = std.text.join(["https://graph.microsoft.com/v1.0/me/messages/", graph_escape(id), "/$$value"], "")
-        let .Some(data) = download_bytes(url, token, "IdType=\"ImmutableId\"") else { return failed() }
+        let .Some(data) = download_bytes(url, token, "IdType=\"ImmutableId\"", 16777216) else { return failed() }
         let .Some(parsed) = parse_calendar(data, true) else { return failed() }
         return emit(std.json.encode(parsed))
     }

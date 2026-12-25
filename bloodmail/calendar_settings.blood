@@ -57,6 +57,7 @@ fn calendar_source_hidden(prefs: CalendarPreferences, id: str) -> bool {
 
 fn calendar_source_id(e: MonthEvent) -> str {
     if e.eventId!=0 && e.calendar=="Local" {return "local"}
+    if google_calendar_id(e.sourceId) is .Some(id) {return "gcal:${lower(id.account)}"}
     let parts=e.sourceId.split(":")
     if parts.len()>=4 && parts[0]=="google" {return "google:${parts[1]}:${parts[2]}"}
     if parts.len()>=4 && parts[0]=="dav" {return "dav:${parts[1]}:${parts[2]}:${e.calendar}"}
@@ -73,13 +74,14 @@ fn calendar_add_source(mut sources: Vec<CalendarSource>, id: str, name: str) {
 @derive(std.Json)
 struct CalendarChoice { id: str, name: str, supports_events: bool }
 
-fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process } {
+fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process,std.sys.Env } {
     let sources=Vec.new<CalendarSource>()
+    let accounts=google_calendar_accounts()
     let result=calendar_call(["calendars"])
     if result is .Some(raw) {
         let choices=try {std.json.decode<Vec<CalendarChoice>>(raw)?} catch { _ => [] }
         for choice in choices {
-            if !choice.supports_events {continue}
+            if !choice.supports_events || google_calendar_replaces_source(choice.id,accounts) {continue}
             let parts=choice.id.split(":")
             let id=if parts.len()>=5 && parts[0]=="dav" && parts[1]=="calendar" {
                 "dav:${parts[2]}:${parts[3]}:${choice.name}"
@@ -94,6 +96,7 @@ fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process } {
             if !name.is_empty() && name!="No WebCal subscriptions." {calendar_add_source(mut sources,"webcal:${name}",name)}
         }
     }
+    for account in accounts {calendar_add_source(mut sources,"gcal:${lower(account)}","Google · ${account}")}
     for e in s.month.rows {calendar_add_source(mut sources,calendar_source_id(e),e.calendar)}
     for source in s.month.prefs.hidden {calendar_add_source(mut sources,source.id,source.name)}
     sources

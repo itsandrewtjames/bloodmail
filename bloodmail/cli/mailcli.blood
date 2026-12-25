@@ -70,6 +70,9 @@ struct SendReport {
 @derive(std.Json)
 struct SendAck { messages:Vec<str>, warning:str="" }
 
+@derive(std.Json)
+struct HeyProfile { account:str, disabled:bool=false }
+
 struct Snapshot { cache:Cache, stamp:str }
 
 @derive(std.Json)
@@ -421,7 +424,7 @@ fn cli_error(json:bool,code:str) -> u8 needs {std.sys.Stdio} {
 }
 
 fn help_text() -> str {
-    "BloodMail cached mail CLI\n\nCommands\n  info | version                 Show CLI information\n  providers list                 List supported mail providers\n  accounts list                  List accounts found in the cache\n  mailboxes list                 List system mailboxes\n  list [--query TEXT]            List cached messages\n  search TEXT                    Search cached messages\n  read ID | show ID              Read a cached message without changing it\n  mark STATE ID...               Preview read, unread, star or unstar\n  archive ID... | trash ID... | spam ID...   Preview mailbox changes\n  send --to ADDRESS [OPTIONS]    Preview a message with UTF-8 body on stdin\n\nOptions\n  --account ID                   Select a cached account\n  --mailbox NAME                 inbox, unread, starred, sent, drafts, archive, spam, trash\n  --limit N                      Page size, 1 to 100 (default 25)\n  --page-token TOKEN             Continue a previous page\n  --cache PATH                   Absolute path to a mailbox cache\n  --to ADDRESS | --cc ADDRESS | --bcc ADDRESS   Repeat for additional recipients\n  --from ADDRESS                 Gmail sender alias, verified by the provider on send\n  --subject TEXT                 Message subject\n  --attach PATH                  Absolute regular-file path, repeat for more files\n  --confirm | --execute          Apply a reviewed change or send the message\n  --omamail                      Use Omamail-style JSON task envelopes\n  --json                         Print JSON\n  --help                         Show help\n  --version                      Show version\n\nReads use the local cache only. Confirmed changes use the mailbox worker. Close BloodMail if the cache is busy. Check Sent before retrying any unconfirmed send."
+    "BloodMail cached mail CLI\n\nCommands\n  info | version                 Show CLI information\n  providers list                 List supported mail providers\n  accounts list                  List accounts found in the cache\n  mailboxes list                 List system mailboxes\n  list [--query TEXT]            List cached messages\n  search TEXT                    Search cached messages\n  message parse                  Parse RFC 822 bytes from stdin without reading the cache\n  read ID | show ID              Read a cached message without changing it\n  mark STATE ID...               Preview read, unread, star or unstar\n  archive ID... | trash ID... | spam ID...   Preview mailbox changes\n  send --to ADDRESS [OPTIONS]    Preview a message with UTF-8 body on stdin\n\nOptions\n  --account ID                   Select a cached account\n  --mailbox NAME                 inbox, unread, starred, sent, drafts, archive, spam, trash\n  --limit N                      Page size, 1 to 100 (default 25)\n  --page-token TOKEN             Continue a previous page\n  --cache PATH                   Absolute path to a mailbox cache\n  --to ADDRESS | --cc ADDRESS | --bcc ADDRESS   Repeat for additional recipients\n  --from ADDRESS                 Gmail or JMAP sender alias, verified by the provider on send\n  --subject TEXT                 Message subject\n  --attach PATH                  Absolute regular-file path, repeat for more files\n  --confirm | --execute          Apply a reviewed change or send the message\n  --omamail                      Use Omamail-style JSON task envelopes\n  --json                         Print JSON\n  --help                         Show help\n  --version                      Show version\n\nReads use the local cache only. Confirmed changes use the mailbox worker. Close BloodMail if the cache is busy. Check Sent before retrying any unconfirmed send."
 }
 
 fn can_change(account:str) -> bool {
@@ -619,6 +622,14 @@ fn job_directory() -> Option<str> needs {std.sys.Env} {
     .None
 }
 
+fn hey_profile_account() -> Option<str> needs {std.sys.Env,std.sys.Fs} {
+    let .Some(dir)=job_directory() else {return .None}
+    let bytes=try {std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir,"hey.profile"),8192)?} catch { _ => return .None }
+    let profile=try {std.json.decode<HeyProfile>(bytes.to_str()?)?} catch { _ => return .None }
+    if profile.disabled || !email_valid(profile.account) {return .None}
+    .Some(profile.account)
+}
+
 fn email_valid(value:str) -> bool {
     if value.len()==0 || value.len()>254 {return false}
     let parts=value.split("@")
@@ -689,6 +700,39 @@ fn read_send_body() -> Option<str> needs {std.sys.Stdio} {
     .Some(body.clone())
 }
 
+fn parse_message(o:Options) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let bytes=try {std.sys.Stdio.read_all_bytes(16777217)?} catch { _ => return cli_error(o.json,"message_input_failed") }
+    if bytes.len()>16777216 {return cli_error(o.json,"message_too_large")}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return cli_error(o.json,"mime_parser_unavailable")}
+    if !root.starts_with("/") {return cli_error(o.json,"mime_parser_unavailable")}
+    let parser="${root}/imap/bloodmail-imap"
+    let available=try {
+        let st=std.sys.Fs.lstat(parser)?
+        st.mode/4096==8 && (st.mode/64%2==1 || st.mode/8%2==1 || st.mode%2==1)
+    } catch { _ => false }
+    if !available {return cli_error(o.json,"mime_parser_unavailable")}
+    let cmd=std.sys.command(parser)
+    std.sys.arg(mut cmd,"parse-message")
+    std.sys.timeout(mut cmd,60000000000u64)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch { _ => return cli_error(o.json,"mime_parser_unavailable") }
+    let wrote=try {child.write_all(bytes.view_of())?;true} catch { _ => false }
+    child.close_stdin()
+    let result=try {child.close()?} catch { _ => return cli_error(o.json,"invalid_message") }
+    if !wrote || result.timed_out || result.stdout.len()>67108864 {return cli_error(o.json,"invalid_message")}
+    let cursor=std.json.Cursor.new(std.bytes.of_str(result.stdout))
+    let kind=try {cursor.kind()?} catch { _ => return cli_error(o.json,"invalid_message") }
+    if kind != .Object {return cli_error(o.json,"invalid_message")}
+    if (try {cursor.opt_bool("ok")?} catch { _ => .None }) == .Some(false) {
+        let code=try {cursor.field("error")?.field("code")?.as_str()?} catch { _ => "invalid_message" }
+        if code=="too_many_mime_parts" || code=="message_too_large" || code=="message_input_failed" || code=="invalid_transfer_encoding" {
+            return cli_error(o.json,code)
+        }
+        return cli_error(o.json,"invalid_message")
+    }
+    if !(result.status is .Code {code:0}) {return cli_error(o.json,"invalid_message")}
+    return if emit(result.stdout.trim()) {0} else {1}
+}
+
 fn send_cache_update(path:str,plan:str,token:str,finish:bool) -> bool needs {std.sys.Fs,std.sys.Process} {
     let filter=if finish {r##"
         if ([.messages[] | select(.sendToken==$token and .folder=="Drafts")]|length)!=1 then error("missing draft") else . end |
@@ -726,7 +770,7 @@ fn report_send(report:SendReport,o:Options) -> u8 needs {std.sys.Stdio} {
         let _=emit("Preview for ${printable(report.accountId)}")
         if !report.from.is_empty() {let _=emit("From: ${printable(report.from)}")}
         else {let _=emit("From: account default (resolved by provider on send)")}
-        if report.senderVerificationRequired {let _=emit("Sender alias will be verified by Gmail on send.")}
+        if report.senderVerificationRequired {let _=emit("The provider will verify the requested sender on send.")}
         if report.warning=="hey-headers-in-process-arguments" {let _=emit("HEY exposes recipient and subject arguments to local process inspection during sending.")}
         let _=emit("To: ${std.text.join(report.to, ", ")}")
         if !report.cc.is_empty() {let _=emit("Cc: ${std.text.join(report.cc, ", ")}")}
@@ -767,6 +811,7 @@ fn execute_send(path:str,o:Options,account:str,mut report:SendReport) -> u8 need
     let .Some(snap)=read_snapshot(path) else {return cli_error(o.json,"cache_busy_or_unavailable")}
     if !snap.cache.batch.items.is_empty() || !snap.cache.batchToken.is_empty() {return cli_error(o.json,"mail_batch_pending")}
     if resolve_account(snap.cache,o.account)!=.Some(account.clone()) {return cli_error(o.json,"account_missing_or_ambiguous")}
+    if account=="hey" && hey_profile_account()!=.Some(report.from.clone()) {return cli_error(o.json,"mail_send_sender_unavailable")}
     for m in snap.cache.messages {if !m.sendToken.is_empty() {return cli_error(o.json,"delivery_pending")}}
     let token="${std.time.wall_ns()}"
     if token.len()!=19 {return cli_error(o.json,"clock_unavailable")}
@@ -798,7 +843,11 @@ fn execute_send(path:str,o:Options,account:str,mut report:SendReport) -> u8 need
     report.pending=true
     report.localId=id
     report.body=""
-    let cmd=std.sys.command("${root}/worker")
+    let cmd=std.sys.command(if account=="hey" {"/usr/bin/env"} else {"${root}/worker"})
+    if account=="hey" {
+        std.sys.arg(mut cmd,"BLOODMAIL_CLI_HEY_ACCOUNT=${report.from}")
+        std.sys.arg(mut cmd,"${root}/worker")
+    }
     for arg in [token.clone(),"send",account.clone()] {std.sys.arg(mut cmd,arg.clone())}
     std.sys.timeout(mut cmd,3600000000000u64)
     let _=try {std.sys.Process.run(cmd)?;true} catch { _ => false }
@@ -815,7 +864,8 @@ fn send_message(path:str,o:Options,snap:Snapshot,account:str) -> u8 needs {
     std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Stdio
 } {
     if !o.positional.is_empty() || o.to.is_empty() {return cli_error(o.json,"mail_send_no_recipients")}
-    if !o.from.is_empty() && (!email_valid(o.from) || provider_kind(account)!="gmail") {
+    let provider=provider_kind(account)
+    if !o.from.is_empty() && (!email_valid(o.from) || (provider!="gmail" && provider!="jmap")) {
         return cli_error(o.json,"mail_send_sender_unsupported")
     }
     let seen=Set.new<str>()
@@ -824,7 +874,6 @@ fn send_message(path:str,o:Options,snap:Snapshot,account:str) -> u8 needs {
     let .Some(bcc)=recipient_list(o.bcc,mut seen) else {return cli_error(o.json,"mail_send_invalid_address")}
     let .Some(files)=attachment_info(o.attach) else {return cli_error(o.json,"mail_send_attachment_unreadable")}
     let .Some(body)=read_send_body() else {return cli_error(o.json,"mail_send_invalid_body")}
-    let provider=provider_kind(account)
     if provider=="hey" && o.subject.starts_with("-") {return cli_error(o.json,"mail_send_invalid_subject")}
     let attachment_total=0u64
     for file in files {
@@ -833,8 +882,11 @@ fn send_message(path:str,o:Options,snap:Snapshot,account:str) -> u8 needs {
     }
     if (provider=="graph" || provider=="jmap") && attachment_total>2097152 {return cli_error(o.json,"mail_send_attachment_unreadable")}
     if provider=="gmail" && body.len()+attachment_total>16777216 {return cli_error(o.json,"mail_send_attachment_unreadable")}
-    let from=if o.from.is_empty() && provider=="gmail" {account[6..].clone()} else {o.from.clone()}
-    let verify=provider=="gmail" && !o.from.is_empty() && lower(o.from)!=lower(account[6..])
+    let from=if provider=="hey" {
+        let .Some(email)=hey_profile_account() else {return cli_error(o.json,"mail_send_sender_unavailable")}
+        email
+    } else if o.from.is_empty() && provider=="gmail" {account[6..].clone()} else {o.from.clone()}
+    let verify=!o.from.is_empty() && (provider=="jmap" || (provider=="gmail" && lower(o.from)!=lower(account[6..])))
     let report=SendReport {accountId:account.clone(),from,to,cc,bcc,subject:o.subject.clone(),body,attachments:files,
         senderVerificationRequired:verify,warning:if provider=="hey" {"hey-headers-in-process-arguments"} else {""}}
     let outgoing=Outgoing {fromAddress:o.from.clone(),recipient:std.text.join(report.to,", "),
@@ -935,6 +987,7 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.
         return if emit(if o.json {std.json.encode(Version {})} else {"bloodmail-cli 0.1.0"}) {0} else {1}
     }
     if o.help || o.command.is_empty() {return if emit(help_text()) {0} else {1}}
+    if o.command=="message" && o.positional.len()==1 && o.positional[0]=="parse" {return parse_message(o)}
     if o.command=="info" && o.positional.is_empty() {
         return if emit(if o.json {std.json.encode(Info {})} else {"BloodMail CLI 0.1.0 (cached reads, confirmed mailbox changes)"}) {0} else {1}
     }

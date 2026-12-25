@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import unittest
+import zlib
+from email.message import EmailMessage
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def png():
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+
+    rows = (b"\0" + b"\xff\0\0\xff" * 2) * 2
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+class PreviewWorkerTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="bloodmail-preview-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.source = self.root / "message.eml"
+        message = EmailMessage()
+        message["From"] = "sender@example.test"
+        message["To"] = "recipient@example.test"
+        message.set_content("Synthetic message")
+        message.add_attachment(png(), maintype="image", subtype="png", filename="photo.png")
+        message.add_attachment(b"unsupported", maintype="image", subtype="heic", filename="photo.heic")
+        message.add_attachment(b"document", maintype="application", subtype="pdf", filename="notes.pdf")
+        self.source.write_bytes(message.as_bytes())
+
+    def run_worker(self, token, source, account="Local"):
+        return subprocess.run(
+            [str(ROOT / "preview-worker"), str(token), account, "local:" + str(source)],
+            env={**os.environ, "BLOODMAIL_DIR": str(self.state)},
+            capture_output=True, timeout=60, check=False,
+        )
+
+    def test_cached_raster_and_type_tiles(self):
+        self.assertEqual(self.run_worker(1, self.source).returncode, 0)
+        result = json.loads((self.state / "reader-preview-1.ready").read_text())
+        self.assertEqual([item["part"]["name"] for item in result["entries"]], ["photo.png", "photo.heic"])
+        self.assertEqual([(item["width"], item["height"]) for item in result["entries"]], [(2, 2), (0, 0)])
+        self.assertEqual((self.state / "reader-preview-1.thumb-0").stat().st_size, 16)
+        self.assertFalse((self.state / "reader-preview-1.thumb-1").exists())
+
+    def test_rejects_untrusted_paths_accounts_and_size(self):
+        link = self.root / "link"
+        link.symlink_to(self.source)
+        parent_link = self.root / "parent-link"
+        parent_link.symlink_to(self.root, target_is_directory=True)
+        large = self.root / "large"
+        with large.open("wb") as stream:
+            stream.seek(16 * 1024 * 1024)
+            stream.write(b"x")
+        for token, path in ((2, link), (3, parent_link / self.source.name), (4, self.root / ".." / "message"), (5, large)):
+            self.assertEqual(self.run_worker(token, path).returncode, 0)
+            self.assertTrue((self.state / f"reader-preview-{token}.failed").exists())
+        self.assertEqual(self.run_worker(6, self.source, "graph").returncode, 2)
+        self.assertFalse((self.state / "reader-preview-6.ready").exists())
+
+    def test_cancellation(self):
+        (self.state / "reader-preview-7.cancel").write_text("cancel")
+        self.assertEqual(self.run_worker(7, self.source).returncode, 0)
+        self.assertTrue((self.state / "reader-preview-7.failed").exists())
+        self.assertFalse((self.state / "reader-preview-7.thumb-0").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

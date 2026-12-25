@@ -1,0 +1,48 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct SearchPageRequest {query:str, pageToken:str="", pageSize:u64=25}
+
+@derive(std.Json)
+struct SearchPage {messages:Vec<Letter>, nextPageToken:str="", estimate:u64=0}
+
+fn search_page_token_valid(token:str) -> bool {
+    if token.len()>8192 {return false}
+    for i in 0..token.len() {if token.byte(i)<33 || token.byte(i)>126 {return false}}
+    true
+}
+
+fn search_page_request(query:str,token:str,size:u64) -> Option<SearchPageRequest> {
+    if query.trim().is_empty() || query.len()>8192 || size<1 || size>100 || !search_page_token_valid(token) {return .None}
+    for i in 0..query.len() {if query.byte(i)<32 || query.byte(i)==127 {return .None}}
+    .Some(SearchPageRequest {query:query.clone(),pageToken:token.clone(),pageSize:size})
+}
+
+fn search_page_valid(request:SearchPageRequest,page:SearchPage) -> bool {
+    if search_page_request(request.query,request.pageToken,request.pageSize).is_none() || page.messages.len()>request.pageSize ||
+       !search_page_token_valid(page.nextPageToken) || (!page.nextPageToken.is_empty() && page.nextPageToken==request.pageToken) {return false}
+    let ids=Set.new<str>()
+    for m in page.messages {if m.id.is_empty() || !ids.insert(m.id.clone()) {return false}}
+    true
+}
+
+fn search_page_next(request:SearchPageRequest,page:SearchPage,seen:Set<str>) -> Option<SearchPageRequest> {
+    if !search_page_valid(request,page) || page.nextPageToken.is_empty() || seen.contains(page.nextPageToken) {return .None}
+    search_page_request(request.query,page.nextPageToken,request.pageSize)
+}
+
+test "Search pages bind continuation to the query and reject repeated or unsafe tokens" {
+    let .Some(first)=search_page_request("from:ada subject:report","",25) else {assert false;return}
+    let page=SearchPage {messages:[],nextPageToken:"next+page=",estimate:60}
+    assert search_page_valid(first,page)
+    let seen=Set.new<str>()
+    let .Some(next)=search_page_next(first,page,seen) else {assert false;return}
+    assert next.query==first.query && next.pageToken=="next+page=" && next.pageSize==25
+    seen.insert("next+page=")
+    assert search_page_next(first,page,seen).is_none()
+    assert !search_page_valid(next,page)
+    assert !search_page_valid(first,SearchPage {nextPageToken:"bad\n",..page.clone()})
+    assert search_page_request(" ","",25).is_none()
+    assert search_page_request("hello","bad token",25).is_none()
+    assert search_page_request("hello","",101).is_none()
+}

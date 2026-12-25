@@ -39,7 +39,7 @@ struct Message {
 struct MessageRef { id: str, threadId: str = "" }
 
 @derive(std.Json)
-struct MessagePage { messages: Vec<MessageRef> = [], nextPageToken: str = "" }
+struct MessagePage { messages: Vec<MessageRef> = [], nextPageToken: str = "", resultSizeEstimate:u64=0 }
 
 @derive(std.Json)
 struct DraftRef { id: str, message: MessageRef }
@@ -63,6 +63,38 @@ struct View {
 
 @derive(std.Json)
 struct Inbox { messages: Vec<View> }
+
+@derive(std.Json)
+struct SearchPageRequest {query:str, pageToken:str="", pageSize:u64=25}
+
+@derive(std.Json)
+struct SearchPage {messages:Vec<View>, nextPageToken:str, estimate:u64}
+
+fn search_page_request_valid(req:SearchPageRequest) -> bool {
+    if req.query.trim().is_empty() || req.query.len()>8192 || req.pageSize<1 || req.pageSize>100 ||
+       (!req.pageToken.is_empty() && !safe_token(req.pageToken)) {return false}
+    for i in 0..req.query.len() {if req.query.byte(i)<32 || req.query.byte(i)==127 {return false}}
+    true
+}
+
+fn search_page(store:Store,req:SearchPageRequest) -> Option<SearchPage> needs {std.sys.Process} {
+    if !search_page_request_valid(req) {return .None}
+    let url="https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${req.pageSize}&q=${escape(req.query.trim())}"
+    if !req.pageToken.is_empty() {url.push("&pageToken=${escape(req.pageToken)}")}
+    let .Some(raw)=http("GET",url,store.access_token,"",false) else {return .None}
+    let page=try {std.json.decode<MessagePage>(raw)?} catch {_=>return .None}
+    if page.messages.len()>req.pageSize || (!page.nextPageToken.is_empty() &&
+       (!safe_token(page.nextPageToken) || page.nextPageToken==req.pageToken)) {return .None}
+    let seen=Set.new<str>()
+    let messages=Vec.new<View>()
+    for ref in page.messages {
+        if !safe_id(ref.id) || !seen.insert(ref.id.clone()) {return .None}
+        let .Some(message)=get_message(store,ref.id) else {return .None}
+        messages.push(message)
+    }
+    let .Some(inbox)=draft_ids(store,Inbox {messages}) else {return .None}
+    .Some(SearchPage {messages:inbox.messages,nextPageToken:page.nextPageToken,estimate:page.resultSizeEstimate})
+}
 
 fn lower(s: str) -> str {
     let out = std.bytes.Bytes.new()
@@ -1432,7 +1464,7 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         return 2
     }
     let action = args[0]
-    if !((action == "setup" && args.len() == 2) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
+    if !((action == "setup" && args.len() == 2) || (action == "search-page" && args.len()==1) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
          ((action == "attachments" || action == "reply-info" || action == "draft-get" || action == "draft-send") && args.len() == 2 && safe_id(args[1])) ||
          (action == "create-label" && args.len() == 2 && label_path_safe(args[1])) ||
          (action == "download" && args.len() == 4 && safe_id(args[1]) && gmail_download_id(args[2])) || (action == "sync" && args.len() == 2 && folder_label(args[1]).is_some()) ||
@@ -1451,7 +1483,15 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         return 2
     }
     let compose: Option<Compose> = .None
+    let page_request:Option<SearchPageRequest> = .None
     let files = Vec.new<OutgoingFile>()
+    if action=="search-page" {
+        let bytes=try {std.sys.Stdio.read_all_bytes(65537)?} catch {_=>return 2}
+        if bytes.len()>65536 {return 2}
+        let request=try {std.json.decode<SearchPageRequest>(bytes.to_str()?)?} catch {_=>return 2}
+        if !search_page_request_valid(request) {return 2}
+        page_request=.Some(request)
+    }
     if action == "send" || action == "draft" || action == "draft-send" {
         let bytes = std.bytes.Bytes.new()
         loop {
@@ -1518,6 +1558,12 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         return 1
     }
     let .Some(store) = active_store(dir, email) else { std.sys.Stdio.eprintln("Gmail is not connected or token refresh failed. Check Secret Service and account setup."); return 1 }
+    if action=="search-page" {
+        let .Some(request)=page_request else {return 2}
+        let .Some(page)=search_page(store,request) else {std.sys.Stdio.eprintln("Gmail search page could not be loaded.");return 1}
+        if print_json(views_json(std.json.encode(page))) {return 0}
+        return 1
+    }
     if action == "create-label" {
         let .Some(created) = create_label(store, args[1]) else {
             std.sys.Stdio.eprintln("Label creation was not confirmed. Refresh labels before retrying.")

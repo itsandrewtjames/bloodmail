@@ -73,3 +73,23 @@ test "unified refresh includes each connected provider once and follows message 
     restore_sync_cursor(mut s,m,"")
     assert s.selected==0 && !s.reading
 }
+
+fn preserve_checks(mut s:State,before:Mailbox,checked:Vec<u64>) {
+    if checked.is_empty() {return}
+    let selected=Set.new<str>()
+    for i in checked {
+        if i<before.messages.len() {let _=selected.insert(merge_key(before.messages[i]))}
+    }
+    for i in s.rows {
+        if selected.contains(merge_key(s.mail.messages[i])) {s.checked.push(i)}
+    }
+}
+
+test "a refresh preserves only visible checked ids from the same accounts" {
+    let a=Letter {id:"1",account:"graph",sender:"",subject:"",body:""}
+    let b=Letter {account:"jmap",..a.clone()}
+    let c=Letter {id:"2",..a.clone()}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[b.clone(),c.clone(),a.clone()]},rows:[0,2]}
+    preserve_checks(mut s,Mailbox {messages:[a,b,c]},[0,2])
+    assert s.checked.len()==1 && s.checked[0]==2
+}

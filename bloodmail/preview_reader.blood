@@ -1,0 +1,314 @@
+namespace bloodmail
+
+struct ReaderThumbnail {
+    part: AttachmentPart
+    cache: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    image: ui.ImageId = ui.ImageId.none()
+}
+
+struct ReaderPreviewState {
+    account: str = ""
+    identity: str = ""
+    entries: Vec<ReaderThumbnail> = []
+    job: str = ""
+    started: i64 = 0
+    attempted: bool = false
+    failed: bool = false
+    canceling: bool = false
+    listing: bool = false
+}
+
+@derive(std.Json)
+struct ReaderThumbnailResult {
+    part: AttachmentPart
+    index: u64
+    width: u64 = 0
+    height: u64 = 0
+}
+
+@derive(std.Json)
+struct ReaderThumbnailResults { entries: Vec<ReaderThumbnailResult> = [] }
+
+fn reader_picture(part: AttachmentPart) -> bool {
+    let mime=lower(part.contentType.split(";")[0].trim())
+    if mime.starts_with("image/") {return true}
+    let name=lower(preview_label(part.name)).split(".")
+    if name.len()<2 {return false}
+    let ext=name[name.len()-1]
+    ext=="png" || ext=="jpg" || ext=="jpeg" || ext=="gif" || ext=="webp" || ext=="bmp"
+}
+
+fn reader_type_label(part: AttachmentPart) -> str {
+    let name=lower(preview_label(part.name)).split(".")
+    let ext=if name.len()>1 {name[name.len()-1].clone()} else {lower(part.contentType.split(";")[0].split("/")[0].trim())}
+    if ext.is_empty() {return "FILE"}
+    let result=""
+    for i in 0..std.num.min(ext.len(),5u64) {
+        let c=ext.byte(i)
+        if c>=97 && c<=122 {result.push_byte(c-32)}
+        else if c>=48 && c<=57 {result.push_byte(c)}
+        else {return "FILE"}
+    }
+    if result.is_empty() {"FILE"} else {result}
+}
+
+fn reader_preview_id(m: Letter) -> str {
+    if m.account.starts_with("gmail:") {"gmail:${m.id}"} else {m.id.clone()}
+}
+
+fn reader_preview_matches(s: State, m: Letter) -> bool {
+    s.reader_preview.account==m.account && s.reader_preview.identity==reader_preview_id(m)
+}
+
+fn reader_preview_release(mut s: State) needs {std.sys.Fs,ui.WindowHost} {
+    for entry in s.reader_preview.entries {
+        if !entry.image.is_none() && s.image_host!=0 {let _=ui.WindowHost.release_image(s.image_host,entry.image.raw.to_u64())}
+        if !entry.cache.is_empty() {preview_remove(entry.cache)}
+    }
+    s.reader_preview=ReaderPreviewState {}
+}
+
+fn reader_thumbnail_upload(mut s: State, index: u64, path: str, width: u64, height: u64) needs {std.sys.Fs,ui.WindowHost} {
+    if index>=s.reader_preview.entries.len() || s.image_host==0 || width==0 || height==0 || width>1024 || height>1024 {return}
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(path,4194304)?.into_vec()} catch {_=>return}
+    if raw.len()!=width*height*4 {return}
+    let w=width
+    let h=height
+    if width>=height && width>64 {w=64;h=std.num.max(1u64,height*64/width)}
+    else if height>64 {h=64;w=std.num.max(1u64,width*64/height)}
+    let pixels=std.bytes.Bytes.new()
+    for y in 0..h {
+        for x in 0..w {
+            let at=((y*height/h)*width+x*width/w)*4
+            for c in 0..4 {pixels.push_byte(raw[at+c])}
+        }
+    }
+    let image=ui.WindowHost.image(s.image_host,0,pixels.view_of(),w,h).to_u32()
+    if image==0 {return}
+    if !s.reader_preview.entries[index].image.is_none() {
+        let _=ui.WindowHost.release_image(s.image_host,s.reader_preview.entries[index].image.raw.to_u64())
+    }
+    s.reader_preview.entries[index].image=ui.ImageId {raw:image}
+    s.reader_preview.entries[index].width=w
+    s.reader_preview.entries[index].height=h
+}
+
+fn reader_preview_launch(mut s: State, m: Letter) -> bool needs {std.sys.Env,std.sys.Process,std.sys.Clock} {
+    if m.account!="Local" || !m.id.starts_with("local:/") || !s.reader_preview.job.is_empty() {return false}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return false}
+    let token="${std.time.wall_ns()}"
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","${root}/preview-worker",token.clone(),"Local",m.id.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000u64)
+    let started=try {let r=std.sys.Process.run(cmd)?; !r.timed_out && (r.status is .Code {code:0})} catch {_=>false}
+    if !started {return false}
+    s.reader_preview.job="${dir}/reader-preview-${token}"
+    s.reader_preview.started=std.time.wall_ns()/1000000000
+    true
+}
+
+fn reader_preview_record(mut s: State, items: Vec<AttachmentPart>) {
+    for part in items {
+        if s.reader_preview.entries.len()>=12 {break}
+        if reader_picture(part) {s.reader_preview.entries.push(ReaderThumbnail {part:part.clone()})}
+    }
+}
+
+fn reader_preview_supported(m: Letter) -> bool {
+    m.account.starts_with("gmail:") || is_imap(m.account) || is_jmap(m.account) ||
+        is_graph(m.account) || is_outlook(m.account) || (m.account=="Local" && m.id.starts_with("local:/"))
+}
+
+fn reader_preview_request(mut s: State, index: u64) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,ui.WindowHost} {
+    if s.rows.is_empty() || s.selected>=s.rows.len() || index>=s.mail.messages.len() ||
+        !s.reader_preview.job.is_empty() || !s.attachments.job.is_empty() {return}
+    let root=s.mail.messages[s.rows[s.selected]]
+    let m=s.mail.messages[index]
+    if !reader_member(root,m) || !reader_preview_supported(m) || s.offline.contains(m.account) {return}
+    s.reading=true
+    s.focused_member=.Some(index)
+    reader_preview_release(mut s)
+    s.reader_preview.account=m.account.clone()
+    s.reader_preview.identity=reader_preview_id(m)
+    s.reader_preview.attempted=true
+    if m.account=="Local" {
+        if !reader_preview_launch(mut s,m) {s.reader_preview.failed=true}
+        return
+    }
+    s.attachments=AttachmentState {account:m.account.clone(),identity:reader_preview_id(m)}
+    s.reader_preview.listing=parts_launch(mut s,"reader-list")
+    if !s.reader_preview.listing {s.reader_preview.failed=true}
+}
+
+fn poll_reader_preview(mut s: State) needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,ui.WindowHost} {
+    let current:Option<Letter> = if s.rows.is_empty() || s.selected>=s.rows.len() {.None}
+        else {.Some(s.mail.messages[reader_index(s)].clone())}
+    let matches=false
+    if current is .Some(m) {matches=reader_preview_matches(s,m)}
+    if !s.reader_preview.job.is_empty() {
+        let job=s.reader_preview.job.clone()
+        if !matches && !s.reader_preview.canceling {
+            try {std.sys.Fs.write_atomic("${job}.cancel",std.bytes.of_str("cancel"))?} catch {_=>{}}
+            s.reader_preview.canceling=true
+        }
+        let ready="${job}.ready"
+        let failed="${job}.failed"
+        let ok=try {std.sys.Fs.exists(ready)?} catch {_=>false}
+        let bad=try {std.sys.Fs.exists(failed)?} catch {_=>false}
+        if !ok && !bad && std.time.wall_ns()/1000000000-s.reader_preview.started<70 {return}
+        if ok && matches && !s.reader_preview.canceling {
+            let result=try {std.json.decode<ReaderThumbnailResults>(std.sys.Fs.read_regular_bounded_nofollow(ready,65536)?.to_str()?)?}
+                catch {_=>ReaderThumbnailResults {}}
+            for item in result.entries {
+                if item.index>=12 || item.index!=s.reader_preview.entries.len() || !reader_picture(item.part) {continue}
+                let cache=if item.width>0 && item.height>0 && item.width<=64 && item.height<=64 {"${job}.thumb-${item.index}"} else {""}
+                s.reader_preview.entries.push(ReaderThumbnail {part:item.part.clone(),cache,width:item.width,height:item.height})
+            }
+            if s.reader_preview.entries.is_empty() {s.reader_preview.failed=true}
+        } else {s.reader_preview.failed=true}
+        for i in 0..12u64 {
+            let path="${job}.thumb-${i}"
+            let keep=i<s.reader_preview.entries.len() && s.reader_preview.entries[i].cache==path
+            if !keep {preview_remove(path)}
+        }
+        for path in [ready,failed,"${job}.cancel","${job}.tmp"] {preview_remove(path)}
+        s.reader_preview.job=""
+        s.reader_preview.canceling=false
+    }
+    if s.panel=="Image preview" {return}
+    if !matches {reader_preview_release(mut s)}
+    let .Some(m)=current else {return}
+    if !s.panel.is_empty() {return}
+    if !matches {
+        s.reader_preview.account=m.account.clone()
+        s.reader_preview.identity=reader_preview_id(m)
+    }
+    if s.reader_preview.listing && s.attachments.job.is_empty() {
+        s.reader_preview.listing=false
+        if s.attachments.account!=m.account || s.attachments.identity!=reader_preview_id(m) ||
+            s.attachments.notice.starts_with("Could not") {s.reader_preview.failed=true}
+    }
+    if s.reader_preview.entries.is_empty() && s.attachments.account==m.account && s.attachments.identity==reader_preview_id(m) &&
+        s.attachments.job.is_empty() && !s.attachments.items.is_empty() {
+        reader_preview_record(mut s,s.attachments.items)
+    }
+    if m.account=="Local" && m.id.starts_with("local:/") && m.hasAttachments && s.reading && !s.reader_preview.attempted &&
+        s.reader_preview.entries.is_empty() {
+        s.reader_preview.attempted=true
+        if !reader_preview_launch(mut s,m) {s.reader_preview.failed=true}
+    }
+    for i in 0..s.reader_preview.entries.len() {
+        let entry=s.reader_preview.entries[i].clone()
+        if entry.image.is_none() && !entry.cache.is_empty() && entry.width>0 && entry.height>0 {
+            reader_thumbnail_upload(mut s,i,entry.cache,entry.width,entry.height)
+            if !s.reader_preview.entries[i].image.is_none() {
+                preview_remove(entry.cache)
+                s.reader_preview.entries[i].cache=""
+            }
+        }
+    }
+}
+
+fn reader_preview_open(mut s: State, index: u64) {
+    if !s.reader_preview.job.is_empty() || index>=s.reader_preview.entries.len() || s.rows.is_empty() || s.selected>=s.rows.len() {return}
+    let m=s.mail.messages[reader_index(s)]
+    if !reader_preview_matches(s,m) {return}
+    let items=Vec.new<AttachmentPart>()
+    for entry in s.reader_preview.entries {items.push(entry.part.clone())}
+    s.attachments=AttachmentState {account:m.account.clone(),identity:reader_preview_id(m),items,selected:index}
+    if preview_kind(s.reader_preview.entries[index].part).is_empty() {s.panel="Attachments";return}
+    preview_open(mut s,index)
+    if s.panel=="Image preview" {s.preview.from_reader=true}
+}
+
+fn reader_preview_accept(mut s: State) needs {std.sys.Fs,ui.WindowHost} {
+    if s.reader_preview.account!=s.attachments.account || s.reader_preview.identity!=s.attachments.identity {return}
+    if s.reader_preview.entries.is_empty() {reader_preview_record(mut s,s.attachments.items)}
+    for image in s.preview.entries {
+        if image.cache.is_empty() {continue}
+        for i in 0..s.reader_preview.entries.len() {
+            let part=s.reader_preview.entries[i].part
+            if part.part==image.part.part && part.name==image.part.name && part.size==image.part.size && part.contentType==image.part.contentType {
+                reader_thumbnail_upload(mut s,i,image.cache,image.width,image.height)
+            }
+        }
+    }
+}
+
+fn reader_thumbnails(s: State, mut v: ui.View<Msg>, m: Letter) {
+    let p=s.theme
+    let hint=ink(mut v,blend(p.text,p.bg,0.25),13.0,false)
+    let tile=control(mut v,p,false)
+    if !reader_preview_matches(s,m) {
+        if m.hasAttachments && reader_preview_supported(m) && !s.offline.contains(m.account) {
+            for i in reader_members(s.mail,s.rows[s.selected]) {
+                if s.mail.messages[i].account==m.account && s.mail.messages[i].id==m.id {
+                    v.button_box("show-previews","Show picture previews…",.Hug,.Hug,tile,.Preview(.ReaderInspect(i)))
+                    break
+                }
+            }
+        }
+        return
+    }
+    if !s.reader_preview.job.is_empty() || s.reader_preview.listing {
+        v.text_box("loading","Loading picture previews…",.Fill,.Hug,hint);return
+    }
+    if s.reader_preview.failed {
+        v.button_box("retry-previews","Retry picture previews",.Hug,.Hug,tile,.Preview(.ReaderRetry))
+        return
+    }
+    if s.reader_preview.entries.is_empty() {
+        if m.hasAttachments && !s.reader_preview.attempted {
+            for i in reader_members(s.mail,s.rows[s.selected]) {
+                if s.mail.messages[i].account==m.account && s.mail.messages[i].id==m.id {
+                    v.button_box("show-previews","Show picture previews…",.Hug,.Hug,tile,.Preview(.ReaderInspect(i)))
+                    break
+                }
+            }
+        }
+        return
+    }
+    let per_row=std.num.max(1u64,((v.width()+6.0)/70.0).to_u64())
+    let count=s.reader_preview.entries.len()
+    let line=0u64
+    while line<count {
+        v.row("thumbnails-${line}",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+            for i in line..std.num.min(count,line+per_row) {
+                let item=s.reader_preview.entries[i]
+                let group=v.open_col("tile-${i}",ui.Box {w:.Fixed {pt:64.0},h:.Fixed {pt:64.0},style:tile,align:.Center,gap:2.0})
+                v.on_click(.Preview(.ReaderOpen(i)))
+                if !item.image.is_none() {
+                    let scale=if item.width>=item.height {44.0/item.width.to_f32()} else {44.0/item.height.to_f32()}
+                    v.image("thumbnail",ui.Size {w:item.width.to_f32()*scale,h:item.height.to_f32()*scale},item.image)
+                } else {v.text_box("type",reader_type_label(item.part),.Fill,.Fill,hint)}
+                v.end(move group)
+            }
+        }
+        line+=per_row
+    }
+}
+
+test "reader thumbnails cap pictures, retain type tiles and isolate identities" {
+    provide {std.sys.Host} {
+        let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+        let m=Letter {id:"one",account:"graph",sender:"A",subject:"S",body:""}
+        s.reader_preview.account=m.account.clone()
+        s.reader_preview.identity=reader_preview_id(m)
+        let parts=Vec.new<AttachmentPart>()
+        parts.push(AttachmentPart {part:"1",name:"photo.jpg",contentType:"image/jpeg",size:10})
+        parts.push(AttachmentPart {part:"2",name:"photo.heic",contentType:"image/heic",size:10})
+        parts.push(AttachmentPart {part:"3",name:"notes.pdf",contentType:"application/pdf",size:10})
+        for i in 0..20u64 {parts.push(AttachmentPart {part:"${i}",name:"photo.png",contentType:"image/png",size:10})}
+        reader_preview_record(mut s,parts)
+        assert s.reader_preview.entries.len()==12
+        assert reader_type_label(s.reader_preview.entries[0].part)=="JPG"
+        assert reader_type_label(s.reader_preview.entries[1].part)=="HEIC"
+        assert reader_preview_matches(s,m)
+        assert !reader_preview_matches(s,Letter {account:"other",..m.clone()})
+        assert !reader_preview_launch(mut s,m)
+        assert s.reader_preview.job.is_empty()
+    }
+}

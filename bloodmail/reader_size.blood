@@ -1,0 +1,75 @@
+namespace bloodmail
+
+// Scan markup without constructing a layout. The renderer keeps a separate
+// safety limit, including when a message is explicitly expanded.
+fn large_markup(html:str) -> bool {
+    if html.len()>480000 {return true}
+    let length=0u64
+    let elements=0u64
+    let tables=0u64
+    let depth=0u64
+    let i=0u64
+    while i<html.len() {
+        if html.byte(i)!=60 {
+            let c=html.byte(i)
+            if c<128 || c>=192 {length+=1}
+            if c>=240 {length+=1}
+            if length>120000 {return true}
+            i+=1
+            continue
+        }
+        if html[i..].starts_with("<!--") {
+            let end=try {html.find_from("-->",i+4)?} catch {_=>break}
+            i=end+3
+            continue
+        }
+        let end=mail_tag_end(html,i+1)
+        if end>=html.len() {return html.len()>120000}
+        let raw=html[i+1..end].trim()
+        let name=mail_tag_name(raw)
+        length+=end+1-i
+        i=end+1
+        if raw.starts_with("/") {
+            if name=="table" && depth>0 {depth-=1}
+            continue
+        }
+        if name=="img" && mail_attr(raw,"src") is .Some(src) && lower(src).starts_with("data:") {
+            if src.len()<=length {length-=src.len()}
+        }
+        elements+=1
+        if name=="table" {
+            tables+=1
+            if !raw.ends_with("/") {depth+=1}
+        }
+        if elements>2500 || tables>60 || depth>4 || length>120000 {return true}
+    }
+    length>120000
+}
+
+fn defer_rich(s:State,m:Letter) -> bool {
+    s.body_mode!="Plain text" && !m.html.is_empty() && !s.render_heavy && !m.body.trim().is_empty() && s.expanded_body!=merge_key(m) && large_markup(m.html)
+}
+
+test "reader defers complex markup only for messages with a plain alternative" {
+    let root="<table><table><table><table>"
+    assert !large_markup(root) && large_markup("${root}<table>")
+    assert !large_markup("<!--${root}<table>--><p>ok</p>")
+    let tables=""
+    for _ in 0..60 {tables.push("<table></table>")}
+    assert !large_markup(tables) && large_markup("${tables}<table>")
+    let tags=""
+    for _ in 0..2500 {tags.push("<br>")}
+    assert !large_markup(tags) && large_markup("${tags}<br>")
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    let m=Letter {account:"demo",id:"a",sender:"A",subject:"Test",body:"Words",html:"${tags}<br>"}
+    assert defer_rich(s,m)
+    s.expanded_body=merge_key(m)
+    assert !defer_rich(s,m)
+    m.id="b"
+    assert defer_rich(s,m)
+    s.render_heavy=true
+    assert !defer_rich(s,m)
+    s.render_heavy=false
+    m.body=""
+    assert !defer_rich(s,m)
+}

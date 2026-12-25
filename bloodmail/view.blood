@@ -106,9 +106,12 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:106},plain,.Act("Connect JMAP"))
         v.key(.Char {ch:104},plain,.Act("Connect HEY"))
         v.key(.Char {ch:103},plain,.Act("Connect Gmail"))
+        v.key(.Char {ch:99},plain,.CalendarAccess(.Open))
         v.key(.Char {ch:109},plain,.Act("Connect Microsoft"))
         v.key(.Char {ch:111},plain,.Act("Connect Outlook"))
     }
+    if s.panel=="Google Calendar" {v.key(.Enter,ui.Mods {cmd:true},.CalendarAccess(.SignIn))}
+    if s.panel=="Disconnect calendar?" {v.key(.Enter,ui.Mods {cmd:true},.CalendarAccess(.Confirm))}
     if s.panel=="Notification settings" {v.key(.Space,plain,.Act("Toggle notifications"))}
     if s.panel=="Connect IMAP" && !s.setup.disconnect {v.key(.Char {ch:115},ui.Mods {opt:true},.ProfileAction("suggest"))}
     if (s.panel=="Connect IMAP" || s.panel=="Connect JMAP") && !s.setup.disconnect {v.key(.Enter,ui.Mods {cmd:true},.ProfileAction("setup"))}
@@ -144,6 +147,11 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:97},plain,.Calendar)
     }
     if s.panel=="Calendar" {v.key(.Char {ch:109},plain,.Month(0))}
+    if s.panel=="Event" && !s.month.guestSuggestions.is_empty() {
+        v.key(.Up,plain,.CalendarOption("guest-prev"))
+        v.key(.Down,plain,.CalendarOption("guest-next"))
+        v.key(.Enter,plain,.CalendarOption("guest-choose"))
+    }
     if s.panel=="New event" || s.panel=="Event" {v.key(.Enter,ui.Mods {cmd:true},.CalendarSave)}
     if s.panel=="Assistant" {
         if !local_choices(s.assistant.question.value).is_empty() && s.assistant.job.is_empty() {
@@ -257,25 +265,7 @@ fn rail(s: State, mut v: ui.View<Msg>) {
                 v.button_box(box,clipped(folder_title(s,box),18),.Fill,.Fixed {pt:36.0},style,.Box(box.clone()))
             }
             folder_branches(s,mut v,false)
-            let tree=gmail_tree(s)
-            let disclosure=v.style(ui.Style {bg:.Some(p.surface),color:.Some(p.text),font:ui.Font {size_pt:15.0},pad:ui.Insets.xy(2.0,3.0),radius:6.0,text_align:.Some(.Center),hover_bg:.Some(blend(p.surface,p.text,0.15))})
-            if !tree.is_empty() {v.text("label-title","  LABELS",small)}
-            for i in 0..tree.len() {
-                let item=tree[i]
-                let parent=i+1<tree.len() && tree[i+1].name.starts_with("${item.name}/")
-                let folded=s.folded.contains(item.folder)
-                let names=item.name.split("/")
-                let name=names[names.len()-1]
-                let indent=std.num.min(3u64,names.len()-1).to_f32()*8.0
-                let style=control(mut v,p,s.folder==item.folder)
-                v.row("label-${i}",ui.Box {w:.Fill,align:.Center,gap:3.0}) {mut v =>
-                    if indent>0.0 {v.spacer("indent",.Fixed {pt:indent},.Hug)}
-                    if parent || folded {
-                        v.button_box("toggle",if folded {"+"} else {"−"},.Fixed {pt:30.0},.Fixed {pt:32.0},disclosure,.FoldBranch(item.folder.clone()))
-                    }
-                    v.button_box("open",clipped(name,12),.Fill,.Fixed {pt:32.0},style,.Box(item.folder.clone()))
-                }
-            }
+
         }
         v.button_box("calendar","BloodCal",.Fill,.Hug,control(mut v,p,false),.Calendar)
         v.button_box("accounts",if s.account.is_empty() {"All accounts"} else {clipped(account_title(s,s.account),17)},.Fill,.Hug,control(mut v,p,false),.Account)
@@ -348,7 +338,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
     let p = s.theme
     let reader_width = v.width() - 44.0 - (if wide {334.0} else {0.0}) - (if v.width() >= 670.0 && s.sidebar {174.0} else {0.0})
     let hero = ink(mut v,p.text,22.0,true)
-    let body = ink(mut v,p.text,s.zoom.to_f32(),false)
+    let body = ink(mut v,p.text,reader_points(s.zoom),false)
     let detail = ink(mut v,blend(p.text,p.bg,0.23),13.0,false)
     let label = ink(mut v,p.accent,14.0,true)
     let btn = control(mut v,p,false)
@@ -408,10 +398,15 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                         }
                         if !item.html.is_empty() {
                             if !remote_image_sources(item).is_empty() {v.button_box("images","Remote images…",.Hug,.Hug,btn,.ShowRemoteImages(i))}
-                            v.button_box("format",if s.plain {"Show formatting"} else {"Plain text"},.Hug,.Hug,btn,.ToggleHtml)
+                            reading_modes(mut v,s.body_mode,btn,selected)
                         }
-                        if !item.html.is_empty() && !s.plain {
-                            formatted_body_width(mut v,item.html,p,s.zoom,reader_width)
+                        let deferred=defer_rich(s,item)
+                        if deferred {
+                            v.text_box("large","Showing plain text to keep this large message responsive.",.Fill,.Hug,detail)
+                            v.button_box("show-large","Show formatting anyway",.Hug,.Hug,btn,.ExpandBody(merge_key(item)))
+                        }
+                        if !item.html.is_empty() && s.body_mode!="Plain text" && !deferred {
+                            formatted_body_width(mut v,item.html,p,s.zoom,reader_width,s.body_mode=="Original")
                         } else {
                         let lines = item.body.lines()
                         for j in 0..lines.len() {
@@ -420,6 +415,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                             else { v.text_box("body-${j}",line,.Fill,.Hug,body) }
                         }
                         }
+                        reader_thumbnails(s,mut v,item)
                     }
                 }
             }
@@ -497,7 +493,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                                 else if s.styles[i]=="Bold" {ui.Font {size_pt:15.0,explicit_face:true,face:ui.FACE_SEMIBOLD}}
                                 else if s.styles[i]=="Code" {ui.Font {size_pt:14.0,explicit_face:true,face:ui.FACE_MONO}}
                                 else {ui.Font {size_pt:15.0}}
-                            wrapped_paragraph(mut v,i,s.lines[i],style,font,usable)
+                            wrapped_paragraph(s,mut v,i,s.lines[i],style,font,usable)
                         }
                     }
                     if !s.body_quote.is_empty() {
@@ -570,10 +566,9 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         if supports_folders(search_source(s)) || search_source(s).starts_with("gmail:") {v.button_box("refresh-folders","Refresh folders",.Fill,.Hug,field,.RefreshFolders)}
                         for box in mailbox_rail_roots(s) { v.button_box(box,clipped(folder_title(s,box),24),.Fill,.Hug,field,.Box(box.clone())) }
                         folder_branches(s,mut v,true)
-                        for label in gmail_tree(s) {
-                            v.button_box(label.folder,clipped(label.name,28),.Fill,.Hug,field,.Box(label.folder.clone()))
-                        }
+
                     }
+                } else if calendar_access_panel(s.panel) {calendar_access_view(s,mut v,field,primary,hint)
                 } else if s.panel.starts_with("Connect ") {connect_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Notification settings" {notification_settings_view(s,mut v,btn,primary,field,hint)
                 } else if s.panel=="About BloodMail" {about_view(s,mut v,btn,primary,hint)
@@ -600,6 +595,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                             v.button_box("jmap","JMAP",.Fill,.Hug,btn,.Act("Connect JMAP"))
                             v.button_box("hey","HEY",.Fill,.Hug,btn,.Act("Connect HEY"))
                         }
+                        v.button_box("calendar-account","Google Calendar…",.Fill,.Hug,field,.CalendarAccess(.Open))
                         v.button_box("auto",if s.auto_sync {"Automatic refresh   ·   Every 5 minutes"} else {"Automatic refresh   ·   Off"},.Fill,.Hug,field,.AutoSync)
                         v.text_box("refresh","Mailboxes",.Fill,.Hug,hint)
                         v.scroll("sources",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
@@ -711,9 +707,9 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 else { v.button_box("boxes","Folders",.Hug,.Hug,btn,.Act("Mailboxes")) }
                 if s.searching {
                     v.text_field("search","Search mail",s.query,ui.FieldSpec {style:field},{move c => Msg.Filter(move c)})
-                    if !search_source(s).is_empty() {v.button_box("online","Search server",.Hug,.Hug,btn,.OnlineSearch)}
+                    if !search_source(s).is_empty() {v.button_box("online",if can_page(s) {"Load more"} else {"Search server"},.Hug,.Hug,btn,.OnlineSearch)}
                 } else { v.button_box("find","Search mail     /",.Fill,.Fixed {pt:35.0},field,.Search) }
-                if !sidebar { v.button_box("new","Compose",.Hug,.Hug,btn,.Act("Compose")) }
+                if !sidebar && !s.searching { v.button_box("new","Compose",.Hug,.Hug,btn,.Act("Compose")) }
                 if v.width() > 730.0 { v.button_box("sync","Refresh",.Hug,.Hug,btn,.Sync("")) }
                 if v.width() > 510.0 { v.button_box("settings","Accounts",.Hug,.Hug,btn,.Act("Accounts")) }
                 if v.width() > 820.0 { v.button_box("palette","Commands   Ctrl K",.Hug,.Hug,btn,.Act("Commands")) }

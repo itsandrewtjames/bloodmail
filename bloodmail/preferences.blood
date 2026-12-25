@@ -38,12 +38,10 @@ fn preferences_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId
         }
         v.button_box("sidebar",if s.sidebar {"Mailbox sidebar    On"} else {"Mailbox sidebar    Off"},.Fill,.Hug,field,.Sidebar)
         v.text_box("reader","Reading",.Fill,.Hug,heading)
-        v.row("reading",ui.Box {w:.Fill,gap:6.0}) {mut v =>
-            v.button_box("formatted","Reader",.Fill,.Hug,if !s.plain {primary} else {btn},.ReadPlain(false))
-            v.button_box("plain","Plain text",.Fill,.Hug,if s.plain {primary} else {btn},.ReadPlain(true))
-        }
+        reading_modes(mut v,s.body_mode,btn,primary)
+        v.button_box("large",if s.render_heavy {"Large messages    Always format"} else {"Large messages    Plain text first"},.Fill,.Hug,field,.RenderHeavy)
         v.row("size",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
-            v.text_box("zoom","Message text    ${s.zoom} pt",.Fill,.Hug,hint)
+            v.text_box("zoom","Message text    ${s.zoom}%",.Fill,.Hug,hint)
             v.button_box("smaller","−",.Hug,.Hug,btn,.Zoom(-1))
             v.button_box("reset","Reset",.Hug,.Hug,btn,.Zoom(0))
             v.button_box("bigger","+",.Hug,.Hug,btn,.Zoom(1))
@@ -79,4 +77,18 @@ fn day_palette() -> ui.Theme {
         subtle:ui.Color.srgb(213,221,240,1.0),
         accent:ui.Color.srgb(43,84,167,1.0),
     }
+}
+
+fn reader_percent(value:i64) -> i64 {
+    ((std.num.clamp(value,80i64,250i64)+2)/5)*5
+}
+
+fn reader_points(percent:i64) -> f32 {
+    ((reader_percent(percent)*15+50)/100).to_f32()
+}
+
+test "reader zoom snaps to five percent and clamps independent of UI size" {
+    assert reader_percent(-1)==80 && reader_percent(999)==250
+    assert reader_percent(112)==110 && reader_percent(113)==115
+    assert reader_points(110)==17.0 && reader_points(250)==38.0
 }

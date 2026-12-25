@@ -1,0 +1,387 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct GoogleCalendarAccounts {accounts:Vec<str>=[]}
+
+struct GoogleCalendarId {account:str,eventId:str,etag:str}
+
+@derive(std.Json)
+struct GoogleCalendarDetails {
+    title:str,date:str,time:str,endTime:str,endDate:str,location:str,description:str
+}
+
+@derive(std.Json)
+struct GoogleCalendarJob {
+    operation:str,account:str="",eventId:str="",etag:str="",uid:str="",organizer:str="",
+    guests:Vec<str>=[],notify:Option<bool>=.None,answer:str="",from:str="",to:str="",
+    details:Option<GoogleCalendarDetails>=.None,updateGuests:bool=true
+}
+
+@derive(std.Json)
+struct GoogleCalendarResult {ok:bool=false,rows:Vec<MonthEvent>=[],error:str=""}
+
+@derive(std.Json)
+struct GoogleCalendarCache {from:str,to:str,rows:Vec<MonthEvent>=[]}
+
+struct GoogleCalendarPending {
+    token:str,job:GoogleCalendarJob,origin:str,index:u64=0,identity:str="",started:i64=0
+}
+
+fn google_calendar_id(source: str) -> Option<GoogleCalendarId> {
+    let parts=source.split(":")
+    if parts.len()!=4 || parts[0]!="gcal" {return .None}
+    let .Some(account)=unsubscribe_unescape(parts[1]) else {return .None}
+    let .Some(id)=unsubscribe_unescape(parts[2]) else {return .None}
+    let .Some(etag)=unsubscribe_unescape(parts[3]) else {return .None}
+    if !contact_email_valid(account) || id.is_empty() || id.len()>256 || etag.is_empty() || etag.len()>512 {return .None}
+    for i in 0..id.len() {
+        let c=id.byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45 || c==95) {return .None}
+    }
+    for i in 0..etag.len() {if etag.byte(i)<32 || etag.byte(i)==127 {return .None}}
+    .Some(GoogleCalendarId {account,eventId:id,etag})
+}
+
+fn google_calendar_accounts() -> Vec<str> needs {std.sys.Env,std.sys.Process} {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return []}
+    let cmd=std.sys.command("${root}/gcal/bloodmail-gcal")
+    std.sys.arg(mut cmd,"accounts")
+    std.sys.timeout(mut cmd,2000000000)
+    let raw=try {
+        let out=std.sys.Process.run(cmd)?
+        if out.timed_out || !(out.status is .Code {code:0}) {return []}
+        out.stdout
+    } catch { _ => return [] }
+    let accounts=try {std.json.decode<GoogleCalendarAccounts>(raw)?} catch { _ => return [] }
+    accounts.accounts
+}
+
+fn google_calendar_replaces_source(source: str, accounts: Vec<str>) -> bool {
+    let p=source.split(":")
+    if (p.len()!=3 && p.len()!=5) || p[0]!="google" {return false}
+    let .Some(account)=unsubscribe_unescape(p[1]) else {return false}
+    let .Some(calendar)=unsubscribe_unescape(p[2]) else {return false}
+    if calendar!="primary" && lower(calendar)!=lower(account) {return false}
+    for connected in accounts {if lower(connected)==lower(account) {return true}}
+    false
+}
+
+fn google_calendar_replaces(row: MonthEvent, accounts: Vec<str>) -> bool {
+    google_calendar_replaces_source(row.sourceId,accounts)
+}
+
+fn google_calendar_cache_path() -> Option<str> needs {std.sys.Env} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !dir.starts_with("/") || dir=="/" {return .None}
+    .Some(std.path.join(dir,"gcal-cache.json"))
+}
+
+fn google_calendar_read_cache() -> Option<GoogleCalendarCache> needs {std.sys.Fs,std.sys.Env} {
+    let .Some(path)=google_calendar_cache_path() else {return .None}
+    try {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?
+        .Some(std.json.decode<GoogleCalendarCache>(raw)?)
+    } catch { _ => .None }
+}
+
+fn google_calendar_write(path: str, raw: str) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let written=try {std.sys.Fs.write_atomic(path,std.bytes.of_str(raw))?;true} catch { _ => false }
+    if !written {return false}
+    let cmd=std.sys.command("chmod")
+    for a in ["600","--",path.clone()] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    try {let r=std.sys.Process.run(cmd)?;!r.timed_out && (r.status is .Code {code:0})} catch { _ => false }
+}
+
+fn google_calendar_job_path(token: str, suffix: str) -> Option<str> needs {std.sys.Env} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !dir.starts_with("/") || dir=="/" || token.is_empty() || token.len()>32 {return .None}
+    for i in 0..token.len() {if token.byte(i)<48 || token.byte(i)>57 {return .None}}
+    .Some(std.path.join(dir,"gcal-job-${token}.${suffix}"))
+}
+
+fn google_calendar_remove(path: str) needs {std.sys.Process} {
+    let cmd=std.sys.command("rm")
+    for a in ["-f","--",path.clone()] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let _=try {std.sys.Process.run(cmd)?;true} catch { _ => false }
+}
+
+fn google_calendar_start(mut s: State, job: GoogleCalendarJob, origin: str, index: u64, identity: str) -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    if s.month.googlePending is .Some(_) {s.month.error="Wait for the current Google Calendar operation.";return false}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    let token="${std.time.wall_ns()}"
+    let .Some(path)=google_calendar_job_path(token,"request") else {return false}
+    if !google_calendar_write(path,std.json.encode(job)) {return false}
+    let cmd=std.sys.command("setsid")
+    let script="exec \"$1\" job \"$2\" </dev/null >/dev/null 2>&1"
+    for a in ["-f","sh","-c",script,"sh","${root}/gcal/bloodmail-gcal",token.clone()] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let started=try {let r=std.sys.Process.run(cmd)?;!r.timed_out && (r.status is .Code {code:0})} catch { _ => false }
+    if !started {google_calendar_remove(path);return false}
+    s.month.googlePending=.Some(GoogleCalendarPending {token,job:job.clone(),origin:origin.clone(),index,identity:identity.clone(),started:std.time.wall_ns()/1000000000})
+    true
+}
+
+fn google_calendar_range(day: std.time.Date, mode: str) -> (str,str) {
+    let first=if mode=="day" {day} else if mode=="week" {calendar_week_start(day)} else {monday_grid(day)}
+    let span=if mode=="day" {0i64} else if mode=="week" {6i64} else {41i64}
+    (std.time.format_date(first),std.time.format_date(std.time.add_days(first,span)))
+}
+
+fn google_calendar_apply(mut s: State, cache: GoogleCalendarCache, accounts: Vec<str>) {
+    let (first,last)=google_calendar_range(s.month.day,s.month.mode)
+    let rows=Vec.new<MonthEvent>()
+    for row in s.month.rows {
+        if row.sourceId.starts_with("gcal:") || google_calendar_replaces(row,accounts) {continue}
+        rows.push(row.clone())
+    }
+    for row in cache.rows {
+        let .Some(id)=google_calendar_id(row.sourceId) else {continue}
+        let connected=false
+        for account in accounts {if lower(account)==lower(id.account) {connected=true}}
+        let end=if row.endDate.is_empty() {row.date.clone()} else {row.endDate.clone()}
+        if connected && row.date<=last && end>=first && !calendar_source_hidden(s.month.prefs,calendar_source_id(row)) {
+            rows.push(row.clone())
+        }
+    }
+    s.month.rows=move rows
+}
+
+fn google_calendar_open(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    let accounts=google_calendar_accounts()
+    let cache=google_calendar_read_cache() ?? GoogleCalendarCache {from:"",to:""}
+    google_calendar_apply(mut s,cache,accounts)
+    if accounts.is_empty() || s.month.googlePending is .Some(_) {return}
+    let (first,last)=google_calendar_range(s.month.day,s.month.mode)
+    let job=GoogleCalendarJob {operation:"sync",from:first,to:last}
+    if !google_calendar_start(mut s,job,"sync",0,"") {s.month.error="Cannot start Google Calendar refresh."}
+}
+
+fn google_calendar_invalidate(source: str) needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let .Some(cache)=google_calendar_read_cache() else {return}
+    let keep=Vec.new<MonthEvent>()
+    for row in cache.rows {if row.sourceId!=source {keep.push(row.clone())}}
+    if google_calendar_cache_path() is .Some(path) {
+        let _=google_calendar_write(path,std.json.encode(GoogleCalendarCache {rows:keep,..cache}))
+    }
+}
+
+fn google_calendar_refresh_cache(mut s: State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let .Some(cache)=google_calendar_read_cache() else {return}
+    if google_calendar_accounts().is_empty() {return}
+    let job=GoogleCalendarJob {operation:"sync",from:cache.from.clone(),to:cache.to.clone()}
+    let _=google_calendar_start(mut s,job,"sync",0,"")
+}
+
+fn google_calendar_editing(s: State, source: str) -> bool {
+    (s.panel=="Event" || s.panel=="Confirm RSVP") && s.month.selected<s.month.rows.len() &&
+        s.month.rows[s.month.selected].sourceId==source
+}
+
+fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    let .Some(pending)=s.month.googlePending.clone() else {return}
+    let .Some(path)=google_calendar_job_path(pending.token,"result") else {return}
+    let raw=try {
+        if !std.sys.Fs.exists(path)? {""}
+        else {std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?}
+    } catch { _ => "" }
+    if raw.is_empty() {
+        if std.time.wall_ns()/1000000000-pending.started<300 {return}
+        s.month.googlePending=.None
+        if pending.origin=="invite" && "${s.attachments.account}\n${s.attachments.identity}"==pending.identity {
+            s.attachments.uncertain=true
+            s.attachments.responseNote="Response unconfirmed. Check Google Calendar before retrying."
+        } else {s.month.error="Google Calendar operation unconfirmed. Refresh before retrying."}
+        return
+    }
+    google_calendar_remove(path)
+    s.month.googlePending=.None
+    let result=try {std.json.decode<GoogleCalendarResult>(raw)?} catch { _ => GoogleCalendarResult {error:"Invalid Google Calendar response."} }
+    if pending.origin=="invite" {
+        if "${s.attachments.account}\n${s.attachments.identity}"==pending.identity {
+            s.attachments.responseIndex=.Some(pending.index)
+            s.attachments.uncertain= !result.ok
+            s.attachments.responseNote=if result.ok {"Google Calendar confirmed your response."} else {result.error.clone()}
+        }
+        if result.ok {
+            let source="gcal:${invite_escape(lower(pending.job.account))}:${invite_escape(pending.job.eventId)}:${invite_escape(pending.job.etag)}"
+            google_calendar_invalidate(source)
+            google_calendar_refresh_cache(mut s)
+        }
+        return
+    }
+    if !result.ok {
+        let message=if result.error.is_empty() {"Google Calendar operation failed. Refresh before retrying."} else {result.error.clone()}
+        if pending.origin=="sync" || google_calendar_editing(s,pending.identity) {s.month.error=message}
+        else {s.notice=message}
+        return
+    }
+    if pending.origin=="sync" {
+        let cache=GoogleCalendarCache {from:pending.job.from.clone(),to:pending.job.to.clone(),rows:result.rows}
+        if google_calendar_cache_path() is .Some(path) {let _=google_calendar_write(path,std.json.encode(cache))}
+        if s.panel=="Month" {
+            s.month.error=""
+            google_calendar_apply(mut s,cache,google_calendar_accounts())
+        }
+        if s.panel=="Month" {
+            let (first,last)=google_calendar_range(s.month.day,s.month.mode)
+            if first!=cache.from || last!=cache.to {google_calendar_open(mut s)}
+        }
+        return
+    }
+    if pending.origin=="calendar" {
+        google_calendar_invalidate(pending.identity)
+        if google_calendar_editing(s,pending.identity) {
+            let day=s.month.day
+            let mode=s.month.mode.clone()
+            calendar_open(mut s,day,mode)
+        } else {
+            s.notice="Google Calendar confirmed the change."
+            if s.panel=="Month" {
+                let day=s.month.day
+                let mode=s.month.mode.clone()
+                calendar_open(mut s,day,mode)
+            } else {google_calendar_refresh_cache(mut s)}
+        }
+    }
+}
+
+fn google_calendar_event_job(event: MonthEvent, operation: str) -> Option<GoogleCalendarJob> {
+    let .Some(id)=google_calendar_id(event.sourceId) else {return .None}
+    if event.uid.is_empty() || event.organizer.is_empty() {return .None}
+    .Some(GoogleCalendarJob {operation:operation.clone(),account:id.account,eventId:id.eventId,etag:id.etag,uid:event.uid.clone(),organizer:event.organizer.clone()})
+}
+
+test "Google Calendar source identities and duplicate sources are scoped" {
+    let id=google_calendar_id("gcal:reader%40example.test:abc_123:%22rev%3D1%22")
+    let .Some(parsed)=id else {assert false;return}
+    assert parsed.account=="reader@example.test" && parsed.eventId=="abc_123" && parsed.etag=="\"rev=1\""
+    assert google_calendar_id("gcal:reader%40example.test:abc:%0A").is_none()
+    assert google_calendar_id("gcal:reader%40example.test:../bad:rev").is_none()
+    let row=MonthEvent {eventId:0,sourceId:"google:reader%40example.test:reader%40example.test:event:rev",title:"Meeting",
+        date:"2026-12-25",time:"09:00",endTime:"10:00",endDate:"",allDay:false,location:"",description:"",
+        calendar:"Work",recurring:false,startMs:.None}
+    assert google_calendar_replaces(row,["reader@example.test"])
+    assert !google_calendar_replaces(row,["other@example.test"])
+}
+
+fn google_guest_suggestions(s: State, account: str, value: str) -> Vec<ContactRow> {
+    let out=Vec.new<ContactRow>()
+    let source=""
+    for candidate in s.accounts {
+        if candidate.starts_with("gmail:") && lower(candidate[6..])==lower(account) {source=candidate.clone();break}
+    }
+    if source.is_empty() {return out}
+    let parts=contact_header_parts(value)
+    if parts.is_empty() {return out}
+    let query=lower(parts[parts.len()-1].trim())
+    if query.is_empty() {return out}
+    let used=Set.new<str>()
+    for i in 0..parts.len()-1 {let _=used.insert(lower(mailbox_address(parts[i])))}
+    let rows=contacts_rows(s,source,query)
+    for prefix in [true,false] {
+        for _ in 0..5 {
+            let best:Option<ContactRow> = .None
+            for row in rows {
+                let email=lower(row.email)
+                let name=lower(row.name)
+                if used.contains(email) || email==query {continue}
+                let starts=email.starts_with(query) || name.starts_with(query)
+                if starts!=prefix {continue}
+                if best is .Some(prior) {
+                    let left=if row.name.is_empty() {email.clone()} else {name.clone()}
+                    let right=if prior.name.is_empty() {lower(prior.email)} else {lower(prior.name)}
+                    if left>right || (left==right && email>=lower(prior.email)) {continue}
+                }
+                best=.Some(row.clone())
+            }
+            let .Some(row)=best else {break}
+            let _=used.insert(lower(row.email))
+            out.push(row)
+            if out.len()==5 {return out}
+        }
+    }
+    out
+}
+
+fn calendar_event_edit(mut s: State, index: u64, change: ui.FieldChange) {
+    if index>=s.month.fields.len() {return}
+    let _=s.month.fields[index].apply_change(change)
+    s.month.guestSuggestions=[]
+    s.month.guestHighlight=0
+    if s.panel!="Event" || index!=7 || s.month.selected>=s.month.rows.len() {return}
+    let event=s.month.rows[s.month.selected]
+    let .Some(id)=google_calendar_id(event.sourceId) else {return}
+    if !event.canManageGuests {return}
+    s.month.guestSuggestions=google_guest_suggestions(s,id.account,s.month.fields[7].value)
+}
+
+fn google_guest_option(mut s: State, option: str) -> bool {
+    if option!="guest-next" && option!="guest-prev" && option!="guest-choose" && !option.starts_with("guest-pick|") {return false}
+    if s.panel!="Event" || s.month.guestSuggestions.is_empty() || s.month.fields.len()<=7 {return true}
+    let n=s.month.guestSuggestions.len()
+    if option=="guest-next" {s.month.guestHighlight=(s.month.guestHighlight+1)%n;return true}
+    if option=="guest-prev" {s.month.guestHighlight=(s.month.guestHighlight+n-1)%n;return true}
+    let index=if option=="guest-choose" {s.month.guestHighlight} else {
+        try {std.num.parse_u64(option[11..option.len()])?} catch { _ => return true }
+    }
+    if index>=n {return true}
+    let address=s.month.guestSuggestions[index].email.clone()
+    let next=contact_complete_recipient(s.month.fields[7].value,address)
+    month_field(mut s,7,"${next}, ")
+    s.month.guestSuggestions=[]
+    s.month.guestHighlight=0
+    true
+}
+
+fn google_calendar_save(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    if s.month.selected>=s.month.rows.len() {return}
+    let e=s.month.rows[s.month.selected]
+    let operation=if s.panel=="Confirm RSVP" {"respond"} else {"patch"}
+    let .Some(job)=google_calendar_event_job(e,operation) else {s.month.error="Cannot identify this Google event.";return}
+    if operation=="respond" {
+        if !e.canReply || (s.month.answer!="yes" && s.month.answer!="maybe" && s.month.answer!="no") {return}
+        job.answer=s.month.answer.clone()
+    } else {
+        if !e.canEdit || s.month.fields.len()<=7 {return}
+        job.updateGuests=e.canManageGuests && s.month.fields[7].value!=e.guests
+        if job.updateGuests {
+            let guests=Vec.new<str>()
+            let seen=Set.new<str>()
+            let text=s.month.fields[7].value.replace("; ",",").replace(";",",").replace("\n",",")
+            if !text.trim().is_empty() {
+                for raw in text.split(",") {
+                    let email=raw.trim()
+                    if !contact_email_valid(email) || seen.contains(lower(email)) || guests.len()>=200 {
+                        s.month.error="Enter valid, unique guest email addresses."
+                        return
+                    }
+                    seen.insert(lower(email))
+                    guests.push(email.clone())
+                }
+            }
+            job.guests=move guests
+        }
+        let changed=false
+        for i in 0..7u64 {
+            if s.month.fields[i].value!=s.month.baseline[i] {changed=true}
+        }
+        if changed {
+            let f=s.month.fields
+            let date=f[1].value.trim()
+            let last=f[6].value.trim()
+            let title=f[0].value.trim()
+            if title.is_empty() || date.is_empty() {s.month.error="Enter a title and date.";return}
+            job.details=.Some(GoogleCalendarDetails {title,date:date.clone(),
+                time:if s.month.allDay {""} else {f[2].value.trim()},
+                endTime:if s.month.allDay {""} else {f[3].value.trim()},
+                endDate:if last==date {""} else {last},location:f[4].value.trim(),description:f[5].value.clone()})
+        }
+        if !changed && !job.updateGuests {s.month.error="No changes to save.";return}
+        job.notify=.Some(s.month.notifyGuests)
+    }
+    if google_calendar_start(mut s,job,"calendar",0,e.sourceId.clone()) {
+        s.month.error="Waiting for Google Calendar confirmation."
+    } else if s.month.error.is_empty() {s.month.error="Cannot start Google Calendar operation."}
+}

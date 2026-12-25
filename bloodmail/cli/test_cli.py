@@ -1,4 +1,5 @@
 import fcntl
+import base64
 import json
 import os
 import shutil
@@ -19,7 +20,15 @@ class MailCliTest(unittest.TestCase):
         for name in ("package.blood", "mailcli.blood"):
             shutil.copy2(source / name, root / name)
         subprocess.run(["blood", "build", "mailcli.main", "-o", "bloodmail-cli"], cwd=root, check=True)
+        imap = root / "imap"
+        imap.mkdir()
+        for path in (source.parent / "imap").glob("*.blood"):
+            if path.is_file():
+                shutil.copy2(path, imap / path.name)
+        shutil.copy2(source.parent / "imap" / "transport.c", imap / "transport.c")
+        subprocess.run(["blood", "build", "bloodmail_imap.main", "-o", "bloodmail-imap"], cwd=imap, check=True)
         cls.binary = root / "bloodmail-cli"
+        cls.parser_root = root
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -58,6 +67,64 @@ class MailCliTest(unittest.TestCase):
 
     def data(self, *args, data=""):
         return json.loads(self.cli(*args, "--json", data=data).stdout)
+
+    def test_message_parse_preserves_mime_tree_without_cache_or_worker(self):
+        self.fake_worker()
+        self.extra_env["BLOODMAIL_ROOT"] = str(self.parser_root)
+        raw = ("From: Ada <ada@example.test>\r\nSubject: =?UTF-8?Q?Hello?=\r\n\tworld\r\n"
+               "Content-Type: multipart/mixed; boundary=x\r\n\r\n"
+               "--x\r\nContent-Type: multipart/alternative; boundary=y\r\n\r\n"
+               "--y\r\nContent-Type: text/plain; charset=iso-8859-1\r\n"
+               "Content-Transfer-Encoding: quoted-printable\r\n\r\ncaf=E9\r\n"
+               "--y\r\nContent-Type: text/html\r\n\r\n<p>Hello</p>\r\n--y--\r\n"
+               "--x\r\nContent-Type: application/octet-stream\r\n"
+               "Content-Disposition: attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.bin\r\n"
+               "Content-Transfer-Encoding: base64\r\n\r\nAP+A\r\n--x--\r\n")
+        before = self.cache.read_bytes()
+        parsed = self.data("--omamail", "message", "parse", data=raw)
+        self.assertEqual(parsed, self.data("message", "parse", data=raw))
+        self.assertEqual(parsed["mimeType"], "multipart/mixed")
+        self.assertEqual(parsed["headers"][1], {"name": "Subject", "value": "=?UTF-8?Q?Hello?= world"})
+        alternative, attachment = parsed["parts"]
+        plain, html = alternative["parts"]
+        def body(part):
+            encoded = part["body"]["data"]
+            return base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        self.assertEqual((plain["partId"], body(plain), plain["body"]["size"]), ("1.1", b"caf\xe9", 4))
+        self.assertEqual((html["partId"], body(html)), ("1.2", b"<p>Hello</p>"))
+        self.assertEqual((attachment["filename"], attachment["body"]["attachmentId"], body(attachment)),
+                         ("报告.bin", "part:2", b"\x00\xff\x80"))
+        self.assertEqual(self.cache.read_bytes(), before)
+        self.assertFalse((self.root / "worker-log").exists())
+
+    def test_message_parse_recovery_errors_and_limits(self):
+        self.extra_env["BLOODMAIL_ROOT"] = str(self.parser_root)
+        parsed = self.data("message", "parse", data="Content-Type: multipart/alternative; boundary=missing\r\n\r\n<html>hello</html>")
+        self.assertEqual(parsed["mimeType"], "text/html")
+        self.assertEqual(parsed["body"]["data"], "PGh0bWw-aGVsbG88L2h0bWw-")
+        self.assertEqual(self.data("message", "parse", data="\r\nHello")["body"]["data"], "SGVsbG8")
+        for raw, code in (("Content-Transfer-Encoding: base64\r\n\r\n%%%", "invalid_transfer_encoding"),
+                          ("not a header\r\n\r\nbody", "invalid_message"),
+                          ("x" * (16 * 1024 * 1024 + 1), "message_too_large")):
+            with self.subTest(code=code):
+                result = self.cli("message", "parse", "--json", data=raw, ok=False)
+                self.assertEqual(json.loads(result.stdout)["error"]["code"], code)
+        del self.extra_env["BLOODMAIL_ROOT"]
+        result = self.cli("message", "parse", "--json", data="\r\nHello", ok=False)
+        self.assertEqual(json.loads(result.stdout)["error"]["code"], "mime_parser_unavailable")
+
+    def test_message_parse_preserves_legacy_and_utf8_header_values(self):
+        env = {"BLOODMAIL_ROOT": str(self.parser_root), "BLOODMAIL_DIR": str(self.base / "absent"),
+               "LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""), "PATH": ""}
+        raw = ("From: José <jose@example.test>\r\n".encode() + b"Subject: caf\xe9\r\n"
+               b"Content-Type: application/octet-stream\r\n\r\n\x00\xff\x80")
+        result = subprocess.run([str(self.binary), "message", "parse", "--json"], input=raw,
+                                capture_output=True, env=env, check=True, timeout=10)
+        parsed = json.loads(result.stdout)
+        self.assertEqual(parsed["headers"][0]["value"], "José <jose@example.test>")
+        self.assertEqual(parsed["headers"][1]["value"], "café")
+        self.assertEqual(parsed["body"], {"size": 3, "data": "AP-A"})
+        self.assertFalse((self.base / "absent").exists())
 
     def test_accounts_and_mailboxes_are_local(self):
         accounts = self.data("accounts", "list")
@@ -159,7 +226,8 @@ assert token.isdigit() and operation in ("batch", "send")
 base = Path(os.environ["BLOODMAIL_DIR"])
 job = base / ("job-" + token)
 request = json.loads(Path(str(job) + ".request").read_text())
-(base / "worker-log").write_text(json.dumps({"account": account, "argv": sys.argv[1:], "request": request}))
+(base / "worker-log").write_text(json.dumps({"account": account, "argv": sys.argv[1:], "request": request,
+                                            "heyAccount": os.environ.get("BLOODMAIL_CLI_HEY_ACCOUNT")}))
 mode = os.environ["FAKE_MODE"]
 if mode == "lost":
     sys.exit(1)
@@ -481,8 +549,18 @@ Path(str(job) + ".ready").write_text(json.dumps(receipt))
             self.assertEqual(json.loads((self.root / "worker-log").read_text())["account"], account)
             self.data("send", "--account", account, "--to", "to@example.org", "--confirm", data="body")
             self.assertEqual(json.loads((self.root / "worker-log").read_text())["account"], account)
-            self.cli("send", "--account", account, "--to", "to@example.org", "--from", "me@example.org",
-                     "--json", data="body", ok=False)
+            if provider == "jmap":
+                preview = self.data("send", "--account", account, "--to", "to@example.org",
+                                    "--from", "alias@example.org", data="body")
+                self.assertEqual(preview["from"], "alias@example.org")
+                self.assertTrue(preview["senderVerificationRequired"])
+                self.data("send", "--account", account, "--to", "to@example.org",
+                          "--from", "alias@example.org", "--execute", data="body")
+                self.assertEqual(json.loads((self.root / "worker-log").read_text())["request"]["fromAddress"],
+                                 "alias@example.org")
+            else:
+                self.cli("send", "--account", account, "--to", "to@example.org", "--from", "me@example.org",
+                         "--json", data="body", ok=False)
 
     def test_gmail_alias_is_marked_for_provider_verification(self):
         result = self.data("send", "--account", "me@example.org", "--to", "to@example.org",
@@ -493,9 +571,15 @@ Path(str(job) + ".ready").write_text(json.dumps(receipt))
         self.messages = [dict(self.messages[0], account="hey")]
         self.write_cache()
         self.fake_worker()
+        self.cli("send", "--to", "to@example.org", "--json", data="private body", ok=False)
+        profile = self.root / "hey.profile"
+        profile.write_text(json.dumps({"account": "hey-owner@example.org", "disabled": True}))
+        self.cli("send", "--to", "to@example.org", "--json", data="private body", ok=False)
+        profile.write_text(json.dumps({"account": "hey-owner@example.org", "disabled": False}))
         before = self.cache.read_bytes()
         preview = self.data("send", "--to", "to@example.org", data="private body")
         self.assertTrue(preview["dryRun"])
+        self.assertEqual(preview["from"], "hey-owner@example.org")
         self.assertEqual(preview["warning"], "hey-headers-in-process-arguments")
         self.assertEqual(self.cache.read_bytes(), before)
         self.assertFalse((self.root / "worker-log").exists())
@@ -503,6 +587,7 @@ Path(str(job) + ".ready").write_text(json.dumps(receipt))
         self.assertTrue(sent["executed"])
         log = json.loads((self.root / "worker-log").read_text())
         self.assertEqual(log["account"], "hey")
+        self.assertEqual(log["heyAccount"], "hey-owner@example.org")
         self.assertEqual(log["request"]["body"], "private body")
         self.assertNotIn("private body", " ".join(log["argv"]))
 

@@ -1,0 +1,130 @@
+namespace bloodmail_imap
+
+@derive(std.Json)
+struct MimeHeader { name:str, value:str }
+
+@derive(std.Json)
+struct MimeData { size:u64, data:str }
+
+@derive(std.Json)
+struct MimeAttachmentData { size:u64, data:str, attachmentId:str }
+
+fn mime_headers(raw:[u8]) -> Option<Vec<MimeHeader>> {
+    if raw.len()>1048576 {return .None}
+    let headers=Vec.new<MimeHeader>()
+    let name=""
+    let value=""
+    let start=0u64
+    while start<raw.len() {
+        let end=start
+        while end<raw.len() && raw[end]!=10 {end+=1}
+        let line_end=if end>start && raw[end-1]==13 {end-1} else {end}
+        let line=try {std.bytes.to_str(raw[start..line_end])?.clone()} catch { _ => decoded_text(raw[start..line_end],"iso-8859-1") }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if name.is_empty() {return .None}
+            value.push(" ");value.push(line.trim_start())
+        } else {
+            if !name.is_empty() {headers.push(MimeHeader {name:name.clone(),value:value.trim()})}
+            if headers.len()>=4096 {return .None}
+            let colon=position(line,":")
+            if colon==0 || colon==line.len() {return .None}
+            name=line[0..colon].clone()
+            for i in 0..name.len() {
+                let c=name.byte(i)
+                if c<33 || c>126 {return .None}
+            }
+            value=line[colon+1..].trim_start()
+        }
+        start=if end<raw.len() {end+1} else {end}
+    }
+    if !name.is_empty() {headers.push(MimeHeader {name,value:value.trim()})}
+    .Some(headers)
+}
+
+fn mime_entity_separator(raw:[u8]) -> Option<(u64,u64)> {
+    if raw.len()>=2 && raw[0]==13 && raw[1]==10 {return .Some((0,2))}
+    if raw.len()>=1 && raw[0]==10 {return .Some((0,1))}
+    let found=mime_separator(raw)
+    if found.is_some() {return found}
+    // A header-only message has an empty body.
+    if mime_headers(raw).is_some() {return .Some((raw.len(),raw.len()))}
+    .None
+}
+
+fn mime_filename(disposition:str,content:str) -> str {
+    let filename=parameter(disposition,"filename")
+    if filename.is_empty() {filename=parameter(content,"name")}
+    let extended=parameter(disposition,"filename*")
+    if !extended.is_empty() {
+        let pieces=extended.split("'")
+        if pieces.len()>=3 {
+            let encoded=""
+            for i in 2..pieces.len() {if i>2 {encoded.push("'")};encoded.push(pieces[i])}
+            let decoded=try {Option.Some(std.enc.percent_decode_bytes(std.bytes.of_str(encoded))?)} catch { _ => .None }
+            if decoded is .Some(bytes) {return decoded_text(bytes,pieces[0])}
+        }
+    }
+    decode_words(filename)
+}
+
+fn mime_looks_html(raw:[u8]) -> bool {
+    let text=lower(std.text.from_utf8_lossy(raw).trim_start())
+    text.starts_with("<!doctype html") || text.starts_with("<html") ||
+    text.starts_with("<head") || text.starts_with("<body") || text.starts_with("<div") || text.starts_with("<p") ||
+    text.starts_with("<table")
+}
+
+fn mime_payload(raw:[u8],id:str,depth:u64,mut remaining:u64,mut error:str) -> Option<str> {
+    if remaining==0 {error="too_many_mime_parts";return .None}
+    if depth>32 {return .None}
+    remaining-=1
+    let .Some(sep)=mime_entity_separator(raw) else {return .None}
+    let .Some(headers)=mime_headers(raw[0..sep.0]) else {return .None}
+    let header_text=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
+    let content=header_value(header_text,"content-type")
+    let disposition=header_value(header_text,"content-disposition")
+    let encoding=lower(header_value(header_text,"content-transfer-encoding"))
+    let kind=lower(content.split(";")[0].trim())
+    let mime=if kind.is_empty() {"text/plain"} else {kind.clone()}
+    let filename=mime_filename(disposition,content)
+    let body=raw[sep.1..]
+    let parts=Vec.new<str>()
+    if mime.starts_with("multipart/") {
+        let ranges=multipart_ranges(body,parameter(content,"boundary"))
+        for i in 0..ranges.len() {
+            let range=ranges[i]
+            let child=if id.is_empty() {"${i+1}"} else {"${id}.${i+1}"}
+            let .Some(payload)=mime_payload(body[range.0..range.1],child,depth+1,mut remaining,mut error) else {return .None}
+            parts.push(payload)
+        }
+    }
+    let body_json="{\"size\":0}"
+    if parts.is_empty() {
+        let .Some(data)=decode_part(body,encoding) else {error="invalid_transfer_encoding";return .None}
+        if mime.starts_with("multipart/") {mime=if mime_looks_html(data) {"text/html"} else {"text/plain"}}
+        let encoded=std.enc.base64_str(data.view_of(),.Standard).replace("+","-").replace("/","_").replace("=","")
+        if !filename.is_empty() || lower(disposition.split(";")[0].trim())=="attachment" {
+            body_json=std.json.encode(MimeAttachmentData {size:data.len(),data:encoded,attachmentId:"part:${id}"})
+        } else {body_json=std.json.encode(MimeData {size:data.len(),data:encoded})}
+    }
+    .Some(std.text.join(["{\"partId\":",std.json.encode(id),",\"mimeType\":",std.json.encode(mime),
+        ",\"filename\":",std.json.encode(filename),",\"headers\":",std.json.encode(headers),
+        ",\"body\":",body_json,",\"parts\":[",std.text.join(parts,","),"]}"],""))
+}
+
+fn parse_message_command() -> u8 needs {std.sys.Stdio} {
+    let data=try {std.sys.Stdio.read_all_bytes(16777217)?} catch { _ => {
+        output("{\"ok\":false,\"error\":{\"code\":\"message_input_failed\"}}\n");return 1
+    } }
+    if data.len()>16777216 {
+        output("{\"ok\":false,\"error\":{\"code\":\"message_too_large\"}}\n");return 1
+    }
+    let remaining=4096u64
+    let error="invalid_message"
+    let .Some(payload)=mime_payload(data.view_of(),"",0,mut remaining,mut error) else {
+        output(std.text.join(["{\"ok\":false,\"error\":{\"code\":",std.json.encode(error),"}}\n"],""))
+        return 1
+    }
+    output("${payload}\n")
+    0
+}

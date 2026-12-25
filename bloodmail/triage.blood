@@ -46,14 +46,15 @@ fn valid_applied(applied:Applied,changes:Changes) -> bool {
     for i in applied.indexes {if imap_move_change(changes.items[i]) && !moved.contains(i) {return false}}
     let uncertain=Set.new<u64>()
     for i in applied.uncertain {
-        if i>=changes.items.len() || indexes.contains(i) || !uncertain.insert(i) || !imap_move_change(changes.items[i]) {return false}
+        if i>=changes.items.len() || indexes.contains(i) || !uncertain.insert(i) ||
+           !(imap_move_change(changes.items[i]) || hey_action_uncertain(changes.items[i])) {return false}
     }
     true
 }
 
 fn change_for(m:Letter,op:str) -> Option<Change> {
     if !can_send(m.account) || m.id.starts_with("local-") || m.folder=="Drafts" {return .None}
-    if m.account=="hey" && (op=="star" || op=="unstar" || op=="archive" || (op=="restore" && m.folder!="Trash")) {return .None}
+    if m.account=="hey" && !hey_action_allowed(m,op) {return .None}
     let verb=op.clone()
     if op=="restore" && m.account.starts_with("gmail:") && m.folder!="Trash" {verb=if m.folder=="Spam" {"unspam"} else {"unarchive"}}
     if op=="restore" && m.folder=="Spam" && (is_graph(m.account) || is_jmap(m.account) || is_imap(m.account) || is_outlook(m.account)) {verb="unspam"}
@@ -129,6 +130,7 @@ fn reconcile_at(move incoming:Mailbox,move receipt:Applied,now:i64) -> BatchReco
     let moved=std.Map.new<u64,str>()
     for item in applied.moves {moved.insert(item.index,item.id.clone())}
     let stale=Set.new<str>()
+    let removed=Set.new<str>()
     let unknown=Set.new<u64>()
     for j in applied.uncertain {unknown.insert(j)}
     for j in 0..total {
@@ -139,7 +141,10 @@ fn reconcile_at(move incoming:Mailbox,move receipt:Applied,now:i64) -> BatchReco
         }
         let .Some(i)=positions.get_cloned("${change.account.len()}:${change.account}${change.id}") else {continue}
         let op=change.verb
-        if op=="star" || op=="unstar" {
+        if change.account=="hey" && op=="spam" {
+            // HEY reports spam directly and has no listable Spam mailbox.
+            removed.insert("${change.account.len()}:${change.account}${change.id}")
+        } else if op=="star" || op=="unstar" {
             mail.messages[i].starred=op=="star"
             mail.messages[i].localStar=false
             mail.messages[i].starUntil=now+60
@@ -162,14 +167,15 @@ fn reconcile_at(move incoming:Mailbox,move receipt:Applied,now:i64) -> BatchReco
             mail.messages[i].folder=if op=="archive" {"Archive"} else if op=="spam" {"Spam"} else if op=="trash" {"Trash"} else {"Inbox"}
         }
         count=count+1
-        if !change.inverse.is_empty() {
+        if !change.inverse.is_empty() && !(change.account=="hey" && op=="spam") {
             undo.items.push(Change {verb:change.inverse.clone(),inverse:"",..change.clone()})
         }
     }
-    if !stale.is_empty() {
+    if !stale.is_empty() || !removed.is_empty() {
         let kept=Vec.new<Letter>()
         for m in mail.messages {
-            if !stale.contains("${m.account.len()}:${m.account}${m.id}") {kept.push(m.clone())}
+            let key="${m.account.len()}:${m.account}${m.id}"
+            if !stale.contains(key) && !removed.contains(key) {kept.push(m.clone())}
         }
         mail.messages=move kept
     }
@@ -194,7 +200,10 @@ fn finish_changes(mut s:State,ready:str,ok:bool,now:i64) needs {std.sys.Fs} {
         return
     }
     if persist(mut s,before) {
+        let spam= !before.batch.items.is_empty()
+        for change in before.batch.items {if change.verb!="spam" {spam=false}}
         s.notice=if result.stale {"Confirmed ${result.count} of ${result.total}. Refresh affected folders to reconcile moved messages."}
+            else if spam && result.count==result.total {"Reported as spam"}
             else if result.count==result.total {"Updated ${result.count} on server"} else {"Confirmed ${result.count} of ${result.total}. Refresh before retrying."}
     }
 }
@@ -255,4 +264,28 @@ test "IMAP junk filing and restoration require destination identifiers" {
         let .Some(back)=change_for(Letter {folder:"Spam",id:"3.42:Junk",..m.clone()},"restore") else {assert false;return}
         assert imap_move_change(back) && back.verb=="unspam"
     }
+}
+
+test "HEY spam is removed from the list and uncertain actions require refresh" {
+    let m=Letter {account:"hey",id:"12:34",sender:"Ada",subject:"Hello",body:""}
+    let other=Letter {account:"gmail:ada@example.test",..m.clone()}
+    let read=Letter {id:"13:35",..m.clone()}
+    let unknown=Letter {id:"14:36",..m.clone()}
+    assert change_for(m,"archive").is_none() && change_for(m,"star").is_none()
+    assert change_for(m,"restore").is_none()
+    let .Some(restore)=change_for(Letter {folder:"Trash",..m.clone()},"restore") else {assert false;return}
+    assert restore.inverse=="trash"
+    let .Some(spam)=change_for(m,"spam") else {assert false;return}
+    assert spam.inverse.is_empty()
+    let changes=Changes {items:[spam,Change {account:"hey",id:read.id.clone(),verb:"read",inverse:"unread"},
+        Change {account:"hey",id:unknown.id.clone(),verb:"trash"}]}
+    let mail=Mailbox {messages:[m,other,read,unknown],batch:changes}
+    assert valid_applied(Applied {indexes:[0,1],uncertain:[2]},mail.batch)
+    assert !valid_applied(Applied {indexes:[0],uncertain:[0]},mail.batch)
+    let result=reconcile_at(move mail,move Applied {indexes:[0,1],uncertain:[2]},100)
+    assert result.count==2 && result.total==3 && result.stale
+    assert result.mail.messages.len()==2
+    assert result.mail.messages[0].account=="gmail:ada@example.test"
+    assert result.mail.messages[1].id=="13:35" && !result.mail.messages[1].unread
+    assert result.mail.reverse.items.len()==1 && result.mail.reverse.items[0].verb=="unread"
 }

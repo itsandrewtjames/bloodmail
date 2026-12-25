@@ -9,6 +9,7 @@ struct PreviewEntry {
 
 struct PreviewState {
     active: bool = false
+    from_reader: bool = false
     entries: Vec<PreviewEntry> = []
     selected: u64 = 0
     image: ui.ImageId = ui.ImageId.none()
@@ -25,7 +26,7 @@ struct PreviewRequest { attachment: AttachmentPart }
 @derive(std.Json)
 struct PreviewDimensions { width: u64 = 0, height: u64 = 0 }
 
-enum PreviewMsg { Open(u64), Load, Step(i64), Zoom(i64), Close }
+enum PreviewMsg { Open(u64), ReaderInspect(u64), ReaderOpen(u64), ReaderRetry, Load, Step(i64), Zoom(i64), Close }
 
 fn preview_kind(part: AttachmentPart) -> str {
     let mime=lower(part.contentType.split(";")[0].trim())
@@ -76,6 +77,8 @@ fn preview_remove(path: str) needs { std.sys.Fs } {
 }
 
 fn preview_close(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    reader_preview_accept(mut s)
+    let from_reader=s.preview.from_reader
     preview_release(mut s)
     for entry in s.preview.entries {preview_remove(entry.cache)}
     s.preview.active=false
@@ -83,7 +86,7 @@ fn preview_close(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
     else {
         try {std.sys.Fs.write_atomic("${s.preview.job}.cancel",std.bytes.of_str("cancel"))?} catch { _ => {} }
     }
-    s.panel="Attachments"
+    s.panel=if from_reader {""} else {"Attachments"}
 }
 
 fn preview_open(mut s: State, index: u64) {
@@ -160,12 +163,24 @@ fn preview_load(mut s: State) -> bool needs { std.sys.Env, std.sys.Process, std.
 
 fn handle_preview(mut s: State, move msg: PreviewMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
     match move msg {
-        .Open(i) => preview_open(mut s,i)
+        .Open(i) => {
+            preview_open(mut s,i)
+            if s.panel=="Image preview" {let _=preview_load(mut s)}
+        }
+        .ReaderInspect(i) => reader_preview_request(mut s,i)
+        .ReaderOpen(i) => {
+            reader_preview_open(mut s,i)
+            if s.panel=="Image preview" {let _=preview_load(mut s)}
+        }
+        .ReaderRetry => {
+            if !s.rows.is_empty() && s.selected<s.rows.len() {reader_preview_request(mut s,reader_index(s))}
+        }
         .Close => preview_close(mut s)
         .Load => {
             if !preview_load(mut s) {s.preview.notice="Could not load this image. The limit is 16 MiB."}
         }
         .Step(delta) => {
+            if !s.preview.job.is_empty() {return}
             let count=s.preview.entries.len()
             if count==0 {return}
             let next=(s.preview.selected.to_i64()+delta%count.to_i64()+count.to_i64())%count.to_i64()
@@ -173,6 +188,7 @@ fn handle_preview(mut s: State, move msg: PreviewMsg) needs { std.sys.Env, std.s
             s.preview.zoom=100
             s.preview.notice=if s.preview.job.is_empty() {""} else {"Loading image…"}
             preview_show(mut s)
+            if s.preview.entries[s.preview.selected].cache.is_empty() {let _=preview_load(mut s)}
         }
         .Zoom(delta) => {
             let n=if delta>0 {s.preview.zoom*5/4} else {s.preview.zoom*4/5}
@@ -225,8 +241,10 @@ fn preview_view(s: State, mut v: ui.View<Msg>) {
     v.text_box("name",preview_label(entry.part.name),.Fill,.Hug,label)
     v.text_box("position","${s.preview.selected+1} / ${s.preview.entries.len()}    ·    ${s.preview.zoom}%",.Fill,.Hug,hint)
     v.row("nav",ui.Box {w:.Fill,gap:6.0}) {mut v =>
-        v.button_box("previous","Previous",.Hug,.Hug,btn,.Preview(.Step(-1)))
-        v.button_box("next","Next",.Hug,.Hug,btn,.Preview(.Step(1)))
+        if s.preview.job.is_empty() && s.preview.entries.len()>1 {
+            v.button_box("previous","Previous",.Hug,.Hug,btn,.Preview(.Step(-1)))
+            v.button_box("next","Next",.Hug,.Hug,btn,.Preview(.Step(1)))
+        }
         if !s.preview.image.is_none() {
             v.button_box("out","−",.Hug,.Hug,btn,.Preview(.Zoom(-1)))
             v.button_box("in","+",.Hug,.Hug,btn,.Preview(.Zoom(1)))
@@ -242,7 +260,7 @@ fn preview_view(s: State, mut v: ui.View<Msg>) {
     } else if entry.part.size>16777216 {
         v.text_box("large","Image exceeds the 16 MiB preview limit.",.Fill,.Hug,hint)
     } else if s.preview.job.is_empty() {
-        v.button_box("load","Load image",.Hug,.Hug,active,.Preview(.Load))
+        v.button_box("load",if s.preview.notice.is_empty() {"Load image"} else {"Try again"},.Hug,.Hug,active,.Preview(.Load))
     }
     v.button_box("close","Back to attachments",.Hug,.Hug,btn,.Preview(.Close))
 }
