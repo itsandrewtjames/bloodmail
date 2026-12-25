@@ -54,7 +54,7 @@ fn ps_enqueue(prepared:PreparedMail,id:str,stamp:u64) -> RpcResult needs {std.sy
     let request=q_object(["accountId","provider","sendId","order","payload"],
         [q_s(prepared.account),q_s(prepared.provider),q_s(id),q_n(stamp),rpc_parse(payload.result) ?? .Null])
     let result=ob_locked("outbox.enqueue",request,"",RpcResult {})
-    if !result.error.is_empty() {return result}
+    if !result.error.is_empty() {return result.clone()}
     let answer=rpc_parse(result.result) ?? .Null
     RpcResult {result:q_object(["dryRun","executed","accountId","sendId","outbox"],
         [q_b(false),q_b(true),q_s(prepared.account),q_get(answer,"id"),q_get(answer,"snapshot")]).encode()}
@@ -118,4 +118,107 @@ fn rpc_prepared_send(p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.En
         return RpcResult {result:prepared.preview.encode()}
     }
     ps_execute(prepared,id)
+}
+
+fn ps_send_state(snapshot:std.json.Value,id:str) -> str {
+    for entry in q_rows(q_get(snapshot,"entries")) {
+        if q_id(entry)==id {return q_str(q_get(entry,"state"))}
+    }
+    ""
+}
+
+// One-shot callers keep the outbox worker alive until its durable outcome.
+fn ps_finish_cli_send(result:RpcResult) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    if !result.error.is_empty() {return result.clone()}
+    let value=rpc_parse(result.result) ?? .Null
+    if !q_true_field(value,"executed") {return result.clone()}
+    let account=q_str(q_get(value,"accountId"))
+    let id=q_str(q_get(value,"sendId"))
+    if account.is_empty() || id.is_empty() {return RpcResult {error:"outbox_invalid_params"}}
+    let params=q_object(["accountId","sendId"],[q_s(account),q_s(id)])
+    let attempts=0u64
+    while attempts<4200 {
+        let answer=ob_locked("outbox.snapshot",params,"",RpcResult {})
+        if !answer.error.is_empty() {return answer}
+        let snapshot=rpc_parse(answer.result) ?? .Null
+        let state=ps_send_state(snapshot,id)
+        if state=="sent" || state=="failed" || state=="cancelled" || state=="unknown" {
+            return RpcResult {result:q_put(value,"outbox",snapshot).encode()}
+        }
+        if state!="queued" && state!="sending" {return RpcResult {error:"outbox_not_found"}}
+        attempts+=1
+        std.time.sleep(std.time.millis(100))
+    }
+    RpcResult {error:"outbox_delivery_unknown"}
+}
+
+fn ps_send_failure(value:std.json.Value) -> str {
+    if !q_true_field(value,"executed") {return ""}
+    let id=q_str(q_get(value,"sendId"))
+    let snapshot=q_get(value,"outbox")
+    let state=ps_send_state(snapshot,id)
+    if state=="sent" {return ""}
+    if state=="cancelled" {return "outbox_stopped_unsent"}
+    if state=="failed" {
+        for entry in q_rows(q_get(snapshot,"entries")) {
+            if q_id(entry)==id && q_str(q_get(entry,"error"))=="outbox_storage_unavailable" {
+                return "outbox_storage_unavailable"
+            }
+        }
+        return "outbox_send_refused"
+    }
+    "outbox_delivery_unknown"
+}
+
+fn ps_cli_report(result:RpcResult,o:Options) -> u8 needs {std.sys.Stdio} {
+    if !result.error.is_empty() {return cli_error(o.json,result.error)}
+    let value=rpc_parse(result.result) ?? .Null
+    let failure=ps_send_failure(value)
+    if o.json {
+        if !failure.is_empty() {let _=emit_task_failure(result.result,failure);return 1}
+        return if emit_task(result.result,true) {0} else {1}
+    }
+    if !failure.is_empty() {
+        let _=emit("Delivery unconfirmed. Check Sent before retrying.")
+        std.sys.Stdio.eprintln("bloodmail cli: ${failure}")
+        return 1
+    }
+    if q_true_field(value,"executed") {return if emit("Sent.") {0} else {1}}
+    let _=emit("Preview for ${printable(q_str(q_get(value,"accountId")))}")
+    let _=emit("From: ${printable(q_str(q_get(value,"from")))}")
+    for key in ["to","cc","bcc"] {
+        let rows=q_rows(q_get(value,key))
+        if rows.is_empty() {continue}
+        let names:Vec<str>=[]
+        for row in rows {names.push(q_str(row))}
+        let label=if key=="to" {"To"} else if key=="cc" {"Cc"} else {"Bcc"}
+        let _=emit("${label}: ${printable(std.text.join(names,", "))}")
+    }
+    let _=emit("Subject: ${printable(q_str(q_get(value,"subject")))}")
+    for file in q_rows(q_get(value,"attachments")) {
+        let _=emit("Attachment: ${printable(q_str(q_get(file,"name")))} (${q_num(q_get(file,"size"))} bytes)")
+    }
+    let _=emit("")
+    let _=emit(printable_body(q_str(q_get(value,"body"))))
+    let _=emit("Add --execute or --confirm and provide the body on stdin to send.")
+    0
+}
+
+fn ps_cli_send(row:Account,o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
+    if !o.positional.is_empty() {return cli_error(o.json,"invalid_arguments")}
+    let body=if o.rpcBody.is_some() {o.rpcBody.clone()} else {read_send_body()}
+    let .Some(body)=body else {return cli_error(o.json,"mail_send_invalid_body")}
+    let files:Vec<std.json.Value>=[]
+    for path in o.attach {
+        if !send_path_valid(path) {return cli_error(o.json,"mail_send_attachment_unreadable")}
+        let info=try {std.sys.Fs.lstat(path)?} catch {_=>return cli_error(o.json,"mail_send_attachment_unreadable")}
+        let pieces=path.split("/")
+        files.push(q_object(["path","name","size"],[q_s(path),q_s(pieces[pieces.len()-1].clone()),q_n(info.len)]))
+    }
+    let params=q_object(["account","from","to","cc","bcc","subject","body","attachments","execute"],
+        [q_s(account_public_id(row)),q_s(o.from),q_parse(std.json.encode(o.to)),q_parse(std.json.encode(o.cc)),
+         q_parse(std.json.encode(o.bcc)),q_s(o.subject),q_s(body),q_array(files),q_b(o.confirm)])
+    let result=rpc_prepared_send(params)
+    if o.confirm {result=ps_finish_cli_send(result)}
+    ps_cli_report(result,o)
 }

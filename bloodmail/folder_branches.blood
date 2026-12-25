@@ -26,13 +26,22 @@ fn folder_branches(s:State,mut v:ui.View<Msg>,dialog:bool) {
             }
             let action=if item.selectable {Msg.Box(item.folder.clone())} else {Msg.FoldBranch(item.key.clone())}
             v.button_box("folder",label,.Fill,.Fixed {pt:target},style,move action)
-            if !dialog && s.panel.is_empty() && !s.searching {rail_keys(mut v,true,i)}
+            let interactive=!dialog && s.panel.is_empty() && !s.searching
+            if interactive {
+                rail_keys(mut v,true,i)
+                if !item.selectable {
+                    v.on_key(.Enter,ui.Mods {},.FoldBranch(item.key.clone()))
+                    v.on_key(.Space,ui.Mods {},.FoldBranch(item.key.clone()))
+                }
+            }
             let account=search_source(s)
             let id=provider_folder(s,account,item.folder)
             if managed_box(s,account,id).is_some() {
+                if interactive {v.on_key(.F {n:10},ui.Mods {shift:true},.ManageLabel(.Open(account.clone(),id.clone())))}
                 v.button_box("manage","⋯",.Fixed {pt:if s.phone {44.0} else {26.0}},.Fixed {pt:target},disclosure,
                     .ManageLabel(.Open(account,id)))
             } else if gmail && !item.selectable {
+                if interactive {v.on_key(.F {n:10},ui.Mods {shift:true},.ManageLabel(.Branch(account.clone(),item.key.clone())))}
                 v.button_box("manage","⋯",.Fixed {pt:if s.phone {44.0} else {26.0}},.Fixed {pt:target},disclosure,
                     .ManageLabel(.Branch(account,item.key.clone())))
             }

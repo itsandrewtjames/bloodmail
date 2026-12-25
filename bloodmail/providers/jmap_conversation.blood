@@ -1,0 +1,71 @@
+namespace bloodmail_provider
+
+@derive(std.Json)
+struct JmapThreadRequest {accountId:str,ids:Vec<str>}
+
+@derive(std.Json)
+struct JmapThreadRow {id:str,emailIds:Vec<str>}
+
+@derive(std.Json)
+struct JmapThreadRows {list:Vec<JmapThreadRow>,notFound:Vec<str>=[]}
+
+@derive(std.Json)
+struct JmapMemberRequest {accountId:str,ids:Vec<str>,properties:Vec<str>}
+
+@derive(std.Json)
+struct JmapMember {id:str,threadId:str,mailboxIds:std.Map<str,bool>}
+
+@derive(std.Json)
+struct JmapMembers {list:Vec<JmapMember>,notFound:Vec<str>=[]}
+
+// Thread IDs alone cannot identify visible messages. Verify membership and
+// mailbox scope using metadata only before exposing any member IDs.
+fn jmap_read_members(ctx:JmapContext,selected:Email) -> Option<Vec<str>> needs {std.sys.Env,std.sys.Process} {
+    if !valid_message_id(selected.threadId) {return .None}
+    let request=JmapThreadRequest {accountId:ctx.account.clone(),ids:[selected.threadId.clone()]}
+    let .Some(raw)=jmap_call(ctx.api,ctx.token,"Thread/get",std.json.encode(request)) else {return .None}
+    let .Some(threads)=jmap_response<JmapThreadRows>(raw,"Thread/get") else {return .None}
+    if !threads.notFound.is_empty() || threads.list.len()!=1 || threads.list[0].id!=selected.threadId {return .None}
+    let ids=threads.list[0].emailIds
+    if ids.is_empty() || ids.len()>2000 || !ids.contains(selected.id) {return .None}
+    let seen=Set.new<str>()
+    let bytes=0u64
+    for id in ids {
+        if !valid_message_id(id) || !seen.insert(id.clone()) {return .None}
+        bytes+=id.len()
+        if bytes>2097152 {return .None}
+    }
+    let junk=mailbox_role(ctx.boxes,"junk") ?? ""
+    let trash=mailbox_role(ctx.boxes,"trash") ?? ""
+    let viewed=if !junk.is_empty() && (selected.mailboxIds.lookup(junk) ?? false) {junk.clone()}
+        else if !trash.is_empty() && (selected.mailboxIds.lookup(trash) ?? false) {trash.clone()} else {""}
+    let visible:Vec<str> = []
+    let start=0u64
+    while start<ids.len() {
+        let end=std.num.min(start+50,ids.len())
+        let chunk:Vec<str> = []
+        for i in start..end {chunk.push(ids[i].clone())}
+        let request=JmapMemberRequest {accountId:ctx.account.clone(),ids:chunk.clone(),
+            properties:["id","threadId","mailboxIds"]}
+        let .Some(raw)=jmap_call(ctx.api,ctx.token,"Email/get",std.json.encode(request)) else {return .None}
+        let .Some(members)=jmap_response<JmapMembers>(raw,"Email/get") else {return .None}
+        if !members.notFound.is_empty() || members.list.len()!=chunk.len() {return .None}
+        let returned=Set.new<str>()
+        for row in members.list {
+            if row.threadId!=selected.threadId || !chunk.contains(row.id) || !returned.insert(row.id.clone()) {return .None}
+        }
+        for id in chunk {
+            for row in members.list {
+                if row.id!=id {continue}
+                let in_junk=!junk.is_empty() && (row.mailboxIds.lookup(junk) ?? false)
+                let in_trash=!trash.is_empty() && (row.mailboxIds.lookup(trash) ?? false)
+                let show=if viewed.is_empty() {!in_junk && !in_trash} else {row.mailboxIds.lookup(viewed) ?? false}
+                if show {visible.push(id.clone())}
+                break
+            }
+        }
+        start=end
+    }
+    if !visible.contains(selected.id) {return .None}
+    .Some(visible)
+}

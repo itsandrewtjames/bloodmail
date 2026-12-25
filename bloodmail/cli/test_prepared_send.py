@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 SOURCE = Path(__file__).resolve().parent.parent
@@ -24,6 +25,8 @@ if p["method"] == "sendAs":
         {"sendAsEmail":"me@example.invalid","displayName":"Me","isPrimary":True},
         {"sendAsEmail":"alias@example.invalid","displayName":"Alias","isDefault":True},
         {"sendAsEmail":"pending@example.invalid","verificationStatus":"pending"}]}))
+elif p["method"] == "send":
+    print(json.dumps({} if os.environ.get("FAKE_SEND_UNKNOWN") else {"id":"sent-fixture"}))
 else:
     sys.exit(2)
 '''
@@ -166,6 +169,70 @@ class PreparedSendTest(unittest.TestCase):
                  "mail_send_attachment_not_regular")
         self.rpc("mail.send", {**p, "attachments":[{"path":str(path), "name":"../a", "size":3}]},
                  "mail_send_attachment_name")
+
+    def once(self, args, data, env=None):
+        return subprocess.run([self.root / "cli/bloodmail-cli", *args], input=data, text=True,
+                              capture_output=True, env=env or self.env, timeout=15)
+
+    def test_one_shot_preview_and_completion(self):
+        preview = self.once(["send", "--omamail", "--json", "--account", self.account,
+                             "--to", "reader@example.invalid"], "Private body")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertFalse(json.loads(preview.stdout)["result"]["executed"])
+        self.assertFalse((self.dir / "outbox-rpc").exists())
+
+        for generic in (True, False):
+            for unknown in (False, True):
+                with self.subTest(generic=generic, unknown=unknown):
+                    env = dict(self.env)
+                    if unknown:
+                        env["FAKE_SEND_UNKNOWN"] = "1"
+                    if generic:
+                        args = ["call", "mail.send", "--json"]
+                        data = json.dumps({"account":self.account, "to":["reader@example.invalid"],
+                                           "body":"Private body", "execute":True,
+                                           "sendId":"unknown" if unknown else "confirmed"})
+                    else:
+                        args = ["send", "--omamail", "--json", "--account", self.account,
+                                "--to", "reader@example.invalid", "--execute"]
+                        data = "Private body"
+                    child = subprocess.Popen([self.root / "cli/bloodmail-cli", *args], stdin=subprocess.PIPE,
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                    try:
+                        child.stdin.write(data)
+                        child.stdin.close()
+                        child.stdin = None
+                        deadline = time.monotonic() + 8
+                        ledger = self.dir / "outbox-rpc/entries.json"
+                        previous = len(json.loads(ledger.read_text())["entries"]) if ledger.exists() else 0
+                        while time.monotonic() < deadline:
+                            if ledger.exists():
+                                rows = json.loads(ledger.read_text())["entries"]
+                                if any(row["state"] == "queued" for row in rows):
+                                    break
+                            self.assertIsNone(child.poll(), "one-shot exited while queued")
+                            time.sleep(.02)
+                        else:
+                            self.fail("one-shot did not queue")
+                        self.assertIsNone(child.poll(), "one-shot returned before confirmation")
+                        flush = self.once(["call", "outbox.flush", "--json"],
+                                          json.dumps({"accountId":self.account}))
+                        self.assertEqual(flush.returncode, 0, flush.stdout + flush.stderr)
+                        stdout, stderr = child.communicate(timeout=12)
+                        value = json.loads(stdout)
+                        state = value["result"]["outbox"]["entries"][-1]["state"]
+                        self.assertEqual(state, "unknown" if unknown else "sent", (value, stderr))
+                        self.assertNotIn("Private body", stdout)
+                        if generic or not unknown:
+                            self.assertEqual(child.returncode, 0, (value, stderr))
+                            self.assertTrue(value["ok"])
+                        else:
+                            self.assertEqual(child.returncode, 1)
+                            self.assertEqual(value["error"]["code"], "outbox_delivery_unknown")
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.communicate()
 
 
 if __name__ == "__main__":

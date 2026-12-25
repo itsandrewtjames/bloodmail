@@ -83,14 +83,26 @@ elif parts.netloc == "mail.example.test":
         result = {"apiUrl":"https://mail.example.test/api","primaryAccounts":{"urn:ietf:params:jmap:mail":"acct"}}
     elif parts.path == "/api":
         method_name, args, tag = json.loads(values["data-binary"])["methodCalls"][0]
+        with (root / "jmap-calls").open("a") as log:
+            log.write(json.dumps({"method":method_name,"args":args}) + "\\n")
         if method_name == "Mailbox/get":
             data = {"list":[{"id":"in","name":"Inbox","role":"inbox"},{"id":"trash","name":"Trash","role":"trash"}]}
+            if (root / "thread-provider").exists():
+                data["list"].append({"id":"junk","name":"Junk","role":"junk"})
+        elif method_name == "Thread/get":
+            data = {"list":[{"id":i,"emailIds":(["j1","j2","jtrash","jspam"] if (root / "thread-provider").exists()
+                                                 else [i[1:]])} for i in args["ids"]],"notFound":[]}
         elif method_name == "Email/query":
             ids = ["j1","j2"]; pos = args["position"]
             data = {"ids":ids[pos:pos+args["limit"]],"queryState":"stable","total":2}
         elif method_name == "Email/get":
             data = {"list":[{"id":i,"threadId":"t"+i,"mailboxIds":{"in":True},"keywords":{},"subject":"JMAP"}
                             for i in args["ids"]],"notFound":[]}
+            if (root / "thread-provider").exists():
+                boxes = {"j1":"in","j2":"sent","jtrash":"trash","jspam":"junk"}
+                data["list"] = [{"id":i,"threadId":"foreign" if i == "j2" and (root / "bad-thread").exists() else "tj1",
+                                 "mailboxIds":{boxes[i]:True},"keywords":{},"subject":"JMAP"}
+                                for i in args["ids"]]
         else: sys.exit(4)
         result = {"methodResponses":[[method_name,data,tag]]}
     else: sys.exit(4)
@@ -106,7 +118,7 @@ if args == ["accounts","list","--json"]:
 elif args[:2] == ["box","imbox"]:
     data = [{"id":12,"topic_id":34,"subject":"HEY","messages":[{"creator":{"email_address":"ada@example.org"}}]}]
 elif args[:2] == ["threads","34"]:
-    data = [{"body":"HEY body"}]
+    data = [{"id":900,"body":"HEY body"},{"id":901,"body":"Another entry"}]
 else: sys.exit(3)
 print(json.dumps({"ok":True,"data":data}))
 '''
@@ -336,6 +348,27 @@ class RemoteCliTest(unittest.TestCase):
         self.assertEqual(message["nativeContent"]["body"]["source"], "html")
         self.assertEqual(message["nativeContent"]["body"]["text"], "Visible")
         self.assertNotIn("privateUnclosedScript", json.dumps(message))
+
+    def test_jmap_conversation_uses_verified_visible_members(self):
+        (self.root / "thread-provider").touch()
+        account = self.accounts["jmap"]
+        self.assertEqual(self.cli("read", "j1", "--account", account)["conversation"], ["j1", "j2"])
+        self.assertEqual(self.cli("read", "jtrash", "--account", account)["conversation"], ["jtrash"])
+        self.assertEqual(self.cli("read", "jspam", "--account", account)["conversation"], ["jspam"])
+        calls = [json.loads(line) for line in (self.root / "jmap-calls").read_text().splitlines()]
+        self.assertEqual(sum(c["method"] == "Thread/get" for c in calls), 3)
+        metadata = [c["args"] for c in calls if c["method"] == "Email/get" and
+                    c["args"].get("properties") == ["id", "threadId", "mailboxIds"]]
+        self.assertEqual(len(metadata), 3)
+        self.assertTrue(all(c["ids"] == ["j1","j2","jtrash","jspam"] for c in metadata))
+        (self.root / "bad-thread").touch()
+        self.assertEqual(self.cli("read", "j1", "--account", account)["conversation"], [])
+
+    def test_hey_thread_entry_ids_are_not_routable_posting_ids(self):
+        result = self.cli("read", "12:34", "--account", self.accounts["hey"])
+        self.assertEqual(result["conversation"], [])
+        self.assertIn("HEY body", result["message"]["nativeContent"]["body"]["text"])
+        self.assertIn("Another entry", result["message"]["nativeContent"]["body"]["text"])
 
     def test_worker_rejects_bad_request_and_identity(self):
         worker = self.root / "cli" / "remote-worker"

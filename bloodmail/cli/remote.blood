@@ -4,7 +4,7 @@ namespace mailcli
 struct RemoteMessage {
     id:str, sender:str="", subject:str="", body:str="", date:str="", thread:str="", folder:str="",
     unread:bool=false, starred:bool=false, hasAttachments:bool=false, html:str="", attachments:Vec<RemoteAttachment>=[],
-    listUnsubscribe:str="",listUnsubscribePost:str=""
+    listUnsubscribe:str="",listUnsubscribePost:str="",memberIds:Vec<str>=[]
 }
 
 @derive(std.Json)
@@ -100,6 +100,17 @@ fn remote_mail_read(o:Options,registry:Accounts,reading:bool) -> u8 needs {
         if m.id!=o.positional[0] {return cli_error(o.json,"message_missing_or_ambiguous")}
         let .Some(projection)=remote_reader_projection(m.clone()) else {return cli_error(o.json,"mail_read_invalid_reader")}
         let projection=rpc_parse(projection) ?? .Null
+        let members:Vec<str> = []
+        if provider_kind(account)=="jmap" && !m.memberIds.is_empty() {
+            if m.memberIds.len()>2000 || !m.memberIds.contains(m.id) {return cli_error(o.json,"mail_read_conversation_mismatch")}
+            let seen=Set.new<str>()
+            for id in m.memberIds {
+                if id.is_empty() || !safe_arg(id,1024) || !seen.insert(id.clone()) {
+                    return cli_error(o.json,"mail_read_invalid_conversation")
+                }
+                members.push(id.clone())
+            }
+        }
         // The provider's flattened message can contain both alternatives
         // without recording which supplied the body. Graph has a single body.
         let source=if !m.html.is_empty() {
@@ -112,7 +123,8 @@ fn remote_mail_read(o:Options,registry:Accounts,reading:bool) -> u8 needs {
         if !m.body.is_empty() {nodes.push(RemoteTextNode {text:m.body.clone()})}
         let render=RemoteRender {document:RemoteDocument {children:nodes}}
         let result=RemoteReadResult {accountId:public_id,message:RemoteReadMessage {id:m.id.clone(),
-            summary:remote_summary(m),nativeContent:content,nativeRender:render,attachments:m.attachments.clone()}}
+            summary:remote_summary(m),nativeContent:content,nativeRender:render,attachments:m.attachments.clone()},
+            conversation:members}
         let message=rpc_parse(std.json.encode(result.message)) ?? .Null
         let message=rpc_parse(rpc_cache_set(message,"nativeRender",mc_field(projection,"nativeRender").encode())) ?? .Null
         let message=rpc_parse(rpc_cache_set(message,"links",mc_field(projection,"links").encode())) ?? .Null

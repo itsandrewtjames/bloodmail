@@ -11,7 +11,7 @@ fn graph_read_message(id:str) -> Option<Message> needs {std.sys.Env,std.sys.Proc
     .Some(graph_message(row,graph_folder_name(row.parentFolderId,"Mail",roles),false))
 }
 
-fn jmap_read_message(id:str) -> Option<Message> needs {std.sys.Env,std.sys.Process} {
+fn jmap_read_message(id:str) -> Option<(Message,Vec<str>)> needs {std.sys.Env,std.sys.Process} {
     if !valid_message_id(id) {return .None}
     let .Some(ctx)=jmap_context() else {return .None}
     let args=GetArgs {accountId:ctx.account.clone(),ids:[id.clone()],
@@ -23,7 +23,10 @@ fn jmap_read_message(id:str) -> Option<Message> needs {std.sys.Env,std.sys.Proce
     if !result.notFound.is_empty() || result.list.len()!=1 || result.list[0].id!=id {return .None}
     let unsub=jmap_header(raw,0,"header:List-Unsubscribe:asRaw:all")
     let post=jmap_header(raw,0,"header:List-Unsubscribe-Post:asRaw:all")
-    jmap_message(result.list[0],ctx.boxes,false,unsub,post)
+    let selected=result.list[0].clone()
+    let .Some(message)=jmap_message(selected.clone(),ctx.boxes.clone(),false,unsub,post) else {return .None}
+    let members=jmap_read_members(ctx,selected) ?? []
+    .Some((message,members))
 }
 
 fn hey_read_message(id:str) -> Option<Message> needs {std.sys.Env,std.sys.Process} {
@@ -47,8 +50,14 @@ fn hey_read_message(id:str) -> Option<Message> needs {std.sys.Env,std.sys.Proces
 
 fn read_message_command(provider:str,id:str) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
     if !valid_message_id(id) {return 2}
+    if provider=="jmap" {
+        let .Some((message,members))=jmap_read_message(id) else {return failed()}
+        let raw=std.json.encode(message)
+        if members.is_empty() {return emit(raw)}
+        return emit("${raw[0..raw.len()-1]},\"memberIds\":${std.json.encode(members)}}")
+    }
     let message:Option<Message>=match provider {
-        "graph"=>graph_read_message(id),"jmap"=>jmap_read_message(id),"hey"=>hey_read_message(id),_=>.None
+        "graph"=>graph_read_message(id),"hey"=>hey_read_message(id),_=>.None
     }
     let .Some(m)=message else {return failed()}
     emit(std.json.encode(m))

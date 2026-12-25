@@ -1,6 +1,6 @@
 # Mail CLI
 
-Run the CLI through `run-linux cli`. Reads and previews use the local mailbox cache. The app must be closed for a confirmed change or send to acquire the cache lock.
+Run the CLI through `run-linux cli`. The default commands read the local mailbox cache. A confirmed cache change or native send needs the cache lock. Close the app if it holds that lock.
 
 ## Omamail-style commands
 
@@ -15,7 +15,18 @@ Use `--omamail --json` to wrap mail command results in an `ok` and `result` enve
 
 Omit `--execute` to preview mutations. The native `--confirm` flag remains available. If the cache contains several accounts, select one with `--account`. List queries stay within the selected mailbox in Omamail-style mode. The native `search` command searches across cached folders.
 
-This mode covers the mail commands. It does not provide the upstream persistent RPC service or arbitrary backend calls. Message content comes from the local cache and can differ from a fresh upstream read.
+With a registered profile, `--omamail` lists and reads mail through the provider. An explicit cache uses a local snapshot. A preview can query sender identities and read the selected files.
+
+## Backend calls
+
+Use trusted local input. Backend methods can read files, change accounts and send mail.
+
+```sh
+printf '{}\n' | ./run-linux cli call system.info --json
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"system.info","params":{}}' | ./run-linux cli serve
+```
+
+The persistent server accepts one JSON-RPC frame per line. Match replies by ID and handle notifications separately. For an executed `mail.send`, use the returned send ID to follow the outbox. Acceptance alone does not confirm delivery. A one-shot `call mail.send` waits for a terminal outbox state. Inspect that state even when the backend call succeeds. A one-shot `--omamail send --execute` returns failure if delivery is uncertain. Check Sent before retrying.
 
 See [the CLI comparison](PARITY.md) for supported behavior and remaining differences.
 
@@ -38,13 +49,13 @@ printf 'Hello.\n' | ./run-linux cli send --account me@example.org \
   --to recipient@example.org --subject 'Example' --json
 ```
 
-Repeat the command with `--execute` or `--confirm` to send. Each invocation takes its own input, so provide the same body and options again. The preview is not a saved authorization or a frozen attachment snapshot. Repeat `--to`, `--cc`, `--bcc`, and `--attach` as needed. At least one bare To address is required. `--from` accepts a Gmail or JMAP sender address, with non-primary aliases verified by the provider when sending. Other providers use their configured sender.
+Repeat the command with `--execute` or `--confirm` to send. Each invocation takes its own input, so provide the same body and options again. The preview is not a saved authorization or a frozen attachment snapshot. Repeat `--to`, `--cc`, `--bcc`, and `--attach` as needed. Native mode requires at least one bare To address. Registered Omamail-style sends accept display names and deduplicate recipients across To, Cc and Bcc. `--from` accepts a Gmail or JMAP sender address, with non-primary aliases verified by the provider when sending. Other providers use their configured sender.
 
-Attachments must be absolute paths to regular files without symbolic links in the path. Up to ten files are accepted, with a 16 MiB total limit and lower provider limits where applicable. HEY sending requires an enabled local HEY profile. The preview shows its address. The HEY CLI receives recipients and the subject in process arguments, which local processes may be able to inspect. The body stays on standard input. HEY uploads require support from the installed HEY CLI.
+Attachments must be absolute paths to regular files without symbolic links in the path. The CLI checks up to 32 files totaling 20 MiB. Provider limits on encoded message size can be lower. A registered RPC send verifies the supplied name and byte count, then stores the attachment bytes inside the queued MIME message. HEY sending requires an enabled local HEY profile. The preview shows its address. The HEY CLI receives recipients and the subject in process arguments, which local processes may be able to inspect. The body stays on standard input. HEY uploads require support from the installed HEY CLI.
 
 The preview includes the body and recipients in standard output. Redirect it only to a destination appropriate for that content. Subject and recipient options are visible in the CLI's own process arguments. The message body and outgoing request are not passed in child process arguments.
 
-Confirmed sends stage a private local draft and use the native mail worker. A valid delivery receipt marks the local message as sent. If delivery is unconfirmed, the draft remains pending for the app to reconcile. Check Sent before retrying. Confirmed sends and mailbox changes cannot use a custom cache path.
+Confirmed native-mode sends stage a private local draft and use the native mail worker. A valid delivery receipt marks the local message as sent. If delivery is unconfirmed, the draft remains pending for the app to reconcile. Check Sent before retrying. Confirmed sends and mailbox changes cannot use a custom cache path.
 
 ## Verification
 

@@ -87,6 +87,8 @@ A successful JMAP sync also refreshes folder roles. A read-only mailbox keeps lo
 
 With automatic refresh on, up to 16 connected IMAP, Outlook and JMAP accounts listen for inbox changes while BloodMail is open. IMAP and Outlook use IDLE. JMAP uses the server’s event stream and checks for changes after connecting. A change can trigger a check before the scheduled refresh, even if notifications are off. Timed checks continue when a server lacks push support or a connection drops. Other accounts use scheduled checks.
 
+Press F6 to focus the desktop mailbox sidebar. Up and Down open the previous or next mailbox. Left and Right collapse or expand a folder and navigate between parent and child. Home and End jump to the first or last visible row. Tab leaves the tree. Shift+F10 opens the focused label or folder menu. Nested Gmail labels can appear under a parent that has no label of its own. Its menu allows label creation.
+
 Ctrl+, opens Preferences. Ctrl+1 through Ctrl+4 select Reading, Mail, Assistant and About. F1 opens the shortcut guide. In Mail, Alt+G opens Google client setup and Alt+P expands the browser sign-in port controls. Choose Omarchy for the current desktop palette, System for the desktop light or dark preference, or a fixed Light or Dark theme. Reader size, plain text, sidebar visibility and undo time are saved locally.
 
 ## Reading and replying

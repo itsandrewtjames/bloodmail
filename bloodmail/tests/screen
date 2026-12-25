@@ -343,7 +343,8 @@ case "$*" in
     else exit 2; fi ;;
   'gmail --account reader@example.test move a1 Label_7 ') [[ $# == 7 && -z $7 ]] || exit 2; touch "$HOME/moved"; echo '{"ok":true,"id":"a1"}' ;;
   'gmail --account reader@example.test labels')
-      if [[ -e $HOME/removed-label ]]; then echo '{"labels":[]}'
+      if [[ -e $HOME/virtual-tree ]]; then echo '{"labels":[{"id":"Label_9","name":"Receipts/Hotel"}]}'
+      elif [[ -e $HOME/removed-label ]]; then echo '{"labels":[]}'
       elif [[ -e $HOME/renamed-label ]]; then echo '{"labels":[{"id":"Label_7","name":"Travel"},{"id":"Label_9","name":"Travel/Hotel"}]}'
       else echo '{"labels":[{"id":"Label_7","name":"Receipts"},{"id":"Label_9","name":"Receipts/Hotel"}]}'; fi ;;
   'gmail --account reader@example.test label-counts Label_7')
@@ -352,6 +353,7 @@ case "$*" in
       touch "$HOME/renamed-label"; echo '{"ok":true}' ;;
   'gmail --account reader@example.test delete-label Label_7 Travel')
       touch "$HOME/removed-label"; echo '{"ok":true}' ;;
+  'gmail --account reader@example.test create-label Receipts/Train') [[ $# == 5 ]] && touch "$HOME/created-child"; echo '{"id":"Label_8","name":"Receipts/Train"}' ;;
   'gmail --account reader@example.test create-label Work plans') [[ $# == 5 ]] && touch "$HOME/created"; echo '{"id":"Label_8","name":"Work plans"}' ;;
   'gmail --account reader@example.test disconnect CONFIRM') touch "$HOME/signed-out"; echo '{"disconnected":true}' ;;
   'gmail --account reader@example.test send-as'|'jmap send-as')
@@ -1260,6 +1262,14 @@ SIGNATURE
         folders) wtype -s 200 -M shift -k F5 -m shift -s 2300 ;;
         planning) wtype -s 200 -M ctrl -k 7 -m ctrl -s 400 ;;
         feed) wtype -s 200 -M ctrl -k 5 -m ctrl -s 400 ;;
+        virtual-folder)
+            [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            touch "$HOME/virtual-tree"
+            wtype -s 400 -M shift -k F5 -m shift -s 2200 -k F6 -s 800 -k End -s 900 -k Left -s 850
+            wtype -s 250 -M shift -k F10 -m shift -s 750
+            grim "${1%.png}-menu.png"
+            wtype -s 250 -k s -s 500 -d 60 "Train" -k Return -s 1800
+            test -e "$HOME/created-child" || { grim "$1"; exit 1; } ;;
         manage-label)
             [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 350 -k v -s 1700 -k o -s 500 ;;
