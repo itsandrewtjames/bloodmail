@@ -211,6 +211,14 @@ def perform(operation, email, nonce, token):
 
 
 def main(args):
+    if len(args) == 2 and args[0] == "suggest":
+        email = email_key(args[1])
+        record = read(email)
+        if not record.get("enabled"):
+            return {"granted": False, "contacts": []}
+        result = perform("refresh", email, record["nonce"], str(time.time_ns()))
+        rows = sorted(result.get("contacts", []), key=lambda r: (r.get("name") or r["email"]).lower())
+        return {"granted": bool(result.get("enabled")), "contacts": rows}
     if len(args) == 2 and args[0] in ("read", "grant", "forget"):
         return {"read": read, "grant": grant, "forget": forget}[args[0]](args[1])
     if len(args) == 3 and args[0] == "validate":

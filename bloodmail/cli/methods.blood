@@ -1,0 +1,181 @@
+namespace mailcli
+
+struct RpcSession {query:QueryState=QueryState {},sequence:u64=0,slots:Vec<RpcUpload>=[]}
+
+@derive(std.Json)
+struct BackendInfo {
+    name:str="bloodmail", version:str="0.1.0", protocol:u64=1, apiVersion:u64=11,
+    methods:Vec<str>, capabilities:BackendCapabilities=BackendCapabilities {}
+}
+@derive(std.Json)
+struct BackendCapabilities {agent:bool=false}
+
+@derive(std.Json)
+struct MailFile {path:str,name:str="",size:u64=0}
+@derive(std.Json)
+struct MailArgs {
+    account:str="",mailbox:str="inbox",query:str="",limit:u64=25,pageToken:str="",
+    id:str="",ids:Vec<str>=[],operation:str="",execute:bool=false,
+    from:str="",to:Vec<str>=[],cc:Vec<str>=[],bcc:Vec<str>=[],subject:str="",body:str="",attachments:Vec<MailFile>=[]
+}
+
+fn storage_methods() -> Vec<str> {
+    ["cache.resourceRead","cache.resourcePut","cache.resourceClear","cache.bodyRead","cache.bodyPut","cache.bodyTouch",
+     "cache.bodyClear","cache.storeRead","cache.storePut","cache.calendarRead","cache.calendarPut"]
+}
+
+fn rpc_methods() -> Vec<str> {
+    let names:Vec<str>=["contacts.google","contacts.dav","system.info","system.quit","auth.builtinClient","credentials.get","credentials.put","credentials.delete","accounts.list","providers.list","providers.snapshot","providers.resolve","attachment.read","attachment.image","attachment.store","attachment.forget","attachment.storeUpload","message.parse","message.direction","message.composeText","message.prepare","message.render","message.prepareCached","message.summarize","message.summaries","compose.recoveryRead","compose.recoverySave","cache.bodyPutUpload","upload.begin","upload.append","upload.discard","request.upload","message.parseUpload","mail.list","mail.read","mail.act","mail.send"]
+    for name in storage_methods() {names.push(name.clone())}
+    for name in rpc_query_methods() {names.push(name.clone())}
+    move names
+}
+
+// Keep the native command's preview, validation, locking and send reconciliation.
+// The request travels over a private pipe so address lists and text never enter argv.
+fn rpc_task(method:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let raw=try {std.sys.Stdio.read_all_bytes(33554433)?.to_str()?} catch {_=>return cli_error(true,"invalid_params")}
+    if raw.len()>33554432 {return cli_error(true,"input_too_large")}
+    if !rpc_params_valid(method,raw) {return cli_error(true,"invalid_params")}
+    let p=try {std.json.decode<MailArgs>(raw)?} catch {_=>return cli_error(true,"invalid_params")}
+    let args:Vec<str>=["--json","--omamail"]
+    if !p.account.is_empty() {args.push("--account");args.push(p.account.clone())}
+    if method=="accounts.list" {args.push("accounts");args.push("list")}
+    else if method=="mail.list" {
+        for a in ["list","--mailbox",p.mailbox.clone(),"--limit","${p.limit}","--query",p.query.clone(),"--page-token",p.pageToken.clone()] {args.push(a.clone())}
+    } else if method=="mail.read" {
+        if p.id.is_empty() || p.id.starts_with("-") {return cli_error(true,"invalid_params")}
+        args.push("read");args.push(p.id.clone())
+    } else if method=="mail.act" {
+        if p.operation=="read" || p.operation=="unread" || p.operation=="star" || p.operation=="unstar" {args.push("mark")}
+        else if p.operation!="archive" && p.operation!="spam" && p.operation!="trash" {return cli_error(true,"invalid_params")}
+        args.push(p.operation.clone())
+        for id in p.ids {
+            if id.is_empty() || id.starts_with("-") {return cli_error(true,"invalid_params")}
+            args.push(id.clone())
+        }
+    } else if method=="mail.send" {
+        if p.body.len()>16777216 || p.body.contains("\0") {return cli_error(true,"mail_send_invalid_body")}
+        args.push("send")
+        for v in p.to {args.push("--to");args.push(v.clone())}
+        for v in p.cc {args.push("--cc");args.push(v.clone())}
+        for v in p.bcc {args.push("--bcc");args.push(v.clone())}
+        if !p.from.is_empty() {args.push("--from");args.push(p.from.clone())}
+        args.push("--subject");args.push(p.subject.clone())
+        for f in p.attachments {args.push("--attach");args.push(f.path.clone())}
+    } else {return cli_error(true,"unknown_method")}
+    if p.execute {args.push("--execute")}
+    let .Some(options)=parse(args) else {return cli_error(true,"invalid_params")}
+    if method=="mail.send" {options.rpcBody=.Some(p.body.clone())}
+    run(mut options)
+}
+
+fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    if method.starts_with("attachment.") && method!="attachment.storeUpload" {return rpc_attachment(method,params)}
+    if method=="contacts.google" || method=="contacts.dav" {return rpc_contacts(method,params)}
+    if storage_methods().contains(method) {return rpc_cache(method,params)}
+    if method=="compose.recoveryRead" || method=="compose.recoverySave" {return rpc_recovery(method,params)}
+    if method=="message.render" || method=="message.prepareCached" || method=="message.prepare" || method=="message.summarize" || method=="message.summaries" {return rpc_content(method,params)}
+    if method=="message.direction" {return rpc_direction(params)}
+    if method=="message.composeText" {return rpc_compose_text(params)}
+    if rpc_query_methods().contains(method) {return rpc_query(mut session.query,method,params)}
+    if !rpc_methods().contains(method) {return RpcResult {error:"unknown_method"}}
+    if method.starts_with("credentials.") {return credentials_rpc(method,params)}
+    if method=="providers.resolve" {return domain_resolve(params)}
+    if !rpc_params_valid(method,params) {return RpcResult {error:"invalid_params"}}
+    if method=="auth.builtinClient" {return RpcResult {result:"{\"clientId\":\"\",\"clientSecret\":\"\"}"}}
+    if method=="providers.snapshot" {return RpcResult {result:domain_snapshot()}}
+    if method.starts_with("upload.") {return upload_command(mut session,method,params)}
+    if method=="attachment.storeUpload" || method=="message.parseUpload" || method=="request.upload" || method=="cache.bodyPutUpload" {
+        let p=try {std.json.decode<UploadRef>(params)?} catch {_=>return RpcResult {error:"invalid_params"}}
+        if method=="request.upload" && (p.method.is_empty() || p.method=="system.quit" || p.method=="request.upload" || p.method.starts_with("upload.")) {
+            return RpcResult {error:"invalid_params"}
+        }
+        let bodyRef:Option<UploadedBody>=if method=="cache.bodyPutUpload" {
+            try {.Some(std.json.decode<UploadedBody>(params)?)} catch {_=>return RpcResult {error:"invalid_params"}}
+        } else {.None}
+        let state=upload_command(mut session,method,params)
+        if !state.error.is_empty() {return move state}
+        let .Some(i)=upload_slot(session,p.upload) else {return RpcResult {error:"upload_not_found"}}
+        let data=session.slots[i].data.clone()
+        session.slots[i]=RpcUpload {}
+        if method=="attachment.storeUpload" {
+            let .Some(fields)=rpc_parse(params) else {return RpcResult {error:"invalid_params"}}
+            return mc_store_attachment(fields,data)
+        }
+        if method=="message.parseUpload" {return rpc_child("message.parse",data)}
+        if bodyRef is .Some(ref) {
+            if data.len()>16777216 {return RpcResult {error:"cache_body_too_large"}}
+            let raw=try {std.bytes.to_str(data.view_of())?.clone()} catch {_=>return RpcResult {error:"cache_body_invalid"}}
+            let .Some(body)=rpc_parse(raw) else {return RpcResult {error:"cache_body_invalid"}}
+            if !body.is_object() {return RpcResult {error:"cache_body_invalid"}}
+            let fields=std.text.join(["{\"accountId\":",std.json.encode(ref.accountId),",\"id\":",std.json.encode(ref.id),",\"body\":",body.encode(),"}"],"")
+            return rpc_cache("cache.bodyPut",fields)
+        }
+        let payload=try {std.bytes.to_str(data.view_of())?.clone()} catch {_=>return RpcResult {error:"invalid_params"}}
+        if rpc_parse(payload).is_none() {return RpcResult {error:"invalid_params"}}
+        return rpc_dispatch(mut session,p.method,payload)
+    }
+    if method=="system.info" || method=="system.quit" || method=="providers.list" || method=="accounts.list" {
+        if method=="system.info" {return RpcResult {result:std.json.encode(BackendInfo {methods:rpc_methods()})}}
+        if method=="system.quit" {return RpcResult {result:"{\"quitReady\":true}"}}
+        if method=="providers.list" {return RpcResult {result:std.json.encode(provider_details())}}
+    }
+    if method=="message.parse" {
+        let cursor=std.json.Cursor.new(std.bytes.of_str(params))
+        let raw=try {cursor.field("raw")?.as_str()?} catch {_=>return RpcResult {error:"invalid_params"}}
+        let .Some(data)=url_bytes(raw) else {return RpcResult {error:"invalid_message_encoding"}}
+        return rpc_child(method,data)
+    }
+    rpc_child(method,std.bytes.of_str(params))
+}
+
+fn rpc_child(method:str,data:Vec<u8>) -> RpcResult needs {std.sys.Process} {
+    let cmd=std.sys.command("/proc/self/exe")
+    if method=="message.parse" {
+        for arg in ["message","parse","--json"] {std.sys.arg(mut cmd,arg.clone())}
+    } else {
+        std.sys.arg(mut cmd,"--rpc-task");std.sys.arg(mut cmd,method.clone())
+    }
+    std.sys.timeout(mut cmd,360000000000u64)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return RpcResult {error:"backend_unavailable"}}
+    let wrote=try {child.write_all(data.view_of())?;true} catch {_=>false}
+    child.close_stdin()
+    let output=try {child.close()?} catch {_=>return RpcResult {error:"backend_unavailable"}}
+    if !wrote || output.timed_out || output.stdout.is_empty() {return RpcResult {error:"backend_unavailable"}}
+    let raw=output.stdout.trim()
+    let parsed=std.json.Cursor.new(std.bytes.of_str(raw))
+    if !(output.status is .Code {code:0}) {
+        let code=try {parsed.field("error")?.field("code")?.as_str()?} catch {_=>"backend_failed"}
+        if code=="account_missing_or_ambiguous" {return RpcResult {error:"mail_account_unknown"}}
+        return RpcResult {error:code.clone()}
+    }
+    let prefix="{\"ok\":true,\"result\":"
+    if raw.starts_with(prefix) && raw.ends_with("}") {return RpcResult {result:raw[prefix.len()..raw.len()-1].clone()}}
+    RpcResult {result:raw.clone()}
+}
+
+fn rpc_params_valid(method:str,params:str) -> bool {
+    let .Some(value)=rpc_parse(params) else {return false}
+    let .Object {keys,values}=value else {return false}
+    let fields:Vec<str>=match method {
+        "mail.list" => ["account","mailbox","query","limit","pageToken"]
+        "mail.read" => ["account","id"]
+        "mail.act" => ["account","operation","ids","execute"]
+        "mail.send" => ["account","to","cc","bcc","from","subject","body","attachments","execute"]
+        "attachment.storeUpload" => ["upload","filename","open"]
+        "cache.bodyPutUpload" => ["upload","accountId","id"]
+        "message.parse" => ["raw"]
+        "message.parseUpload" | "upload.discard" => ["upload"]
+        "request.upload" => ["upload","method"]
+        "upload.begin" => ["size"]
+        "upload.append" => ["upload","offset","data"]
+        _ => []
+    }
+    let seen=Set.new<str>()
+    for i in 0..keys.len() {
+        let key=keys[i].clone()
+        if !fields.contains(key) || !seen.insert(key.clone()) {return false}
+    }
+    true
+}

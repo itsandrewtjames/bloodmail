@@ -1,0 +1,247 @@
+namespace mailcli
+
+struct McMime {
+    plain:str="",html:str="",files:Vec<str> = [],named:Vec<str> = [],
+    count:u64=0,error:str=""
+}
+
+fn mc_part_body(part:std.json.Value) -> std.json.Value {mc_field(part,"body")}
+
+fn mc_charset(raw:str) -> str {
+    for parameter in raw.split(";") {
+        let pair=parameter.split("=")
+        if pair.len()==2 && std.text.ascii_lower_str(pair[0].trim().clone())=="charset" {
+            let value=pair[1].trim().clone()
+            if value.len()>=2 && value.starts_with("\"") && value.ends_with("\"") {
+                return value[1..value.len()-1].clone()
+            }
+            return value
+        }
+    }
+    ""
+}
+
+fn mc_part_text(part:std.json.Value) -> Option<str> {
+    let data=mc_text(mc_part_body(part),"data")
+    if data.len()>44739244 {return .None}
+    let mime=mc_text(part,"mimeType")
+    let label=mc_charset(mime)
+    if label.is_empty() {label=mc_charset(mc_header(part,"Content-Type"))}
+    if label.is_empty() {label="utf-8"}
+    let bytes=mc_b64(data)
+    .Some(mc_decode_bytes(bytes.view_of(),label))
+}
+
+fn mc_cid(raw:str) -> str {
+    let value=raw.trim().clone()
+    if std.text.ascii_lower_str(value.clone()).starts_with("cid:") {value=value[4..].trim().clone()}
+    while value.starts_with("<") {value=value[1..].trim().clone()}
+    while value.ends_with(">") {value=value[0..value.len()-1].trim().clone()}
+    let out=std.bytes.Bytes.new()
+    let i=0u64
+    while i<value.len() {
+        if value.byte(i)==37 && i+2<value.len() {
+            let hi=mc_hex(value.byte(i+1))
+            let lo=mc_hex(value.byte(i+2))
+            if hi<16 && lo<16 {out.push_byte((hi*16+lo).to_u8());i+=3;continue}
+        }
+        out.push_byte(value.byte(i));i+=1
+    }
+    std.text.lower(std.text.from_utf8_lossy(out.view_of()))
+}
+
+fn mc_cid_refs(html:str,mut state:McMime) {
+    let lower=std.text.ascii_lower_str(html.clone())
+    let at=0u64
+    while at<lower.len() && state.named.len()<1024 {
+        let start=mc_find(lower,"cid:",at)
+        if start==lower.len() {break}
+        let end=start+4
+        while end<lower.len() && end-start<1028 {
+            let b=lower.byte(end)
+            if b==34 || b==39 || b==60 || b==62 || b==41 || b==32 || b==9 || b==13 || b==10 {break}
+            end+=1
+        }
+        let id=mc_cid(html[start+4..end].clone())
+        if !id.is_empty() && !state.named.contains(id) {state.named.push(id)}
+        at=end
+    }
+}
+
+fn mc_named(part:std.json.Value,depth:u64,mut state:McMime,mut budget:u64) {
+    if depth>12 || budget==0 {return}
+    budget-=1
+    let children=mc_field(part,"parts")
+    if children is .List {items} {
+        if items.len()>0 {
+            for i in 0..items.len() {mc_named(items[i].clone(),depth+1,mut state,mut budget)}
+            return
+        }
+    }
+    let mime=std.text.ascii_lower_str(mc_text(part,"mimeType"))
+    if mime.starts_with("text/html") {
+        let data=mc_text(mc_part_body(part),"data")
+        if data.len()<=44739244 {
+            let bytes=mc_b64(data)
+            mc_cid_refs(std.text.from_utf8_lossy(bytes.view_of()),mut state)
+        }
+    }
+}
+
+fn mc_walk(part:std.json.Value,depth:u64,mut state:McMime) {
+    if depth>12 || !state.error.is_empty() {return}
+    if state.count>=4096 {state.error="too_many_mime_parts";return}
+    state.count+=1
+    let mime=std.text.ascii_lower_str(mc_text(part,"mimeType"))
+    let disp=std.text.ascii_lower_str(mc_header(part,"Content-Disposition").split(";")[0].trim().clone())
+    let cid=mc_cid(mc_header(part,"Content-ID"))
+    let embedded=mime.starts_with("image/") && disp!="attachment" && (disp=="inline" || cid.is_empty())
+    let filename=mc_text(part,"filename")
+    let attachment=if embedded {!state.named.contains(cid) && !cid.is_empty() || cid.is_empty()}
+        else {!filename.is_empty() || disp=="attachment"}
+    let body=mc_part_body(part)
+    let id=mc_text(body,"attachmentId")
+    if attachment && !id.is_empty() {
+        let name=mc_decode_words(if filename.is_empty() {"attachment"} else {filename})
+        let mt=mc_text(part,"mimeType")
+        let mt=if mt.is_empty() {"application/octet-stream"} else {mt}
+        let size=mc_field(body,"size").as_f64() ?? 0.0
+        let size=if size>0.0 && size<9007199254740991.0 {size.to_u64()} else {0u64}
+        state.files.push("{\"filename\":${std.json.encode(name)},\"mimeType\":${std.json.encode(mt)},\"size\":${size},\"attachmentId\":${std.json.encode(id)}}")
+    }
+    let children=mc_field(part,"parts")
+    if children is .List {items} {
+        if items.len()>0 {
+            for i in 0..items.len() {mc_walk(items[i].clone(),depth+1,mut state)}
+            return
+        }
+    }
+    if attachment {return}
+    if state.plain.is_empty() && mime.starts_with("text/plain") {
+        let .Some(text)=mc_part_text(part) else {state.error="message_too_large";return}
+        state.plain=text
+    } else if state.html.is_empty() && mime.starts_with("text/html") {
+        let .Some(text)=mc_part_text(part) else {state.error="message_too_large";return}
+        state.html=text
+    }
+}
+
+fn mc_markup(raw:str) -> bool {
+    let text=std.text.ascii_lower_str(raw.trim().clone())
+    if !text.starts_with("<") || !text.ends_with(">") || !text.contains("</") {return false}
+    let first=mc_find(text,">",0)
+    if first==text.len() || first<2 {return false}
+    let name=text[1..first].clone().split(" ")[0].clone()
+    if name!="html" && name!="head" && name!="body" && name!="div" && name!="table" &&
+        name!="style" && name!="center" && name!="span" && name!="p" {return false}
+    let rest=text[first+1..].trim()
+    if name=="style" {return rest.contains("<html") || rest.contains("<body") || rest.contains("<div") || rest.contains("<table")}
+    rest.starts_with("<")
+}
+
+fn mc_prepare(message:std.json.Value,now:i64) -> RpcResult needs {std.sys.Clock} {
+    let .Some(summary)=mc_summary(message,now) else {return RpcResult {error:"invalid_params"}}
+    let part=mc_field(message,"payload")
+    let state=McMime {}
+    let budget=4096u64
+    mc_named(part,0,mut state,mut budget)
+    mc_walk(part,0,mut state)
+    if !state.error.is_empty() {return RpcResult {error:state.error.clone()}}
+    let source=if !state.plain.is_empty() && !(mc_markup(state.plain) && !state.html.is_empty()) {"plain"}
+        else if !state.html.is_empty() {"html"} else {""}
+    let body=if source=="plain" {state.plain.replace("\r\n","\n")} else {mc_html_text(state.html)}
+    let direction=direction_resolve(direction_body_text(body),"Auto")
+    let result="{\"summary\":${summary},\"body\":{\"text\":${std.json.encode(body)},\"source\":${std.json.encode(source)},\"bodyDirection\":${std.json.encode(direction)}},\"html\":${std.json.encode(state.html)},\"attachments\":[${std.text.join(state.files,",")}]}"
+    RpcResult {result}
+}
+
+fn rpc_content(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random} {
+    if params.len()>33554432 {return RpcResult {error:"message_too_large"}}
+    let .Some(p)=rpc_parse(params) else {return RpcResult {error:"invalid_params"}}
+    if !p.is_object() {return RpcResult {error:"invalid_params"}}
+    let now=std.sys.Clock.wall().ns/1000000
+    if mc_has(p,"now") {
+        let .Some(n)=mc_field(p,"now").as_i64() else {return RpcResult {error:"invalid_params"}}
+        now=n
+    }
+    if method=="message.prepareCached" {return mc_prepare_cached(params)}
+    if method=="message.render" {return mc_render(p)}
+    if method=="message.summarize" {
+        let .Some(summary)=mc_summary(mc_field(p,"message"),now) else {return RpcResult {error:"invalid_params"}}
+        return RpcResult {result:summary}
+    }
+    if method=="message.prepare" {return mc_prepare(mc_field(p,"message"),now)}
+    if method=="message.summaries" {
+        let messages=mc_field(p,"messages")
+        let .List {items}=messages else {return RpcResult {error:"invalid_params"}}
+        if items.len()>500 {return RpcResult {error:"invalid_params"}}
+        let rows:Vec<str> = []
+        for i in 0..items.len() {
+            let .Some(summary)=mc_summary(items[i].clone(),now) else {return RpcResult {error:"invalid_params"}}
+            rows.push(summary)
+        }
+        return RpcResult {result:"{\"summaries\":[${std.text.join(rows,",")}]}"}
+    }
+    RpcResult {error:"unknown_method"}
+}
+
+fn mc_without(value:std.json.Value,key:str) -> str {
+    let parts:Vec<str> = []
+    if value is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if keys[i]!=key {parts.push("${std.json.encode(keys[i].clone())}:${values[i].encode()}")}
+        }
+    }
+    "{${std.text.join(parts,",")}}"
+}
+
+fn mc_strip(value:std.json.Value,depth:u64,mut budget:u64) -> Option<str> {
+    let part=value.clone()
+    if depth>32 || budget==0 {return .None}
+    budget-=1
+    let raw=part.encode()
+    let mime=std.text.ascii_lower_str(mc_text(part,"mimeType").split(";")[0].trim().clone())
+    if mime!="text/calendar" {
+        let body=mc_field(part,"body")
+        if body.is_object() {
+            let updated=rpc_parse(mc_without(body,"data")) ?? .Null
+            part=rpc_parse(rpc_cache_set(part,"body",updated.encode())) ?? .Null
+        }
+    }
+    let children=mc_field(part,"parts")
+    if children is .List {items} {
+        let rows:Vec<str> = []
+        for i in 0..items.len() {
+            let .Some(child)=mc_strip(items[i].clone(),depth+1,mut budget) else {return .None}
+            rows.push(child)
+        }
+        return .Some(rpc_cache_set(part,"parts","[${std.text.join(rows,",")}]"))
+    }
+    if !part.is_object() {return .Some(raw)}
+    .Some(part.encode())
+}
+
+fn mc_prepare_cached(params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random} {
+    let .Some(p)=rpc_parse(params) else {return RpcResult {error:"invalid_params"}}
+    if !p.is_object() {return RpcResult {error:"cache_invalid_input"}}
+    let cached=rpc_cache("cache.resourceRead",params)
+    if !cached.error.is_empty() {return cached}
+    let .Some(resource)=rpc_parse(cached.result) else {return RpcResult {error:"cache_unavailable"}}
+    if resource.is_null() {return cached}
+    let now=if mc_has(p,"now") {
+        let .Some(n)=mc_field(p,"now").as_i64() else {return RpcResult {error:"invalid_params"}}
+        n
+    } else {std.sys.Clock.wall().ns/1000000}
+    let prepared=mc_prepare(resource,now)
+    if !prepared.error.is_empty() {return prepared}
+    let .Some(content)=rpc_parse(prepared.result) else {return RpcResult {error:"invalid_message"}}
+    let budget=4096u64
+    let .Some(payload)=mc_strip(mc_field(resource,"payload"),0,mut budget) else {
+        return RpcResult {error:"too_many_mime_parts"}
+    }
+    let projected=rpc_cache_set(resource,"payload",payload)
+    let value=rpc_parse(projected) ?? .Null
+    let summary=mc_field(content,"summary").encode()
+    let result=rpc_cache_set(rpc_parse(rpc_cache_set(value,"nativeSummary",summary)) ?? .Null,"nativeContent",content.encode())
+    RpcResult {result}
+}

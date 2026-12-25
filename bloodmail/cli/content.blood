@@ -1,0 +1,44 @@
+namespace mailcli
+
+@derive(std.Json)
+struct DirectionRequest {text:str,mode:str="Auto",kind:str="text"}
+@derive(std.Json)
+struct DirectionReport {direction:str,attribute:str,startEdge:str,endEdge:str}
+
+fn rpc_direction(params:str) -> RpcResult {
+    let p=try {std.json.decode<DirectionRequest>(params)?} catch {_=>return RpcResult {error:"invalid_params"}}
+    let direction=match p.kind {
+        "text" => direction_resolve(p.text,p.mode)
+        "subject" => direction_resolve(direction_subject_text(p.text),p.mode)
+        "body" => direction_resolve(direction_body_text(p.text),p.mode)
+        _ => return RpcResult {error:"invalid_params"}
+    }
+    let attribute=if direction.is_empty() {""} else {" dir=\"${direction}\""}
+    let startEdge=if direction=="rtl" {"right"} else {"left"}
+    let endEdge=if direction=="rtl" {"left"} else {"right"}
+    RpcResult {result:std.json.encode(DirectionReport {direction,attribute,startEdge,endEdge})}
+}
+
+@derive(std.Json)
+struct ComposeText {body:str,quote:str,replySubject:str}
+
+fn rpc_compose_text(params:str) -> RpcResult {
+    let p=std.json.Cursor.new(std.bytes.of_str(params))
+    let sign=try {p.field("signature")?.as_str()?.trim().clone()} catch {_=>""}
+    let subject=try {p.field("subject")?.as_str()?.trim().clone()} catch {
+        _=>try {p.field("summary")?.field("subject")?.as_str()?.trim().clone()} catch {_=>""}
+    }
+    let quote=try {p.field("quote")?.as_str()?.clone()} catch {_=>""}
+    let original:Option<str>=try {.Some(p.field("body")?.as_str()?.clone())} catch {_=>.None}
+    if original is .Some(text) {
+        let sender:Option<str>=try {.Some(p.field("summary")?.field("from")?.field("display")?.as_str()?.clone())} catch {_=>.None}
+        let when=try {p.field("summary")?.field("fullTime")?.as_str()?.clone()} catch {_=>""}
+        let prefix=if sender is .Some(name) {"On ${when}, ${name} wrote:\n"} else {""}
+        quote="${prefix}> ${text.replace("\n","\n> ")}"
+    }
+    let body=""
+    if !sign.is_empty() {body.push("\n\n");body.push(sign.clone())}
+    if !quote.is_empty() {body.push("\n\n");body.push(quote.clone())}
+    let replySubject=if lower(subject).starts_with("re:") {subject.clone()} else if subject.is_empty() {"Re: (no subject)"} else {"Re: ${subject}"}
+    RpcResult {result:std.json.encode(ComposeText {body,quote,replySubject})}
+}

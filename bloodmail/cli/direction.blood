@@ -1,0 +1,147 @@
+namespace mailcli
+
+fn direction_mode(value: str) -> str {
+    if value == "Left to right" || value == "Right to left" {value.clone()} else {"Auto"}
+}
+
+fn direction_code(text: str, at: u64) -> (u64,u64) {
+    let first=text.byte(at).to_u64()
+    if first<128 {return (first,at+1)}
+    let count=if first<224 {2u64} else if first<240 {3u64} else {4u64}
+    if at+count>text.len() {return (first,at+1)}
+    let code=if count==2 {first-192} else if count==3 {first-224} else {first-240}
+    for i in 1..count {code=code*64+(text.byte(at+i).to_u64() & 63)}
+    (code,at+count)
+}
+
+fn direction_neutral(c: u64) -> bool {
+    c<=0x0040 || (c>=0x005B && c<=0x0060) || (c>=0x007B && c<=0x00BF) || c==0x00D7 || c==0x00F7 ||
+    (c>=0x0600 && c<=0x0605) || (c>=0x0660 && c<=0x066C) || c==0x06DD || c==0x08E2 ||
+    (c>=0x06F0 && c<=0x06F9) || (c>=0x10E60 && c<=0x10E7E) ||
+    (c>=0x0300 && c<=0x036F) || (c>=0x2000 && c<=0x2BFF) || (c>=0x2E00 && c<=0x2E7F) ||
+    (c>=0x3000 && c<=0x303F) || (c>=0xFE00 && c<=0xFE0F) || (c>=0xFF01 && c<=0xFF20) ||
+    (c>=0xFF3B && c<=0xFF40) || (c>=0xFF5B && c<=0xFF65) || c==0xFEFF ||
+    (c>=0x1F000 && c<=0x1F0FF) || (c>=0x1F1E6 && c<=0x1F1FF) || (c>=0x1F300 && c<=0x1FAFF)
+}
+
+fn direction_code_rtl(c: u64) -> bool {
+    (c>=0x0590 && c<=0x05FF) || (c>=0x0600 && c<=0x08FF) || (c>=0xFB1D && c<=0xFB4F) ||
+    (c>=0xFB50 && c<=0xFDFF) || (c>=0xFE70 && c<=0xFEFC) || (c>=0x10800 && c<=0x10FFF) ||
+    (c>=0x1E800 && c<=0x1EFFF)
+}
+
+fn direction_strong(text: str) -> str {
+    let at=0u64
+    let depth=0u64
+    while at<text.len() {
+        let (code,next)=direction_code(text,at)
+        at=next
+        if code>=0x2066 && code<=0x2068 {depth+=1;continue}
+        if code==0x2069 {if depth>0 {depth-=1};continue}
+        if depth>0 {continue}
+        if code==0x200F || code==0x061C || code==0x202B || code==0x202E {return "rtl"}
+        if code==0x200E || code==0x202A || code==0x202D {return "ltr"}
+        if direction_neutral(code) {continue}
+        if direction_code_rtl(code) {return "rtl"}
+        return "ltr"
+    }
+    ""
+}
+
+fn direction_space(c: u64) -> bool {
+    (c>=9 && c<=13) || c==32 || c==0x00A0 || c==0x1680 || (c>=0x2000 && c<=0x200A) ||
+    c==0x2028 || c==0x2029 || c==0x202F || c==0x205F || c==0x3000 || c==0xFEFF
+}
+
+fn direction_skip_space(text: str, start: u64, marks: bool) -> u64 {
+    let at=start
+    while at<text.len() {
+        let (code,next)=direction_code(text,at)
+        if !direction_space(code) && !(marks && (code==0x200E || code==0x200F)) {break}
+        at=next
+    }
+    at
+}
+
+fn direction_prefix_end(text: str) -> u64 {
+    let start=direction_skip_space(text,0,true)
+    if start>=text.len() {return 0}
+    let end=0u64
+    if text.byte(start)==91 {
+        let at=start+1
+        let length=0u64
+        while at<text.len() && length<=64 {
+            if text.byte(at)==93 {end=at+1;break}
+            let (code,next)=direction_code(text,at)
+            length+=if code>0xFFFF {2} else {1}
+            at=next
+        }
+    } else {
+        let tail=std.text.ascii_lower_str(text[start..text.len()].clone())
+        if tail.starts_with("(fwd)") {end=start+5}
+        else if tail.starts_with("(fw)") {end=start+4}
+        else {
+            for prefix in ["re","aw","sv","vs","vl","antw","antwort","fw","fwd","wg","tr","rv","rif","res",
+                "enc","encaminhado","doorst","odp","ynt","ilt","回复","回覆","转发","轉發"] {
+                if !tail.starts_with(prefix) {continue}
+                let at=direction_skip_space(text,start+prefix.len(),false)
+                if at<text.len() && (text.byte(at)==91 || text.byte(at)==40) {
+                    at=direction_skip_space(text,at+1,false)
+                    let digit=at
+                    while at<text.len() && text.byte(at)>=48 && text.byte(at)<=57 {at+=1}
+                    if at==digit {continue}
+                    at=direction_skip_space(text,at,false)
+                    if at>=text.len() || (text.byte(at)!=93 && text.byte(at)!=41) {continue}
+                    at=direction_skip_space(text,at+1,false)
+                }
+                if at<text.len() && text.byte(at)==58 {end=at+1;break}
+            }
+        }
+    }
+    if end==0 {0} else {direction_skip_space(text,end,true)}
+}
+
+fn direction_subject_text(text: str) -> str {
+    let at=0u64
+    for _ in 0..12 {
+        if at>=text.len() {break}
+        let end=direction_prefix_end(text[at..text.len()].clone())
+        if end==0 {break}
+        at+=end
+    }
+    text[at..text.len()].clone()
+}
+
+fn direction_body_text(text: str) -> str {
+    let at=0u64
+    while at<text.len() {
+        let start=direction_skip_space(text,at,false)
+        if start>=text.len() || !text[start..text.len()].starts_with("[image") {break}
+        let end=start+6
+        if end>=text.len() {break}
+        if text.byte(end)!=93 {
+            let digits=direction_skip_space(text,end,false)
+            if digits==end {break}
+            end=digits
+            while end<text.len() && text.byte(end)>=48 && text.byte(end)<=57 {end+=1}
+            if end==digits {break}
+        }
+        if end>=text.len() || text.byte(end)!=93 {break}
+        at=end+1
+    }
+    text[at..text.len()].clone()
+}
+
+fn direction_resolve(text: str, mode: str) -> str {
+    if direction_mode(mode)=="Right to left" {"rtl"}
+    else if direction_mode(mode)=="Left to right" {"ltr"}
+    else {direction_strong(text)}
+}
+
+fn resolve_subject_rtl(text: str, mode: str) -> bool {
+    direction_resolve(direction_subject_text(text),mode)=="rtl"
+}
+
+fn resolve_body_rtl(text: str, mode: str) -> bool {
+    direction_resolve(direction_body_text(text),mode)=="rtl"
+}

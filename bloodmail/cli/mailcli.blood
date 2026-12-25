@@ -131,6 +131,8 @@ struct ProviderCapabilities {
 struct ProviderDetail {id:str, name:str, summary:str, auth:str, capabilities:ProviderCapabilities}
 
 struct Options {
+    rpcBody:Option<str> = .None
+    registered:Option<Account> = .None
     command:str="", positional:Vec<str> = [], account:str="", mailbox:str="inbox", query:str="",
     limit:u64=25, token:str="", cache:str="", json:bool=false, help:bool=false, version:bool=false, confirm:bool=false,
     to:Vec<str> = [], cc:Vec<str> = [], bcc:Vec<str> = [], from:str="", subject:str="", attach:Vec<str> = [],
@@ -155,18 +157,37 @@ fn safe_arg(s:str,limit:u64) -> bool {
 fn parse(args:Vec<str>) -> Option<Options> {
     let o=Options {}
     let i=0u64
+    let literal=false
+    let seen=Set.new<str>()
     while i<args.len() {
-        let arg=args[i]
-        if arg=="--json" {o.json=true}
+        let raw=args[i]
+        let at=if !literal && raw.starts_with("--") {try {raw.find("=")?} catch {_=>raw.len()}} else {raw.len()}
+        let attached:Option<str>=if at<raw.len() {.Some(raw[at+1..].clone())} else {.None}
+        let arg=raw[0..at].clone()
+        if !literal && arg.starts_with("-") && arg!="--" {
+            let key=if arg=="--confirm" {"--execute"} else if arg=="-h" {"--help"} else if arg=="-V" {"--version"} else {arg.clone()}
+            if key!="--to" && key!="--cc" && key!="--bcc" && key!="--attach" && !seen.insert(key) {return .None}
+        }
+        if !literal && arg=="--" {literal=true;i+=1;continue}
+        if literal {
+            if o.command.is_empty() {o.command=arg.clone()}
+            else {if !safe_arg(arg,32768) {return .None};o.positional.push(arg.clone())}
+        }
+        else if attached.is_some() && !(arg=="--account" || arg=="--mailbox" || arg=="--query" || arg=="--limit" ||
+            arg=="--page-token" || arg=="--cache" || arg=="--to" || arg=="--cc" ||
+            arg=="--bcc" || arg=="--from" || arg=="--subject" || arg=="--attach") {return .None}
+        else if arg=="--json" {o.json=true}
         else if arg=="--confirm" || arg=="--execute" {o.confirm=true}
         else if arg=="--omamail" {o.omamail=true}
         else if arg=="--help" || arg=="-h" {o.help=true}
         else if arg=="--version" || arg=="-V" {o.version=true}
         else if arg=="--account" || arg=="--mailbox" || arg=="--query" || arg=="--limit" || arg=="--page-token" || arg=="--cache" ||
             arg=="--to" || arg=="--cc" || arg=="--bcc" || arg=="--from" || arg=="--subject" || arg=="--attach" {
-            i+=1
-            if i>=args.len() || args[i].starts_with("--") {return .None}
-            let value=args[i]
+            let value=if attached is .Some(value) {value.clone()} else {
+                i+=1
+                if i>=args.len() || args[i].starts_with("--") {return .None}
+                args[i].clone()
+            }
             if arg=="--account" {if !safe_arg(value,8192) {return .None};o.account=value.clone()}
             else if arg=="--mailbox" {o.mailbox=value.clone()}
             else if arg=="--query" {if !safe_arg(value,32768) {return .None};o.query=value.clone()}
@@ -175,7 +196,7 @@ fn parse(args:Vec<str>) -> Option<Options> {
                 if n<1 || n>100 {return .None}
                 o.limit=n
             }
-            else if arg=="--page-token" {if !safe_arg(value,128) {return .None};o.token=value.clone()}
+            else if arg=="--page-token" {if !safe_arg(value,8192) {return .None};o.token=value.clone()}
             else if arg=="--cache" {if !value.starts_with("/") || !safe_arg(value,4096) {return .None};o.cache=value.clone()}
             else {
                 o.sendOptions=true
@@ -192,6 +213,13 @@ fn parse(args:Vec<str>) -> Option<Options> {
         else if o.command.is_empty() {o.command=arg.clone()}
         else {if !safe_arg(arg,32768) {return .None};o.positional.push(arg.clone())}
         i+=1
+    }
+    if o.omamail && !o.help && !o.version {
+        if o.command!="list" && (seen.contains("--mailbox") || seen.contains("--query") ||
+            seen.contains("--limit") || seen.contains("--page-token")) {return .None}
+        if seen.contains("--account") && o.command!="list" && o.command!="read" && o.command!="show" &&
+            o.command!="mark" && o.command!="archive" && o.command!="trash" && o.command!="spam" &&
+            o.command!="send" && o.command!="search" {return .None}
     }
     .Some(o)
 }
@@ -292,33 +320,6 @@ fn provider_kind(id:str) -> str {
     "local"
 }
 
-fn account_rows(cache:Cache) -> Vec<Account> {
-    let rows=Vec.new<Account>()
-    let seen=Set.new<str>()
-    for m in cache.messages {
-        if m.account.is_empty() || !safe_arg(m.account,8192) || !seen.insert(m.account.clone()) {continue}
-        let id=m.account.clone()
-        let provider=provider_kind(id)
-        let email=if id.starts_with("gmail:") {id[6..].clone()} else {""}
-        rows.push(Account {id,email,provider})
-    }
-    rows.sort_by(|a,b| std.text.cmp(a.id,b.id))
-    rows
-}
-
-fn resolve_account(cache:Cache,requested:str) -> Option<str> {
-    let accounts=account_rows(cache)
-    if requested.is_empty() {
-        if accounts.len()==1 {return .Some(accounts[0].id.clone())}
-        return .None
-    }
-    for account in accounts {
-        if account.id==requested || (!account.email.is_empty() && lower(account.email)==lower(requested)) {
-            return .Some(account.id.clone())
-        }
-    }
-    .None
-}
 
 fn address(raw:str) -> Address {
     let parts=raw.split("<")
@@ -452,7 +453,7 @@ fn cli_error(json:bool,code:str) -> u8 needs {std.sys.Stdio} {
 }
 
 fn help_text() -> str {
-    "BloodMail cached mail CLI\n\nCommands\n  info | version                 Show CLI information\n  providers list                 List supported mail providers\n  accounts list                  List accounts found in the cache\n  mailboxes list                 List system mailboxes\n  list [--query TEXT]            List cached messages\n  search TEXT                    Search cached messages\n  message parse                  Parse RFC 822 bytes from stdin without reading the cache\n  read ID | show ID              Read a cached message without changing it\n  mark STATE ID...               Preview read, unread, star or unstar\n  archive ID... | trash ID... | spam ID...   Preview mailbox changes\n  send --to ADDRESS [OPTIONS]    Preview a message with UTF-8 body on stdin\n\nOptions\n  --account ID                   Select a cached account\n  --mailbox NAME                 inbox, unread, starred, sent, drafts, archive, spam, trash\n  --limit N                      Page size, 1 to 100 (default 25)\n  --page-token TOKEN             Continue a previous page\n  --cache PATH                   Absolute path to a mailbox cache\n  --to ADDRESS | --cc ADDRESS | --bcc ADDRESS   Repeat for additional recipients\n  --from ADDRESS                 Gmail or JMAP sender alias, verified by the provider on send\n  --subject TEXT                 Message subject\n  --attach PATH                  Absolute regular-file path, repeat for more files\n  --confirm | --execute          Apply a reviewed change or send the message\n  --omamail                      Use Omamail-style JSON task envelopes\n  --json                         Print JSON\n  --help                         Show help\n  --version                      Show version\n\nReads use the local cache only. Confirmed changes use the mailbox worker. Close BloodMail if the cache is busy. Check Sent before retrying any unconfirmed send."
+    "BloodMail CLI\n\nCommands\n  info | version                 Show CLI information\n  serve                          Serve local JSON-RPC on stdin\n  call METHOD                    Read JSON parameters from stdin\n  providers list                 List supported mail providers\n  accounts list                  List accounts found in the cache\n  mailboxes list                 List system mailboxes\n  list [--query TEXT]            List cached messages\n  search TEXT                    Search cached messages\n  message parse                  Parse RFC 822 bytes from stdin without reading the cache\n  read ID | show ID              Read a cached message without changing it\n  mark STATE ID...               Preview read, unread, star or unstar\n  archive ID... | trash ID... | spam ID...   Preview mailbox changes\n  send --to ADDRESS [OPTIONS]    Preview a message with UTF-8 body on stdin\n\nOptions\n  --account ID                   Select a cached account\n  --mailbox NAME                 inbox, unread, starred, sent, drafts, archive, spam, trash\n  --limit N                      Page size, 1 to 100 (default 25)\n  --page-token TOKEN             Continue a previous page\n  --cache PATH                   Absolute path to a mailbox cache\n  --to ADDRESS | --cc ADDRESS | --bcc ADDRESS   Repeat for additional recipients\n  --from ADDRESS                 Gmail or JMAP sender alias, verified by the provider on send\n  --subject TEXT                 Message subject\n  --attach PATH                  Absolute regular-file path, repeat for more files\n  --confirm | --execute          Apply a reviewed change or send the message\n  --omamail                      Use Omamail-style JSON task envelopes\n  --json                         Print JSON\n  --help                         Show help\n  --version                      Show version\n\nReads use the cache by default. --omamail uses registered providers unless --cache is set. Confirmed changes use the mailbox worker. Close BloodMail if the cache is busy. Check Sent before retrying any unconfirmed send."
 }
 
 fn can_change(account:str) -> bool {
@@ -838,7 +839,7 @@ fn execute_send(path:str,o:Options,account:str,mut report:SendReport) -> u8 need
     defer std.sys.Fs.close_quiet(move fd)
     let .Some(snap)=read_snapshot(path) else {return cli_error(o.json,"cache_busy_or_unavailable")}
     if !snap.cache.batch.items.is_empty() || !snap.cache.batchToken.is_empty() {return cli_error(o.json,"mail_batch_pending")}
-    if resolve_account(snap.cache,o.account)!=.Some(account.clone()) {return cli_error(o.json,"account_missing_or_ambiguous")}
+    if resolve_account(snap.cache,o.account,path)!=.Some(account.clone()) {return cli_error(o.json,"account_missing_or_ambiguous")}
     if account=="hey" && hey_profile_account()!=.Some(report.from.clone()) {return cli_error(o.json,"mail_send_sender_unavailable")}
     for m in snap.cache.messages {if !m.sendToken.is_empty() {return cli_error(o.json,"delivery_pending")}}
     let token="${std.time.wall_ns()}"
@@ -901,7 +902,8 @@ fn send_message(path:str,o:Options,snap:Snapshot,account:str) -> u8 needs {
     let .Some(cc)=recipient_list(o.cc,mut seen) else {return cli_error(o.json,"mail_send_invalid_address")}
     let .Some(bcc)=recipient_list(o.bcc,mut seen) else {return cli_error(o.json,"mail_send_invalid_address")}
     let .Some(files)=attachment_info(o.attach) else {return cli_error(o.json,"mail_send_attachment_unreadable")}
-    let .Some(body)=read_send_body() else {return cli_error(o.json,"mail_send_invalid_body")}
+    let input=if o.rpcBody.is_some() {o.rpcBody.clone()} else {read_send_body()}
+    let .Some(body)=input else {return cli_error(o.json,"mail_send_invalid_body")}
     if provider=="hey" && o.subject.starts_with("-") {return cli_error(o.json,"mail_send_invalid_subject")}
     let from=if provider=="hey" {
         let .Some(email)=hey_profile_account() else {return cli_error(o.json,"mail_send_sender_unavailable")}
@@ -910,6 +912,12 @@ fn send_message(path:str,o:Options,snap:Snapshot,account:str) -> u8 needs {
     let verify=!o.from.is_empty() && (provider=="jmap" || (provider=="gmail" && lower(o.from)!=lower(account[6..])))
     let report=SendReport {accountId:account.clone(),from,to,cc,bcc,subject:o.subject.clone(),body,attachments:files,
         senderVerificationRequired:verify,warning:if provider=="hey" {"hey-headers-in-process-arguments"} else {""}}
+    if !o.confirm && o.registered is .Some(row) {
+        report.accountId=account_public_id(row)
+        if report.from.is_empty() && email_valid(row.email) {
+            report.from=if row.label.is_empty() {row.email.clone()} else {"${row.label} <${row.email}>"}
+        }
+    }
     let outgoing=Outgoing {fromAddress:o.from.clone(),recipient:std.text.join(report.to,", "),
         cc:std.text.join(report.cc,", "),bcc:std.text.join(report.bcc,", "),subject:o.subject.clone(),
         body:report.body.clone(),attachments:o.attach.clone()}
@@ -941,7 +949,7 @@ fn execute_action(path:str,o:Options,op:str) -> u8 needs {
     defer std.sys.Fs.close_quiet(move fd)
     let .Some(snap)=read_snapshot(path) else {return cli_error(o.json,"cache_busy_or_unavailable")}
     if !snap.cache.batch.items.is_empty() || !snap.cache.batchToken.is_empty() {return cli_error(o.json,"mail_batch_pending")}
-    let .Some(account)=resolve_account(snap.cache,o.account) else {return cli_error(o.json,"account_missing_or_ambiguous")}
+    let .Some(account)=resolve_account(snap.cache,o.account,path) else {return cli_error(o.json,"account_missing_or_ambiguous")}
     let .Some(plan)=plan_action(snap.cache,account,o,op) else {return cli_error(o.json,"invalid_or_missing_message_ids")}
     plan.result.executed=true
     if plan.changes.items.is_empty() {return report_action(plan.result,o)}
@@ -1037,15 +1045,36 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.
     if o.query.len()>32768 {return cli_error(o.json,"mail_query_invalid")}
     let path:Option<str>=if o.cache.is_empty() {default_cache()} else {.Some(o.cache.clone())}
     let .Some(path)=path else {return cli_error(o.json,"cache_path_unavailable")}
+    if account_list || (o.omamail && o.cache.is_empty()) {
+        let .Some(registry)=cli_accounts(Cache {messages:[]},path) else {return cli_error(o.json,"accounts_unavailable")}
+        if registry.source=="registry" {
+            if account_list {return report_accounts(registry,o)}
+            let .Some(selected)=resolve_registered_account(registry,o.account) else {return cli_error(o.json,"mail_account_unknown")}
+            for row in registry.accounts {if row.id==selected {o.registered=.Some(row.clone());break}}
+            let .Some(row)=o.registered.clone() else {return cli_error(o.json,"mail_account_unknown")}
+            if action is .Some(op) {
+                if !o.confirm {return registered_preview(row,o,op)}
+                for i in 0..o.positional.len() {
+                    if i==0 && o.command=="mark" {continue}
+                    let error=mail_id_error(row.provider,o.positional[i])
+                    if !error.is_empty() {return cli_error(o.json,error)}
+                }
+            } else if !sending {
+                if reading {
+                    let error=mail_id_error(row.provider,o.positional[0])
+                    if !error.is_empty() {return cli_error(o.json,error)}
+                }
+                return remote_mail_read(o,registry,reading)
+            }
+        }
+    }
     if o.confirm && action is .Some(op) {return execute_action(path,o,op)}
     let .Some(snap)=snapshot(path) else {return cli_error(o.json,"cache_busy_or_unavailable")}
     if account_list {
-        let rows=account_rows(snap.cache)
-        if o.json {return if emit(std.json.encode(Accounts {accounts:rows})) {0} else {1}}
-        for row in rows {let _=emit("${printable(row.id)}\t${printable(row.provider)}")}
-        return 0
+        let .Some(registry)=cli_accounts(snap.cache,path) else {return cli_error(o.json,"accounts_unavailable")}
+        return report_accounts(registry,o)
     }
-    let .Some(account)=resolve_account(snap.cache,o.account) else {return cli_error(o.json,"account_missing_or_ambiguous")}
+    let .Some(account)=resolve_account(snap.cache,o.account,path) else {return cli_error(o.json,"account_missing_or_ambiguous")}
     if sending {
         if !can_change(account) {return cli_error(o.json,"mail_send_sender_unavailable")}
         return send_message(path,o,snap,account)
@@ -1074,9 +1103,16 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.
 pub fn main() -> u8 {
     provide {std.sys.Host} {
         let args=std.os.args()
+        if args.len()==2 && args[0]=="--rpc-task" {return rpc_task(args[1])}
         let json=false
         for arg in args {if arg=="--json" {json=true}}
         let .Some(options)=parse(args) else {return cli_error(json,"invalid_arguments")}
+        if options.command=="serve" || options.command=="call" {
+            let session=RpcSession {}
+            if options.command=="serve" && options.positional.is_empty() {return rpc_serve(mut session)}
+            if options.command=="call" && options.positional.len()==1 {return rpc_call(mut session,options.positional[0],options.json)}
+            return cli_error(json,"invalid_arguments")
+        }
         run(mut options)
     }
 }

@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Read-only message lookup against a loopback TLS IMAP fixture."""
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent
+TLSFixture = runpy.run_path(str(ROOT / "test-cli"))["TLSFixture"]
+BIN = Path(os.environ.get("REMOTE_IMAP_BIN", ROOT / "bloodmail-imap"))
+
+
+class ReaderServer(TLSFixture):
+    def serve_imap(self, connection, stream):
+        while line := stream.readline():
+            command = line.decode().strip()
+            self.commands.append(command)
+            if command.startswith("B001 LOGIN "):
+                response = b"B001 OK logged in\r\n"
+            elif command == 'B001 EXAMINE "Inbox"':
+                response = f"* OK [UIDVALIDITY {self.validity}] stable\r\nB001 OK examined\r\n".encode()
+            elif command == "B001 UID FETCH 7 (UID FLAGS BODY.PEEK[])":
+                body = (b"From: Ada <ada@example.test>\r\nSubject: Synthetic\r\n"
+                        b"Date: Tue, 23 Dec 2025 10:00:00 +0000\r\n\r\nHello\r\n")
+                response = (f"* 1 FETCH (UID 7 FLAGS (\\Flagged) BODY[] {{{len(body)}}}\r\n".encode() +
+                            body + b")\r\nB001 OK fetched\r\n")
+            else:
+                raise AssertionError(command)
+            connection.sendall(response)
+
+
+class RemoteReadTest(unittest.TestCase):
+    def test_examine_peek_and_stale_identity(self):
+        for validity, succeeds in ((42, True), (43, False)):
+            with self.subTest(validity=validity), tempfile.TemporaryDirectory() as tmp:
+                server = ReaderServer(tmp, "imap", validity=validity)
+                env = {"PATH":"/usr/bin:/bin", "HOME":tmp, "SSL_CERT_FILE":server.cert,
+                       "BLOODMAIL_IMAP_HOST":"localhost", "BLOODMAIL_IMAP_PORT":str(server.port),
+                       "BLOODMAIL_IMAP_USER":"synthetic", "BLOODMAIL_IMAP_PASSWORD":"synthetic",
+                       "LD_LIBRARY_PATH":os.environ.get("LD_LIBRARY_PATH", "")}
+                result = subprocess.run([BIN, "get-message", "42.7:Inbox"], env=env, text=True,
+                                        capture_output=True, timeout=20)
+                server.finish()
+                self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+                self.assertIn('B001 EXAMINE "Inbox"', server.commands)
+                self.assertFalse(any(" SELECT " in c or " STORE " in c for c in server.commands))
+                if succeeds:
+                    msg = json.loads(result.stdout)
+                    self.assertEqual(msg["id"], "42.7:Inbox")
+                    self.assertEqual(msg["subject"], "Synthetic")
+                    self.assertTrue(msg["starred"])
+                    self.assertIn("Hello", msg["body"])
+                    self.assertIn("B001 UID FETCH 7 (UID FLAGS BODY.PEEK[])", server.commands)
+                else:
+                    self.assertFalse(any(" UID FETCH " in c for c in server.commands))
+                    self.assertEqual(result.stdout, "")
+
+    def test_rejects_malformed_id_before_connecting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run([BIN, "get-message", "42.0:Inbox"],
+                                    env={"HOME":tmp, "PATH":"/usr/bin:/bin",
+                                         "LD_LIBRARY_PATH":os.environ.get("LD_LIBRARY_PATH", "")},
+                                    text=True, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

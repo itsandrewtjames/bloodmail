@@ -1,0 +1,104 @@
+namespace mailcli
+
+fn q_parse(raw:str) -> std.json.Value {
+    try {std.json.Value.parse(raw)?} catch {_=>.Null}
+}
+fn q_rows(v:std.json.Value) -> Vec<std.json.Value> {
+    let out:Vec<std.json.Value>=[]
+    if v is .List {items} {for i in 0..items.len() {out.push(items[i].clone())}}
+    move out
+}
+fn q_get(v:std.json.Value,key:str) -> std.json.Value {
+    if v is .Object {keys,values} {
+        for i in 0..keys.len() {if keys[i]==key {return values[i].clone()}}
+    }
+    .Null
+}
+fn q_has(v:std.json.Value,key:str) -> bool {
+    if v is .Object {keys,values} {
+        for i in 0..keys.len() {if keys[i]==key {return true}}
+    }
+    false
+}
+fn q_str(v:std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+fn q_num(v:std.json.Value) -> u64 {v.as_u64() ?? 0}
+fn q_bool(v:std.json.Value) -> bool {v.as_bool() ?? false}
+fn q_equal(a:std.json.Value,b:std.json.Value) -> bool {a.encode()==b.encode()}
+fn q_array(items:Vec<std.json.Value>) -> std.json.Value {
+    let parts:Vec<str>=[]
+    for v in items {parts.push(v.encode())}
+    q_parse("[${std.text.join(parts,",")}]")
+}
+fn q_object(keys:Vec<str>,values:Vec<std.json.Value>) -> std.json.Value {
+    let parts:Vec<str>=[]
+    for i in 0..keys.len() {parts.push("${std.json.encode(keys[i])}:${values[i].encode()}")}
+    q_parse("{${std.text.join(parts,",")}}")
+}
+fn q_put(v:std.json.Value,key:str,value:std.json.Value) -> std.json.Value {
+    let ks:Vec<str>=[]
+    let vs:Vec<std.json.Value>=[]
+    let found=false
+    if v is .Object {keys,values} {
+        for i in 0..keys.len() {
+            ks.push(keys[i].clone())
+            if keys[i]==key {vs.push(value.clone());found=true}
+            else {vs.push(values[i].clone())}
+        }
+    }
+    if !found {ks.push(key.clone());vs.push(value.clone())}
+    q_object(ks,vs)
+}
+fn q_delete(v:std.json.Value,key:str) -> std.json.Value {
+    let ks:Vec<str>=[]
+    let vs:Vec<std.json.Value>=[]
+    if v is .Object {keys,values} {
+        for i in 0..keys.len() {if keys[i]!=key {ks.push(keys[i].clone());vs.push(values[i].clone())}}
+    }
+    q_object(ks,vs)
+}
+fn q_s(s:str) -> std.json.Value {q_parse(std.json.encode(s))}
+fn q_n(n:u64) -> std.json.Value {q_parse("${n}")}
+fn q_b(b:bool) -> std.json.Value {q_parse(if b {"true"} else {"false"})}
+fn q_contains(items:Vec<std.json.Value>,v:std.json.Value) -> bool {
+    for item in items {if q_equal(item,v) {return true}}
+    false
+}
+
+fn q_text(v:std.json.Value) -> str {
+    if v is .Null {return ""}
+    v.as_str() ?? v.encode()
+}
+fn q_time(v:std.json.Value) -> i64 {
+    let date=q_get(v,"date")
+    if date is .Null {date=q_get(v,"dateMs")}
+    if date.as_i64() is .Some(n) {
+        if n>0 {return n}
+    }
+    if date.as_str() is .Some(s) {
+        if chrono_epoch_millis(s) is .Some(t) {
+            if t.seconds>0 {return t.seconds*1000+t.nanos/1000000}
+        }
+        if chronological_stamp(s) is .Some(t) {
+            if t.seconds>0 {return t.seconds*1000+t.nanos/1000000}
+        }
+    }
+    let internal=q_get(v,"internalDate")
+    if internal.as_i64() is .Some(n) {return n}
+    if internal.as_str() is .Some(s) {
+        if chrono_epoch_millis(s) is .Some(t) {return t.seconds*1000+t.nanos/1000000}
+    }
+    0
+}
+fn q_string_field(v:std.json.Value,key:str) -> str {q_text(q_get(v,key))}
+fn q_true_field(v:std.json.Value,key:str) -> bool {q_bool(q_get(v,key))}
+fn q_id(v:std.json.Value) -> str {q_string_field(v,"id")}
+fn q_index(items:Vec<std.json.Value>,id:str) -> i64 {
+    for i in 0..items.len() {if q_id(items[i])==id {return i.to_i64()}}
+    -1
+}
+fn q_sorted(move items:Vec<std.json.Value>) -> Vec<std.json.Value> {
+    items.sort_by(|a,b| q_time(b).cmp(q_time(a)))
+    move items
+}

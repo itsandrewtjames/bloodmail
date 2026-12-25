@@ -1,0 +1,106 @@
+namespace mailcli
+
+fn mc_replace_ci(raw:str,needle:str,replacement:str) -> str {
+    let lower=std.text.ascii_lower_str(raw.clone())
+    let at=0u64
+    let out=""
+    while at<raw.len() {
+        let end=mc_find(lower,needle,at)
+        if end==lower.len() {out.push(raw[at..]);break}
+        out.push(raw[at..end])
+        out.push(replacement.clone())
+        at=end+needle.len()
+    }
+    out
+}
+
+fn mc_entities_numeric(raw:str,hex:bool) -> str {
+    let prefix=if hex {"&#x"} else {"&#"}
+    let lower=std.text.ascii_lower_str(raw.clone())
+    let at=0u64
+    let out=""
+    while at<raw.len() {
+        let start=mc_find(lower,prefix,at)
+        if start==raw.len() {out.push(raw[at..]);break}
+        out.push(raw[at..start])
+        let i=start+prefix.len()
+        let end=i
+        let n=0u64
+        while end<raw.len() {
+            let digit=mc_hex(raw.byte(end))
+            if digit>=if hex {16} else {10} {break}
+            n=(n*(if hex {16} else {10})+digit)&65535
+            end+=1
+        }
+        if end>i && end<raw.len() && raw.byte(end)==59 {
+            if n>=0xd800 && n<=0xdfff {out.push("�")} else {out.push(std.text.from_scalar(n.to_u32()))}
+            at=end+1
+        } else {out.push(raw[start..i]);at=i}
+    }
+    out
+}
+
+fn mc_html_text(raw:str) -> str {
+    let lower=std.text.ascii_lower_str(raw.clone())
+    let out=""
+    let at=0u64
+    let images=0u64
+    while at<raw.len() {
+        if raw.byte(at)!=60 {
+            let end=at+1
+            while end<raw.len() && raw.byte(end)!=60 {end+=1}
+            out.push(raw[at..end]);at=end;continue
+        }
+        if lower[at..].starts_with("<!--") {
+            let end=mc_find(lower,"-->",at+4)
+            if end<raw.len() {at=end+3;continue}
+        }
+        let hidden=if lower[at..].starts_with("<script") {"script"}
+            else if lower[at..].starts_with("<style") {"style"} else {""}
+        if !hidden.is_empty() {
+            let end=mc_find(lower,"</${hidden}>",at+1)
+            if end<raw.len() {at=end+hidden.len()+3;continue}
+        }
+        let end=mc_find(raw,">",at+1)
+        if end==raw.len() {out.push(raw[at..]);break}
+        let tag=lower[at+1..end].clone()
+        if tag.starts_with("img") && (tag.len()==3 || !((tag.byte(3)>=65 && tag.byte(3)<=90) ||
+            (tag.byte(3)>=97 && tag.byte(3)<=122) || (tag.byte(3)>=48 && tag.byte(3)<=57) || tag.byte(3)==95)) {
+            images+=1;out.push("[image ${images}]")
+        } else if tag=="br" || tag=="br/" || tag=="br /" {out.push("\n")}
+        else if tag=="/p" || tag=="/div" || tag=="/tr" || tag=="/li" ||
+            tag=="/h1" || tag=="/h2" || tag=="/h3" || tag=="/h4" || tag=="/h5" || tag=="/h6" {out.push("\n")}
+        else if tag.starts_with("li") {out.push("• ")}
+        at=end+1
+    }
+    let decoded=mc_replace_ci(out,"&nbsp;"," ")
+    decoded=mc_replace_ci(decoded,"&amp;","&")
+    decoded=mc_replace_ci(decoded,"&lt;","<")
+    decoded=mc_replace_ci(decoded,"&gt;",">")
+    decoded=mc_replace_ci(decoded,"&quot;","\"")
+    decoded=mc_replace_ci(decoded,"&apos;","'")
+    decoded=decoded.replace("&#39;","'")
+    decoded=mc_entities_numeric(decoded,false)
+    decoded=mc_entities_numeric(decoded,true)
+    decoded=decoded.replace(" \n","\n").replace("\t\n","\n")
+    while decoded.contains("\n\n\n") {decoded=decoded.replace("\n\n\n","\n\n")}
+    decoded.trim().clone()
+}
+
+fn mc_collapse(raw:str) -> str {
+    let out=""
+    let pending=false
+    let at=0u64
+    while at<raw.len() {
+        let d=std.text.decode_char(raw,at)
+        at+=d.len
+        let cp=d.c
+        let invisible=cp==0xad || cp==0x34f || cp==0x115f || cp==0x1160 || cp==0x180e ||
+            cp==0x200b || cp==0x200c || cp==0x200e || cp==0x200f || (cp>=0x2060 && cp<=0x2064) ||
+            cp==0x2800 || cp==0x3164 || cp==0xfeff || cp==0xffa0
+        if std.text.is_whitespace(cp) || invisible {if !out.is_empty() {pending=true};continue}
+        if pending {out.push(" ");pending=false}
+        out.push(std.text.from_scalar(cp))
+    }
+    out
+}

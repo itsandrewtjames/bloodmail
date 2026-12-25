@@ -1,0 +1,219 @@
+namespace mailcli
+
+struct McDocFrame {name:str="",children:Vec<str> = [],html:str="",selfClosing:bool=false}
+struct McDocument {
+    stack:Vec<McDocFrame> = [],tags:u64=0,images:u64=0,tables:u64=0,depth:u64=0,
+    tableLevel:u64=0,blocked:u64=0,kept:u64=0,remote:u64=0,sources:Vec<str> = [],error:str=""
+}
+
+fn mc_escape_html(s:str) -> str {
+    s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")
+}
+fn mc_doc_text(s:str) -> str {
+    let text=mc_replace_ci(s,"&amp;","&")
+    text=mc_replace_ci(text,"&lt;","<")
+    text=mc_replace_ci(text,"&gt;",">")
+    text=mc_replace_ci(text,"&quot;","\"")
+    text=mc_replace_ci(text,"&apos;","'")
+    text=mc_replace_ci(text,"&nbsp;"," ")
+    text=mc_entities_numeric(text,false)
+    mc_entities_numeric(text,true)
+}
+fn mc_doc_tag(name:str) -> bool {
+    let names:Vec<str>=["p","div","span","b","strong","i","em","u","s","strike","blockquote","pre","code",
+        "ul","ol","li","table","thead","tbody","tfoot","tr","td","th","h1","h2","h3","h4","h5","h6",
+        "br","hr","a","img","sub","sup","small","big","center","html","body"]
+    names.contains(name.clone())
+}
+fn mc_doc_drop(name:str) -> bool {
+    let names:Vec<str>=["script","style","iframe","object","embed","applet","noscript","meta","link","base",
+        "title","textarea","svg","math","form","input","button","select","video","audio","source","template"]
+    names.contains(name.clone())
+}
+fn mc_doc_void(name:str) -> bool {
+    name=="br" || name=="hr" || name=="img" || name=="meta" || name=="link" || name=="base" ||
+        name=="input" || name=="source" || name=="embed"
+}
+fn mc_tag_end(s:str,start:u64) -> u64 {
+    let i=start
+    let quote=0u8
+    while i<s.len() {
+        let b=s.byte(i)
+        if quote!=0 {if b==quote {quote=0}}
+        else if b==34 || b==39 {quote=b}
+        else if b==62 {return i}
+        i+=1
+    }
+    s.len()
+}
+fn mc_tag_name(tag:str) -> str {
+    let i=0u64
+    while i<tag.len() {
+        let b=tag.byte(i)
+        if !((b>=65 && b<=90) || (b>=97 && b<=122) || (b>=48 && b<=57)) {break}
+        i+=1
+    }
+    std.text.ascii_lower_str(tag[0..i].clone())
+}
+fn mc_tag_attr(tag:str,wanted:str) -> str {
+    let i=mc_tag_name(tag).len()
+    while i<tag.len() {
+        while i<tag.len() && (tag.byte(i)<=32 || tag.byte(i)==47) {i+=1}
+        let start=i
+        while i<tag.len() && tag.byte(i)>32 && tag.byte(i)!=61 && tag.byte(i)!=47 {i+=1}
+        if i==start {break}
+        let name=std.text.ascii_lower_str(tag[start..i].clone())
+        while i<tag.len() && tag.byte(i)<=32 {i+=1}
+        let value=""
+        if i<tag.len() && tag.byte(i)==61 {
+            i+=1
+            while i<tag.len() && tag.byte(i)<=32 {i+=1}
+            let q=if i<tag.len() && (tag.byte(i)==34 || tag.byte(i)==39) {tag.byte(i)} else {0u8}
+            if q!=0 {i+=1}
+            let start=i
+            while i<tag.len() && (if q!=0 {tag.byte(i)!=q} else {tag.byte(i)>32}) {i+=1}
+            value=mc_doc_text(tag[start..i].clone()).trim().clone()
+            if q!=0 && i<tag.len() {i+=1}
+        }
+        if name==wanted {return value}
+    }
+    ""
+}
+fn mc_doc_url(s:str) -> bool {
+    if s.len()>4096 {return false}
+    for i in 0..s.len() {if s.byte(i)<32 || s.byte(i)==127 {return false}}
+    let low=std.text.ascii_lower_str(s.clone())
+    low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:")
+}
+fn mc_doc_remote(s:str) -> bool {
+    if !mc_doc_url(s) {return false}
+    let low=std.text.ascii_lower_str(s.clone())
+    let rest=if low.starts_with("https://") {low[8..].clone()} else if low.starts_with("http://") {low[7..].clone()} else {return false}
+    let host=rest.split("/")[0].split("?")[0].split("#")[0].split(":")[0].clone()
+    host.contains(".") && !host.contains("@") && host!="localhost" && !host.ends_with(".local") &&
+        !host.ends_with(".localhost") && !host.starts_with("127.") && !host.starts_with("10.") &&
+        !host.starts_with("192.168.") && !host.starts_with("169.254.") && !host.starts_with("0.") &&
+        !host.starts_with("172.")
+}
+fn mc_doc_raster(uri:str) -> bool {
+    if uri.len()>8388608 {return false}
+    let parts=uri.split(",")
+    if parts.len()!=2 {return false}
+    let mime=std.text.ascii_lower_str(parts[0].clone())
+    let .Some(bytes)=mc_base64_strict(parts[1]) else {return false}
+    let kind=mc_raster(bytes.view_of())
+    !kind.is_empty() && (mime=="data:${kind};base64" ||
+        (mime=="data:image/jpg;base64" && kind=="image/jpeg"))
+}
+fn mc_doc_attr(name:str,value:str) -> str {
+    "[{\"name\":${std.json.encode(name)},\"value\":${std.json.encode(value)}}]"
+}
+fn mc_doc_append(mut doc:McDocument,node:str,html:str) {
+    if doc.stack.is_empty() {return}
+    let i=doc.stack.len()-1
+    doc.stack[i].children.push(node.clone())
+    doc.stack[i].html.push(html.clone())
+}
+fn mc_doc_close(mut doc:McDocument) {
+    if doc.stack.len()<=1 {return}
+    let frame=try {doc.stack.pop()?} catch {_=>return}
+    if frame.name=="table" && doc.tableLevel>0 {doc.tableLevel-=1}
+    let node="{\"type\":\"element\",\"name\":${std.json.encode(frame.name)},\"attrs\":[],\"selfClosing\":false,\"children\":[${std.text.join(frame.children,",")}]}"
+    mc_doc_append(mut doc,node,"<${frame.name}>${frame.html}</${frame.name}>")
+}
+fn mc_doc_add_text(mut doc:McDocument,raw:str) {
+    if raw.is_empty() {return}
+    let text=mc_doc_text(raw)
+    mc_doc_append(mut doc,"{\"type\":\"text\",\"text\":${std.json.encode(text)}}",mc_escape_html(text))
+}
+
+fn mc_render(p:std.json.Value) -> RpcResult {
+    let .Some(source)=mc_field(p,"html").as_str() else {return RpcResult {error:"invalid_params"}}
+    if source.len()>16777216 {return RpcResult {error:"html_too_large"}}
+    let opts=mc_field(p,"options")
+    let doc=McDocument {}
+    doc.stack.push(McDocFrame {})
+    let at=0u64
+    let tags=0u64
+    let skip=""
+    while at<source.len() {
+        let open=mc_find(source,"<",at)
+        if open>at && skip.is_empty() {mc_doc_add_text(mut doc,source[at..open].clone())}
+        if open==source.len() {break}
+        if source[open..].starts_with("<!--") {
+            let end=mc_find(source,"-->",open+4)
+            at=if end<source.len() {end+3} else {source.len()}
+            continue
+        }
+        let end=mc_tag_end(source,open+1)
+        if end==source.len() {
+            if skip.is_empty() {mc_doc_add_text(mut doc,source[open..].clone())}
+            break
+        }
+        let tag=source[open+1..end].trim().clone()
+        at=end+1
+        if tag.is_empty() || tag.starts_with("!") || tag.starts_with("?") {continue}
+        let closing=tag.starts_with("/")
+        let name=mc_tag_name(if closing {tag[1..].clone()} else {tag.clone()})
+        if !skip.is_empty() {
+            if closing && name==skip {skip=""}
+            continue
+        }
+        if name.is_empty() {continue}
+        if mc_doc_drop(name) {
+            if !closing && !mc_doc_void(name) {skip=name.clone()}
+            continue
+        }
+        if !mc_doc_tag(name) {continue}
+        if closing {
+            let found=0u64
+            for i in 1..doc.stack.len() {if doc.stack[i].name==name {found=i}}
+            if found>0 {while doc.stack.len()>found {mc_doc_close(mut doc)}}
+            continue
+        }
+        tags+=1
+        if tags>100000 || doc.stack.len()>128 {return RpcResult {error:"html_too_complex"}}
+        if name=="img" {
+            doc.images+=1
+            let src=mc_tag_attr(tag,"src")
+            let low=std.text.ascii_lower_str(src.clone())
+            let image=if mc_doc_raster(src) {src.clone()}
+                else if low.starts_with("cid:") {mc_text(mc_field(opts,"inlineImageData"),mc_cid(src))}
+                else if mc_doc_remote(src) {
+                    if !doc.sources.contains(src) && doc.sources.len()<256 {doc.sources.push(src.clone())}
+                    doc.remote+=1
+                    if mc_field(opts,"allowRemoteImages").as_bool()==.Some(true) {
+                        mc_text(mc_field(opts,"remoteImageData"),src)
+                    } else {""}
+                } else {""}
+            if !src.is_empty() && !mc_doc_raster(image) {doc.blocked+=1;continue}
+            if mc_doc_remote(src) && !image.is_empty() {doc.kept+=1}
+            let attrs=if image.is_empty() {"[]"} else {mc_doc_attr("src",image)}
+            let markup=if image.is_empty() {"<img>"} else {"<img src=\"${mc_escape_html(image)}\">"}
+            mc_doc_append(mut doc,"{\"type\":\"element\",\"name\":\"img\",\"attrs\":${attrs},\"selfClosing\":false,\"children\":[]}",markup)
+        } else if mc_doc_void(name) {
+            mc_doc_append(mut doc,"{\"type\":\"element\",\"name\":${std.json.encode(name)},\"attrs\":[],\"selfClosing\":false,\"children\":[]}",
+                "<${name}>")
+        } else {
+            if name=="table" {doc.tables+=1;doc.tableLevel+=1;if doc.tableLevel>doc.depth {doc.depth=doc.tableLevel}}
+            doc.stack.push(McDocFrame {name})
+        }
+    }
+    while doc.stack.len()>1 {mc_doc_close(mut doc)}
+    let root=doc.stack[0]
+    let html=root.html
+    let document="{\"type\":\"root\",\"children\":[${std.text.join(root.children,",")}]}"
+    let length=rpc_utf16_len(html)
+    let complexity="{\"length\":${length},\"tags\":${tags},\"images\":${doc.images},\"tables\":${doc.tables},\"tableDepth\":${doc.depth}}"
+    let heavy=length>120000 || tags>2500 || doc.tables>60 || doc.depth>4
+    let plain=if mc_field(opts,"withPlainText").as_bool()==.Some(true) {
+        let text=mc_html_text(source)
+        "{\"text\":${std.json.encode(text)},\"images\":[],\"bodyDirection\":${std.json.encode(direction_resolve(direction_body_text(text),"Auto"))}}"
+    } else {"null"}
+    let reader=if mc_field(opts,"withReader").as_bool()==.Some(true) {
+        "{\"html\":${std.json.encode(html)},\"empty\":${root.children.is_empty()},\"document\":${document},\"images\":${doc.kept},\"blockedImages\":${doc.blocked},\"tooHeavy\":${heavy},\"complexity\":${complexity}}"
+    } else {"null"}
+    let sources:Vec<str> = []
+    for src in doc.sources {sources.push(std.json.encode(src))}
+    RpcResult {result:"{\"html\":${std.json.encode(html)},\"blockedImages\":${doc.blocked},\"images\":${doc.kept},\"remoteImages\":${doc.remote},\"remoteImageSources\":[${std.text.join(sources,",")}],\"complexity\":${complexity},\"tooHeavy\":${heavy},\"plainText\":${plain},\"reader\":${reader},\"document\":${document}}"}
+}

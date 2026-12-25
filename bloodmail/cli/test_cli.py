@@ -17,8 +17,9 @@ class MailCliTest(unittest.TestCase):
         cls.addClassCleanup(cls.build_dir.cleanup)
         root = Path(cls.build_dir.name)
         source = Path(__file__).resolve().parent
-        for name in ("package.blood", "mailcli.blood", "chronology.blood"):
-            shutil.copy2(source / name, root / name)
+        for item in source.glob("*.blood"):
+            if item.is_file():
+                shutil.copy2(item, root / item.name)
         subprocess.run(["blood", "build", "mailcli.main", "-o", "bloodmail-cli"], cwd=root, check=True)
         # Keep the standalone CLI build outside the parser workspace.
         (root / "package.blood").rename(root / "cli-package.txt")
@@ -26,7 +27,8 @@ class MailCliTest(unittest.TestCase):
         imap.mkdir()
         (root / "codecs").mkdir()
         for path in (source.parent / "codecs").glob("*.blood"):
-            shutil.copy2(path, root / "codecs" / path.name)
+            if path.is_file():
+                shutil.copy2(path, root / "codecs" / path.name)
         (root / "workspace.blood").write_text(
             'Workspace {members:["imap","codecs"],toolchain:"0.0.19"}\n'
         )
@@ -652,6 +654,7 @@ Path(str(job) + ".ready").write_text(json.dumps(receipt))
         self.cli("send", "--to", "to@example.org", "--json", data="private body", ok=False)
         profile = self.root / "hey.profile"
         profile.write_text(json.dumps({"account": "hey-owner@example.org", "disabled": True}))
+        profile.chmod(0o600)
         self.cli("send", "--to", "to@example.org", "--json", data="private body", ok=False)
         profile.write_text(json.dumps({"account": "hey-owner@example.org", "disabled": False}))
         before = self.cache.read_bytes()

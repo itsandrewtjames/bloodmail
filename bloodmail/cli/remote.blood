@@ -1,0 +1,126 @@
+namespace mailcli
+
+@derive(std.Json)
+struct RemoteMessage {
+    id:str, sender:str="", subject:str="", body:str="", date:str="", thread:str="", folder:str="",
+    unread:bool=false, starred:bool=false, hasAttachments:bool=false, html:str="", attachments:Vec<RemoteAttachment>=[]
+}
+
+@derive(std.Json)
+struct RemoteAttachment { attachmentId:str, filename:str, mimeType:str, size:u64 }
+
+@derive(std.Json)
+struct RemoteBody { text:str, source:str, bodyDirection:str="" }
+
+@derive(std.Json)
+struct RemoteContent { body:RemoteBody, attachments:Vec<RemoteAttachment> }
+
+@derive(std.Json)
+struct RemoteTextNode { r#type:str="text", text:str }
+
+@derive(std.Json)
+struct RemoteDocument { r#type:str="root", children:Vec<RemoteTextNode> }
+
+@derive(std.Json)
+struct RemoteRender { document:RemoteDocument }
+
+@derive(std.Json)
+struct RemoteReadMessage {
+    id:str, summary:Summary, nativeContent:RemoteContent, nativeRender:RemoteRender,
+    attachments:Vec<RemoteAttachment>, links:Vec<str>=[]
+}
+
+@derive(std.Json)
+struct RemoteReadResult { accountId:str, message:RemoteReadMessage, source:str="provider" }
+
+@derive(std.Json)
+struct RemotePage { messages:Vec<RemoteMessage>, nextPageToken:str="", estimate:u64=0 }
+
+@derive(std.Json)
+struct RemoteRequest {
+    operation:str, account:str, accountEmail:str="", query:str="", mailbox:str="inbox", pageToken:str="", pageSize:u64=25, id:str=""
+}
+
+fn remote_summary(m:RemoteMessage) -> Summary {
+    let body=m.body.trim()
+    let snippet=if body.len()>160 {body[0..body.floor_char_boundary(160)].clone()} else {body.clone()}
+    Summary {id:m.id.clone(),threadId:m.thread.clone(),subject:m.subject.clone(),snippet,
+        from:address(m.sender),date:m.date.clone(),time:m.date.clone(),fullTime:m.date.clone(),
+        unread:m.unread,starred:m.starred}
+}
+
+fn remote_mail_read(o:Options,registry:Accounts,reading:bool) -> u8 needs {
+    std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random
+} {
+    let .Some(account)=resolve_registered_account(registry,o.account) else {return cli_error(o.json,"account_missing_or_ambiguous")}
+    let public_id=""
+    let email=""
+    for row in registry.accounts {if row.id==account {public_id=account_public_id(row);email=row.email.clone();break}}
+    if public_id.is_empty() || provider_kind(account)=="local" {return cli_error(o.json,"mail_provider_unavailable")}
+    if o.query.len()>8192 || (reading && (o.positional.is_empty() || !safe_arg(o.positional[0],8192) || o.positional[0].is_empty())) {
+        return cli_error(o.json,"mail_query_invalid")
+    }
+    let dir=if std.sys.Env.var("BLOODMAIL_DIR") is .Some(value) && value.starts_with("/") {value.clone()} else {
+        let .Some(value)=job_directory() else {return cli_error(o.json,"cache_path_unavailable")}
+        value
+    }
+    let private_dir=try {
+        let st=std.sys.Fs.lstat(dir)?
+        st.mode/4096==4 && st.mode%64==0
+    } catch {_=>false}
+    if !private_dir {return cli_error(o.json,"cache_directory_not_private")}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return cli_error(o.json,"worker_unavailable")}
+    if !root.starts_with("/") {return cli_error(o.json,"worker_unavailable")}
+    let worker="${root}/cli/remote-worker"
+    let exists=try {
+        let st=std.sys.Fs.lstat(worker)?
+        st.mode/4096==8 && (st.mode/64%2==1 || st.mode/8%2==1 || st.mode%2==1)
+    } catch {_=>false}
+    if !exists {return cli_error(o.json,"worker_unavailable")}
+    let token="${std.time.wall_ns()}"
+    if token.len()!=19 {return cli_error(o.json,"clock_unavailable")}
+    let path=std.path.join(dir,"cli-read-${token}.request")
+    let req=RemoteRequest {operation:if reading {"read"} else {"list"},account:account.clone(),accountEmail:email,
+        query:o.query.clone(),mailbox:o.mailbox.clone(),pageToken:o.token.clone(),pageSize:o.limit,
+        id:if reading {o.positional[0].clone()} else {""}}
+    if !write_private(path,std.json.encode(req)) {return cli_error(o.json,"worker_request_failed")}
+    let cmd=std.sys.command(worker)
+    std.sys.arg(mut cmd,token)
+    std.sys.timeout(mut cmd,240000000000)
+    let result=try {std.sys.run_bytes(cmd,67108864)?} catch {_=>{remove_file(path);return cli_error(o.json,"worker_unavailable")}}
+    remove_file(path)
+    if result.truncated || result.timed_out || !(result.status is .Code {code:0}) {return cli_error(o.json,"mail_provider_unavailable")}
+    let raw=try {std.bytes.to_str(result.stdout)?.clone()} catch {_=>return cli_error(o.json,"mail_provider_unavailable")}
+    if reading {
+        let m=try {std.json.decode<RemoteMessage>(raw)?} catch {_=>return cli_error(o.json,"mail_provider_unavailable")}
+        if m.id!=o.positional[0] {return cli_error(o.json,"message_missing_or_ambiguous")}
+        let source=if m.body.is_empty() {""} else if m.html.is_empty() {"plain"} else {"html"}
+        let body=RemoteBody {text:m.body.clone(),source}
+        let content=RemoteContent {body,attachments:m.attachments.clone()}
+        let nodes=Vec.new<RemoteTextNode>()
+        if !m.body.is_empty() {nodes.push(RemoteTextNode {text:m.body.clone()})}
+        let render=RemoteRender {document:RemoteDocument {children:nodes}}
+        let result=RemoteReadResult {accountId:public_id,message:RemoteReadMessage {id:m.id.clone(),
+            summary:remote_summary(m),nativeContent:content,nativeRender:render,attachments:m.attachments.clone()}}
+        if o.json {return if emit_task(std.json.encode(result),true) {0} else {1}}
+        let _=emit("From: ${printable(result.message.summary.from.display)}")
+        let _=emit("Subject: ${printable(result.message.summary.subject)}")
+        let _=emit("Date: ${printable(result.message.summary.date)}")
+        let _=emit("")
+        return if emit(printable_body(result.message.nativeContent.body.text)) {0} else {1}
+    }
+    let data=try {std.json.decode<RemotePage>(raw)?} catch {_=>return cli_error(o.json,"mail_provider_unavailable")}
+    if data.messages.len()>o.limit || !safe_arg(data.nextPageToken,8192) {return cli_error(o.json,"mail_provider_unavailable")}
+    let messages=Vec.new<Summary>()
+    let ids=Set.new<str>()
+    for m in data.messages {
+        if m.id.is_empty() || !safe_arg(m.id,8192) || !ids.insert(m.id.clone()) {return cli_error(o.json,"mail_provider_unavailable")}
+        messages.push(remote_summary(m))
+    }
+    let page=Page {accountId:public_id,mailbox:o.mailbox.clone(),messages,nextPageToken:data.nextPageToken,
+        estimate:data.estimate,source:"provider"}
+    if o.json {return if emit_task(std.json.encode(page),true) {0} else {1}}
+    for m in page.messages {let _=emit("${printable(m.id)}\t${printable(m.from.display)}\t${printable(m.subject)}")}
+    if !page.nextPageToken.is_empty() {let _=emit("Next page: ${page.nextPageToken}")}
+    0
+}

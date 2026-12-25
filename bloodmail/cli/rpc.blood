@@ -1,0 +1,257 @@
+namespace mailcli
+
+// JSON-RPC transport. Method implementations and their session state live in
+// methods.blood. All method errors are codes, never raw provider output.
+struct RpcResult { result:str="", error:str="", data:str="" }
+struct RpcRequest { id:Option<str>, method:str, params:str }
+struct RpcReply { body:str="", refused:str="", quit:bool=false, tooLarge:bool=false }
+
+const RPC_FRAME:u64 = 1048576
+const RPC_RESPONSE:u64 = 67108864
+const RPC_CHUNK:u64 = 65536
+
+fn rpc_hex4(raw:str,start:u64) -> i64 {
+    if start+4>raw.len() {return -1}
+    let n=0i64
+    for i in start..start+4 {
+        let b=raw.byte(i)
+        let d=if b>=48 && b<=57 {b.to_i64()-48}
+        else if b>=65 && b<=70 {b.to_i64()-55}
+        else if b>=97 && b<=102 {b.to_i64()-87} else {return -1}
+        n=n*16+d
+    }
+    n
+}
+
+// The standard decoder replaces unpaired UTF-16 escapes. JSON-RPC peers use
+// strict Unicode, so reject those escapes before decoding the document.
+fn rpc_unicode_valid(raw:str) -> bool {
+    let quoted=false
+    let depth=0u64
+    let i=0u64
+    while i<raw.len() {
+        let b=raw.byte(i)
+        if quoted {
+            if b==34 {quoted=false}
+            else if b==92 {
+                if i+1>=raw.len() {return false}
+                if raw.byte(i+1)==117 {
+                    let n=rpc_hex4(raw,i+2)
+                    if n<0 || (n>=56320 && n<=57343) {return false}
+                    if n>=55296 && n<=56319 {
+                        if i+12>raw.len() || raw.byte(i+6)!=92 || raw.byte(i+7)!=117 {return false}
+                        let low=rpc_hex4(raw,i+8)
+                        if low<56320 || low>57343 {return false}
+                        i+=12
+                    } else {i+=6}
+                    continue
+                }
+                i+=2
+                continue
+            }
+        } else if b==34 {quoted=true}
+        else if b==123 || b==91 {
+            depth+=1
+            if depth>128 {return false}
+        } else if b==125 || b==93 {
+            if depth==0 {return false}
+            depth-=1
+        }
+        i+=1
+    }
+    true
+}
+
+fn rpc_parse(raw:str) -> Option<std.json.Value> {
+    if !rpc_unicode_valid(raw) {return .None}
+    try {.Some(std.json.Value.parse(raw)?)} catch {_=>.None}
+}
+
+fn rpc_error(id:str, code:i64, message:str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}}}"
+}
+
+fn rpc_request(value:std.json.Value) -> Option<RpcRequest> {
+    let .Object {keys,values}=value else {return .None}
+    let id:Option<str> = .None
+    let method:Option<str> = .None
+    let version:Option<str> = .None
+    let params="{}"
+    let seen:Vec<str> = []
+    for i in 0..keys.len() {
+        let key=keys[i].clone()
+        for previous in seen {if previous==key {return .None}}
+        seen.push(key.clone())
+        let item=values[i].clone()
+        if key=="jsonrpc" {
+            let .Some(v)=item.as_str() else {return .None}
+            version=.Some(v)
+        } else if key=="method" {
+            let .Some(v)=item.as_str() else {return .None}
+            method=.Some(v)
+        } else if key=="id" {
+            if !item.is_null() && !item.is_str() && !item.is_number() {return .None}
+            id=.Some(item.encode())
+        } else if key=="params" {
+            params=item.encode()
+        } else {return .None}
+    }
+    if !(version is .Some {value:"2.0"}) {return .None}
+    let .Some(method)=method else {return .None}
+    .Some(RpcRequest {id,method,params})
+}
+
+fn rpc_one(mut session:RpcSession,value:std.json.Value) -> RpcReply needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let .Some(request)=rpc_request(value) else {
+        return RpcReply {body:rpc_error("null",-32600,"Invalid Request"),refused:rpc_error("null",-32001,"Response too large")}
+    }
+    let id=request.id.clone() ?? ""
+    let notification=request.id is .None
+    let refused=rpc_error(id,-32001,"Response too large")
+    let params=rpc_parse(request.params) ?? .Null
+    let result=if !params.is_object() && !params.is_array() {
+        RpcResult {error:"invalid_params"}
+    } else if request.method=="system.quit" {
+        if params.is_object() && params.len()==0 {RpcResult {result:"{\"quitReady\":true}"}}
+        else {RpcResult {error:"invalid_params"}}
+    } else {
+        rpc_dispatch(mut session,request.method,request.params)
+    }
+    let quit=request.method=="system.quit" && result.error.is_empty()
+    if notification {return RpcReply {quit}}
+    if !result.error.is_empty() {
+        let body=if result.error=="unknown_method" {rpc_error(id,-32601,"Method not found")}
+        else if result.error=="invalid_params" {rpc_error(id,-32602,"Invalid params")}
+        else {rpc_error(id,-32000,result.error)}
+        if !result.data.is_empty() && result.data.len()<=4096 && (rpc_parse(result.data) ?? .Null).is_object() {
+            let enriched=std.text.join([body[0..body.len()-2].clone(),",\"data\":",result.data.clone(),"}}"],"")
+            return RpcReply {body:move enriched,refused,quit}
+        }
+        return RpcReply {body,refused,quit}
+    }
+    if result.result.len()>RPC_RESPONSE {return RpcReply {body:refused.clone(),refused,quit,tooLarge:true}}
+    if rpc_parse(result.result) is .None {
+        return RpcReply {body:rpc_error(id,-32603,"Internal error"),refused,quit:false}
+    }
+    let body="{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result.result}}"
+    if body.len()>RPC_RESPONSE {return RpcReply {body:refused.clone(),refused,quit,tooLarge:true}}
+    RpcReply {body,refused,quit}
+}
+
+fn rpc_frame(mut session:RpcSession,raw:str) -> RpcReply needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let .Some(value)=rpc_parse(raw) else {return RpcReply {body:rpc_error("null",-32700,"Parse error")}}
+    if value is .List {items} {
+        if items.len()==0 || items.len()>128 {return RpcReply {body:rpc_error("null",-32600,"Invalid Request")}}
+        let bodies:Vec<str> = []
+        let refused:Vec<str> = []
+        let quit=false
+        let tooLarge=false
+        let size=2u64
+        for i in 0..items.len() {
+            let response=rpc_one(mut session,items[i].clone())
+            if !response.body.is_empty() {
+                refused.push(response.refused)
+                size+=response.body.len()+1
+                tooLarge=tooLarge || response.tooLarge || size>RPC_RESPONSE
+                if tooLarge {bodies.clear()} else {bodies.push(response.body)}
+            }
+            quit=quit || response.quit
+        }
+        let output=if tooLarge {refused} else {bodies}
+        return RpcReply {body:if output.is_empty() {""} else {"[${std.text.join(output,",")}]"},quit}
+    }
+    rpc_one(mut session,value)
+}
+
+fn rpc_write(raw:str) -> bool needs {std.sys.Stdio} {
+    try {std.sys.Stdio.write_out(std.bytes.of_str("${raw}\n"))?;true} catch {_=>false}
+}
+
+fn rpc_utf16_len(raw:str) -> u64 {
+    let size=0u64
+    for i in 0..raw.len() {
+        let b=raw.byte(i)
+        if b<128 || (b>=192 && b<240) {size+=1}
+        else if b>=240 {size+=2}
+    }
+    size
+}
+
+fn rpc_write_reply(raw:str,transfer:u64) -> bool needs {std.sys.Stdio} {
+    if raw.is_empty() {return true}
+    if raw.len()<RPC_FRAME {return rpc_write(raw)}
+    if raw.len()>RPC_RESPONSE {return false}
+    let chunks:Vec<str> = []
+    let start=0u64
+    while start<raw.len() {
+        let end=if start+RPC_CHUNK<raw.len() {start+RPC_CHUNK} else {raw.len()}
+        while end<raw.len() && !raw.is_char_boundary(end) {end-=1}
+        chunks.push(raw[start..end].clone())
+        start=end
+    }
+    let size=rpc_utf16_len(raw)
+    for i in 0..chunks.len() {
+        let data=std.json.encode(chunks[i].clone())
+        let line="{\"jsonrpc\":\"2.0\",\"method\":\"transport.chunk\",\"params\":{\"transfer\":\"${transfer}\",\"index\":${i},\"total\":${chunks.len()},\"size\":${size},\"data\":${data}}}"
+        if !rpc_write(line) {return false}
+    }
+    true
+}
+
+// Incremental reads preserve frame boundaries and distinguish a truncated
+// final frame from a clean EOF. The byte limit includes the terminating LF.
+fn rpc_serve(mut session:RpcSession) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let frame:Vec<u8> = []
+    let transfer=1u64
+    while true {
+        let buffer=std.bytes.Bytes.new()
+        let count=try {std.sys.Stdio.read_in_max(mut buffer,8192)?} catch {_=>return 1}
+        if count==0 {
+            if !frame.is_empty() {let _=rpc_write(rpc_error("null",-32700,"Truncated frame"))}
+            return 0
+        }
+        for i in 0..count {
+            let b=buffer.byte(i)
+            frame.push(b)
+            if frame.len()>RPC_FRAME {
+                let _=rpc_write(rpc_error("null",-32001,"Frame too large"))
+                return 0
+            }
+            if b==10 {
+                let raw=try {std.bytes.to_str(frame.view_of())?} catch {_=>""}
+                let response=rpc_frame(mut session,raw)
+                if !rpc_write_reply(response.body,transfer) {return 1}
+                if response.body.len()>=RPC_FRAME {transfer+=1}
+                if response.quit {return 0}
+                frame.clear()
+            }
+        }
+    }
+    0
+}
+
+fn rpc_call(mut session:RpcSession,method:str,json:bool) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let input=try {std.sys.Stdio.read_all_bytes(RPC_FRAME+1)?} catch {_=>return rpc_call_error(json,"input_failed")}
+    if input.len()>RPC_FRAME {return rpc_call_error(json,"input_too_large")}
+    let raw=if input.is_empty() {"{}"} else {
+        try {input.to_str()?} catch {_=>return rpc_call_error(json,"invalid_json")}
+    }
+    let .Some(params)=rpc_parse(raw) else {return rpc_call_error(json,"invalid_json")}
+    if !params.is_object() && !params.is_array() {return rpc_call_error(json,"invalid_params")}
+    let result=if method=="system.quit" && params.is_object() && params.len()==0 {
+        RpcResult {result:"{\"quitReady\":true}"}
+    } else {rpc_dispatch(mut session,method,params.encode())}
+    if !result.error.is_empty() {return rpc_call_error(json,result.error)}
+    if rpc_parse(result.result) is .None {return rpc_call_error(json,"internal_error")}
+    let out=if json {"{\"ok\":true,\"result\":${result.result}}"} else {result.result}
+    if rpc_write(out) {0} else {1}
+}
+
+fn rpc_call_error(json:bool,code:str) -> u8 needs {std.sys.Stdio} {
+    if json {
+        let _=rpc_write("{\"ok\":false,\"error\":{\"code\":${std.json.encode(code)}}}")
+    } else {
+        try {std.sys.Stdio.write_err_bytes(std.bytes.of_str("bloodmail: ${code}\n"))?} catch {_=>()}
+    }
+    1
+}

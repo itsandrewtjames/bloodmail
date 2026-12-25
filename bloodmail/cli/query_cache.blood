@@ -1,0 +1,305 @@
+namespace mailcli
+
+fn q_now() -> u64 needs {std.sys.Clock} {(std.time.wall_ns()/1000000).to_u64()}
+fn q_metadata(store:std.json.Value) -> std.json.Value {
+    let out=q_parse("{\"version\":2}")
+    for k in ["account","profile","labels","session"] {out=q_put(out,k,q_get(store,k))}
+    out
+}
+fn q_cache_key(p:std.json.Value) -> Option<str> {
+    let key=q_get(p,"key")
+    if key.as_str() is .Some(k) {
+        if k.len()>32768 {return .None}
+        return .Some(k)
+    }
+    let query=q_string_field(p,"query").trim().clone()
+    if query.len()>32768 {return .None}
+    let limit=q_num(q_get(p,"limit"))
+    let n=if q_has(p,"limit") {if limit==0 {1u64} else {limit}} else {25u64}
+    .Some("${query}|${n}")
+}
+fn q_provider(account:str) -> str {
+    for name in ["imap","outlook","jmap","hey","m365"] {
+        if lower(account).starts_with("${name}:") {return name.clone()}
+    }
+    "gmail"
+}
+fn q_terms(query:str) -> Vec<str> {
+    let words:Vec<str>=[]
+    let word=""
+    let quoted=false
+    let text=lower(query.trim())
+    for i in 0..text.len() {
+        let b=text.byte(i)
+        if b==34 {quoted=!quoted}
+        else if !quoted && (b==32 || b==9 || b==10 || b==13) {
+            if !word.is_empty() {words.push(word.clone());word=""}
+        } else {
+            // Preserve UTF-8 by appending whole code points.
+            let n=if b<128 {1u64} else if b<224 {2u64} else if b<240 {3u64} else {4u64}
+            if i+n<=text.len() {word.push(text[i..i+n]);}
+            if n>1 {
+                // The scan below handles multibyte sequences separately.
+                return q_terms_unicode(text)
+            }
+        }
+    }
+    if !word.is_empty() {words.push(word)}
+    for w in words {if w.starts_with("-") || w.contains(":") {return []}}
+    words
+}
+fn q_terms_unicode(text:str) -> Vec<str> {
+    let words:Vec<str>=[]
+    let word=""
+    let quoted=false
+    let i=0u64
+    while i<text.len() {
+        let b=text.byte(i)
+        if b==34 {quoted=!quoted;i+=1}
+        else if !quoted && (b==32 || b==9 || b==10 || b==13) {
+            if !word.is_empty() {words.push(word.clone());word=""}
+            i+=1
+        } else {
+            let n=if b<128 {1u64} else if b<224 {2u64} else if b<240 {3u64} else {4u64}
+            if i+n>text.len() {break}
+            word.push(text[i..i+n]);i+=n
+        }
+    }
+    if !word.is_empty() {words.push(word)}
+    for w in words {if w.starts_with("-") || w.contains(":") {return []}}
+    words
+}
+fn q_address(v:std.json.Value) -> str {
+    std.text.join([q_string_field(v,"display"),q_string_field(v,"name"),q_string_field(v,"email")]," ")
+}
+fn q_matches(row:std.json.Value,words:Vec<str>) -> bool {
+    let text=q_address(q_get(row,"from"))
+    for field in ["to","cc"] {
+        for address in q_rows(q_get(row,field)) {text.push(" ");text.push(q_address(address))}
+    }
+    for field in ["subject","snippet"] {text.push(" ");text.push(q_string_field(row,field))}
+    text=lower(text)
+    for word in words {
+        if !(try {text.find(word)?;true} catch {_=>false}) {return false}
+    }
+    true
+}
+fn q_eligible(provider:str,query:str,row:std.json.Value) -> bool {
+    let labels=q_rows(q_get(row,"labelIds"))
+    if provider=="imap" || provider=="outlook" {
+        if q_true_field(row,"inTrash") || q_true_field(row,"inSpam") ||
+            q_contains(labels,q_s("TRASH")) || q_contains(labels,q_s("SPAM")) {return false}
+        let source=query.trim()
+        if source.starts_with("folder:") {
+            let rest=source[7..].clone()
+            let name=if rest.starts_with("\"") {
+                let stop=try {rest[1..].find("\"")?} catch {_=>rest.len()}
+                if stop+1<=rest.len() {rest[1..stop+1].clone()} else {""}
+            } else {rest.split(" ")[0].clone()}
+            for excluded in ["\\Trash","\\Junk","Trash","Junk","Spam","Deleted Items","Deleted Messages","Junk Email"] {
+                if lower(name)==lower(excluded) {return false}
+            }
+        }
+        return true
+    }
+    if provider=="hey" {return true}
+    for label in labels {
+        let l=lower(q_text(label))
+        if l=="spam" || l=="trash" {return false}
+    }
+    let source=lower(query)
+    for word in source.split(" ") {
+        if provider=="gmail" && (word=="in:spam" || word=="in:trash") {return false}
+        if provider!="gmail" && (word=="role:junk" || word=="role:trash") {return false}
+    }
+    true
+}
+fn q_local_search(store:std.json.Value,query:str,account:str) -> std.json.Value {
+    let words=q_terms(query)
+    if words.is_empty() {return q_parse("[]")}
+    let pages=q_get(store,"queries")
+    let order:Vec<u64>=[]
+    if pages is .Object {keys,values} {
+        for i in 0..keys.len() {order.push(i)}
+        order.sort_by(|a,b| q_num(q_get(values[b], "at")).cmp(q_num(q_get(values[a], "at"))))
+        let rows:Vec<std.json.Value>=[]
+        let eligible:Vec<bool>=[]
+        let matched:Vec<bool>=[]
+        for i in order {
+            let key=keys[i].clone()
+            let parts=key.split("|")
+            let source=if parts.len()>1 {key[0..key.len()-parts[parts.len()-1].len()-1].clone()} else {key.clone()}
+            for row in q_rows(q_get(values[i],"summaries")) {
+                let id=q_id(row)
+                if id.is_empty() {continue}
+                let index=q_index(rows,id)
+                if index<0 {
+                    let ok=q_eligible(q_provider(account),source,row)
+                    rows.push(row.clone());eligible.push(ok);matched.push(ok && q_matches(row,words))
+                } else if eligible[index.to_u64()] && q_matches(row,words) {matched[index.to_u64()]=true}
+            }
+        }
+        let out:Vec<std.json.Value>=[]
+        for i in 0..rows.len() {if matched[i] {out.push(rows[i].clone())}}
+        return q_array(q_sorted(out))
+    }
+    q_parse("[]")
+}
+
+fn q_cache_page(page:std.json.Value) -> std.json.Value needs {std.sys.Clock} {
+    let original=q_rows(q_get(page,"summaries"))
+    let rows:Vec<std.json.Value>=[]
+    for i in 0..original.len() {
+        if i>=100 {break}
+        let row=original[i].clone()
+        if !(row is .Object) {continue}
+        if !q_has(row,"dateMs") {
+            let date=q_get(row,"date")
+            let ms=if date.as_i64() is .Some(n) {q_i(n)}
+                else if date.as_str() is .Some(s) {
+                    if chrono_iso(s) is .Some(t) {q_i(t.seconds*1000+t.nanos/1000000)} else {q_parse("null")}
+                } else {q_parse("null")}
+            row=q_put(row,"dateMs",ms)
+        }
+        rows.push(q_delete(row,"date"))
+    }
+    let token=if original.len()>100 {""} else {q_string_field(page,"nextPageToken")}
+    let result=q_put(q_put(q_put(q_put(q_parse("{}"),"summaries",q_array(rows)),"nextPageToken",q_s(token)),
+        "estimate",q_n(q_num(q_get(page,"estimate")))),"at",q_n(q_now()))
+    result
+}
+
+fn q_cache_slot(state:QueryState,account:str) -> i64 {
+    for i in 0..state.accounts.len() {if state.accounts[i].id==account {return i.to_i64()}}
+    -1
+}
+fn q_cache(mut state:QueryState,method:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random} {
+    let account=lower(q_string_field(p,"accountId"))
+    if !rpc_cache_identity(account) {return RpcResult {error:"cache_invalid_input"}}
+    let index=q_cache_slot(state,account)
+    if method=="cache.queryRestore" {
+        if index<0 {
+            if state.accounts.len()>=16 {
+                let victim=-1i64
+                for i in 0..state.accounts.len() {
+                    let a=state.accounts[i]
+                    if !a.dirty && (victim<0 || a.touched<state.accounts[victim.to_u64()].touched) {victim=i.to_i64()}
+                }
+                if victim<0 {return RpcResult {error:"cache_busy"}}
+                let _=state.accounts.remove(victim.to_u64()) ?? QCacheAccount {store:.Null}
+            }
+            let request=q_put(q_parse("{}"),"accountId",q_s(account.clone()))
+            let loaded=rpc_cache("cache.storeRead",request.encode())
+            if !loaded.error.is_empty() {return RpcResult {error:loaded.error.clone()}}
+            let store=q_parse(loaded.result)
+            let stored=q_string_field(store,"account")
+            let parts=account.split(":")
+            let expected=if parts.len()>1 {account[parts[0].len()+1..].clone()} else {account.clone()}
+            if !stored.is_empty() && lower(stored)!=expected {store=q_parse(rpc_cache_empty_store())}
+            state.accounts.push(QCacheAccount {id:account.clone(),store,touched:q_now()})
+            index=state.accounts.len().to_i64()-1
+        }
+        state.serial+=1
+        state.accounts[index.to_u64()].generation=state.serial
+        state.accounts[index.to_u64()].touched=q_now()
+        let metadata=q_metadata(state.accounts[index.to_u64()].store)
+        return RpcResult {result:q_put(q_put(q_parse("{}"),"generation",q_n(state.serial)),"store",metadata).encode()}
+    }
+    if index<0 {return RpcResult {error:"cache_stale_generation"}}
+    let i=index.to_u64()
+    let generation=q_get(p,"generation").as_u64()
+    if generation!=.Some(state.accounts[i].generation) {return RpcResult {error:"cache_stale_generation"}}
+    state.accounts[i].touched=q_now()
+    let store=state.accounts[i].store.clone()
+    if method=="cache.querySnapshot" {
+        return RpcResult {result:q_put(q_put(q_parse("{}"),"generation",q_n(state.accounts[i].generation)),"store",store).encode()}
+    }
+    if method=="cache.querySessionGet" {
+        let session=q_get(store,"session")
+        return RpcResult {result:if q_equal(q_get(session,"url"),q_get(p,"url")) && session is .Object {session.encode()} else {"null"}}
+    }
+    if method=="cache.queryGet" {
+        let .Some(key)=q_cache_key(p) else {return RpcResult {error:"cache_invalid_input"}}
+        let entry=q_get(q_get(store,"queries"),key)
+        let local=q_local_search(store,q_string_field(p,"search"),account)
+        let stamp=q_num(q_get(entry,"at"))
+        let ttl=q_num(q_get(p,"ttlMs"))
+        if !q_has(p,"ttlMs") {ttl=300000}
+        let stale=stamp==0 || (q_now()>stamp && q_now()-stamp>ttl)
+        let result=q_put(q_put(q_put(q_put(q_put(q_parse("{}"),"key",q_s(key)),"entry",entry.clone()),
+            "summaries",q_merge(q_get(entry,"summaries"),local.clone())),"local",local),"stale",q_b(stale))
+        return RpcResult {result:result.encode()}
+    }
+    if method=="cache.queryFlush" {
+        let request=q_put(q_put(q_parse("{}"),"accountId",q_s(account)),"store",store)
+        let saved=rpc_cache("cache.storePut",request.encode())
+        if !saved.error.is_empty() {return saved}
+        state.accounts[i].dirty=false
+        return RpcResult {result:"{\"stored\":true}"}
+    }
+    let next=store.clone()
+    let result=q_parse("null")
+    if method=="cache.queryPut" {
+        let .Some(key)=q_cache_key(p) else {return RpcResult {error:"cache_invalid_input"}}
+        let entry=q_cache_page(q_get(p,"page"))
+        next=q_put(next,"queries",q_put(q_get(next,"queries"),key.clone(),entry.clone()))
+        result=q_put(q_put(q_parse("{}"),"key",q_s(key)),"entry",entry)
+    } else if method=="cache.queryLabels" {
+        let labels=q_get(p,"labels")
+        if !(labels is .List) {labels=q_parse("[]")}
+        next=q_put(next,"labels",labels.clone())
+        result=q_put(q_parse("{}"),"labels",labels)
+    } else if method=="cache.queryProfile" {
+        let profile=q_get(p,"profile")
+        if !(profile is .Object) {profile=q_parse("null")}
+        next=q_put(next,"profile",profile.clone())
+        let email=q_string_field(profile,"email")
+        if !email.is_empty() {next=q_put(next,"account",q_s(email))}
+        result=q_put(q_put(q_parse("{}"),"profile",profile),"account",q_get(next,"account"))
+    } else if method=="cache.querySession" {
+        let session=q_get(p,"session")
+        if session is .Object {
+            session=q_put(q_put(q_put(q_put(q_parse("{}"),"url",q_s(q_string_field(p,"url"))),"state",q_s(q_string_field(p,"state"))),
+                "session",session.clone()),"at",q_n(q_now()))
+        } else {session=q_parse("null")}
+        next=q_put(next,"session",session.clone())
+        result=q_put(q_parse("{}"),"session",session)
+    } else if method=="cache.queryBind" {
+        let email=q_string_field(p,"email")
+        if !email.is_empty() {
+            let current=q_string_field(next,"account")
+            if !current.is_empty() && lower(current)!=lower(email) {next=q_parse(rpc_cache_empty_store())}
+            next=q_put(next,"account",q_s(email))
+        }
+        result=q_put(q_parse("{}"),"store",q_metadata(next))
+    } else if method=="cache.queryClear" {
+        next=q_parse(rpc_cache_empty_store())
+        result=q_put(q_parse("{}"),"store",q_metadata(next))
+    } else if method=="cache.queryInvalidate" {
+        let ids=q_get(p,"ids")
+        if !(ids is .List) {return RpcResult {error:"cache_invalid_input"}}
+        let ids=q_rows(ids)
+        for id in ids {if !(id is .Str) || q_text(id).is_empty() {return RpcResult {error:"cache_invalid_input"}}}
+        let queries=q_get(next,"queries")
+        let kept=q_parse("{}")
+        if queries is .Object {keys,values} {
+            for j in 0..keys.len() {
+                let keep=!ids.is_empty()
+                for row in q_rows(q_get(values[j],"summaries")) {if q_contains(ids,q_s(q_id(row))) {keep=false}}
+                if keep {kept=q_put(kept,keys[j].clone(),values[j].clone())}
+            }
+        }
+        next=q_put(next,"queries",kept)
+        result=q_parse("{\"invalidated\":true}")
+    } else {return RpcResult {error:"unknown_method"}}
+    next=q_parse(rpc_cache_account_store(next))
+    if next.encode().len()>4194304 {return RpcResult {error:"cache_store_too_large"}}
+    // Commit before publishing so a closed RPC session cannot discard a
+    // successfully acknowledged cache update.
+    let request=q_put(q_put(q_parse("{}"),"accountId",q_s(account)),"store",next.clone())
+    let saved=rpc_cache("cache.storePut",request.encode())
+    if !saved.error.is_empty() {return saved}
+    state.accounts[i].store=next
+    state.accounts[i].dirty=false
+    RpcResult {result:result.encode()}
+}

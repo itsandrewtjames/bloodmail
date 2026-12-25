@@ -1,0 +1,129 @@
+namespace bloodmail_provider
+
+@derive(std.Json)
+struct MailboxQueryPage { ids:Vec<str>, queryState:str, total:Option<u64> = .None }
+
+fn list_mailbox(name:str) -> bool {
+    for value in ["inbox","unread","starred","sent","drafts","archive","spam","trash"] {
+        if name==value {return true}
+    }
+    false
+}
+
+fn graph_list_page(req:SearchPageRequest) -> Option<ProviderSearchPage> needs {std.sys.Env,std.sys.Process} {
+    let .Some(cursor)=search_cursor_open(req,"graph-mailbox",std.sys.Env.var("BLOODMAIL_GRAPH_ACCOUNT") ?? "") else {return .None}
+    let .Some(token)=graph_token() else {return .None}
+    let .Some(roles)=graph_roles(token) else {return .None}
+    let folder=match req.query {
+        "inbox"|"unread"|"starred"=>roles.inbox,"sent"=>roles.sent,"drafts"=>roles.drafts,
+        "archive"=>roles.archive,"spam"=>roles.spam,"trash"=>roles.trash,_=>""
+    }
+    if folder.is_empty() {return .None}
+    let base="https://graph.microsoft.com/v1.0/me/mailFolders/${graph_escape(folder)}/messages"
+    if !cursor.link.is_empty() && !cursor.link.starts_with("${base}?") {return .None}
+    let url=if cursor.link.is_empty() {
+        "${base}?$$top=${req.pageSize}&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients,replyTo,internetMessageId,parentFolderId,internetMessageHeaders"
+    } else {cursor.link.clone()}
+    let .Some(raw)=request("GET",url,token,"","IdType=\"ImmutableId\", outlook.body-content-type=\"html\"") else {return .None}
+    let page=try {std.json.decode<GraphPage>(raw)?} catch {_=>return .None}
+    if page.value.len()>req.pageSize {return .None}
+    let messages=Vec.new<Message>()
+    let seen=Set.new<str>()
+    for row in page.value {
+        if !valid_message_id(row.id) || row.parentFolderId!=folder || !seen.insert(row.id.clone()) {return .None}
+        let starred=if row.flag is .Some(flag) {flag.flagStatus=="flagged"} else {false}
+        if (req.query=="unread" && row.isRead) || (req.query=="starred" && !starred) {continue}
+        messages.push(graph_message(row,graph_folder_name(folder,"Mail",roles),false))
+    }
+    let next=match graph_next(raw,base) {
+        .Some(link)=> {
+            if link=="invalid" || link==cursor.link {return .None}
+            let .Some(sealed)=search_cursor_seal(SearchCursor {link, ..cursor}) else {return .None}
+            sealed
+        },_=>""
+    }
+    let estimate=messages.len()+if next.is_empty() {0} else {1}
+    .Some(ProviderSearchPage {messages:Messages {messages},next,estimate})
+}
+
+fn jmap_list_page(req:SearchPageRequest) -> Option<ProviderSearchPage> needs {std.sys.Env,std.sys.Process} {
+    let .Some(ctx)=jmap_context() else {return .None}
+    let scope="${ctx.api}:${ctx.account}"
+    let .Some(cursor)=search_cursor_open(req,"jmap-mailbox",scope) else {return .None}
+    let role=match req.query {"unread"|"starred"=>"inbox","spam"=>"junk",_=>req.query.clone()}
+    let .Some(box)=mailbox_role(ctx.boxes,role) else {return .None}
+    if !cursor.link.is_empty() || (cursor.position>0 && cursor.state.is_empty()) {return .None}
+    let keyword=if req.query=="unread" {",\"notKeyword\":\"$$seen\""} else if req.query=="starred" {",\"hasKeyword\":\"$$flagged\""} else {""}
+    let query="{\"accountId\":${std.json.encode(ctx.account)},\"position\":${cursor.position},\"limit\":${req.pageSize},\"calculateTotal\":true,\"sort\":[{\"property\":\"receivedAt\",\"isAscending\":false}],\"filter\":{\"inMailbox\":${std.json.encode(box)}${keyword}}}"
+    let .Some(raw)=jmap_call(ctx.api,ctx.token,"Email/query",query) else {return .None}
+    let .Some(result)=jmap_response<MailboxQueryPage>(raw,"Email/query") else {return .None}
+    if result.ids.len()>req.pageSize || result.queryState.is_empty() ||
+        (!cursor.state.is_empty() && cursor.state!=result.queryState) {return .None}
+    let ids=Set.new<str>()
+    for id in result.ids {if !valid_message_id(id) || !ids.insert(id.clone()) {return .None}}
+    let messages=Vec.new<Message>()
+    if !result.ids.is_empty() {
+        let args=GetArgs {accountId:ctx.account.clone(),ids:result.ids.clone(),
+            properties:["id","threadId","mailboxIds","keywords","from","subject","receivedAt","textBody","htmlBody",
+                "bodyValues","blobId","bodyStructure","attachments","to","cc","bcc","replyTo","messageId","inReplyTo",
+                "references","header:List-Unsubscribe:asRaw:all","header:List-Unsubscribe-Post:asRaw:all"]}
+        let .Some(raw)=jmap_call(ctx.api,ctx.token,"Email/get",std.json.encode(args)) else {return .None}
+        let .Some(emails)=jmap_response<Emails>(raw,"Email/get") else {return .None}
+        if !emails.notFound.is_empty() || emails.list.len()!=result.ids.len() {return .None}
+        let found=Set.new<str>()
+        for i in 0..emails.list.len() {
+            let email=emails.list[i]
+            if !ids.contains(email.id) || !found.insert(email.id.clone()) || !(email.mailboxIds.lookup(box) ?? false) {return .None}
+            let .Some(message)=jmap_message(email,ctx.boxes,false,jmap_header(raw,i,"header:List-Unsubscribe:asRaw:all"),
+                jmap_header(raw,i,"header:List-Unsubscribe-Post:asRaw:all")) else {return .None}
+            messages.push(message)
+        }
+    }
+    let end=cursor.position+result.ids.len()
+    let total=result.total ?? (end+if result.ids.len()==req.pageSize {1} else {0})
+    if total<end || total>1000000000 {return .None}
+    let next=if !result.ids.is_empty() && end<total {
+        let .Some(token)=search_cursor_seal(SearchCursor {position:end,state:result.queryState,estimate:total,..cursor}) else {return .None}
+        token
+    } else {""}
+    .Some(ProviderSearchPage {messages:Messages {messages},next,estimate:total})
+}
+
+fn hey_list_page(req:SearchPageRequest) -> Option<ProviderSearchPage> needs {std.sys.Env,std.sys.Process} {
+    let .Some(email)=hey_profile_email() else {return .None}
+    let .Some(cursor)=search_cursor_open(req,"hey-mailbox",std.text.ascii_lower_str(email)) else {return .None}
+    let all:Option<Messages>=match req.query {
+        "inbox"|"unread"=>hey_postings("imbox","Inbox"),"drafts"=>hey_drafts(),"trash"=>hey_find("",true),_=>.None
+    }
+    let .Some(all)=all else {return .None}
+    let rows=Vec.new<Message>()
+    let ids=Vec.new<str>()
+    for m in all.messages {
+        if req.query=="unread" && !m.unread {continue}
+        ids.push(m.id.clone());rows.push(m.clone())
+    }
+    let hash=std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(std.text.join(ids,","))),.Standard)
+    if (!cursor.state.is_empty() && cursor.state!=hash) || cursor.position>rows.len() {return .None}
+    let messages=Vec.new<Message>()
+    let end=cursor.position
+    while end<rows.len() && messages.len()<req.pageSize {messages.push(rows[end].clone());end+=1}
+    let next=if end<rows.len() {
+        let .Some(token)=search_cursor_seal(SearchCursor {position:end,state:hash,..cursor}) else {return .None}
+        token
+    } else {""}
+    .Some(ProviderSearchPage {messages:Messages {messages},next,estimate:rows.len()})
+}
+
+fn provider_list_page(provider:str) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let raw=try {std.sys.Stdio.read_all_bytes(65536)?} catch {_=>return 2}
+    let req=try {std.json.decode<SearchPageRequest>(raw.to_str()?)?} catch {_=>return 2}
+    if !list_mailbox(req.query) || !search_page_request_valid(req) {return 2}
+    let page:Option<ProviderSearchPage>=match provider {
+        "graph"=>graph_list_page(req),"jmap"=>jmap_list_page(req),"hey"=>hey_list_page(req),_=>.None
+    }
+    let .Some(result)=page else {return failed()}
+    let messages=encode_messages(result.messages)
+    let encoded="${messages[0..messages.len()-1]},\"nextPageToken\":${std.json.encode(result.next)},\"estimate\":${result.estimate}}"
+    if encoded.len()>67108864 {return failed()}
+    emit(encoded)
+}

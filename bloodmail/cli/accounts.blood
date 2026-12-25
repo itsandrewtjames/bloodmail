@@ -1,0 +1,204 @@
+namespace mailcli
+
+@derive(std.Json)
+struct RegisteredProfile {
+    displayName:str=""
+    account:str="", fromAddress:str="", identityEmail:str="", identity:str="", user:str="", disabled:bool=false
+}
+
+@derive(std.Json)
+struct GmailAccountMetadata { email:str, disabled:bool=false }
+
+@derive(std.Json)
+struct SelectedAccount { selectedAccount:str="" }
+
+@derive(std.Json)
+struct PublicAccount { id:str, email:str, provider:str, label:str="", pending:bool=false }
+
+@derive(std.Json)
+struct PublicAccounts { accounts:Vec<PublicAccount>, activeId:str }
+
+fn cache_account_rows(cache:Cache) -> Vec<Account> {
+    let rows=Vec.new<Account>()
+    let seen=Set.new<str>()
+    for m in cache.messages {
+        if m.account.is_empty() || !safe_arg(m.account,8192) || !seen.insert(m.account.clone()) {continue}
+        let id=m.account.clone()
+        let provider=provider_kind(id)
+        let email=if id.starts_with("gmail:") {id[6..].clone()} else {""}
+        rows.push(Account {id,email,provider})
+    }
+    rows.sort_by(|a,b| std.text.cmp(a.id,b.id))
+    rows
+}
+
+fn cached_accounts(cache:Cache) -> Accounts {
+    let rows=cache_account_rows(cache)
+    let active:Option<str>=if rows.len()==1 {.Some(rows[0].id.clone())} else {.None}
+    Accounts {accounts:rows,activeId:active}
+}
+
+fn profile_key(id:str) -> str {
+    for kind in ["imap","jmap","graph","outlook","hey"] {if id==kind {return kind.clone()}}
+    let parts=id.split(":")
+    if parts.len()!=2 || parts[0]=="hey" || parts[1].len()<16 || parts[1].len()>32 {return ""}
+    if parts[0]!="imap" && parts[0]!="jmap" && parts[0]!="graph" && parts[0]!="outlook" {return ""}
+    for i in 0..parts[1].len() {
+        let c=parts[1].byte(i)
+        if !((c>=48 && c<=57) || (c>=97 && c<=102)) {return ""}
+    }
+    parts[0].clone()
+}
+
+fn private_metadata(path:str,limit:u64) -> Option<str> needs {std.sys.Fs} {
+    let private=try {
+        let st=std.sys.Fs.lstat(path)?
+        st.mode/4096==8 && st.mode%64==0
+    } catch {_=>false}
+    if !private {return .None}
+    try {.Some(std.sys.Fs.read_regular_bounded_nofollow(path,limit)?.to_str()?.clone())} catch {_=>.None}
+}
+
+fn gmail_registry_dir() -> Option<str> needs {std.sys.Env} {
+    if std.sys.Env.var("BLOODMAIL_GMAIL_DIR") is .Some(dir) {
+        if dir.starts_with("/") && dir!="/" {return .Some(dir)}
+        return .None
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(dir) && dir.starts_with("/") {
+        return .Some(std.path.join(dir,"bloodmail-gmail"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        return .Some(std.path.join(home,".local/share/bloodmail-gmail"))
+    }
+    .None
+}
+
+fn profile_email(p:RegisteredProfile,kind:str) -> str {
+    if kind=="graph" || kind=="outlook" || kind=="hey" {return if email_valid(p.account) {p.account.clone()} else {""}}
+    if kind=="imap" {return if email_valid(p.fromAddress) {p.fromAddress.clone()} else {""}}
+    for candidate in [p.identityEmail.clone(),p.identity.clone(),p.user.clone()] {if email_valid(candidate) {return candidate.clone()}}
+    ""
+}
+
+fn cli_accounts(cache:Cache,path:str) -> Option<Accounts> needs {std.sys.Fs,std.sys.Env} {
+    let standard=default_cache()
+    if standard.is_none() || standard!=.Some(path.clone()) {
+        return .Some(cached_accounts(cache))
+    }
+    let rows=Vec.new<Account>()
+    let found=false
+    let dir=try {std.path.parent(path)?} catch {_=>return .None}
+    let exists=try {std.sys.Fs.exists(dir)?} catch {_=>return .None}
+    if exists {
+        let entries=try {std.sys.Fs.list(dir)?} catch {_=>return .None}
+        for entry in entries {
+            if !entry.name.ends_with(".profile") {continue}
+            let id=entry.name[0..entry.name.len()-8].clone()
+            let kind=profile_key(id)
+            if kind.is_empty() {continue}
+            found=true
+            let .Some(raw)=private_metadata(std.path.join(dir,entry.name),16384) else {return .None}
+            let p=try {std.json.decode<RegisteredProfile>(raw)?} catch {_=>return .None}
+            if p.disabled {continue}
+            let label=if safe_arg(p.displayName,256) {p.displayName.trim().clone()} else {""}
+            rows.push(Account {id,email:profile_email(p,kind),provider:kind,label})
+        }
+    }
+    if gmail_registry_dir() is .Some(gdir) {
+        let present=try {std.sys.Fs.exists(gdir)?} catch {_=>return .None}
+        if present {
+            let private=try {
+                let st=std.sys.Fs.lstat(gdir)?
+                st.mode/4096==4 && st.mode%64==0
+            } catch {_=>false}
+            if !private {return .None}
+            let entries=try {std.sys.Fs.list(gdir)?} catch {_=>return .None}
+            for entry in entries {
+                if !entry.name.starts_with("account-") || !entry.name.ends_with(".json") || entry.name.len()<=13 {continue}
+                let email=entry.name[8..entry.name.len()-5].clone()
+                if !email_valid(email) {continue}
+                found=true
+                let .Some(raw)=private_metadata(std.path.join(gdir,entry.name),65536) else {return .None}
+                let p=try {std.json.decode<GmailAccountMetadata>(raw)?} catch {_=>return .None}
+                if lower(p.email)!=lower(email) {return .None}
+                if !p.disabled {rows.push(Account {id:"gmail:${lower(email)}",email,provider:"gmail"})}
+            }
+        }
+    }
+    if !found {return .Some(cached_accounts(cache))}
+    for row in cache_account_rows(cache) {
+        if row.id=="Local" || row.id=="Demo" {rows.push(row.clone())}
+    }
+    rows.sort_by(|a,b| std.text.cmp(a.id,b.id))
+    let selected=""
+    let settings=private_metadata("${path}.settings",8388608)
+    if settings is .Some(raw) {
+        let p=try {std.json.decode<SelectedAccount>(raw)?} catch {_=>SelectedAccount {}}
+        selected=p.selectedAccount.clone()
+    }
+    let active:Option<str>=.None
+    for row in rows {if row.id==selected {active=.Some(row.id.clone());break}}
+    if active.is_none() {
+        for row in rows {
+            if row.provider!="local" && row.id!="Demo" {active=.Some(row.id.clone());break}
+        }
+    }
+    if active.is_none() && !rows.is_empty() {active=.Some(rows[0].id.clone())}
+    .Some(Accounts {accounts:rows,activeId:active,source:"registry"})
+}
+
+fn account_public_id(account:Account) -> str {
+    if account.provider=="gmail" && !account.email.is_empty() {return lower(account.email)}
+    let kind=if account.provider=="graph" {"m365"} else {account.provider.clone()}
+    if !account.email.is_empty() && kind!="local" {return "${kind}:${lower(account.email)}"}
+    account.id.clone()
+}
+
+fn public_accounts(registry:Accounts) -> PublicAccounts {
+    let rows=Vec.new<PublicAccount>()
+    let active=""
+    for account in registry.accounts {
+        let id=account_public_id(account)
+        if registry.activeId==.Some(account.id.clone()) {active=id.clone()}
+        let provider=if account.provider=="graph" {"m365"} else {account.provider.clone()}
+        rows.push(PublicAccount {id,email:account.email.clone(),provider,label:account.label.clone(),pending:account.pending})
+    }
+    PublicAccounts {accounts:rows,activeId:active}
+}
+
+fn resolve_registered_account(registry:Accounts,requested:str) -> Option<str> {
+    if requested.is_empty() {return registry.activeId.clone()}
+    let wanted=lower(requested.trim())
+    for account in registry.accounts {
+        if lower(account.id)==wanted {return .Some(account.id.clone())}
+    }
+    let matched:Option<str>=.None
+    for account in registry.accounts {
+        if (!account.email.is_empty() && lower(account.email)==wanted) || lower(account_public_id(account))==wanted {
+            if matched.is_some() {return .None}
+            matched=.Some(account.id.clone())
+            continue
+        }
+        let prefix=if account.provider=="graph" {"m365"} else {account.provider.clone()}
+        if !account.email.is_empty() && (wanted=="${prefix}:${lower(account.email)}" ||
+            wanted=="${account.provider}:${lower(account.email)}") {
+            if matched.is_some() {return .None}
+            matched=.Some(account.id.clone())
+        }
+    }
+    matched
+}
+
+fn resolve_account(cache:Cache,requested:str,path:str) -> Option<str> needs {std.sys.Fs,std.sys.Env} {
+    let .Some(registry)=cli_accounts(cache,path) else {return .None}
+    resolve_registered_account(registry,requested)
+}
+
+fn report_accounts(registry:Accounts,o:Options) -> u8 needs {std.sys.Stdio} {
+    if o.json {
+        let raw=if o.omamail {std.json.encode(public_accounts(registry))} else {std.json.encode(registry)}
+        return if emit(raw) {0} else {1}
+    }
+    for row in registry.accounts {let _=emit("${printable(row.id)}\t${printable(row.provider)}")}
+    0
+}

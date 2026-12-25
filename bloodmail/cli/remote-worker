@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Read-only CLI bridge. The request is private and never appears in argv."""
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+
+
+MAILBOXES = {"inbox", "unread", "starred", "sent", "drafts", "archive", "spam", "trash"}
+MAX_OUTPUT = 64 * 1024 * 1024
+
+
+def private(st, directory=False):
+    kind = stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)
+    return kind and st.st_uid == os.getuid() and not st.st_mode & 0o077
+
+
+def request_file(token):
+    if not re.fullmatch(r"[0-9]{19}", token):
+        raise ValueError()
+    directory = os.environ.get("BLOODMAIL_DIR", "")
+    if not os.path.isabs(directory):
+        raise ValueError()
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if not private(os.fstat(fd), directory=True):
+            raise ValueError()
+        req = os.open("cli-read-" + token + ".request", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        with os.fdopen(req, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not private(info) or info.st_size > 65536:
+                raise ValueError()
+            raw = stream.read(65537)
+            if len(raw) > 65536:
+                raise ValueError()
+            return json.loads(raw)
+    finally:
+        os.close(fd)
+
+
+def text(value, limit, empty=True):
+    return (isinstance(value, str) and (empty or bool(value)) and len(value.encode()) <= limit and
+            not any(ord(c) < 32 or ord(c) == 127 for c in value))
+
+
+def command(req):
+    fields = {"operation", "account", "accountEmail", "query", "mailbox", "pageToken", "pageSize", "id"}
+    if not isinstance(req, dict) or set(req) != fields:
+        raise ValueError()
+    account = req["account"]
+    if not isinstance(account, str):
+        raise ValueError()
+    if re.fullmatch(r"gmail:[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+", account):
+        kind = "gmail"
+    elif re.fullmatch(r"(?:imap|jmap|graph|outlook)(?::[a-f0-9]{16,32})?|hey", account):
+        kind = account.split(":", 1)[0]
+    else:
+        raise ValueError()
+    if not text(req["accountEmail"], 254) or not text(req["query"], 8192) or not text(req["pageToken"], 8192):
+        raise ValueError()
+    if req["mailbox"] not in MAILBOXES or type(req["pageSize"]) is not int or not 1 <= req["pageSize"] <= 100:
+        raise ValueError()
+    if not text(req["id"], 8192):
+        raise ValueError()
+    root = os.environ.get("BLOODMAIL_ROOT", "")
+    if not os.path.isabs(root):
+        raise ValueError()
+    env = os.environ.copy()
+    if kind == "hey":
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", req["accountEmail"]):
+            raise ValueError()
+        env["BLOODMAIL_CLI_HEY_ACCOUNT"] = req["accountEmail"].lower()
+    base = [os.path.join(root, "run-linux")]
+    if kind == "gmail":
+        base += ["gmail", "--account", account[6:]]
+    else:
+        base += [account]
+    if req["operation"] == "read":
+        if not req["id"] or req["id"].startswith("-") or req["query"] or req["pageToken"]:
+            raise ValueError()
+        return base + (["get", req["id"]] if kind == "gmail" else ["get-message", req["id"]]), None, env
+    if req["operation"] != "list" or req["id"]:
+        raise ValueError()
+    query = req["query"].strip()
+    if not query and kind in {"gmail", "imap", "outlook"}:
+        if kind == "gmail":
+            query = {"inbox": "in:inbox", "unread": "in:inbox is:unread -category:promotions -category:social -category:forums",
+                     "starred": "is:starred", "sent": "in:sent", "drafts": "in:drafts",
+                     "archive": "in:anywhere -in:spam -in:trash", "spam": "in:spam", "trash": "in:trash"}[req["mailbox"]]
+        else:
+            query = {"inbox": "in:inbox", "unread": "in:inbox is:unread", "starred": "in:inbox is:starred",
+                     "sent": "in:sent", "drafts": "in:drafts", "archive": "in:archive",
+                     "spam": "in:spam", "trash": "in:trash"}[req["mailbox"]]
+    operation = "search-page" if query else "list-page"
+    payload = {"query": query or req["mailbox"], "pageToken": req["pageToken"], "pageSize": req["pageSize"]}
+    return base + [operation], json.dumps(payload).encode(), env
+
+
+def main():
+    if len(sys.argv) != 2:
+        return 2
+    try:
+        req = request_file(sys.argv[1])
+        args, data, env = command(req)
+        result = subprocess.run(args, input=data, stdin=subprocess.DEVNULL if data is None else None,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=225, check=False)
+        if result.returncode or len(result.stdout) > MAX_OUTPUT:
+            return 1
+        value = json.loads(result.stdout)
+        if req["operation"] == "read":
+            if not isinstance(value, dict) or value.get("id") != req["id"]:
+                return 1
+            attachments = []
+            kind = req["account"].split(":", 1)[0]
+            if value.get("hasAttachments") is True and kind != "hey":
+                args = [os.path.join(env["BLOODMAIL_ROOT"], "run-linux")]
+                if kind == "gmail":
+                    args += ["gmail", "--account", req["account"][6:], "attachments", req["id"]]
+                else:
+                    args += [req["account"], "parts", req["id"]]
+                parts = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, env=env, timeout=60, check=False)
+                if parts.returncode or len(parts.stdout) > 1048576:
+                    return 1
+                rows = json.loads(parts.stdout).get("attachments")
+                if not isinstance(rows, list) or len(rows) > 100:
+                    return 1
+                for part in rows:
+                    if not isinstance(part, dict):
+                        return 1
+                    locator = part.get("attachmentId", part.get("id", part.get("part")))
+                    name = part.get("filename", part.get("name", ""))
+                    mime = part.get("mimeType", part.get("contentType", ""))
+                    size = part.get("size")
+                    if not text(locator, 8192, False) or not text(name, 4096) or not text(mime, 256) or type(size) is not int or size < 0:
+                        return 1
+                    attachments.append({"attachmentId":locator,"filename":name,"mimeType":mime,"size":size})
+            value["attachments"] = attachments
+            sys.stdout.write(json.dumps(value))
+            return 0
+        elif (not isinstance(value, dict) or not isinstance(value.get("messages"), list) or
+              len(value["messages"]) > req["pageSize"] or not isinstance(value.get("nextPageToken"), str) or
+              type(value.get("estimate")) is not int or value["estimate"] < 0 or
+              any(not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"] for m in value["messages"])):
+            return 1
+        sys.stdout.buffer.write(result.stdout)
+        return 0
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

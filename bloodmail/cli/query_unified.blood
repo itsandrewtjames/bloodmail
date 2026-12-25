@@ -1,0 +1,103 @@
+namespace mailcli
+
+struct QUnifiedRow {time:i64,key:str,row:std.json.Value}
+
+fn q_unified_id(account:str,id:str) -> str {
+    if account.is_empty() || id.is_empty() {return ""}
+    "${account}${q_str(q_parse("\"\\u001f\""))}${id}"
+}
+
+fn q_unified_thread(account:str,v:std.json.Value) -> std.json.Value {
+    if !q_has(v,"memberIds") {return v.clone()}
+    let members:Vec<std.json.Value>=[]
+    for id in q_rows(q_get(v,"memberIds")) {members.push(q_s(q_unified_id(account,q_text(id))))}
+    q_put(v,"memberIds",q_array(members))
+}
+
+fn q_unified_apply(p:std.json.Value) -> RpcResult {
+    let sources=q_rows(q_get(p,"sources"))
+    let seen=Set.new<str>()
+    let merged:Vec<QUnifiedRow>=[]
+    let floor=0i64
+    let count=0u64
+    for source in sources {
+        let account=q_id(source)
+        if account.len()>8192 {return RpcResult {error:"model_account_invalid"}}
+        for i in 0..account.len() {if account.byte(i)<32 || account.byte(i)==127 {return RpcResult {error:"model_account_invalid"}}}
+        let messages=q_rows(q_get(source,"messages"))
+        count+=messages.len()
+        if count>100000 {return RpcResult {error:"model_too_many_rows"}}
+        if q_true_field(source,"hasMore") && !messages.is_empty() {
+            let t=q_time(messages[messages.len()-1])
+            if t>floor {floor=t}
+        }
+        for row in messages {
+            let own=q_id(row)
+            let key=q_unified_id(account,own)
+            if key.is_empty() || !seen.insert(key.clone()) {continue}
+            let copy=q_put(q_put(q_put(q_put(row,"sourceId",q_s(own)),"id",q_s(key.clone())),"accountId",q_s(account.clone())),
+                "sourceLabel",q_s(if q_string_field(source,"label").is_empty() {"Mailbox"} else {q_string_field(source,"label")}))
+            let thread=q_get(row,"thread")
+            if thread is .Object {copy=q_put(copy,"thread",q_unified_thread(account,thread))}
+            merged.push(QUnifiedRow {time:q_time(row),key:"${account} ${key}",row:copy})
+        }
+    }
+    merged.sort_by(|a,b| if a.time==b.time {std.text.cmp(a.key,b.key)} else {b.time.cmp(a.time)})
+    let out:Vec<std.json.Value>=[]
+    for row in merged {if floor>0 && row.time<floor {break};out.push(row.row.clone())}
+    let abilities=q_rows(q_get(p,"abilities"))
+    let caps:Vec<str>=[]
+    let capvalues:Vec<std.json.Value>=[]
+    let known=Set.new<str>()
+    for ability in abilities {
+        if ability is .Object {keys,values} {
+            for i in 0..keys.len() {
+                if values[i].as_bool().is_none() || !known.insert(keys[i].clone()) {continue}
+                let all=true
+                for other in abilities {all=all && q_true_field(other,keys[i])}
+                caps.push(keys[i].clone());capvalues.push(q_b(all))
+            }
+        }
+    }
+    let boxes:Vec<std.json.Value>=[]
+    if !abilities.is_empty() {
+        for box in q_rows(q_get(abilities[0],"mailboxes")) {
+            let key=q_string_field(box,"key")
+            let all=!key.is_empty()
+            for ability in abilities {
+                let found=false
+                for other in q_rows(q_get(ability,"mailboxes")) {if q_string_field(other,"key")==key {found=true}}
+                all=all && found
+            }
+            if all {boxes.push(box.clone())}
+        }
+    }
+    let total=0u64
+    for summary in q_rows(q_get(p,"summaries")) {total+=q_num(q_get(summary,"unread"))}
+    let states=q_rows(q_get(p,"states"))
+    let loading=false
+    let search=false
+    let more=false
+    let loaded=!states.is_empty()
+    let error=""
+    for s in states {
+        let e=q_string_field(s,"error").trim()
+        let label=q_string_field(s,"label").trim()
+        if error.is_empty() && !e.is_empty() {error=if label.is_empty() {e.clone()} else {"${label}: ${e}"}}
+        loading=loading || q_true_field(s,"loading")
+        search=search || q_true_field(s,"serverSearchLoading")
+        more=more || q_true_field(s,"hasMore")
+        loaded=loaded && (q_true_field(s,"loaded") || (!q_true_field(s,"loading") && !e.is_empty()))
+    }
+    let result=q_parse("{}")
+    result=q_put(result,"messages",q_array(out))
+    result=q_put(result,"totalUnread",q_n(total))
+    result=q_put(result,"mailboxes",q_array(boxes))
+    result=q_put(result,"capabilities",q_object(caps,capvalues))
+    result=q_put(result,"loading",q_b(loading))
+    result=q_put(result,"serverSearchLoading",q_b(search))
+    result=q_put(result,"hasMore",q_b(more))
+    result=q_put(result,"loaded",q_b(loaded))
+    result=q_put(result,"error",q_s(error))
+    RpcResult {result:result.encode()}
+}

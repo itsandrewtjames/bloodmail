@@ -1,0 +1,25 @@
+namespace mailcli
+
+struct QCacheAccount {id:str="",generation:u64=0,store:std.json.Value,dirty:bool=false,touched:u64=0}
+struct QIntentContext {account:str="",query:str="",generation:u64=0,data:std.json.Value}
+struct QIntentGeneration {account:str="",generation:u64=0}
+struct QueryState {
+    accounts:Vec<QCacheAccount>=[],serial:u64=0,
+    intents:Vec<QIntentContext>=[],generations:Vec<QIntentGeneration>=[],intentSerial:u64=0
+}
+
+fn rpc_query_methods() -> Vec<str> {
+    ["cache.queryRestore","cache.queryGet","cache.queryPut","cache.queryLabels","cache.queryProfile",
+     "cache.querySession","cache.querySessionGet","cache.queryBind","cache.queryClear",
+     "cache.queryInvalidate","cache.querySnapshot","cache.queryFlush","model.unified","model.apply","model.intent"]
+}
+
+fn rpc_query(mut state:QueryState,method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let .Some(p)=rpc_parse(params) else {return RpcResult {error:"invalid_params"}}
+    if !p.is_object() {return RpcResult {error:"invalid_params"}}
+    if method=="model.unified" {return q_unified_apply(p)}
+    if method=="model.apply" {return q_model_apply(p)}
+    if method=="model.intent" {return q_intent(mut state,p)}
+    if method.starts_with("cache.query") {return q_cache(mut state,method,p)}
+    RpcResult {error:"unknown_method"}
+}

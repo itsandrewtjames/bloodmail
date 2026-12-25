@@ -1,0 +1,128 @@
+namespace mailcli
+
+// Canonical query defaults from Omamail core/src/providers/domain_queries.json.
+// Kept in the binary so a standalone install needs no upstream checkout.
+fn provider_queries(id:str) -> str {
+    match id {
+        "gmail" => "{\"inbox\":\"in:inbox\",\"unread\":\"in:inbox is:unread -category:promotions -category:social -category:forums\",\"starred\":\"is:starred\",\"sent\":\"in:sent\",\"drafts\":\"in:drafts\",\"all\":\"in:anywhere -in:spam -in:trash\",\"spam\":\"in:spam\",\"trash\":\"in:trash\"}"
+        "outlook" => "{\"inbox\":\"folder:INBOX\",\"unread\":\"folder:INBOX UNSEEN\",\"starred\":\"folder:INBOX FLAGGED\",\"sent\":\"folder:\\\\Sent\",\"drafts\":\"folder:\\\\Drafts\",\"archive\":\"folder:\\\\Archive\",\"spam\":\"folder:\\\\Junk\",\"trash\":\"folder:\\\\Trash\"}"
+        "hey" => "{\"inbox\":\"box:imbox\",\"unread\":\"box:imbox unseen\",\"drafts\":\"drafts:\",\"later\":\"box:laterbox\",\"aside\":\"box:asidebox\",\"feed\":\"box:feedbox\",\"papertrail\":\"box:trailbox\",\"trash\":\"box:trash\"}"
+        "jmap" => "{\"inbox\":\"role:inbox\",\"unread\":\"role:inbox unseen\",\"starred\":\"role:inbox flagged\",\"sent\":\"role:sent\",\"drafts\":\"role:drafts\",\"archive\":\"role:archive\",\"spam\":\"role:junk\",\"trash\":\"role:trash\"}"
+        "m365" => "{\"inbox\":\"role:inbox\",\"unread\":\"role:inbox unseen\",\"starred\":\"role:inbox flagged\",\"sent\":\"role:sent\",\"drafts\":\"role:drafts\",\"archive\":\"role:archive\",\"spam\":\"role:junk\",\"trash\":\"role:trash\"}"
+        "imap" => "{\"all\":\"search:ALL\",\"inbox\":\"folder:INBOX\",\"unread\":\"folder:INBOX UNSEEN\",\"starred\":\"folder:INBOX FLAGGED\",\"sent\":\"folder:\\\\Sent\",\"drafts\":\"folder:\\\\Drafts\",\"archive\":\"folder:\\\\Archive\",\"spam\":\"folder:\\\\Junk\",\"trash\":\"folder:\\\\Trash\"}"
+        _ => ""
+    }
+}
+
+fn domain_snapshot() -> str {
+    let items=Vec.new<str>()
+    for p in provider_details() {
+        let address=p.id=="gmail" || p.id=="hey" || p.id=="imap"
+        let home=match p.id {
+            "gmail" => "https://mail.google.com/mail/u/0/"
+            "hey" => "https://app.hey.com"
+            "outlook" => "https://outlook.live.com/mail/"
+            _ => ""
+        }
+        items.push(std.text.join([std.json.encode(p.id),":{\"capabilities\":",std.json.encode(p.capabilities),
+            ",\"queries\":",provider_queries(p.id),",\"nativeSync\":true,\"inheritedDefault\":\"in:inbox\",\"addressSearch\":",
+            std.json.encode(address),",\"webHomeUrl\":",std.json.encode(home),"}"],""))
+    }
+    std.text.join(["{",std.text.join(items,","),"}"],"")
+}
+
+fn domain_escape(value:str) -> str {
+    let out=std.bytes.Bytes.new()
+    let digits="0123456789ABCDEF"
+    for i in 0..value.len() {
+        let b=value.byte(i)
+        if (b>=65 && b<=90) || (b>=97 && b<=122) || (b>=48 && b<=57) ||
+            (b<128 && "-_.!~*'()".contains(value[i..i+1].clone())) {out.push_byte(b)}
+        else {
+            out.push_byte(37)
+            out.push_byte(digits.byte(b.to_u64()/16))
+            out.push_byte(digits.byte(b.to_u64()%16))
+        }
+    }
+    try {out.to_str()?} catch {_=>""}
+}
+
+fn domain_imap_search(text:str) -> str {
+    let words=Vec.new<str>()
+    let parts=Vec.new<str>()
+    let folded=lower(text)
+    let i=0u64
+    while i<text.len() {
+        if text.byte(i)==32 {i+=1;continue}
+        let start=i
+        let field=""
+        for pair in [("from:","FROM"),("to:","TO"),("subject:","SUBJECT")] {
+            if folded[i..].starts_with(pair.0) {field=pair.1.clone();i+=pair.0.len();break}
+        }
+        if !field.is_empty() {
+            while i<text.len() && text.byte(i)==32 {i+=1}
+            let quoted=i<text.len() && text.byte(i)==34
+            if quoted {i+=1}
+            let at=i
+            while i<text.len() && text.byte(i)!=(if quoted {34u8} else {32u8}) {i+=1}
+            let value=text[at..i].clone().replace("*","")
+            if quoted && i<text.len() {i+=1}
+            if !value.is_empty() {parts.push("${field} ${std.json.encode(value)}");continue}
+        } else {
+            while i<text.len() && text.byte(i)!=32 {i+=1}
+        }
+        words.push(text[start..i].clone())
+    }
+    if !words.is_empty() {parts.push("TEXT ${std.json.encode(std.text.join(words," "))}")}
+    "search:${std.text.join(parts," ")}"
+}
+
+@derive(std.Json)
+struct ResolveParams {
+    operation:str,provider:str="",value:str="",mailbox:str="inbox",search:str="",defaultQuery:str="",field:str=""
+}
+
+fn domain_resolve(raw:str) -> RpcResult {
+    let p=try {std.json.decode<ResolveParams>(raw)?} catch {_=>return RpcResult {error:"invalid_params"}}
+    for s in [p.search.clone(),p.defaultQuery.clone(),p.value.clone()] {
+        if !safe_arg(s,32768) {return RpcResult {error:"invalid_params"}}
+    }
+    let candidate=lower(p.provider.trim())
+    let id=if provider_queries(candidate).is_empty() {"gmail"} else {candidate.clone()}
+    let imap=id=="imap" || id=="outlook"
+    let text=p.value.trim()
+    let result=""
+    if p.operation=="query" {
+        let search=p.search.trim()
+        let custom=p.defaultQuery.trim()
+        if !search.is_empty() {
+            result=if imap {domain_imap_search(search)} else if id=="hey" {"search:${search}"}
+                else if id=="jmap" || id=="m365" {"text:${search}"} else {search.clone()}
+        } else if p.mailbox=="inbox" && !custom.is_empty() && (id=="gmail" || custom!="in:inbox") {result=custom.clone()}
+        else {
+            let cursor=std.json.Cursor.new(std.bytes.of_str(provider_queries(id)))
+            result=try {cursor.field(p.mailbox)?.as_str()?.clone()} catch {_=>try {cursor.field("inbox")?.as_str()?.clone()} catch {_=>""}}
+        }
+    } else if p.operation=="labelQuery" {
+        if !text.is_empty() && id!="m365" {
+            result=if imap {"folder:${std.json.encode(text)}"} else if id=="jmap" {"mailbox:${text}"} else {"label:${text}"}
+        }
+    } else if p.operation=="addressQuery" {
+        if !text.is_empty() {
+            let to=p.field=="to"
+            if id=="gmail" && !text.contains(" ") && !text.contains("\"") {result=if to {"to:${text}"} else {"from:${text}"}}
+            else if id=="imap" {result=if to {"search:TO ${std.json.encode(text)}"} else {"search:FROM ${std.json.encode(text)}"}}
+            else if id=="hey" {result="search:${text}"}
+        }
+    } else if p.operation=="webMessageUrl" {
+        if id=="gmail" {result="https://mail.google.com/mail/u/0/#all/${domain_escape(p.value)}"}
+        else if id=="hey" {
+            let pieces=text.split(":")
+            result=if pieces.len()<2 || pieces[1].trim().is_empty() {"https://app.hey.com"}
+                else {"https://app.hey.com/topics/${pieces[1].trim()}"}
+        }
+    } else if p.operation=="webBoxUrl" {
+        if id=="gmail" {result="https://mail.google.com/mail/u/0/#search/${domain_escape(p.value)}"}
+    } else {return RpcResult {error:"invalid_params"}}
+    RpcResult {result:"{\"value\":${std.json.encode(result)}}"}
+}

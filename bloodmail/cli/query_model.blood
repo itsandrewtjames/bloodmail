@@ -1,0 +1,522 @@
+namespace mailcli
+
+fn q_conversation(action:str) -> bool {
+    action=="archive" || action=="unarchive" || action=="trash" || action=="untrash" ||
+    action=="spam" || action=="markRead" || action=="markUnread" || action=="unstar"
+}
+fn q_capability(action:str) -> str {
+    if action=="archive" || action=="unarchive" {return "archive"}
+    if action=="star" || action=="unstar" {return "star"}
+    if action=="spam" {return "spam"}
+    if action.starts_with("label:") && action.len()>6 {return "move"}
+    ""
+}
+fn q_system(label:str) -> bool {
+    label=="INBOX" || label=="UNREAD" || label=="STARRED" || label=="IMPORTANT" ||
+    label=="SENT" || label=="DRAFT" || label=="TRASH" || label=="SPAM" || label=="CHAT" || label.starts_with("CATEGORY_")
+}
+fn q_target(action:str) -> str {if action.starts_with("label:") {return action[6..].clone()};""}
+fn q_change(action:str,source:str) -> std.json.Value {
+    let add:Vec<str>=[]
+    let remove:Vec<str>=[]
+    if action=="markRead" {remove.push("UNREAD")}
+    else if action=="markUnread" {add.push("UNREAD")}
+    else if action=="star" {add.push("STARRED")}
+    else if action=="unstar" {remove.push("STARRED")}
+    else if action=="archive" {remove.push("INBOX")}
+    else if action=="unarchive" {
+        add.push("INBOX")
+        if !source.is_empty() && !q_system(source) {remove.push(source.clone())}
+    } else if action=="spam" {add.push("SPAM");remove.push("INBOX")}
+    else if !q_target(action).is_empty() {
+        let target=q_target(action)
+        add.push(target.clone());remove.push("INBOX")
+        if !source.is_empty() && source!=target && source!="INBOX" {remove.push(source.clone())}
+    } else {return .Null}
+    q_parse("{\"add\":${std.json.encode(add)},\"remove\":${std.json.encode(remove)}}")
+}
+fn q_block(row:std.json.Value) -> std.json.Value {
+    let thread=q_get(row,"thread")
+    if !(thread is .Object) {return .Null}
+    let ids:Vec<std.json.Value>=[]
+    for id in q_rows(q_get(thread,"memberIds")) {
+        let s=q_text(id).trim()
+        if !s.is_empty() {ids.push(q_s(s.clone()))}
+    }
+    let b=q_parse("{}")
+    b=q_put(b,"id",q_s(q_string_field(thread,"id").trim().clone()))
+    b=q_put(b,"count",q_n(ids.len()))
+    b=q_put(b,"memberIds",q_array(ids))
+    b=q_put(b,"unread",q_b(q_true_field(thread,"unread")))
+    q_put(b,"flagged",q_b(q_true_field(thread,"flagged")))
+}
+fn q_targets(row:std.json.Value,action:str) -> std.json.Value {
+    let b=q_block(row)
+    if q_conversation(action) && !q_rows(q_get(b,"memberIds")).is_empty() {return q_get(b,"memberIds")}
+    let id=q_id(row)
+    if id.is_empty() {return q_parse("[]")}
+    q_array([q_s(id)])
+}
+fn q_with_thread(row:std.json.Value,thread:std.json.Value) -> std.json.Value {
+    if !(row is .Object) {return row.clone()}
+    let out=row.clone()
+    if thread is .Object {out=q_put(out,"thread",thread.clone())}
+    let labels=q_rows(q_get(out,"labelIds"))
+    let b=q_block(out)
+    out=q_put(out,"unread",q_b(q_contains(labels,q_s("UNREAD")) || q_true_field(b,"unread")))
+    q_put(out,"starred",q_b(q_contains(labels,q_s("STARRED")) || q_true_field(b,"flagged")))
+}
+fn q_thread_action(row:std.json.Value,action:str) -> std.json.Value {
+    let b=q_block(row)
+    if b is .Null {return b}
+    if action=="markRead" {return q_put(b,"unread",q_b(false))}
+    if action=="markUnread" {return q_put(b,"unread",q_b(true))}
+    if action=="unstar" {return q_put(b,"flagged",q_b(false))}
+    b
+}
+fn q_member_label(row:std.json.Value,label:str) -> bool {
+    let labels=q_get(row,"labelIds")
+    if labels is .List {return q_contains(q_rows(labels),q_s(label))}
+    q_true_field(row,if label=="UNREAD" {"unread"} else {"starred"})
+}
+fn q_thread_members(row:std.json.Value,members:std.json.Value) -> std.json.Value {
+    let b=q_block(row)
+    if b is .Null {return b}
+    let unknown=false
+    let unread=false
+    let flagged=false
+    for id in q_rows(q_get(b,"memberIds")) {
+        let m=q_get(members,q_text(id))
+        if !(m is .Object) {unknown=true}
+        else {unread=unread || q_member_label(m,"UNREAD");flagged=flagged || q_member_label(m,"STARRED")}
+    }
+    b=q_put(b,"unread",q_b(unread || (unknown && q_true_field(b,"unread"))))
+    q_put(b,"flagged",q_b(flagged || (unknown && q_true_field(b,"flagged"))))
+}
+fn q_label_change(row:std.json.Value,action:str,source:str,thread:std.json.Value) -> std.json.Value {
+    let change=q_change(action,source)
+    if !(row is .Object) || change is .Null {return row.clone()}
+    let labels:Vec<std.json.Value>=[]
+    for label in q_rows(q_get(row,"labelIds")) {labels.push(label.clone())}
+    for removed in q_rows(q_get(change,"remove")) {
+        let at=0u64
+        while at<labels.len() {
+            if q_equal(labels[at],removed) {let _=labels.remove(at) ?? q_parse("null");break}
+            at+=1
+        }
+    }
+    for added in q_rows(q_get(change,"add")) {if !q_contains(labels,added) {labels.push(added.clone())}}
+    let out=q_put(row,"labelIds",q_array(labels))
+    for pair in ["inInbox:INBOX","inTrash:TRASH","inSpam:SPAM","isSent:SENT","isDraft:DRAFT"] {
+        let fields=pair.split(":")
+        out=q_put(out,fields[0].clone(),q_b(q_contains(labels,q_s(fields[1].clone()))))
+    }
+    q_with_thread(out,thread)
+}
+fn q_holds(row:std.json.Value,id:str) -> bool {
+    if id.is_empty() {return false}
+    q_id(row)==id || q_contains(q_rows(q_get(q_block(row),"memberIds")),q_s(id.trim().clone()))
+}
+fn q_row_index(rows:Vec<std.json.Value>,id:str) -> i64 {
+    let i=q_index(rows,id)
+    if i>=0 {return i}
+    for j in 0..rows.len() {if q_holds(rows[j],id) {return j.to_i64()}}
+    -1
+}
+fn q_survives(key:str,action:str,query:str,labels:bool,source:str,row:std.json.Value) -> bool {
+    let boxkey=if key.is_empty() {"inbox"} else {key.clone()}
+    let b=q_block(row)
+    if !q_rows(q_get(b,"memberIds")).is_empty() {
+        if action=="markRead" && boxkey=="unread" {return q_true_field(b,"unread")}
+        if action=="unstar" && boxkey=="starred" {return q_true_field(b,"flagged")}
+    }
+    if action=="trash" {return boxkey=="trash"}
+    if action=="untrash" {return boxkey!="trash"}
+    if action=="unarchive" {return labels && (query.is_empty() || (!source.is_empty() && q_rows(q_get(q_change(action,source),"remove")).is_empty()))}
+    if !q_target(action).is_empty() && !query.is_empty() {return false}
+    if action=="archive" || !q_target(action).is_empty() {return boxkey!="inbox" && boxkey!="unread"}
+    if action=="markRead" {return boxkey!="unread"}
+    if action=="unstar" {return boxkey!="starred"}
+    true
+}
+fn q_replace(rows:std.json.Value,row:std.json.Value) -> std.json.Value {
+    let out:Vec<std.json.Value>=[]
+    for item in q_rows(rows) {
+        if !(q_id(row).is_empty()) && q_id(item)==q_id(row) {out.push(row.clone())}
+        else {out.push(item.clone())}
+    }
+    q_array(out)
+}
+fn q_remove(rows:std.json.Value,id:str) -> std.json.Value {
+    let out:Vec<std.json.Value>=[]
+    for item in q_rows(rows) {if q_id(item)!=id {out.push(item.clone())}}
+    q_array(out)
+}
+fn q_restore(rows:std.json.Value,row:std.json.Value,order:std.json.Value,fallback:std.json.Value) -> std.json.Value {
+    let items=q_rows(rows)
+    let old=q_rows(order)
+    let pos=q_index(old,q_id(row))
+    let candidate=if pos>=0 {pos.to_u64()} else {q_num(fallback)}
+    let at=if candidate<items.len() {candidate} else {items.len()}
+    let found=false
+    if pos>=0 {
+        for j in (pos.to_u64()+1)..old.len() {
+            let i=q_index(items,q_id(old[j]))
+            if i>=0 {at=i.to_u64();found=true;break}
+        }
+        if !found {
+            let j=pos
+            while j>0 {
+                j-=1
+                let i=q_index(items,q_id(old[j.to_u64()]))
+                if i>=0 {at=i.to_u64()+1;break}
+            }
+        }
+    }
+    let out:Vec<std.json.Value>=[]
+    for i in 0..=items.len() {
+        if i==at {out.push(row.clone())}
+        if i<items.len() {out.push(items[i].clone())}
+    }
+    q_array(out)
+}
+fn q_merge(cached:std.json.Value,live:std.json.Value) -> std.json.Value {
+    let out:Vec<std.json.Value>=[]
+    for list in [cached.clone(),live.clone()] {
+        for item in q_rows(list) {
+            let id=q_id(item)
+            if id.is_empty() {continue}
+            let i=q_index(out,id)
+            if i>=0 {out[i.to_u64()]=item.clone()} else {out.push(item.clone())}
+        }
+    }
+    q_array(q_sorted(out))
+}
+
+struct QAction {value:std.json.Value,error:str=""}
+
+fn q_action(p:std.json.Value,view:std.json.Value) -> QAction {
+    let action=q_string_field(p,"action")
+    let cap=q_capability(action)
+    if !cap.is_empty() && !q_true_field(q_get(p,"capabilities"),cap) {
+        let refusal=q_parse("{}")
+        refusal=q_put(q_put(refusal,"refused",q_b(true)),"capability",q_s(cap))
+        return QAction {value:refusal}
+    }
+    let id=q_string_field(p,"messageId")
+    let messages=q_get(view,"messages")
+    let previews=q_get(view,"previewMessages")
+    let ms=q_rows(messages)
+    let ps=q_rows(previews)
+    let i=q_row_index(ms,id)
+    let j=q_row_index(ps,id)
+    if i<0 && j<0 {return QAction {value:.Null,error:"model_message_missing"}}
+    let before=if i>=0 {ms[i.to_u64()].clone()} else {ps[j.to_u64()].clone()}
+    let member=q_id(before)!=id || q_true_field(p,"memberOnly") || q_true_field(p,"oneMessage") || q_true_field(p,"quiet")
+    let targets=if member {q_array([q_s(id)])} else {q_targets(before,action)}
+    let source=q_string_field(p,"sourceLabelId")
+    let change=q_change(action,source)
+    if change is .Null && action!="trash" && action!="untrash" {return QAction {value:.Null,error:"model_action_unsupported"}}
+    let original=q_get(view,"memberSummaries")
+    let members=if original is .Object {original.clone()} else {q_parse("{}")}
+    for target in q_rows(targets) {
+        let key=q_text(target)
+        let held=q_get(members,key)
+        if held is .Object {members=q_put(members,key,q_label_change(held,action,source,.Null))}
+    }
+    let own=if q_contains(q_rows(targets),q_s(q_id(before))) {q_label_change(before,action,source,.Null)} else {before.clone()}
+    let had=q_has(members,q_id(before))
+    members=q_put(members,q_id(before),own.clone())
+    let thread=if !member && q_conversation(action) {q_thread_action(before,action)} else {q_thread_members(before,members)}
+    let updated=if !member && q_conversation(action) {q_label_change(before,action,source,thread)} else {q_with_thread(own,thread)}
+    if had {members=q_put(members,q_id(before),updated.clone())} else {members=q_delete(members,q_id(before))}
+    let survives=q_survives(q_string_field(p,"mailboxKey"),action,q_string_field(p,"rawQuery"),q_true_field(p,"hasLabels"),source,updated)
+    let keep=q_true_field(p,"quiet") && q_holds(before,q_string_field(view,"selectedId"))
+    let removed=!survives && !keep
+    let out=q_parse("{}")
+    out=q_put(out,"refused",q_b(false))
+    out=q_put(out,"capability",q_s(cap))
+    out=q_put(out,"rowId",q_s(q_id(before)))
+    out=q_put(out,"before",before)
+    out=q_put(out,"updated",updated)
+    out=q_put(out,"targets",targets)
+    out=q_put(out,"change",change)
+    out=q_put(out,"removed",q_b(removed))
+    out=q_put(out,"survives",q_b(survives))
+    out=q_put(out,"keepOpen",q_b(keep))
+    out=q_put(out,"memberSummaries",members)
+    out=q_put(out,"messages",if removed {q_remove(messages,q_id(before))} else {q_replace(messages,updated)})
+    out=q_put(out,"previewMessages",if q_true_field(updated,"unread") {q_replace(previews,updated)} else {q_remove(previews,q_id(before))})
+    QAction {value:out}
+}
+
+fn q_boundary(text:str,i:u64) -> bool {
+    i==0 || !((text.byte(i-1)>=48 && text.byte(i-1)<=57) || (text.byte(i-1)>=97 && text.byte(i-1)<=122))
+}
+fn q_fuzzy(query:str,hay:str) -> i64 {
+    let needle=lower(query).replace(" ","").replace("\t","").replace("\n","")
+    let text=lower(hay)
+    if needle.is_empty() {return 1}
+    let at=try {text.find(needle)?} catch {_=>text.len()}
+    if at<text.len() {return 1000-at.to_i64()+if q_boundary(text,at) {200} else {0}}
+    let score=0i64
+    let pos=0u64
+    let last=-2i64
+    for i in 0..needle.len() {
+        let found=false
+        while pos<text.len() {
+            if text.byte(pos)==needle.byte(i) {found=true;break}
+            pos+=1
+        }
+        if !found {return 0}
+        score+=10
+        if last==pos.to_i64()-1 {score+=8}
+        if q_boundary(text,pos) {score+=12}
+        last=pos.to_i64()
+        pos+=1
+    }
+    score
+}
+
+fn q_detail(previous:std.json.Value,summary:std.json.Value) -> std.json.Value {
+    if summary is .Null {return previous.clone()}
+    if !(previous is .Object) || !(summary is .Object) {return summary.clone()}
+    let out=summary.clone()
+    if q_string_field(out,"subject")=="(no subject)" && !q_string_field(previous,"subject").is_empty() {
+        out=q_put(out,"subject",q_get(previous,"subject"))
+        if q_has(out,"subjectDirection") || q_has(previous,"subjectDirection") {
+            out=q_put(out,"subjectDirection",q_s(if resolve_subject_rtl(q_string_field(out,"subject"),"auto") {"rtl"} else {"ltr"}))
+        }
+    }
+    let from=q_get(out,"from")
+    if q_string_field(from,"name").is_empty() && q_string_field(from,"email").is_empty() && q_has(previous,"from") {out=q_put(out,"from",q_get(previous,"from"))}
+    if q_string_field(out,"snippet").is_empty() && q_has(previous,"snippet") {out=q_put(out,"snippet",q_get(previous,"snippet"))}
+    if q_get(out,"date") is .Null && !(q_get(previous,"date") is .Null) {
+        for k in ["date","time","fullTime"] {if q_has(previous,k) {out=q_put(out,k,q_get(previous,k))} else {out=q_delete(out,k)}}
+    }
+    if q_num(q_get(q_get(out,"thread"),"count"))==0 && q_num(q_get(q_get(previous,"thread"),"count"))>0 {out=q_put(out,"thread",q_get(previous,"thread"))}
+    out
+}
+
+fn q_replay_entry(row:std.json.Value,entry:std.json.Value) -> std.json.Value {
+    let d=q_get(entry,"apply")
+    if !(d is .Object) {d=entry.clone()}
+    let action=q_string_field(d,"action")
+    let thread=if q_true_field(d,"conversation") {q_thread_action(row,action)} else {q_get(d,"thread")}
+    q_label_change(row,action,q_string_field(d,"sourceLabelId"),thread)
+}
+fn q_rebase(entries:std.json.Value,token:std.json.Value) -> std.json.Value {
+    let all=q_rows(entries)
+    let at=-1i64
+    for i in 0..all.len() {if q_equal(q_get(all[i],"token"),token) {at=i.to_i64();break}}
+    if at<0 {return .Null}
+    let out:Vec<std.json.Value>=[]
+    for i in 0..at.to_u64() {out.push(all[i].clone())}
+    let summary=q_get(all[at.to_u64()],"before")
+    for i in (at.to_u64()+1)..all.len() {
+        let next=q_put(all[i],"before",summary.clone())
+        summary=q_replay_entry(summary,all[i])
+        out.push(next)
+    }
+    q_put(q_put(q_parse("{}"),"entries",q_array(out)),"summary",summary)
+}
+
+fn q_i(n:i64) -> std.json.Value {q_parse("${n}")}
+fn q_model_one(p:std.json.Value) -> RpcResult {
+    let op=q_string_field(p,"operation")
+    let args=q_rows(q_get(p,"args"))
+    let a=q_parse("null")
+    let b=q_parse("null")
+    let c=q_parse("null")
+    let d=q_parse("null")
+    let e=q_parse("null")
+    let f=q_parse("null")
+    if args.len()>0 {a=args[0].clone()}
+    if args.len()>1 {b=args[1].clone()}
+    if args.len()>2 {c=args[2].clone()}
+    if args.len()>3 {d=args[3].clone()}
+    if args.len()>4 {e=args[4].clone()}
+    if args.len()>5 {f=args[5].clone()}
+    if args.len()>100000 {return RpcResult {error:"model_too_many_rows"}}
+    for arg in args {
+        if q_rows(arg).len()>100000 {return RpcResult {error:"model_too_many_rows"}}
+    }
+    if op=="action" {
+        let result=q_action(p,p)
+        return RpcResult {result:result.value.encode(),error:result.error}
+    }
+    let out=q_parse("null")
+    if op=="fuzzyScore" {out=q_i(q_fuzzy(q_text(a),q_text(b)))}
+    else if op=="filterRows" {
+        let typed=q_text(b).trim()
+        let outrows:Vec<std.json.Value>=[]
+        let all=q_rows(a)
+        for i in 0..all.len() {
+            let row=all[i].clone()
+            if !(row is .Object) {continue}
+            let hay=std.text.join([q_string_field(row,"name"),q_string_field(row,"label"),q_string_field(row,"email")]," ")
+            let score=if typed.is_empty() {1i64} else {q_fuzzy(typed,hay)}
+            if score>0 {outrows.push(q_put(q_put(row,"sourceIndex",q_n(i)),"score",q_i(score)))}
+        }
+        if !typed.is_empty() {outrows.sort_by(|x,y| (q_get(y,"score").as_i64() ?? 0).cmp(q_get(x,"score").as_i64() ?? 0))}
+        out=q_array(outrows)
+    }
+    else if op=="railLabels" {
+        let rows:Vec<std.json.Value>=[]
+        for row in q_rows(a) {if row is .Object && !q_true_field(row,"system") {rows.push(row.clone())}}
+        rows.sort_by(|x,y| {
+            let order=std.text.cmp(lower(q_string_field(x,"name")),lower(q_string_field(y,"name")))
+            if order==.Equal {std.text.cmp(q_id(x),q_id(y))} else {order}
+        })
+        out=q_array(rows)
+    }
+    else if op=="actionScope" {out=q_s(if q_conversation(q_text(a)) {"conversation"} else {"message"})}
+    else if op=="actionCapability" {out=q_s(q_capability(q_text(a)))}
+    else if op=="labelTarget" {out=q_s(q_target(q_text(a)))}
+    else if op=="isSystemLabelId" {out=q_b(q_system(q_text(a)))}
+    else if op=="actionTargets" {out=q_targets(a,q_text(b))}
+    else if op=="labelChangesFor" {out=q_change(q_text(a),q_text(b))}
+    else if op=="threadAfterAction" {out=q_thread_action(a,q_text(b))}
+    else if op=="threadAfterMemberChange" {out=q_thread_members(a,b)}
+    else if op=="rowWithThread" {out=q_with_thread(a,b)}
+    else if op=="applyLabelChange" {out=q_label_change(a,q_text(b),q_text(c),d)}
+    else if op=="survivesAction" {out=q_b(q_survives(q_text(a),q_text(b),q_text(c),q_bool(d),q_text(e),f))}
+    else if op=="rowHoldsMember" {out=q_b(q_holds(a,q_text(b)))}
+    else if op=="rowIndexForMember" {out=q_i(q_row_index(q_rows(a),q_text(b)))}
+    else if op=="indexById" {out=q_i(q_index(q_rows(a),q_text(b)))}
+    else if op=="messageById" {
+        let ar=q_rows(a)
+        let br=q_rows(b)
+        let i=q_index(ar,q_text(c))
+        let j=q_index(br,q_text(c))
+        if i>=0 {out=ar[i.to_u64()].clone()} else if j>=0 {out=br[j.to_u64()].clone()}
+    }
+    else if op=="removeById" {out=q_remove(a,q_text(b))}
+    else if op=="replaceById" {out=q_replace(a,b)}
+    else if op=="restoreRow" {out=q_restore(a,b,c,d)}
+    else if op=="listAfterRestore" {
+        if b is .Null {out=a.clone()}
+        else if q_index(q_rows(a),q_id(b))>=0 {out=q_replace(a,b)}
+        else if q_bool(c) && !q_bool(d) {out=q_restore(a,b,e,f)}
+        else {out=a.clone()}
+    }
+    else if op=="previewAfterRestore" {
+        if q_bool(c) {
+            if q_index(q_rows(a),q_id(b))>=0 {out=q_replace(a,b)} else {out=q_restore(a,b,d,e)}
+        } else {out=q_remove(a,q_id(b))}
+    }
+    else if op=="restoreRows" {
+        out=a.clone()
+        for row in q_rows(b) {
+            if !q_contains(q_rows(c),q_s(q_id(row))) {continue}
+            if q_index(q_rows(out),q_id(row))>=0 {out=q_replace(out,row)}
+            else {out=q_restore(out,row,b,q_n(q_rows(out).len()))}
+        }
+    }
+    else if op=="detailSummary" {out=q_detail(a,b)}
+    else if op=="sameSummaries" {out=q_b(q_equal(a,b))}
+    else if op=="mergeSearchResults" {out=q_merge(a,b)}
+    else if op=="searchProgress" {
+        let live=q_merge(b,c)
+        out=q_put(q_put(q_parse("{}"),"visible",q_merge(a,live)),"live",live)
+    }
+    else if op=="settledSearchResults" || op=="searchFinish" {
+        let known=q_merge(b,c)
+        let all=q_rows(known)
+        let page:Vec<std.json.Value>=[]
+        let bytes=0u64
+        for wanted in q_rows(d) {
+            let i=q_index(all,q_text(wanted))
+            if i<0 {continue}
+            bytes+=all[i.to_u64()].encode().len()+1
+            if bytes>16777216 {return RpcResult {error:"model_output_too_large"}}
+            page.push(all[i.to_u64()].clone())
+        }
+        let settled=if q_bool(e) {q_merge(a,q_array(page))} else {q_array(page)}
+        if op=="searchFinish" {
+            let missing:Vec<std.json.Value>=[]
+            for id in q_rows(c) {if !q_text(id).is_empty() && q_index(q_rows(d),q_text(id))<0 {missing.push(id.clone())}}
+            out=q_put(q_put(q_parse("{}"),"settled",settled),"missing",q_array(missing))
+        } else {out=settled}
+    }
+    else if op=="missingSearchSummaryIds" {
+        let missing:Vec<std.json.Value>=[]
+        for id in q_rows(b) {if !q_text(id).is_empty() && q_index(q_rows(a),q_text(id))<0 {missing.push(id.clone())}}
+        out=q_array(missing)
+    }
+    else if op=="unreadCount" {
+        let n=0u64
+        for row in q_rows(a) {if q_true_field(row,"unread") {n+=1}}
+        out=q_n(n)
+    }
+    else if op=="newestDate" {
+        let newest=0i64
+        for row in q_rows(a) {let t=q_time(row);if t>newest {newest=t}}
+        out=q_i(newest)
+    }
+    else if op=="newArrivals" {
+        let arrived:Vec<std.json.Value>=[]
+        for row in q_rows(a) {
+            let t=q_time(row)
+            let floor=d.as_i64() ?? 0
+            if q_bool(c) && q_true_field(row,"unread") && q_true_field(row,"inInbox") && !q_true_field(q_get(b,q_id(row)),"") && !q_bool(q_get(b,q_id(row))) && (t==0 || t>=floor) {arrived.push(row.clone())}
+        }
+        out=q_array(arrived)
+    }
+    else if op=="withoutIntent" {
+        let kept:Vec<std.json.Value>=[]
+        for entry in q_rows(a) {if entry is .Object && !q_equal(q_get(entry,"token"),b) {kept.push(entry.clone())}}
+        out=q_array(kept)
+    }
+    else if op=="rebaseIntents" {out=q_rebase(a,b)}
+    else if op=="anyIntentRemoved" {
+        let removed=false
+        for entry in q_rows(a) {removed=removed || q_true_field(entry,"removed")}
+        out=q_b(removed)
+    }
+    else if op=="intentsWith" {
+        let entries=q_rows(q_get(a,q_text(b)))
+        entries.push(c.clone())
+        out=q_put(a,q_text(b),q_array(entries))
+    }
+    else if op=="intentsSettled" {
+        let held=q_get(a,q_text(b))
+        let outcome=if q_bool(d) {q_rebase(held,c)} else {q_parse("null")}
+        if outcome is .Null {
+            let kept:Vec<std.json.Value>=[]
+            for entry in q_rows(held) {if !q_equal(q_get(entry,"token"),c) {kept.push(entry.clone())}}
+            outcome=q_put(q_put(q_parse("{}"),"entries",q_array(kept)),"summary",e)
+        }
+        out=if q_rows(q_get(outcome,"entries")).is_empty() {q_delete(a,q_text(b))} else {q_put(a,q_text(b),q_get(outcome,"entries"))}
+        out=q_put(q_put(q_parse("{}"),"intents",out),"outcome",outcome)
+    }
+    else if op=="settledListsHeld" {
+        let held=q_get(a,q_text(b))
+        let entry=q_put(q_put(q_put(q_parse("{}"),"messages",if held is .Object {q_get(held,"messages")} else {c}),
+            "previews",if held is .Object {q_get(held,"previews")} else {d}),"pending",q_n(q_num(q_get(held,"pending"))+1))
+        out=q_put(a,q_text(b),entry)
+    }
+    else if op=="settledListsReleased" {
+        let held=q_get(a,q_text(b))
+        out=if held is .Object {
+            let n=q_num(q_get(held,"pending"))
+            if n<=1 {q_delete(a,q_text(b))} else {q_put(a,q_text(b),q_put(held,"pending",q_n(n-1)))}
+        } else {a.clone()}
+    }
+    else {return RpcResult {error:"model_operation_unsupported"}}
+    RpcResult {result:out.encode()}
+}
+
+fn q_model_apply(p:std.json.Value) -> RpcResult {
+    if q_string_field(p,"operation")!="batch" {return q_model_one(p)}
+    let calls=q_rows(q_get(p,"calls"))
+    if calls.len()>128 {return RpcResult {error:"model_batch_invalid"}}
+    let out:Vec<std.json.Value>=[]
+    for call in calls {
+        if q_string_field(call,"operation")=="batch" {return RpcResult {error:"model_batch_invalid"}}
+        let result=q_model_one(call)
+        if !result.error.is_empty() {return result}
+        out.push(q_parse(result.result))
+    }
+    RpcResult {result:q_array(out).encode()}
+}

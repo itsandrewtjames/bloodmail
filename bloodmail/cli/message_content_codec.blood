@@ -1,0 +1,157 @@
+namespace mailcli
+
+fn mc_word(data:[u8],index:u64,little:bool) -> u32 {
+    let first=data[index].to_u32()
+    let second=data[index+1].to_u32()
+    if little {first+second*256} else {first*256+second}
+}
+
+fn mc_utf16(data:[u8],little:bool) -> str {
+    let result=""
+    let index=0u64
+    let le=little
+    if data.len()>=2 {
+        let mark=mc_word(data,0,false)
+        if mark==0xfeff || mark==0xfffe {index=2;le=mark==0xfffe}
+    }
+    while index+1<data.len() {
+        let value=mc_word(data,index,le)
+        index+=2
+        if value>=0xd800 && value<=0xdbff && index+1<data.len() {
+            let low=mc_word(data,index,le)
+            if low>=0xdc00 && low<=0xdfff {
+                value=0x10000+(value-0xd800)*1024+(low-0xdc00)
+                index+=2
+            }
+        }
+        if value>=0xd800 && value<=0xdfff {value=0xfffd}
+        result.push(std.text.from_scalar(value))
+    }
+    if index<data.len() {result.push("�")}
+    result
+}
+
+// The byte range 80–9F includes smart punctuation in Windows mail.
+fn mc_legacy(data:[u8],charset:str) -> Option<str> {
+    let label=std.text.ascii_lower_str(charset.trim().clone())
+    if label=="utf-16" || label=="utf-16be" || label=="utf-16le" {return .Some(mc_utf16(data,label=="utf-16le"))}
+    let western=label=="windows-1252" || label=="cp1252" || label=="latin1" || label=="iso-8859-1" || label=="iso8859-1"
+    let cyrillic=label=="windows-1251" || label=="cp1251"
+    let latin9=label=="iso-8859-15"
+    if !western && !cyrillic && !latin9 {return .None}
+    let cp1252=[0x20acu32,0xfffd,0x201a,0x0192,0x201e,0x2026,0x2020,0x2021,0x02c6,0x2030,0x0160,0x2039,0x0152,0xfffd,0x017d,0xfffd,
+        0xfffd,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,0x02dc,0x2122,0x0161,0x203a,0x0153,0xfffd,0x017e,0x0178]
+    let cp1251=[0x0402u32,0x0403,0x201a,0x0453,0x201e,0x2026,0x2020,0x2021,0x20ac,0x2030,0x0409,0x2039,0x040a,0x040c,0x040b,0x040f,
+        0x0452,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,0xfffd,0x2122,0x0459,0x203a,0x045a,0x045c,0x045b,0x045f,
+        0x00a0,0x040e,0x045e,0x0408,0x00a4,0x0490,0x00a6,0x00a7,0x0401,0x00a9,0x0404,0x00ab,0x00ac,0x00ad,0x00ae,0x0407,
+        0x00b0,0x00b1,0x0406,0x0456,0x0491,0x00b5,0x00b6,0x00b7,0x0451,0x2116,0x0454,0x00bb,0x0458,0x0405,0x0455,0x0457]
+    let out=std.bytes.Bytes.new()
+    for b in data {
+        if b<128 {out.push_byte(b);continue}
+        let value=b.to_u32()
+        if western && b<160 {value=cp1252[b.to_u64()-128]}
+        if cyrillic {value=if b<192 {cp1251[b.to_u64()-128]} else {0x410+value-192}}
+        if latin9 {
+            value=match b {
+                164=>0x20ac, 166=>0x0160, 168=>0x0161, 180=>0x017d
+                184=>0x017e, 188=>0x0152, 189=>0x0153, 190=>0x0178, _=>value
+            }
+        }
+        out.push_bytes(std.bytes.of_str(std.text.from_scalar(value)))
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+
+fn mc_b64(s:str) -> Vec<u8> {
+    let out=std.bytes.Bytes.new()
+    let acc=0u32
+    let bits=0u32
+    for i in 0..s.len() {
+        let b=s.byte(i)
+        let n=if b>=65 && b<=90 {(b-65).to_u32()}
+            else if b>=97 && b<=122 {(b-97+26).to_u32()}
+            else if b>=48 && b<=57 {(b-48+52).to_u32()}
+            else if b==43 || b==45 {62u32} else if b==47 || b==95 {63u32} else {continue}
+        acc=(acc<<6)|n
+        bits+=6
+        if bits>=8 {
+            bits-=8
+            out.push_byte(((acc>>bits)&255).to_u8())
+            acc=acc & ((1u32<<bits)-1)
+        }
+    }
+    out.into_vec()
+}
+
+fn mc_hex(b:u8) -> u64 {
+    if b>=48 && b<=57 {(b-48).to_u64()} else if b>=65 && b<=70 {(b-55).to_u64()}
+    else if b>=97 && b<=102 {(b-87).to_u64()} else {256}
+}
+
+fn mc_qword(s:str) -> Vec<u8> {
+    let out=std.bytes.Bytes.new()
+    let i=0u64
+    while i<s.len() {
+        let b=s.byte(i)
+        if b==61 && i+2<s.len() {
+            let hi=mc_hex(s.byte(i+1))
+            let lo=mc_hex(s.byte(i+2))
+            if hi<16 && lo<16 {out.push_byte((hi*16+lo).to_u8());i+=3;continue}
+        }
+        out.push_byte(if b==95 {32} else {b})
+        i+=1
+    }
+    out.into_vec()
+}
+
+fn mc_decode_bytes(bytes:[u8],charset:str) -> str {
+    let label=std.text.ascii_lower_str(charset.trim().clone())
+    if std.bytes.is_valid_utf8(bytes) && (label.is_empty() || label.starts_with("iso-8859") ||
+        label.starts_with("windows-125") || label.starts_with("cp125") || label=="latin1" || label=="us-ascii") {
+        return try {std.bytes.to_str(bytes)?} catch {_=>""}
+    }
+    if mc_legacy(bytes,label) is .Some(decoded) {return decoded.clone()}
+    let out=""
+    let i=0u64
+    while i<bytes.len {
+        let b=bytes[i]
+        let n=if b<128 {1u64} else if b>=194 && b<224 {2u64}
+            else if b>=224 && b<240 {3u64} else if b>=240 && b<245 {4u64} else {0u64}
+        if n>0 && i+n<=bytes.len && std.bytes.is_valid_utf8_range(bytes,i,i+n) {
+            let part=try {std.bytes.to_str(bytes[i..i+n])?} catch {_=>""}
+            out.push(part);i+=n
+        } else {out.push(std.text.from_scalar(b.to_u32()));i+=1}
+    }
+    out
+}
+
+fn mc_find(s:str,needle:str,start:u64) -> u64 {
+    if start>s.len() {return s.len()}
+    try {s.find_from(needle,start)?} catch {_=>s.len()}
+}
+
+fn mc_decode_words(s:str) -> str {
+    let out=""
+    let at=0u64
+    let previous=false
+    while at<s.len() {
+        let start=mc_find(s,"=?",at)
+        if start==s.len() {out.push(s[at..]);break}
+        let q1=mc_find(s,"?",start+2)
+        let q2=if q1<s.len() {mc_find(s,"?",q1+1)} else {s.len()}
+        let end=if q2<s.len() {mc_find(s,"?=",q2+1)} else {s.len()}
+        if end==s.len() {out.push(s[at..]);break}
+        let enc=std.text.ascii_lower_str(s[q1+1..q2].clone())
+        let data=s[q2+1..end].clone()
+        if enc=="b" || enc=="q" {
+            let prefix=s[at..start].clone()
+            if !previous || !prefix.trim().is_empty() {out.push(prefix)}
+            let decoded=if enc=="b" {mc_b64(data)} else {mc_qword(data)}
+            out.push(mc_decode_bytes(decoded.view_of(),s[start+2..q1].clone()))
+            at=end+2
+            previous=true
+        } else {out.push(s[at..start+2]);at=start+2;previous=false}
+    }
+    out
+}

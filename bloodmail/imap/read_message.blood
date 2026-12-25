@@ -1,0 +1,16 @@
+namespace bloodmail_imap
+
+fn read_message_command(id:str) -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
+    let .Some(remote)=remote_id(id) else {return 2}
+    let .Some(folder)=quoted_imap(remote.folder) else {return 2}
+    let handle=imap_from_settings()
+    if handle==0 {return failure("Cannot connect to mailbox.")}
+    defer Transport.close(handle)
+    let .Some(selection)=imap_request(handle,"EXAMINE ${folder}") else {return failure("Cannot open mailbox.")}
+    if (uid_validity(selection) ?? 0)!=remote.validity {return failure("Message identity changed.")}
+    let key=if lower(remote.folder)=="drafts" {"Drafts"} else {""}
+    let .Some(message)=imap_fetch(handle,remote.uid,remote.validity,remote.folder,key) else {return failure("Cannot read message.")}
+    if message.id!=id {return failure("Message identity changed.")}
+    output(std.json.encode(message))
+    0
+}

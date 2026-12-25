@@ -1,0 +1,215 @@
+namespace mailcli
+
+const MC_ATTACHMENT_MAX:u64 = 20971520
+
+fn mc_base64_strict(raw:str) -> Option<Vec<u8>> {
+    if raw.len()>27963196 {return .None}
+    let clean=""
+    for i in 0..raw.len() {
+        let b=raw.byte(i)
+        if b==32 || b==9 || b==10 || b==13 {continue}
+        if b==45 {clean.push("+")}
+        else if b==95 {clean.push("/")}
+        else if (b>=65 && b<=90) || (b>=97 && b<=122) || (b>=48 && b<=57) || b==43 || b==47 || b==61 {
+            clean.push(raw[i..i+1])
+        } else {return .None}
+    }
+    if clean.len()%4==1 || (clean.contains("=") && clean.len()%4!=0) {return .None}
+    while clean.len()%4!=0 {clean.push("=")}
+    try {.Some(std.enc.base64_decode_vec(std.bytes.of_str(clean),.Standard)?)} catch {_=>.None}
+}
+
+fn mc_raster(bytes:[u8]) -> str {
+    if bytes.len>=8 && bytes[0]==137 && bytes[1]==80 && bytes[2]==78 && bytes[3]==71 &&
+        bytes[4]==13 && bytes[5]==10 && bytes[6]==26 && bytes[7]==10 {"image/png"}
+    else if bytes.len>=3 && bytes[0]==255 && bytes[1]==216 && bytes[2]==255 {"image/jpeg"}
+    else if bytes.len>=6 && (std.text.from_utf8_lossy(bytes[0..6])=="GIF87a" ||
+        std.text.from_utf8_lossy(bytes[0..6])=="GIF89a") {"image/gif"}
+    else if bytes.len>=12 && std.text.from_utf8_lossy(bytes[0..4])=="RIFF" &&
+        std.text.from_utf8_lossy(bytes[8..12])=="WEBP" {"image/webp"}
+    else if bytes.len>=2 && bytes[0]==66 && bytes[1]==77 {"image/bmp"}
+    else {""}
+}
+
+fn mc_attachment_part(part:std.json.Value,wanted:str,depth:u64,mut budget:u64) -> Option<str> {
+    if depth>12 || budget==0 {return .None}
+    budget-=1
+    let body=mc_field(part,"body")
+    if mc_text(body,"attachmentId")==wanted {
+        let data=mc_text(body,"data")
+        return if data.is_empty() {.None} else {.Some(data)}
+    }
+    let children=mc_field(part,"parts")
+    if children is .List {items} {
+        for i in 0..items.len() {
+            if mc_attachment_part(items[i].clone(),wanted,depth+1,mut budget) is .Some(data) {return .Some(data)}
+        }
+    }
+    .None
+}
+
+fn mc_image_result(bytes:Vec<u8>) -> RpcResult {
+    let mime=mc_raster(bytes.view_of())
+    if mime.is_empty() || bytes.len()>16777216 {return RpcResult {error:"public_image_refused"}}
+    let data=std.enc.base64_str(bytes.view_of(),.Standard)
+    RpcResult {result:"{\"data\":${std.json.encode("data:${mime};base64,${data}")}}"}
+}
+
+fn mc_attachment_image(params:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random} {
+    if !params.is_object() {return RpcResult {error:"invalid_params"}}
+    if mc_has(params,"data") {
+        if params.len()!=1 {return RpcResult {error:"invalid_params"}}
+        let .Some(raw)=mc_field(params,"data").as_str() else {return RpcResult {error:"invalid_params"}}
+        if raw.len()>27963196 {return RpcResult {error:"attachment_too_large"}}
+        let .Some(bytes)=mc_base64_strict(raw) else {return RpcResult {error:"attachment_data_invalid"}}
+        if bytes.len()>MC_ATTACHMENT_MAX {return RpcResult {error:"attachment_too_large"}}
+        return mc_image_result(bytes)
+    }
+    if params.len()!=3 {return RpcResult {error:"invalid_params"}}
+    let .Some(account)=rpc_cache_field_string(params,"accountId") else {return RpcResult {error:"invalid_params"}}
+    let .Some(id)=rpc_cache_field_string(params,"id") else {return RpcResult {error:"invalid_params"}}
+    let .Some(wanted)=rpc_cache_field_string(params,"attachmentId") else {return RpcResult {error:"invalid_params"}}
+    let cached=rpc_cache("cache.resourceRead", "{\"accountId\":${std.json.encode(account)},\"id\":${std.json.encode(id)}}")
+    if !cached.error.is_empty() {return cached}
+    let resource=rpc_parse(cached.result) ?? .Null
+    if resource.is_null() {return RpcResult {error:"attachment_image_unavailable"}}
+    let budget=4096u64
+    let .Some(data)=mc_attachment_part(mc_field(resource,"payload"),wanted,0,mut budget) else {
+        return RpcResult {error:"attachment_image_unavailable"}
+    }
+    if data.len()>22369628 {return RpcResult {error:"attachment_image_unavailable"}}
+    mc_image_result(mc_b64(data))
+}
+
+fn mc_safe_filename(raw:str) -> str {
+    let path=raw.replace("\\","/")
+    let name=path.split("/")[path.split("/").len()-1].trim().clone()
+    let out=""
+    for i in 0..name.len() {
+        let b=name.byte(i)
+        if b<32 || b==127 {out.push("_")}
+        else if b<128 {out.push(name[i..i+1])}
+        else if b>=192 {
+            let end=i+1
+            while end<name.len() && !name.is_char_boundary(end) {end+=1}
+            if out.len()+end-i<=240 {out.push(name[i..end])}
+        }
+        if out.len()>=240 {break}
+    }
+    if out.is_empty() || out=="." || out==".." {"attachment"} else {out}
+}
+
+fn mc_path_clean(raw:str) -> bool {
+    if !raw.starts_with("/") || raw.contains("/../") || raw.ends_with("/..") || raw.contains("/./") {return false}
+    for i in 0..raw.len() {if raw.byte(i)<32 || raw.byte(i)==127 {return false}}
+    true
+}
+
+fn mc_read_attachment(params:std.json.Value) -> RpcResult needs {std.sys.Fs} {
+    let .Some(path)=mc_field(params,"path").as_str() else {return RpcResult {error:"invalid_params"}}
+    if !mc_path_clean(path) {return RpcResult {error:"attachment_path_invalid"}}
+    let st=try {std.sys.Fs.lstat(path)?} catch {_=>return RpcResult {error:"attachment_unreadable"}}
+    if st.kind!=.File {return RpcResult {error:"attachment_not_regular"}}
+    if st.len>MC_ATTACHMENT_MAX {return RpcResult {error:"attachment_too_large"}}
+    let bytes=try {std.sys.Fs.read_regular_bounded_nofollow(path,MC_ATTACHMENT_MAX)?.into_vec()} catch {
+        _=>return RpcResult {error:"attachment_unreadable"}
+    }
+    let mime=mc_raster(bytes.view_of())
+    let lower=std.text.ascii_lower_str(path.clone())
+    let mime=if !mime.is_empty() {mime} else if bytes.len()>=5 &&
+        std.text.from_utf8_lossy(bytes.view_of()[0..5])=="%PDF-" {"application/pdf"}
+        else if lower.ends_with(".txt") && std.bytes.is_valid_utf8(bytes.view_of()) {"text/plain"}
+        else {"application/octet-stream"}
+    let data=std.enc.base64_str(bytes.view_of(),.Standard)
+    RpcResult {result:"{\"ok\":true,\"filename\":${std.json.encode(mc_safe_filename(path))},\"path\":${std.json.encode(path)},\"mimeType\":${std.json.encode(mime)},\"size\":${bytes.len()},\"data\":${std.json.encode(data)}}"}
+}
+
+fn mc_open_allowed(name:str,bytes:[u8]) -> bool {
+    let mime=mc_raster(bytes)
+    let lower=std.text.ascii_lower_str(name.clone())
+    // Desktop opening is restricted to a raster with a matching extension.
+    (mime=="image/png" && lower.ends_with(".png")) ||
+    (mime=="image/jpeg" && (lower.ends_with(".jpg") || lower.ends_with(".jpeg"))) ||
+    (mime=="image/gif" && lower.ends_with(".gif")) ||
+    (mime=="image/webp" && lower.ends_with(".webp")) ||
+    (mime=="image/bmp" && lower.ends_with(".bmp"))
+}
+
+fn mc_store_attachment(params:std.json.Value,bytes:Vec<u8>) -> RpcResult needs {std.sys.Fs,std.sys.Env} {
+    if bytes.len()>MC_ATTACHMENT_MAX {return RpcResult {error:"attachment_too_large"}}
+    let .Some(raw)=mc_field(params,"filename").as_str() else {return RpcResult {error:"invalid_params"}}
+    let name=mc_safe_filename(raw)
+    let opening=mc_field(params,"open").as_bool() ?? false
+    if opening && !mc_open_allowed(name,bytes.view_of()) {return RpcResult {error:"attachment_open_refused"}}
+    let base=if opening {
+        let .Some(dir)=std.sys.Env.var("XDG_RUNTIME_DIR") else {return RpcResult {error:"attachment_write_failed"}}
+        if !mc_path_clean(dir) {return RpcResult {error:"attachment_write_failed"}}
+        "${dir}/bloodmail-rpc-attachments"
+    } else if std.sys.Env.var("XDG_DOWNLOAD_DIR") is .Some(dir) && mc_path_clean(dir) {dir}
+      else if std.sys.Env.var("HOME") is .Some(home) && mc_path_clean(home) {"${home}/Downloads"}
+      else {return RpcResult {error:"attachment_write_failed"}}
+    if opening {
+        if rpc_cache_kind(base)==0 {let _=try {std.sys.Fs.create_dir_mode(base,448u32)?;true} catch {_=>false}}
+        let st=try {std.sys.Fs.lstat(base)?} catch {_=>return RpcResult {error:"attachment_write_failed"}}
+        if st.kind!=.Dir || (st.mode & 63u16)!=0u16 {return RpcResult {error:"attachment_write_failed"}}
+    } else {
+        let _=try {std.sys.Fs.make_dir_all(base)?;true} catch {_=>false}
+        if rpc_cache_kind(base)!=2 {return RpcResult {error:"attachment_write_failed"}}
+    }
+    let attempt=0u64
+    while attempt<1000 {
+        let candidate=if attempt==0 {name.clone()} else {"${name} (${attempt})"}
+        let path=std.path.join(base,candidate)
+        let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNew,384u32)?}
+            catch {_=>{attempt+=1;continue}}
+        let wrote=try {std.sys.Fs.write_all(fd,bytes.view_of())?;true} catch {_=>false}
+        std.sys.Fs.close_quiet(move fd)
+        if !wrote {
+            let _=try {std.sys.Fs.remove(path)?;true} catch {_=>false}
+            return RpcResult {error:"attachment_write_failed"}
+        }
+        return RpcResult {result:"{\"ok\":true,\"path\":${std.json.encode(path)},\"open\":${opening}}"}
+    }
+    RpcResult {error:"attachment_write_failed"}
+}
+
+fn mc_staged_name(name:str) -> bool {
+    let lower=std.text.ascii_lower_str(name.clone())
+    let ext=lower.split(".")
+    if ext.len()!=2 || (ext[1]!="png" && ext[1]!="jpg" && ext[1]!="webp" && ext[1]!="gif" && ext[1]!="bmp" && ext[1]!="pdf") {return false}
+    let p=ext[0].split("-")
+    if p.len()!=4 || (p[0]!="screenshot" && p[0]!="paste") || p[1].len()!=8 || p[2].len()!=6 || p[3].is_empty() {return false}
+    for i in 1..4 {for j in 0..p[i].len() {if p[i].byte(j)<48 || p[i].byte(j)>57 {return false}}}
+    true
+}
+
+fn mc_forget_attachment(params:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env} {
+    let .Some(path)=mc_field(params,"path").as_str() else {return RpcResult {error:"invalid_params"}}
+    let .Some(base)=std.sys.Env.var("XDG_RUNTIME_DIR") else {return RpcResult {error:"attachment_not_owned"}}
+    let dir="${base}/bloodmail-rpc-attachments"
+    if !mc_path_clean(path) || !mc_path_clean(dir) {return RpcResult {error:"attachment_not_owned"}}
+    let prefix="${dir}/"
+    if !path.starts_with(prefix) {return RpcResult {error:"attachment_not_owned"}}
+    let name=path[prefix.len()..].clone()
+    if name.contains("/") || !mc_staged_name(name) {return RpcResult {error:"attachment_not_owned"}}
+    if rpc_cache_kind(dir)==0 {return RpcResult {result:"{\"ok\":true}"}}
+    if rpc_cache_kind(dir)!=2 || rpc_cache_kind(path)>1 {return RpcResult {error:"attachment_not_owned"}}
+    if rpc_cache_kind(path)==1 {
+        let ok=try {std.sys.Fs.remove(path)?;true} catch {_=>false}
+        if !ok {return RpcResult {error:"attachment_not_owned"}}
+    }
+    RpcResult {result:"{\"ok\":true}"}
+}
+
+fn rpc_attachment(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random} {
+    let .Some(p)=rpc_parse(params) else {return RpcResult {error:"invalid_params"}}
+    if method=="attachment.image" {return mc_attachment_image(p)}
+    if method=="attachment.read" {return mc_read_attachment(p)}
+    if method=="attachment.forget" {return mc_forget_attachment(p)}
+    if method=="attachment.store" {
+        let .Some(data)=mc_field(p,"data").as_str() else {return RpcResult {error:"invalid_params"}}
+        let .Some(bytes)=mc_base64_strict(data) else {return RpcResult {error:"attachment_data_invalid"}}
+        return mc_store_attachment(p,bytes)
+    }
+    RpcResult {error:"unknown_method"}
+}

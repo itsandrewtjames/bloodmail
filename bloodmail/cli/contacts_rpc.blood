@@ -1,0 +1,55 @@
+namespace mailcli
+
+// Resolve public account identifiers only against installed, enabled profiles.
+// A caller cannot supply a path, a credential, or an alternative server.
+fn rpc_profile(id:str) -> Option<Account> needs {std.sys.Fs,std.sys.Env} {
+    let .Some(path)=default_cache() else {return .None}
+    let .Some(registry)=cli_accounts(Cache {messages:[]},path) else {return .None}
+    let .Some(key)=resolve_registered_account(registry,id) else {return .None}
+    for a in registry.accounts {
+        if a.id==key && !a.pending && lower(account_public_id(a))==lower(id) {return .Some(a.clone())}
+    }
+    .None
+}
+
+fn rpc_contacts(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let p=q_parse(params)
+    let id=q_str(q_get(p,"accountId"))
+    let google=method=="contacts.google"
+    let op=q_str(q_get(p,"operation"))
+    let server=q_str(q_get(p,"server"))
+    let consent=q_has(p,"server")
+    let invalid=RpcResult {error:"invalid_params"}
+    if google {
+        if p.len()!=1 || !email_valid(id) || id.contains(":") {return invalid.clone()}
+    } else {
+        if !id.starts_with("imap:") || !email_valid(id[5..id.len()].clone()) ||
+            (op!="read" && op!="refresh" && op!="forget") || p.len()!=(if consent {3u64} else {2u64}) ||
+            (consent && (op!="refresh" || server.is_empty() || !safe_arg(server,253))) {return invalid.clone()}
+    }
+    let .Some(a)=rpc_profile(id) else {
+        if google {return RpcResult {error:"auth_account_missing"}}
+        if op=="refresh" {return RpcResult {error:"contacts_provider_unsupported"}}
+        return RpcResult {result:"{\"enabled\":false}"}
+    }
+    let unavailable=RpcResult {error:"contacts_unavailable"}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return unavailable.clone()}
+    if !root.starts_with("/") {return unavailable.clone()}
+    let worker=if google {"contacts/google"} else {"contacts/carddav"}
+    let cmd=std.sys.command(std.path.join(root,worker))
+    if google {
+        std.sys.arg(mut cmd,"suggest")
+        std.sys.arg(mut cmd,a.email.clone())
+    } else {
+        std.sys.arg(mut cmd,if op=="refresh" {"sync"} else {op.clone()})
+        std.sys.arg(mut cmd,a.id.clone())
+        if op=="refresh" {std.sys.arg(mut cmd,server.clone())}
+    }
+    std.sys.timeout(mut cmd,200000000000)
+    let reply=try {std.sys.run_bytes(cmd,8388608)?} catch {_=>return unavailable.clone()}
+    if reply.truncated || reply.timed_out || !(reply.status is .Code {code:0}) {return unavailable.clone()}
+    let raw=try {std.bytes.to_str(reply.stdout)?.clone()} catch {_=>return unavailable.clone()}
+    let .Some(data)=rpc_parse(raw) else {return unavailable.clone()}
+    if !data.is_object() {return unavailable.clone()}
+    RpcResult {result:data.encode()}
+}

@@ -1,0 +1,332 @@
+namespace mailcli
+
+struct QIntentStep {view:std.json.Value,outcome:std.json.Value,error:str=""}
+
+fn q_intent_field(p:std.json.Value,key:str) -> str {
+    let v=q_get(p,key)
+    let s=q_str(v)
+    if !rpc_cache_identity(s) {return ""}
+    s
+}
+fn q_intent_descriptor(p:std.json.Value) -> std.json.Value {
+    let out=q_parse("{}")
+    for k in ["action","quiet","memberOnly","oneMessage","mailboxKey","rawQuery","hasLabels","sourceLabelId","capabilities","opaqueQuery"] {
+        out=q_put(out,k,q_get(p,k))
+    }
+    out=q_put(out,"readerThread",q_get(q_get(p,"view"),"selectedThread"))
+    if q_true_field(p,"allRead") {out=q_put(out,"action",q_s("markRead"))}
+    out
+}
+fn q_intent_select(view:std.json.Value,source:std.json.Value) -> std.json.Value {
+    if !q_has(source,"selectedId") {return view.clone()}
+    let wanted=q_get(source,"selectedId")
+    if q_equal(q_get(view,"selectedId"),wanted) {return view.clone()}
+    let out=q_put(view,"selectedId",wanted.clone())
+    let detail=q_parse("null")
+    if !q_text(wanted).is_empty() {
+        detail=q_get(source,"selectedMessage")
+        if !(detail is .Object) {
+            let messages=q_rows(q_get(view,"messages"))
+            let previews=q_rows(q_get(view,"previewMessages"))
+            let i=q_row_index(messages,q_text(wanted))
+            let j=q_row_index(previews,q_text(wanted))
+            detail=if i>=0 {messages[i.to_u64()].clone()} else if j>=0 {previews[j.to_u64()].clone()}
+                else {q_get(q_get(view,"memberSummaries"),q_text(wanted))}
+        }
+        let messages=q_rows(q_get(view,"messages"))
+        let previews=q_rows(q_get(view,"previewMessages"))
+        let i=q_row_index(messages,q_text(wanted))
+        let j=q_row_index(previews,q_text(wanted))
+        let summary=if i>=0 {messages[i.to_u64()].clone()} else if j>=0 {previews[j.to_u64()].clone()}
+            else {q_get(q_get(view,"memberSummaries"),q_text(wanted))}
+        if detail is .Object && summary is .Object {
+            for k in ["labelIds","unread","starred","inInbox","inTrash","inSpam","isSent","isDraft","thread"] {
+                if q_has(summary,k) {detail=q_put(detail,k,q_get(summary,k))}
+            }
+        }
+    }
+    q_put(out,"selectedMessage",detail)
+}
+
+fn q_intent_step(view:std.json.Value,desc:std.json.Value,id:str) -> QIntentStep {
+    let p=q_put(q_put(desc,"operation",q_s("action")),"messageId",q_s(id))
+    let action=q_string_field(desc,"action")
+    let action_result=q_action(p,view)
+    if action_result.error=="model_message_missing" {
+        let change=q_change(action,q_string_field(desc,"sourceLabelId"))
+        let thread=q_get(desc,"readerThread")
+        if change is .Null || !q_contains(q_rows(q_get(thread,"memberIds")),q_s(id)) {
+            return QIntentStep {view:view.clone(),outcome:.Null,error:"model_message_missing"}
+        }
+        let out=view.clone()
+        let members=q_get(out,"memberSummaries")
+        let held=q_get(members,id)
+        if held is .Object {out=q_put(out,"memberSummaries",q_put(members,id,q_label_change(held,action,"",.Null)))}
+        let selected=q_get(out,"selectedMessage")
+        if q_string_field(out,"selectedId")==id && selected is .Object {
+            out=q_put(out,"selectedMessage",q_label_change(selected,action,"",.Null))
+        }
+        let result=q_put(q_put(q_put(q_parse("{}"),"rowId",q_s(id)),"targets",q_array([q_s(id)])),"detached",q_b(true))
+        return QIntentStep {view:out,outcome:result}
+    }
+    if !action_result.error.is_empty() {return QIntentStep {view:view.clone(),outcome:.Null,error:action_result.error.clone()}}
+    let result=action_result.value
+    if q_true_field(result,"refused") {return QIntentStep {view:view.clone(),outcome:result}}
+    let out=view.clone()
+    let row=q_get(result,"rowId")
+    let updated=q_get(result,"updated")
+    out=q_put(out,"messages",q_get(result,"messages"))
+    out=q_put(out,"previewMessages",q_get(result,"previewMessages"))
+    out=q_put(out,"memberSummaries",q_get(result,"memberSummaries"))
+    let count=q_num(q_get(view,"inboxUnread"))
+    let before=q_true_field(q_get(result,"before"),"unread")
+    let unread=q_true_field(updated,"unread")
+    if action=="markRead" && before && !unread {out=q_put(out,"inboxUnread",q_n(if count>0 {count-1} else {0}))}
+    if action=="markUnread" && !before && unread {out=q_put(out,"inboxUnread",q_n(count+1))}
+    let selected=q_string_field(view,"selectedId")
+    if q_holds(q_get(result,"before"),selected) {
+        if q_true_field(result,"removed") {
+            out=q_put(q_put(out,"selectedId",q_s("")),"selectedMessage",.Null)
+        } else if q_text(row)==selected && q_get(view,"selectedMessage") is .Object {
+            out=q_put(out,"selectedMessage",q_label_change(q_get(view,"selectedMessage"),action,q_string_field(desc,"sourceLabelId"),q_get(updated,"thread")))
+        } else if q_contains(q_rows(q_get(result,"targets")),q_s(selected)) && q_get(view,"selectedMessage") is .Object {
+            out=q_put(out,"selectedMessage",q_label_change(q_get(view,"selectedMessage"),action,q_string_field(desc,"sourceLabelId"),.Null))
+        }
+    }
+    QIntentStep {view:out,outcome:result}
+}
+
+fn q_intent_replay(data:std.json.Value) -> QIntentStep {
+    let view=q_get(data,"base")
+    for edit in q_rows(q_get(data,"edits")) {
+        let desc=q_get(edit,"descriptor")
+        for item in q_rows(q_get(edit,"items")) {
+            if q_true_field(item,"failed") {continue}
+            let step=q_intent_step(view,desc,q_string_field(item,"id"))
+            if step.error=="model_message_missing" {continue}
+            if !step.error.is_empty() {return step}
+            view=step.view
+        }
+    }
+    QIntentStep {view,outcome:.Null}
+}
+fn q_intent_index(state:QueryState,account:str,query:str) -> i64 {
+    for i in 0..state.intents.len() {
+        if state.intents[i].account==account && state.intents[i].query==query {return i.to_i64()}
+    }
+    -1
+}
+fn q_intent_generation(state:QueryState,account:str) -> i64 {
+    for i in 0..state.generations.len() {if state.generations[i].account==account {return i.to_i64()}}
+    -1
+}
+fn q_intent_edit_index(edits:Vec<std.json.Value>,token:u64) -> i64 {
+    for i in 0..edits.len() {if q_num(q_get(edits[i],"token"))==token {return i.to_i64()}}
+    -1
+}
+fn q_intent_commit(mut state:QueryState,account:str,query:str,generation:u64,data:std.json.Value) -> bool {
+    let view=q_get(data,"view")
+    let base=q_get(data,"base")
+    if view.encode().len()>4194304 || base.encode().len()>4194304 {return false}
+    let index=q_intent_index(state,account,query)
+    let total=data.encode().len()
+    let other=0u64
+    for c in state.intents {
+        if c.account!=account || c.query!=query {other+=c.data.encode().len()}
+    }
+    if total+other>33554432 {return false}
+    let entry=QIntentContext {account:account.clone(),query:query.clone(),generation,data:data.clone()}
+    if index>=0 {state.intents[index.to_u64()]=entry} else {state.intents.push(entry)}
+    true
+}
+fn q_intent_gen_set(mut state:QueryState,account:str,generation:u64) {
+    let i=q_intent_generation(state,account)
+    if i>=0 {state.generations[i.to_u64()].generation=generation}
+    else {state.generations.push(QIntentGeneration {account:account.clone(),generation})}
+}
+fn q_intent_remove(mut state:QueryState,index:u64) {
+    let _=state.intents.remove(index) ?? QIntentContext {data:.Null}
+}
+fn q_intent(mut state:QueryState,p:std.json.Value) -> RpcResult {
+    let account=q_intent_field(p,"accountId")
+    if account.is_empty() {return RpcResult {error:"intent_invalid"}}
+    let op=q_string_field(p,"operation")
+    let gi=q_intent_generation(state,account)
+    let oldgen=if gi>=0 {state.generations[gi.to_u64()].generation} else {0u64}
+    if op=="reset" {
+        if gi<0 && state.generations.len()>=1024 {return RpcResult {error:"intent_limit"}}
+        let generation=oldgen+1
+        let i=state.intents.len()
+        while i>0 {i-=1;if state.intents[i].account==account {q_intent_remove(mut state,i)}}
+        q_intent_gen_set(mut state,account,generation)
+        return RpcResult {result:"{\"generation\":${generation},\"cleared\":true}"}
+    }
+    let .Some(generation)=q_get(p,"generation").as_u64() else {return RpcResult {error:"intent_invalid"}}
+    if op=="clear" {
+        if generation!=oldgen {return RpcResult {error:"intent_stale"}}
+        let query=q_get(p,"query").as_str()
+        let i=state.intents.len()
+        while i>0 {
+            i-=1
+            if state.intents[i].account==account && (query is .None || query==.Some(state.intents[i].query.clone())) {q_intent_remove(mut state,i)}
+        }
+        return RpcResult {result:"{\"cleared\":true,\"generation\":${generation}}"}
+    }
+    let query=q_intent_field(p,"query")
+    if query.is_empty() {return RpcResult {error:"intent_invalid"}}
+    if gi>=0 && generation!=oldgen {return RpcResult {error:"intent_stale"}}
+    let index=q_intent_index(state,account,query)
+    let data=if index>=0 {state.intents[index.to_u64()].data.clone()} else {q_parse("{}")}
+    if index>=0 && state.intents[index.to_u64()].generation!=generation {return RpcResult {error:"intent_stale"}}
+    let edits=q_rows(q_get(data,"edits"))
+    if op=="settle" || op=="coalesce" {
+        if index<0 {return RpcResult {error:"intent_unknown"}}
+        let .Some(token)=q_get(p,"token").as_u64() else {return RpcResult {error:"intent_invalid"}}
+        let at=q_intent_edit_index(edits,token)
+        if at<0 {return RpcResult {error:"intent_unknown"}}
+        let changed=edits.clone()
+        let edit=changed[at.to_u64()].clone()
+        if op=="coalesce" {
+            let .Some(older)=q_get(p,"intoToken").as_u64() else {return RpcResult {error:"intent_invalid"}}
+            let old=q_intent_edit_index(edits,older)
+            if old<0 {return RpcResult {error:"intent_unknown"}}
+            let prior=changed[old.to_u64()].clone()
+            let a=q_delete(q_get(prior,"descriptor"),"readerThread")
+            let b=q_delete(q_get(edit,"descriptor"),"readerThread")
+            let ids=q_rows(q_get(prior,"items"))
+            let other=q_rows(q_get(edit,"items"))
+            let valid=old<at && !q_true_field(prior,"settled") && !q_true_field(edit,"settled") && q_equal(a,b) && ids.len()==other.len()
+            if !valid {return RpcResult {error:"intent_coalesce_invalid"}}
+            for i in 0..ids.len() {if q_string_field(ids[i],"id")!=q_string_field(other[i],"id") {return RpcResult {error:"intent_coalesce_invalid"}}}
+            for j in (old.to_u64()+1)..at.to_u64() {
+                for middle in q_rows(q_get(changed[j],"items")) {
+                    for item in ids {if q_string_field(middle,"id")==q_string_field(item,"id") {return RpcResult {error:"intent_coalesce_invalid"}}}
+                }
+            }
+            let _=changed.remove(at.to_u64()) ?? q_parse("null")
+            data=q_put(data,"edits",q_array(changed))
+            let replay=q_intent_replay(data)
+            if !replay.error.is_empty() {return RpcResult {error:replay.error.clone()}}
+            let view=q_intent_select(replay.view,q_get(data,"view"))
+            data=q_put(data,"view",view.clone())
+            if !q_intent_commit(mut state,account,query,generation,data) {return RpcResult {error:"intent_limit"}}
+            let result=q_put(q_put(q_put(q_parse("{}"),"view",view),"token",q_n(older)),"generation",q_n(generation))
+            return RpcResult {result:result.encode()}
+        }
+        if q_true_field(edit,"settled") {return RpcResult {error:"intent_already_settled"}}
+        let failed=q_rows(q_get(p,"failedIds"))
+        let items=q_rows(q_get(edit,"items"))
+        for id in failed {
+            let found=false
+            for item in items {if q_equal(q_get(item,"row"),id) {found=true}}
+            if !found {return RpcResult {error:"intent_invalid"}}
+        }
+        let updated:Vec<std.json.Value>=[]
+        let targets:Vec<std.json.Value>=[]
+        for item in items {
+            let bad=q_contains(failed,q_get(item,"row"))
+            updated.push(q_put(item,"failed",q_b(bad)))
+            if !bad {for t in q_rows(q_get(item,"targets")) {targets.push(t.clone())}}
+        }
+        let replacement=q_put(q_put(edit,"items",q_array(updated)),"settled",q_b(true))
+        changed[at.to_u64()]=replacement
+        data=q_put(data,"edits",q_array(changed.clone()))
+        let replay=q_intent_replay(data)
+        if !replay.error.is_empty() {return RpcResult {error:replay.error.clone()}}
+        let source=if q_get(p,"view") is .Object {q_get(p,"view")} else {q_get(data,"view")}
+        let view=q_intent_select(replay.view,source)
+        data=q_put(data,"view",view.clone())
+        let done=true
+        for e in changed {done=done && q_true_field(e,"settled")}
+        if view.encode().len()>4194304 {return RpcResult {error:"intent_limit"}}
+        if done {q_intent_remove(mut state,index.to_u64())}
+        else if !q_intent_commit(mut state,account,query,generation,data) {return RpcResult {error:"intent_limit"}}
+        let result=q_put(q_put(q_put(q_parse("{}"),"view",view),"targets",q_array(targets)),"generation",q_n(generation))
+        return RpcResult {result:result.encode()}
+    }
+    if op!="begin" {return RpcResult {error:"intent_invalid"}}
+    let incoming=q_get(p,"view")
+    if !(incoming is .Object) || !(q_get(incoming,"messages") is .List) || !(q_get(incoming,"previewMessages") is .List) {return RpcResult {error:"intent_view_invalid"}}
+    if incoming.encode().len()>4194304 || edits.len()>=128 || (index<0 && state.intents.len()>=32) ||
+        (gi<0 && state.generations.len()>=1024) {return RpcResult {error:"intent_limit"}}
+    let desc=q_intent_descriptor(p)
+    let action=q_string_field(desc,"action")
+    let cap=q_capability(action)
+    if !cap.is_empty() && !q_true_field(q_get(desc,"capabilities"),cap) {
+        return RpcResult {result:q_put(q_put(q_parse("{}"),"refused",q_b(true)),"capability",q_s(cap)).encode()}
+    }
+    let change=q_change(action,q_string_field(desc,"sourceLabelId"))
+    if change is .Null && action!="trash" && action!="untrash" {return RpcResult {error:"intent_invalid"}}
+    let ids=q_rows(q_get(p,"ids"))
+    if q_true_field(p,"allRead") {
+        ids=[]
+        for row in q_rows(q_get(incoming,"messages")) {if q_true_field(row,"unread") {ids.push(q_s(q_id(row)))}}
+    }
+    if ids.len()>1000 {return RpcResult {error:"intent_invalid"}}
+    for id in ids {if q_str(id).is_empty() || q_str(id).len()>8192 {return RpcResult {error:"intent_invalid"}}}
+    let view=if index>=0 {q_get(data,"view")} else {incoming.clone()}
+    let base=if index>=0 {q_get(data,"base")} else {incoming.clone()}
+    let im=q_get(incoming,"memberSummaries")
+    if im is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let bm=q_get(base,"memberSummaries")
+            if !q_has(bm,keys[i]) {
+                base=q_put(base,"memberSummaries",q_put(bm,keys[i].clone(),values[i].clone()))
+                view=q_put(view,"memberSummaries",q_put(q_get(view,"memberSummaries"),keys[i].clone(),values[i].clone()))
+            }
+        }
+    }
+    view=q_put(view,"selectedThread",q_get(incoming,"selectedThread"))
+    view=q_intent_select(view,incoming)
+    let seen=Set.new<str>()
+    let items:Vec<std.json.Value>=[]
+    let targets:Vec<std.json.Value>=[]
+    let rows:Vec<std.json.Value>=[]
+    let removed:Vec<std.json.Value>=[]
+    let targets_of=q_parse("{}")
+    let invalidates=q_true_field(desc,"opaqueQuery")
+    for id in ids {
+        let message=q_str(id)
+        if !seen.insert(message.clone()) {continue}
+        let step=q_intent_step(view,desc,message)
+        if step.error=="model_message_missing" {continue}
+        if !step.error.is_empty() {return RpcResult {error:step.error.clone()}}
+        view=step.view
+        let outcome=step.outcome
+        let row=q_string_field(outcome,"rowId")
+        if row.is_empty() {continue}
+        if !q_contains(rows,q_s(row.clone())) {rows.push(q_s(row.clone()))}
+        let own=q_rows(q_get(targets_of,row))
+        for target in q_rows(q_get(outcome,"targets")) {
+            if !q_contains(own,target) {own.push(target.clone())}
+            if !q_contains(targets,target) {targets.push(target.clone())}
+        }
+        targets_of=q_put(targets_of,row.clone(),q_array(own))
+        if q_true_field(outcome,"removed") && !q_contains(removed,q_s(row.clone())) {removed.push(q_s(row.clone()))}
+        if q_has(outcome,"survives") && !q_true_field(outcome,"survives") {invalidates=true}
+        let item=q_put(q_put(q_put(q_put(q_parse("{}"),"id",q_s(message)),"row",q_s(row)),
+            "targets",q_get(outcome,"targets")),"failed",q_b(false))
+        items.push(item)
+    }
+    if items.is_empty() {
+        return RpcResult {result:"{\"refused\":true,\"capability\":\"\",\"targets\":[],\"rows\":[]}"}
+    }
+    let token=state.intentSerial+1
+    let edit=q_put(q_put(q_put(q_put(q_parse("{}"),"token",q_n(token)),"descriptor",desc),
+        "items",q_array(items)),"settled",q_b(false))
+    edits.push(edit)
+    let next=q_put(q_put(q_put(q_parse("{}"),"base",base),"view",view.clone()),"edits",q_array(edits))
+    if !q_intent_commit(mut state,account.clone(),query,generation,next) {return RpcResult {error:"intent_limit"}}
+    state.intentSerial=token
+    q_intent_gen_set(mut state,account,generation)
+    let result=q_put(q_put(q_put(q_put(q_put(q_parse("{}"),"token",q_n(token)),"generation",q_n(generation)),
+        "view",view),"targets",q_array(targets.clone())),"targetsOf",targets_of)
+    result=q_put(result,"rows",q_array(rows.clone()))
+    result=q_put(result,"expanded",q_b(targets.len()>rows.len()))
+    result=q_put(result,"change",change)
+    result=q_put(result,"invalidatesPage",q_b(invalidates))
+    result=q_put(result,"removedIds",q_array(removed))
+    result=q_put(result,"refused",q_b(false))
+    result=q_put(result,"capability",q_s(cap))
+    RpcResult {result:result.encode()}
+}

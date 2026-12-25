@@ -1,0 +1,120 @@
+namespace mailcli
+
+fn recovery_empty() -> str {
+    "{\"active\":false,\"returnView\":\"\",\"draft\":null,\"parked\":[]}"
+}
+
+fn recovery_row(row:std.json.Value) -> RpcResult {
+    let fields=Vec.new<str>()
+    let keep=false
+    for key in ["to","cc","bcc","replyTo","subject","body","placedBody","accountId","sourceDraftId","threadId","inReplyTo","fromEmail","mode"] {
+        let text=q_str(q_get(row,key))
+        if key=="mode" && text.is_empty() {text="new"}
+        if (key=="to" || key=="cc" || key=="bcc" || key=="subject") && !text.trim().is_empty() {keep=true}
+        fields.push("\"${key}\":${std.json.encode(text)}")
+    }
+    let body=q_str(q_get(row,"body"))
+    if !body.trim().is_empty() && (q_bool(q_get(row,"bodyWasEdited")) || body!=q_str(q_get(row,"placedBody"))) {keep=true}
+    for key in ["bodyQuote","pendingSendId","draftKey","replyMessageId","agentParentJobId"] {
+        if !q_has(row,key) {continue}
+        let invalid=if key=="bodyQuote" {"recovery_invalid"} else {"recovery_invalid_send_id"}
+        let .Some(text)=q_get(row,key).as_str() else {return RpcResult {error:invalid}}
+        if key!="bodyQuote" && !safe_arg(text,if key=="pendingSendId" {1024} else {4096}) {return RpcResult {error:invalid}}
+        if key!="pendingSendId" || !text.is_empty() {fields.push("\"${key}\":${std.json.encode(text)}")}
+    }
+    if q_has(row,"userModified") {
+        let .Some(modified)=q_get(row,"userModified").as_bool() else {return RpcResult {error:"recovery_invalid_user_modified"}}
+        if modified {keep=true}
+        fields.push("\"userModified\":${std.json.encode(modified)}")
+    }
+    if q_bool(q_get(row,"deliveryUnknown")) {fields.push("\"deliveryUnknown\":true")}
+    for key in ["bodyWasEdited","ccVisible","bccVisible","replyToVisible","fromWasChosen"] {
+        fields.push("\"${key}\":${std.json.encode(q_bool(q_get(row,key)))}")
+    }
+    for key in ["replyRecipients","originalAttachments","forwardedAttachments","draftAttachments"] {
+        let rows=q_rows(q_get(row,key))
+        let people=key=="replyRecipients"
+        if rows.len()>(if people {1024u64} else {1000u64}) {return RpcResult {error:"recovery_too_large"}}
+        if !people && key!="originalAttachments" && !rows.is_empty() {keep=true}
+        let entries=Vec.new<str>()
+        for entry in rows {
+            let parts=Vec.new<str>()
+            if people {
+                for name in ["email","display"] {parts.push("\"${name}\":${std.json.encode(q_str(q_get(entry,name)))}")}
+            } else {
+                let path=q_str(q_get(entry,"path"))
+                if !path.is_empty() && (!path.starts_with("/") || !safe_arg(path,4096) || path.split("/").contains("..") || path.split("/").contains(".")) {
+                    return RpcResult {error:"recovery_attachment_path_invalid"}
+                }
+                for name in ["filename","mimeType","data","path","attachmentId","partId"] {
+                    let text=if name=="data" && !path.is_empty() {""} else {q_str(q_get(entry,name))}
+                    parts.push("\"${name}\":${std.json.encode(text)}")
+                }
+                let size=q_get(entry,"size")
+                let bytes=size.as_u64() ?? (try {std.num.parse_u64(q_str(size))?} catch {_=>0u64})
+                parts.push("\"size\":${bytes}")
+                parts.push("\"owned\":${std.json.encode(q_bool(q_get(entry,"owned")))}")
+            }
+            entries.push(std.text.join(["{",std.text.join(parts,","),"}"],""))
+        }
+        fields.push("\"${key}\":[${std.text.join(entries,",")}]")
+    }
+    RpcResult {result:if keep {std.text.join(["{",std.text.join(fields,","),"}"],"")} else {""}}
+}
+
+fn recovery_normalize(record:std.json.Value) -> RpcResult {
+    if q_num(q_get(record,"version"))!=1 || q_get(record,"active").as_bool().is_none() {return RpcResult {error:"recovery_invalid"}}
+    if !q_bool(q_get(record,"active")) {return RpcResult {result:recovery_empty()}}
+    let rows=q_rows(q_get(record,"parked"))
+    if rows.len()>64 {return RpcResult {error:"recovery_too_large"}}
+    let draft=""
+    let parked=Vec.new<str>()
+    for i in 0..(rows.len()+1) {
+        let item=if i==0 {q_get(record,"draft")} else {rows[i-1].clone()}
+        let row=recovery_row(item)
+        if !row.error.is_empty() {return move row}
+        if row.result.is_empty() {continue}
+        if draft.is_empty() {draft=row.result.clone()} else {parked.push(row.result.clone())}
+    }
+    if draft.is_empty() {return RpcResult {result:recovery_empty()}}
+    let view=q_str(q_get(record,"returnView"))
+    if view!="reader" && view!="calendar" {view="list"}
+    RpcResult {result:std.text.join(["{\"active\":true,\"returnView\":",std.json.encode(view),",\"draft\":",draft,",\"parked\":[",std.text.join(parked,","),"]}"],"")}
+}
+
+fn recovery_reply(record:str,raw:str) -> RpcResult {
+    let revision=digest(std.bytes.of_str(raw))
+    RpcResult {result:std.text.join(["{\"record\":",record.clone(),",\"revision\":\"",revision,"\"}"],"")}
+}
+
+fn rpc_recovery(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env} {
+    let writing=method=="compose.recoverySave"
+    let data=q_parse(params)
+    let next=if writing {recovery_normalize(q_get(data,"record"))} else {RpcResult {}}
+    if !next.error.is_empty() {return move next}
+    if writing && q_get(data,"expectedRevision").as_str().is_none() {return RpcResult {error:"invalid_params"}}
+    let .Some(cache)=default_cache() else {return RpcResult {error:"recovery_unavailable"}}
+    let dir=try {std.path.parent(cache)?} catch {_=>return RpcResult {error:"recovery_unavailable"}}
+    if !writing && rpc_cache_kind(dir)==0 {return recovery_reply(recovery_empty(),"")}
+    if !rpc_cache_dir(dir) {return RpcResult {error:"recovery_unavailable"}}
+    let path=std.path.join(dir,"compose-recovery.json")
+    let lock=std.path.join(dir,"compose-recovery.lock")
+    if rpc_cache_kind(lock)>1 || rpc_cache_kind(path)>1 {return RpcResult {error:"recovery_unavailable"}}
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock),.ReadWriteCreateNoFollow,384u32)?} catch {_=>return RpcResult {error:"recovery_unavailable"}}
+    defer std.sys.Fs.close_quiet(move fd)
+    try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?} catch {_=>return RpcResult {error:"recovery_busy"}}
+    let raw=if rpc_cache_kind(path)==0 {""} else {
+        try {std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?} catch {_=>return RpcResult {error:"recovery_unavailable"}}
+    }
+    if !writing {
+        if raw.is_empty() {return recovery_reply(recovery_empty(),raw)}
+        let normalized=recovery_normalize(q_parse(raw))
+        if !normalized.error.is_empty() {return move normalized}
+        return recovery_reply(normalized.result,raw)
+    }
+    if q_str(q_get(data,"expectedRevision"))!=digest(std.bytes.of_str(raw)) {return RpcResult {error:"recovery_conflict"}}
+    let stored=std.text.join(["{\"version\":1,",next.result[1..].clone()],"")
+    if stored.len()>16777216 {return RpcResult {error:"recovery_too_large"}}
+    if !write_private(path,stored) {return RpcResult {error:"recovery_unavailable"}}
+    recovery_reply(next.result,stored)
+}

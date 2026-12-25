@@ -1,0 +1,50 @@
+namespace mailcli
+
+fn valid_mail_number(value:str) -> bool {
+    if value.is_empty() || value.len()>10 {return false}
+    for i in 0..value.len() {if value.byte(i)<48 || value.byte(i)>57 {return false}}
+    let n=try {std.num.parse_u64(value)?} catch {_=>return false}
+    n>0 && n<=4294967295
+}
+
+fn mail_id_error(provider:str,id:str) -> str {
+    if id.is_empty() || id.starts_with("-") || !safe_arg(id,8192) {return "invalid_params"}
+    if provider=="imap" || provider=="outlook" {
+        let pos=try {id.find(":")?} catch {_=>return "invalid_params"}
+        if pos+1>=id.len() {return "invalid_params"}
+        let parts=id[0..pos].clone().split(".")
+        if parts.len()==1 && valid_mail_number(parts[0]) {return "imap_message_expired"}
+        if parts.len()!=2 || !valid_mail_number(parts[0]) || !valid_mail_number(parts[1]) {return "invalid_params"}
+    } else if provider=="hey" {
+        let parts=id.split(":")
+        if parts.len()!=2 {return "invalid_params"}
+        for part in parts {
+            if part.is_empty() {return "invalid_params"}
+            for i in 0..part.len() {if part.byte(i)<48 || part.byte(i)>57 {return "invalid_params"}}
+        }
+    } else if provider=="graph" && (id.contains(":") || id.contains("/") || id.contains("?") || id.contains("#")) {
+        return "invalid_params"
+    }
+    ""
+}
+
+// Preview a provider operation without fetching messages or asking for secrets.
+// Keep the request order and collapse duplicates only in the target set.
+fn registered_preview(account:Account,o:Options,op:str) -> u8 needs {std.sys.Stdio} {
+    let start=if o.command=="mark" {1u64} else {0u64}
+    if o.positional.len()<=start || o.positional.len()-start>500 {return cli_error(o.json,"invalid_params")}
+    let requested=Vec.new<str>()
+    let targets=Vec.new<str>()
+    let seen=Set.new<str>()
+    for i in start..o.positional.len() {
+        let id=o.positional[i]
+        let error=mail_id_error(account.provider,id)
+        if !error.is_empty() {return cli_error(o.json,error)}
+        requested.push(id.clone())
+        if seen.insert(id.clone()) {targets.push(id.clone())}
+    }
+    let preview=ActionPreview {operation:op.clone(),accountId:account_public_id(account),dryRun:true,executed:false,
+        requestedIds:requested,targetIds:targets}
+    if o.json {return if emit_task(std.json.encode(preview),true) {0} else {1}}
+    if emit("Preview ${op} for ${preview.targetIds.len()} messages in ${preview.accountId}") {0} else {1}
+}

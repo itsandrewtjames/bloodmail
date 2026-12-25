@@ -1,0 +1,178 @@
+namespace mailcli
+
+fn mc_field(v:std.json.Value,key:str) -> std.json.Value {
+    try {v.get(key)?} catch {_=>.Null}
+}
+fn mc_text(v:std.json.Value,key:str) -> str {mc_field(v,key).as_str() ?? ""}
+fn mc_has(v:std.json.Value,key:str) -> bool {
+    if v is .Object {keys,values} {
+        for i in 0..keys.len() {if keys[i]==key {return true}}
+    }
+    false
+}
+fn mc_header(part:std.json.Value,name:str) -> str {
+    let headers=mc_field(part,"headers")
+    if headers is .List {items} {
+        for i in 0..items.len() {
+            let item=items[i].clone()
+            if std.text.ascii_lower_str(mc_text(item,"name"))==std.text.ascii_lower_str(name) {
+                return mc_text(item,"value")
+            }
+        }
+    }
+    ""
+}
+fn mc_msg_header(message:std.json.Value,name:str) -> str {mc_header(mc_field(message,"payload"),name)}
+
+fn mc_address(raw:str) -> str {
+    let decoded=mc_decode_words(raw).trim().clone()
+    let name=""
+    let email=decoded.clone()
+    if decoded.ends_with(">") {
+        let start=try {decoded.rfind("<")?} catch {_=>decoded.len()}
+        if start<decoded.len() {
+            let phrase=decoded[0..start].trim().clone()
+            if phrase.len()>=2 && phrase.starts_with("\"") && phrase.ends_with("\"") {
+                phrase=phrase[1..phrase.len()-1].clone()
+            }
+            let i=0u64
+            while i<phrase.len() {
+                if phrase.byte(i)==92 && i+1<phrase.len() {i+=1}
+                let end=i+1
+                while end<phrase.len() && !phrase.is_char_boundary(end) {end+=1}
+                name.push(phrase[i..end]);i=end
+            }
+            name=name.trim().clone()
+            email=decoded[start+1..decoded.len()-1].trim().clone()
+        }
+    }
+    if name.is_empty() {
+        let at=try {email.find("@")?} catch {_=>0}
+        if at>0 {name=email[0..at].clone()}
+    }
+    let display=if name.is_empty() {email.clone()} else {name.clone()}
+    "{\"name\":${std.json.encode(name)},\"email\":${std.json.encode(email)},\"display\":${std.json.encode(display)}}"
+}
+
+fn mc_addresses(raw:str) -> str {
+    let rows:Vec<str> = []
+    let quoted=false
+    let angled=false
+    let escaped=false
+    let start=0u64
+    for i in 0..raw.len() {
+        let b=raw.byte(i)
+        if escaped {escaped=false;continue}
+        if quoted && b==92 {escaped=true;continue}
+        if b==34 {quoted=!quoted}
+        else if !quoted && b==60 {angled=true}
+        else if !quoted && b==62 {angled=false}
+        else if b==44 && !quoted && !angled {
+            let part=raw[start..i].trim().clone()
+            if !part.is_empty() {rows.push(mc_address(part))}
+            start=i+1
+        }
+    }
+    let part=raw[start..raw.len()].trim().clone()
+    if !part.is_empty() {rows.push(mc_address(part))}
+    "[${std.text.join(rows,",")}]"
+}
+
+fn mc_millis(message:std.json.Value) -> Option<i64> {
+    let value=mc_field(message,"internalDate")
+    let ms=if value.as_i64() is .Some(n) {n}
+        else if value.as_str() is .Some(s) {try {std.num.parse_i64(s)?} catch {_=>0i64}}
+        else {0i64}
+    if ms>0 {
+        if ms>9223372036854 {return .None}
+        return .Some(ms)
+    }
+    let header=mc_msg_header(message,"Date")
+    let stamp=chrono_rfc(header) ?? (chrono_iso(header) ?? ChronoStamp {seconds:0,nanos:-1})
+    if stamp.nanos<0 || stamp.seconds>9223372036 || stamp.seconds< -9223372036 {return .None}
+    .Some(stamp.seconds*1000+stamp.nanos/1000000)
+}
+
+fn mc_pad3(n:i64) -> str {if n<10 {"00${n}"} else if n<100 {"0${n}"} else {"${n}"}}
+
+fn mc_date(ms:Option<i64>,now:i64) -> (str,str,str) needs {std.sys.Clock} {
+    let .Some(time)=ms else {return ("null","","")}
+    let ts=std.time.Timestamp {ns:time*1000000}
+    let utc=std.time.utc(ts)
+    let millis=((time%1000)+1000)%1000
+    let iso="${std.time.format_civil(utc,"%Y-%m-%dT%H:%M:%S")}.${mc_pad3(millis)}Z"
+    let local=try {std.time.local(ts)?} catch {_=>return (std.json.encode(iso),"","")}
+    let full="${std.time.format_civil(local,"%b")} ${local.date.day.to_u64()}, ${local.date.year.to_i64()} ${std.time.format_civil(local,"%H:%M")}"
+    let bounded_now=if now>9223372036854 {9223372036854i64} else if now< -9223372036854 {-9223372036854i64} else {now}
+    let elapsed=if bounded_now>time {bounded_now-time} else {0i64}
+    let minutes=elapsed/60000
+    let reference=if now>9223372036854 || now< -9223372036854 {local}
+        else {try {std.time.local(std.time.Timestamp {ns:now*1000000})?} catch {_=>local}}
+    let same_day=local.date.year==reference.date.year && local.date.month==reference.date.month &&
+        local.date.day==reference.date.day
+    let relative=if minutes<1 {"now"} else if minutes<60 {"${minutes}m"}
+        else if same_day {std.time.format_civil(local,"%H:%M")}
+        else if elapsed/86400000<3 {std.time.format_civil(local,"%a")}
+        else if elapsed/86400000<365 {std.time.format_civil(local,"%b %d").replace(" 0"," ")}
+        else {std.time.format_civil(local,"%b %d, %Y").replace(" 0"," ")}
+    (std.json.encode(iso),relative,full)
+}
+
+fn mc_thread(message:std.json.Value) -> (str,bool,bool) {
+    let source=mc_field(message,"thread")
+    let id=mc_text(source,"id")
+    if id.is_empty() {id=mc_text(message,"threadId")}
+    let members:Vec<str> = []
+    let raw=mc_field(source,"memberIds")
+    if raw is .List {items} {
+        for i in 0..items.len() {
+            let item=items[i].clone()
+            let value=if item.is_null() {""} else if item.as_str() is .Some(s) {s.trim().clone()}
+                else {item.encode()}
+            if !value.is_empty() {members.push(std.json.encode(value))}
+        }
+    }
+    let unread=mc_field(source,"unread").as_bool()==.Some(true)
+    let flagged=mc_field(source,"flagged").as_bool()==.Some(true)
+    let raw="{\"id\":${std.json.encode(id.trim().clone())},\"count\":${members.len()},\"unread\":${unread},\"flagged\":${flagged},\"memberIds\":[${std.text.join(members,",")}]}"
+    (raw,unread,flagged)
+}
+fn mc_label(labels:std.json.Value,name:str) -> bool {
+    if labels is .List {items} {
+        for i in 0..items.len() {if items[i].as_str()==.Some(name.clone()) {return true}}
+    }
+    false
+}
+
+fn mc_summary(message:std.json.Value,now:i64) -> Option<str> needs {std.sys.Clock} {
+    if !message.is_object() {return .None}
+    let subject=mc_collapse(mc_decode_words(mc_msg_header(message,"Subject")))
+    if subject.is_empty() {subject="(no subject)"}
+    let subjectDirection=direction_resolve(direction_subject_text(subject),"Auto")
+    let (date,time,fullTime)=mc_date(mc_millis(message),now)
+    let (thread,threadUnread,threadFlagged)=mc_thread(message)
+    let labels=mc_field(message,"labelIds")
+    let unread=mc_label(labels,"UNREAD") || threadUnread
+    let starred=mc_label(labels,"STARRED") || threadFlagged
+    let important=mc_label(labels,"IMPORTANT")
+    let inbox=mc_label(labels,"INBOX")
+    let trash=mc_label(labels,"TRASH")
+    let spam=mc_label(labels,"SPAM")
+    let sent=mc_label(labels,"SENT")
+    let draft=mc_label(labels,"DRAFT")
+    let size=mc_field(message,"sizeEstimate").as_f64() ?? 0.0
+    let estimate=if size>0.0 && size<9007199254740991.0 {size.to_u64()} else {0u64}
+    let snippet=mc_collapse(mc_html_text(mc_text(message,"snippet")))
+    let raw=""
+    raw.push("{\"id\":${std.json.encode(mc_text(message,"id"))},\"threadId\":${std.json.encode(mc_text(message,"threadId"))},")
+    raw.push("\"from\":${mc_address(mc_msg_header(message,"From"))},\"replyTo\":${mc_address(mc_msg_header(message,"Reply-To"))},")
+    raw.push("\"messageId\":${std.json.encode(mc_msg_header(message,"Message-ID"))},\"to\":${mc_addresses(mc_msg_header(message,"To"))},")
+    raw.push("\"cc\":${mc_addresses(mc_msg_header(message,"Cc"))},\"bcc\":${mc_addresses(mc_msg_header(message,"Bcc"))},")
+    raw.push("\"inReplyTo\":${std.json.encode(mc_msg_header(message,"In-Reply-To"))},\"subjectDirection\":${std.json.encode(subjectDirection)},")
+    raw.push("\"subject\":${std.json.encode(subject)},\"snippet\":${std.json.encode(snippet)},\"date\":${date},")
+    raw.push("\"time\":${std.json.encode(time)},\"fullTime\":${std.json.encode(fullTime)},\"thread\":${thread},")
+    raw.push("\"unread\":${unread},\"starred\":${starred},\"important\":${important},\"inInbox\":${inbox},")
+    raw.push("\"inTrash\":${trash},\"inSpam\":${spam},\"isSent\":${sent},\"isDraft\":${draft},")
+    raw.push("\"labelIds\":${if labels.is_array() {labels.encode()} else {"[]"}},\"sizeEstimate\":${estimate}}")
+    .Some(raw)
+}

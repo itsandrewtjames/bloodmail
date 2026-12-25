@@ -1,0 +1,75 @@
+namespace mailcli
+
+// Upload slots belong to this pipe alone. Discard, expiry, consumption and
+// closing the session release the bytes without writing a local message file.
+struct RpcUpload {id:str="",size:u64=0,touched:i64=0,data:Vec<u8>=[]}
+@derive(std.Json)
+struct UploadBegin {size:u64}
+@derive(std.Json)
+struct UploadAppend {upload:str,offset:u64,data:str}
+@derive(std.Json)
+struct UploadRef {upload:str,method:str=""}
+
+fn url_bytes(raw:str) -> Option<Vec<u8>> {
+    if raw.len()%4==1 {return .None}
+    for i in 0..raw.len() {
+        let c=raw.byte(i)
+        if !(c>=65 && c<=90 || c>=97 && c<=122 || c>=48 && c<=57 || c==45 || c==95) {return .None}
+    }
+    let text=raw.replace("-","+").replace("_","/")
+    while text.len()%4!=0 {text.push("=")}
+    try {.Some(std.enc.base64_decode_vec(std.bytes.of_str(text),.Standard)?)} catch {_=>.None}
+}
+
+fn upload_slot(session:RpcSession,id:str) -> Option<u64> {
+    if id.is_empty() {return .None}
+    for i in 0..session.slots.len() {if session.slots[i].id==id {return .Some(i)}}
+    .None
+}
+
+fn upload_command(mut session:RpcSession,method:str,params:str) -> RpcResult needs {std.sys.Clock} {
+    let now=std.time.wall_ns()/1000000000
+    let reserved=0u64
+    if session.slots.is_empty() {for _ in 0..8u64 {session.slots.push(RpcUpload {})}}
+    for i in 0..session.slots.len() {
+        if now-session.slots[i].touched>=300 {session.slots[i]=RpcUpload {}}
+        reserved+=session.slots[i].size
+    }
+    if method=="upload.begin" {
+        let p=try {std.json.decode<UploadBegin>(params)?} catch {_=>return RpcResult {error:"invalid_params"}}
+        if p.size<=67108864 && reserved+p.size<=134217728 {
+            for i in 0..session.slots.len() {
+                if session.slots[i].id.is_empty() {
+                    session.sequence+=1
+                    let id="upload-${session.sequence}"
+                    session.slots[i]=RpcUpload {id:id.clone(),size:p.size,touched:now}
+                    return RpcResult {result:"{\"upload\":\"${id}\",\"chunkSize\":262144}"}
+                }
+            }
+        }
+        return RpcResult {error:"upload_capacity_exceeded"}
+    }
+    let p=try {std.json.decode<UploadRef>(params)?} catch {_=>return RpcResult {error:"invalid_params"}}
+    if method=="upload.discard" {
+        if upload_slot(session,p.upload) is .Some(i) {session.slots[i]=RpcUpload {}}
+        return RpcResult {result:"{\"discarded\":true}"}
+    }
+    let .Some(i)=upload_slot(session,p.upload) else {return RpcResult {error:"upload_not_found"}}
+    if method=="upload.append" {
+        let a=try {std.json.decode<UploadAppend>(params)?} catch {_=>return RpcResult {error:"invalid_params"}}
+        if a.data.len()>349529 {return RpcResult {error:"upload_chunk_too_large"}}
+        let .Some(chunk)=url_bytes(a.data) else {return RpcResult {error:"invalid_upload_encoding"}}
+        if chunk.len()>262144 {return RpcResult {error:"upload_chunk_too_large"}}
+        if a.offset!=session.slots[i].data.len() {return RpcResult {error:"upload_offset_mismatch"}}
+        let end=a.offset+chunk.len()
+        if end>session.slots[i].size {return RpcResult {error:"upload_size_exceeded"}}
+        for byte in chunk {session.slots[i].data.push(byte)}
+        session.slots[i].touched=now
+        return RpcResult {result:"{\"offset\":${end}}"}
+    }
+    if session.slots[i].data.len()!=session.slots[i].size {return RpcResult {error:"upload_incomplete"}}
+    RpcResult {}
+}
+
+@derive(std.Json)
+struct UploadedBody {accountId:str,id:str,upload:str}

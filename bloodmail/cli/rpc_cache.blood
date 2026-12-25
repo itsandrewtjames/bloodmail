@@ -1,0 +1,375 @@
+namespace mailcli
+
+// Disposable RPC cache. Keep it separate from the mail cache and from other
+// applications. Names are derived from validated identities, never paths.
+const RPC_CACHE_BODY_MAX:u64 = 16777216
+const RPC_CACHE_STORE_MAX:u64 = 4194304
+
+fn rpc_cache_error(code:str) -> RpcResult {RpcResult {error:code.clone()}}
+fn rpc_cache_result(raw:str) -> RpcResult {RpcResult {result:raw.clone()}}
+
+fn rpc_cache_hash(raw:str) -> str {
+    let digest=std.crypto.sha256(std.bytes.of_str(raw))
+    let out=""
+    for b in digest {std.text.push_hex_u64(mut out,b.to_u64(),2)}
+    out
+}
+
+fn rpc_cache_identity(raw:str) -> bool {
+    if raw.is_empty() || raw.len()>4096 || raw.trim().is_empty() {return false}
+    for i in 0..raw.len() {if raw.byte(i)<32 || raw.byte(i)==127 {return false}}
+    true
+}
+
+fn rpc_cache_field(v:std.json.Value,key:str) -> std.json.Value {
+    try {v.get(key)?} catch {_=>.Null}
+}
+
+fn rpc_cache_string(v:std.json.Value) -> str {
+    if v.as_str() is .Some(s) {return s}
+    if v.is_number() {return if v.as_f64()==.Some(0.0) {""} else {v.encode()}}
+    if v.as_bool()==.Some(true) {return "true"}
+    if v.is_object() {return "[object Object]"}
+    ""
+}
+
+fn rpc_cache_array(v:std.json.Value) -> str {if v.is_array() {v.encode()} else {"[]"}}
+fn rpc_cache_object(v:std.json.Value) -> str {if v.is_object() {v.encode()} else {"null"}}
+
+fn rpc_cache_body(body:std.json.Value) -> Option<str> {
+    if !body.is_object() {return .None}
+    let text=rpc_cache_string(rpc_cache_field(body,"text"))
+    let direction=direction_resolve(direction_body_text(text),"Auto")
+    let source=rpc_cache_string(rpc_cache_field(body,"source"))
+    let html=rpc_cache_string(rpc_cache_field(body,"html"))
+    let attachments=rpc_cache_array(rpc_cache_field(body,"attachments"))
+    let images=rpc_cache_array(rpc_cache_field(body,"images"))
+    let invite=rpc_cache_object(rpc_cache_field(body,"invite"))
+    let unsubscribe=rpc_cache_object(rpc_cache_field(body,"unsubscribe"))
+    .Some("{\"text\":${std.json.encode(text)},\"bodyDirection\":${std.json.encode(direction)},\"source\":${std.json.encode(source)},\"html\":${std.json.encode(html)},\"attachments\":${attachments},\"images\":${images},\"invite\":${invite},\"unsubscribe\":${unsubscribe}}")
+}
+
+// 0 missing, 1 regular file, 2 directory, 3 unsafe.
+fn rpc_cache_kind(path:str) -> u64 needs {std.sys.Fs} {
+    let st=try {std.sys.Fs.lstat(path)?} catch {_=>return 0}
+    match st.kind {.File=>1,.Dir=>2,_=>3}
+}
+
+fn rpc_cache_dir(path:str) -> bool needs {std.sys.Fs} {
+    let kind=rpc_cache_kind(path)
+    if kind==0 {let _=try {std.sys.Fs.create_dir_mode(path,448u32)?;true} catch {_=>false}}
+    if rpc_cache_kind(path)!=2 {return false}
+    let st=try {std.sys.Fs.lstat(path)?} catch {_=>return false}
+    st.mode & 63u16 == 0u16
+}
+
+fn rpc_cache_root() -> Option<str> needs {std.sys.Fs,std.sys.Env} {
+    let base=if std.sys.Env.var("XDG_CACHE_HOME") is .Some(dir) && dir.starts_with("/") {dir}
+        else if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {"${home}/.cache"}
+        else {return .None}
+    if base.contains("/../") || base.ends_with("/..") {return .None}
+    let kind=rpc_cache_kind(base)
+    if kind==0 {let _=try {std.sys.Fs.make_dir_all(base)?;true} catch {_=>false}}
+    if rpc_cache_kind(base)!=2 {return .None}
+    let root=std.path.join(base,"bloodmail-rpc-v1")
+    if !rpc_cache_dir(root) {return .None}
+    .Some(root)
+}
+
+fn rpc_cache_write(path:str,raw:str) -> bool needs {std.sys.Fs} {
+    let kind=rpc_cache_kind(path)
+    if kind!=0 && kind!=1 {return false}
+    let f=try {std.sys.AtomicFile.create(path,384u32)?} catch {_=>return false}
+    try {f.write_all(std.bytes.of_str(raw))?} catch {_=>{f.abort();return false}}
+    try {f.commit()?;true} catch {_=>false}
+}
+
+fn rpc_cache_read(path:str,limit:u64) -> Option<str> needs {std.sys.Fs} {
+    if rpc_cache_kind(path)!=1 {return .None}
+    try {.Some(std.sys.Fs.read_regular_bounded_nofollow(path,limit)?.to_str()?.clone())} catch {_=>.None}
+}
+
+fn rpc_cache_file(root:str,kind:str,account:str,id:str) -> str {
+    std.path.join(root,"${kind}-${rpc_cache_hash(std.text.lower(account))}-${rpc_cache_hash(id)}.json")
+}
+
+fn rpc_cache_empty_store() -> str {
+    "{\"version\":2,\"account\":\"\",\"profile\":null,\"labels\":[],\"queries\":{},\"session\":null}"
+}
+
+fn rpc_cache_empty_calendar() -> str {"{\"version\":3,\"ranges\":{}}"}
+
+fn rpc_cache_valid_resource(value:std.json.Value,id:str) -> bool {
+    if !value.is_object() || rpc_cache_field(value,"id").as_str()!=.Some(id.clone()) {return false}
+    let payload=rpc_cache_field(value,"payload")
+    payload.is_object() && rpc_cache_field(payload,"headers").is_array()
+}
+
+fn rpc_cache_field_string(params:std.json.Value,key:str) -> Option<str> {
+    let .Some(s)=rpc_cache_field(params,key).as_str() else {return .None}
+    if !rpc_cache_identity(s) {.None} else {.Some(s)}
+}
+
+fn rpc_cache_message_id(account:str,id:str) -> bool {
+    let lower=std.text.lower(account)
+    if !lower.starts_with("imap:") && !lower.starts_with("outlook:") {return true}
+    let colon=try {id.find(":")?} catch {_=>return false}
+    if colon==0 || colon+1>=id.len() {return false}
+    let parts=id[0..colon].clone().split(".")
+    if parts.len()!=2 {return false}
+    for part in parts {
+        if part.is_empty() || part.len()>10 {return false}
+        for i in 0..part.len() {if part.byte(i)<48 || part.byte(i)>57 {return false}}
+        let n=try {std.num.parse_u64(part)?} catch {_=>return false}
+        if n==0 || n>4294967295 {return false}
+    }
+    true
+}
+
+struct RpcCacheFile {path:str,size:u64,at:i64,local:bool,keep:bool}
+
+fn rpc_cache_disposable(name:str) -> bool {
+    if !name.ends_with(".json") {return false}
+    let parts=name[0..name.len()-5].clone().split("-")
+    parts.len()==3 && (parts[0]=="body" || parts[0]=="resource") &&
+        parts[1].len()==64 && parts[2].len()==64 &&
+        std.enc.is_lower_hex(parts[1]) && std.enc.is_lower_hex(parts[2])
+}
+
+// Count the new atomic file as well as existing data. Evict only our own
+// disposable body/resource entries, oldest first, while holding the cache lock.
+fn rpc_cache_reserve(root:str,path:str,kind:str,account:str,incoming:u64) -> bool needs {std.sys.Fs} {
+    let entries=try {std.sys.Fs.list(root)?} catch {_=>return false}
+    let files:Vec<RpcCacheFile> = []
+    let total=incoming
+    let local=1u64
+    let prefix="${kind}-${rpc_cache_hash(std.text.lower(account))}-"
+    for entry in entries {
+        if !rpc_cache_disposable(entry.name) {continue}
+        let file=std.path.join(root,entry.name)
+        let st=try {std.sys.Fs.lstat(file)?} catch {_=>return false}
+        if st.kind!=.File {return false}
+        let keep=file==path
+        if st.len>1073741824 {return false}
+        total+=st.len
+        let own=entry.name.starts_with(prefix)
+        if own && !keep {local+=1}
+        files.push(RpcCacheFile {path:file,size:st.len,at:st.modified.ns,local:own,keep})
+        if files.len()>20000 {return false}
+    }
+    let count=files.len()+1
+    let remaining=count
+    if local<=1000 && total<=268435456 && remaining<=4096 {return true}
+    files.sort_by(|a,b| a.at.cmp(b.at))
+    // First enforce the per-account limit. Then enforce the shared budget.
+    let removed:Vec<str> = []
+    for file in files {
+        if file.keep || (!file.local && local>1000) {continue}
+        if local<=1000 && total<=268435456 && remaining<=4096 {break}
+        let ok=try {std.sys.Fs.remove(file.path)?;true} catch {_=>false}
+        if !ok {return false}
+        removed.push(file.path.clone())
+        if file.local {local-=1}
+        total=if total>=file.size {total-file.size} else {0}
+        remaining-=1
+    }
+    if local>1000 {return false}
+    // If the first pass skipped other accounts, revisit them for global limits.
+    for file in files {
+        if total<=268435456 && remaining<=4096 {break}
+        if file.keep || removed.contains(file.path) {continue}
+        let ok=try {std.sys.Fs.remove(file.path)?;true} catch {_=>false}
+        if !ok {return false}
+        total=if total>=file.size {total-file.size} else {0}
+        remaining-=1
+    }
+    total<=268435456 && remaining<=4096
+}
+
+fn rpc_cache_clear(root:str,account:str,body:bool) -> RpcResult needs {std.sys.Fs} {
+    let hash=rpc_cache_hash(std.text.lower(account))
+    let prefixes:Vec<str>=if body {["body-${hash}-","resource-${hash}-"]} else {["resource-${hash}-"]}
+    let entries=try {std.sys.Fs.list(root)?} catch {_=>return rpc_cache_error("cache_unavailable")}
+    let remove:Vec<str>=[]
+    for e in entries {
+        let matched=false
+        for prefix in prefixes {if e.name.starts_with(prefix) && e.name.ends_with(".json") {matched=true}}
+        if matched && rpc_cache_disposable(e.name) {
+            let path=std.path.join(root,e.name)
+            if rpc_cache_kind(path)!=1 {return rpc_cache_error("cache_unsafe_path")}
+            remove.push(path)
+        }
+    }
+    for path in remove {
+        let ok=try {std.sys.Fs.remove(path)?;true} catch {_=>false}
+        if !ok {return rpc_cache_error("cache_unavailable")}
+    }
+    rpc_cache_result("{\"cleared\":true}")
+}
+
+fn rpc_cache_locked(root:str,method:str,params:std.json.Value) -> RpcResult needs {std.sys.Fs} {
+    let calendar=method=="cache.calendarRead" || method=="cache.calendarPut"
+    let store=method=="cache.storeRead" || method=="cache.storePut"
+    let resource=method=="cache.resourceRead" || method=="cache.resourcePut" || method=="cache.resourceClear"
+    let body=method=="cache.bodyRead" || method=="cache.bodyPut" || method=="cache.bodyTouch" || method=="cache.bodyClear"
+    if !calendar && !store && !resource && !body {return rpc_cache_error("unknown_method")}
+    if !params.is_object() {return rpc_cache_error("cache_invalid_input")}
+    if calendar {
+        let .Some(name)=rpc_cache_field_string(params,"name") else {return rpc_cache_error("cache_invalid_input")}
+        if name!="calendar" && name!="calendar-bar" && name!="calendar-reminders" {return rpc_cache_error("cache_invalid_input")}
+        let path=std.path.join(root,"calendar-${name}.json")
+        if rpc_cache_kind(path)>1 {return rpc_cache_error("cache_unsafe_path")}
+        if method=="cache.calendarPut" {
+            let raw=rpc_cache_calendar_store(rpc_cache_field(params,"store"))
+            if raw.len()>RPC_CACHE_STORE_MAX {return rpc_cache_error("cache_store_too_large")}
+            return if rpc_cache_write(path,raw) {rpc_cache_result("{\"stored\":true}")} else {rpc_cache_error("cache_unavailable")}
+        }
+        let raw=rpc_cache_read(path,RPC_CACHE_STORE_MAX) ?? ""
+        return rpc_cache_result(rpc_cache_calendar_store(rpc_parse(raw) ?? .Null))
+    }
+    let .Some(account)=rpc_cache_field_string(params,"accountId") else {return rpc_cache_error("cache_invalid_input")}
+    if store {
+        let path=std.path.join(root,"store-${rpc_cache_hash(std.text.lower(account))}.json")
+        if rpc_cache_kind(path)>1 {return rpc_cache_error("cache_unsafe_path")}
+        if method=="cache.storePut" {
+            let raw=rpc_cache_account_store(rpc_cache_field(params,"store"))
+            if raw.len()>RPC_CACHE_STORE_MAX {return rpc_cache_error("cache_store_too_large")}
+            return if rpc_cache_write(path,raw) {rpc_cache_result("{\"stored\":true}")} else {rpc_cache_error("cache_unavailable")}
+        }
+        let raw=rpc_cache_read(path,RPC_CACHE_STORE_MAX) ?? ""
+        return rpc_cache_result(rpc_cache_account_store(rpc_parse(raw) ?? .Null))
+    }
+    if method=="cache.bodyClear" || method=="cache.resourceClear" {return rpc_cache_clear(root,account,method=="cache.bodyClear")}
+    let .Some(id)=rpc_cache_field_string(params,"id") else {return rpc_cache_error("cache_invalid_input")}
+    if !rpc_cache_message_id(account,id) {return rpc_cache_error("cache_invalid_input")}
+    let kind=if resource {"resource"} else {"body"}
+    let path=rpc_cache_file(root,kind,account,id)
+    if rpc_cache_kind(path)>1 {return rpc_cache_error("cache_unsafe_path")}
+    if method=="cache.bodyPut" || method=="cache.resourcePut" {
+        let value=rpc_cache_field(params,if resource {"resource"} else {"body"})
+        let data=if resource {
+            if !rpc_cache_valid_resource(value,id) {return rpc_cache_error("cache_resource_invalid")}
+            value.encode()
+        } else {
+            let .Some(raw)=rpc_cache_body(value) else {return rpc_cache_error("cache_body_invalid")}
+            raw
+        }
+        let raw="{\"accountId\":${std.json.encode(std.text.lower(account))},\"id\":${std.json.encode(id)},\"data\":${data}}"
+        if raw.len()>RPC_CACHE_BODY_MAX {return rpc_cache_error("cache_body_too_large")}
+        if !rpc_cache_reserve(root,path,kind,account,raw.len()) {return rpc_cache_error("cache_unavailable")}
+        return if rpc_cache_write(path,raw) {rpc_cache_result("{\"stored\":true}")} else {rpc_cache_error("cache_unavailable")}
+    }
+    let raw=rpc_cache_read(path,RPC_CACHE_BODY_MAX) ?? ""
+    let record=rpc_parse(raw) ?? .Null
+    let data=rpc_cache_field(record,"data")
+    let found=rpc_cache_field(record,"accountId").as_str()==.Some(std.text.lower(account)) &&
+        rpc_cache_field(record,"id").as_str()==.Some(id.clone()) &&
+        (if resource {rpc_cache_valid_resource(data,id)} else {data.is_object()})
+    if method=="cache.bodyTouch" {
+        // Replacing the same private file refreshes its modification time.
+        if found && !rpc_cache_write(path,raw) {return rpc_cache_error("cache_unavailable")}
+        return rpc_cache_result(if found {"{\"touched\":true}"} else {"{\"touched\":false}"})
+    }
+    if !found {return rpc_cache_result("null")}
+    if !rpc_cache_write(path,raw) {return rpc_cache_error("cache_unavailable")}
+    if resource {return rpc_cache_result(data.encode())}
+    let .Some(normal)=rpc_cache_body(data) else {return rpc_cache_result("null")}
+    rpc_cache_result(normal)
+}
+
+fn rpc_cache(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random} {
+    let .Some(value)=rpc_parse(params) else {return rpc_cache_error("cache_invalid_input")}
+    let .Some(root)=rpc_cache_root() else {return rpc_cache_error("cache_unavailable")}
+    let path=std.path.join(root,"cache.lock")
+    if rpc_cache_kind(path)>1 {return rpc_cache_error("cache_unsafe_path")}
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNoFollow,384u32)?} catch {_=>return rpc_cache_error("cache_unavailable")}
+    let locked=try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?;true} catch {_=>false}
+    if !locked {std.sys.Fs.close_quiet(move fd);return rpc_cache_error("cache_unavailable")}
+    let result=rpc_cache_locked(root,method,value)
+    std.sys.Fs.close_quiet(move fd)
+    result
+}
+
+fn rpc_cache_set(v:std.json.Value,key:str,raw:str) -> str {
+    let parts:Vec<str> = []
+    if v is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if keys[i]!=key {parts.push("${std.json.encode(keys[i].clone())}:${values[i].encode()}")}
+        }
+    }
+    parts.push("${std.json.encode(key)}:${raw}")
+    "{${std.text.join(parts,",")}}"
+}
+
+fn rpc_cache_latest(values:buf<std.json.Value>,limit:u64) -> Vec<u64> {
+    let selected:Vec<u64> = []
+    while selected.len()<limit && selected.len()<values.len() {
+        let best:Option<u64> = .None
+        let score=0.0
+        for i in 0..values.len() {
+            if selected.contains(i) {continue}
+            let at=rpc_cache_field(values[i].clone(),"at").as_f64() ?? 0.0
+            if best is .None || at>score {best=.Some(i);score=at}
+        }
+        let .Some(i)=best else {break}
+        selected.push(i)
+    }
+    selected
+}
+
+fn rpc_cache_rows(value:std.json.Value,limit:u64,subjects:bool) -> str {
+    let rows:Vec<str> = []
+    if value is .List {items} {
+        for i in 0..items.len() {
+            if i>=limit {break}
+            let item=items[i].clone()
+            if subjects && item.is_object() {
+                let subject=rpc_cache_field(item,"subject").as_str() ?? ""
+                rows.push(rpc_cache_set(item,"subjectDirection",std.json.encode(direction_resolve(direction_subject_text(subject),"Auto"))))
+            } else {rows.push(item.encode())}
+        }
+    }
+    "[${std.text.join(rows,",")}]"
+}
+
+fn rpc_cache_account_store(value:std.json.Value) -> str {
+    if !value.is_object() || rpc_cache_field(value,"version").as_u64()!=.Some(2) {return rpc_cache_empty_store()}
+    let account=rpc_cache_string(rpc_cache_field(value,"account"))
+    let profile=rpc_cache_object(rpc_cache_field(value,"profile"))
+    let session=rpc_cache_object(rpc_cache_field(value,"session"))
+    let labels=rpc_cache_array(rpc_cache_field(value,"labels"))
+    let queries=rpc_cache_field(value,"queries")
+    let entries:Vec<str> = []
+    if queries is .Object {keys,values} {
+        for i in rpc_cache_latest(values,12) {
+            let page=values[i].clone()
+            let summaries=rpc_cache_field(page,"summaries")
+            let rows=rpc_cache_rows(summaries,100,true)
+            let token=if summaries.is_array() && summaries.len()>100 {""}
+                else {rpc_cache_string(rpc_cache_field(page,"nextPageToken"))}
+            let estimate=rpc_cache_field(page,"estimate").as_f64() ?? 0.0
+            let at=rpc_cache_field(page,"at")
+            let at_raw=if at.is_number() {at.encode()} else {"0"}
+            let est=if estimate>0.0 {estimate.to_i64()} else {0i64}
+            let data="{\"summaries\":${rows},\"nextPageToken\":${std.json.encode(token)},\"estimate\":${est},\"at\":${at_raw}}"
+            entries.push("${std.json.encode(keys[i].clone())}:${data}")
+        }
+    }
+    "{\"version\":2,\"account\":${std.json.encode(account)},\"profile\":${profile},\"labels\":${labels},\"queries\":{${std.text.join(entries,",")}},\"session\":${session}}"
+}
+
+fn rpc_cache_calendar_store(value:std.json.Value) -> str {
+    if !value.is_object() || rpc_cache_field(value,"version").as_u64()!=.Some(3) {return rpc_cache_empty_calendar()}
+    let ranges=rpc_cache_field(value,"ranges")
+    let entries:Vec<str> = []
+    if ranges is .Object {keys,values} {
+        for i in rpc_cache_latest(values,8) {
+            let range=values[i].clone()
+            if !range.is_object() {continue}
+            let events=rpc_cache_rows(rpc_cache_field(range,"events"),2500,false)
+            let data=rpc_cache_set(range,"events",events)
+            entries.push("${std.json.encode(keys[i].clone())}:${data}")
+        }
+    }
+    "{\"version\":3,\"ranges\":{${std.text.join(entries,",")}}}"
+}
