@@ -322,6 +322,31 @@ fn jmap_cid_in_html(cid: str, html: str) -> bool {
     false
 }
 
+fn picture_hint(mime:str,name:str) -> bool {
+    if std.text.ascii_lower_str(mime).starts_with("image/") {return true}
+    let filename=std.text.ascii_lower_str(name)
+    for suffix in [".png",".jpg",".jpeg",".webp",".bmp",".gif"] {
+        if filename.ends_with(suffix) {return true}
+    }
+    false
+}
+
+fn jmap_pictures(email: Email) -> Vec<PartInfo> {
+    let pictures=Vec.new<PartInfo>()
+    let .Some(parts)=email.attachments else {return pictures}
+    for row in parts {
+        if pictures.len()>=32 {break}
+        let .Some(id)=row.partId else {continue}
+        let name=row.name ?? ""
+        if !valid_message_id(id) || id.len()>1024 || name.len()>1024 || row.r#type.len()>256 ||
+            !picture_hint(row.r#type,name) {continue}
+        let cid=provider_content_id(row.cid ?? "",row.r#type,std.text.ascii_lower_str(row.disposition ?? "")!="attachment")
+        pictures.push(PartInfo {part:id.clone(),name:if name.is_empty() {"attachment"} else {name.clone()},
+            contentType:row.r#type.clone(),size:row.size ?? 0,contentId:cid})
+    }
+    pictures
+}
+
 fn jmap_has_attachments(email: Email, html: str) -> bool {
     let .Some(parts) = email.attachments else { return false }
     let normalized_html = std.text.ascii_lower_str(html).replace("%40", "@")
@@ -386,7 +411,7 @@ fn jmap_message(email: Email, boxes: Vec<Mailbox>, recipients_complete: bool, un
         draftRichCandidate: flagged_draft && in_drafts && email.mailboxIds.len()==1 && jmap_rich_candidate(email,recipients_complete),
         draftPlainOnly: flagged_draft && in_drafts && email.mailboxIds.len()==1 && jmap_html_only(email,recipients_complete),
         subject: (email.subject ?? "").clone(), body: body, html: html, date: email.receivedAt.clone(),
-        hasAttachments: jmap_has_attachments(email, html),
+        pictureParts:jmap_pictures(email), hasAttachments: jmap_has_attachments(email, html),
         unread: !(email.keywords.lookup("$$seen") ?? false),
         starred: email.keywords.lookup("$$flagged") ?? false,
         folder: if flagged_draft || in_drafts { "Drafts" } else { folder_for(email, boxes) }

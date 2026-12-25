@@ -49,8 +49,10 @@ test "Graph and JMAP attachment indicators use existing message metadata" {
     assert graph_message(graph, "Inbox", false).hasAttachments
     assert !graph_message(GraphMessage {id:"m2"}, "Inbox", false).hasAttachments
     let inline = try {
-        std.json.decode<Email>("{\"id\":\"m1\",\"threadId\":\"t1\",\"mailboxIds\":{},\"keywords\":{},\"attachments\":[{\"type\":\"image/png\",\"disposition\":\"inline\",\"cid\":\"logo@example\"}] }")?
+        std.json.decode<Email>("{\"id\":\"m1\",\"threadId\":\"t1\",\"mailboxIds\":{},\"keywords\":{},\"attachments\":[{\"partId\":\"2\",\"type\":\"image/png\",\"disposition\":\"inline\",\"cid\":\"logo@example\"}] }")?
     } catch { _ => { assert false; return } }
+    let pictures=jmap_pictures(inline.clone())
+    assert pictures.len()==1 && pictures[0].part=="2" && pictures[0].contentId=="logo@example"
     assert !jmap_has_attachments(inline.clone(), "<img src=\"cid:logo%40example\">")
     assert jmap_has_attachments(inline, "<img src=\"cid:logo2@example\">")
     let file = try {

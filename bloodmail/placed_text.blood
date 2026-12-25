@@ -1,0 +1,189 @@
+namespace bloodmail
+
+// Placed text is edited independently of the new reply. Its boundaries remain
+// available to draft recovery and MIME generation.
+struct PlacedText {
+    lines:Vec<ui.TextField>=[]
+    styles:Vec<str>=[]
+    line:u64=0
+    range:BodyRange=BodyRange {}
+    pasted:Option<ParagraphPaste>=.None
+}
+
+fn placed_quote_legacy(text:str) -> bool {
+    let lines=text.split("\n")
+    lines.len()>1 && lines[0].ends_with(" wrote:") && lines[1].starts_with(">")
+}
+
+fn placed_text_value(editor:PlacedText) -> str {
+    let lines=Vec.new<str>()
+    for line in editor.lines {lines.push(line.value.clone())}
+    std.text.join(lines,"\n")
+}
+
+fn placed_text_new(text:str) -> PlacedText {
+    let editor=PlacedText {}
+    for value in text.replace("\r\n","\n").replace("\r","\n").split("\n") {
+        let field=ui.TextField {}
+        field.set(value)
+        editor.lines.push(move field)
+        editor.styles.push("Normal")
+    }
+    editor
+}
+
+fn placed_current(s:State,kind:str) -> PlacedText {
+    let text=if kind=="signature" {s.signature.clone()} else {s.body_quote.clone()}
+    let editor=if kind=="signature" {s.placed_signature.clone()} else {s.placed_quote.clone()}
+    if !editor.lines.is_empty() && placed_text_value(editor)==text {editor} else {placed_text_new(text)}
+}
+
+fn placed_body_snapshot(s:State) -> PlacedText {
+    PlacedText {lines:s.lines.clone(),styles:s.styles.clone(),line:s.line,range:s.range.clone(),pasted:s.pasted.clone()}
+}
+
+fn placed_install(mut s:State,editor:PlacedText) {
+    s.lines=editor.lines.clone()
+    s.styles=editor.styles.clone()
+    s.line=editor.line
+    s.range=editor.range.clone()
+    s.pasted=editor.pasted.clone()
+}
+
+fn placed_store(mut s:State,kind:str,editor:PlacedText) {
+    let value=placed_text_value(editor)
+    if kind=="signature" {
+        if value!=s.signature {
+            s.signature=value.clone()
+            s.signature_rich=ImportedSignature {}
+            s.placed_signature_custom=true
+        }
+        s.placed_signature=editor.clone()
+    } else {
+        s.body_quote=value.clone()
+        s.placed_quote=editor.clone()
+    }
+}
+
+fn placed_change(mut s:State,kind:str,index:u64,offset:u64,c:ui.FieldChange) -> u64 {
+    if kind!="signature" && kind!="quote" {return index}
+    let editor=placed_current(s,kind)
+    if index>=editor.lines.len() {return index}
+    let original=placed_body_snapshot(s)
+    let was=placed_text_value(editor)
+    placed_install(mut s,editor)
+    if !across_paragraphs(mut s,index,offset,c) && !paste_paragraphs(mut s,index,offset,c) {
+        s.line=index
+        paragraph_change(mut s.lines[index],offset,c)
+    }
+    let updated=placed_body_snapshot(s)
+    let line=updated.line
+    let changed=placed_text_value(updated)!=was
+    placed_install(mut s,original)
+    placed_store(mut s,kind,updated)
+    if changed {s.dirty=true}
+    line
+}
+
+fn placed_line(mut s:State,delta:i64) -> u64 {
+    let kind=s.placed_focus.clone()
+    if kind!="signature" && kind!="quote" {return 0}
+    let editor=placed_current(s,kind)
+    let original=placed_body_snapshot(s)
+    placed_install(mut s,editor)
+    change_line(mut s,delta)
+    let updated=placed_body_snapshot(s)
+    let line=updated.line
+    placed_install(mut s,original)
+    placed_store(mut s,kind,updated)
+    line
+}
+
+fn placed_text_view(s:State,mut v:ui.View<Msg>,kind:str,width:f32,style:ui.StyleId,font:ui.Font,hint:ui.StyleId) {
+    let editor=placed_current(s,kind)
+    v.text_box("placed-label-${kind}",if kind=="signature" {"Signature"} else {"Quoted history"},.Fill,.Hug,hint)
+    if kind=="signature" && !s.signature_rich.html.is_empty() {
+        v.text_box("placed-rich-warning","Editing this text replaces the formatted signature for this message.",.Fill,.Hug,hint)
+    }
+    let base=0u64
+    for i in 0..editor.lines.len() {
+        let field=editor.lines[i]
+        let start=0u64
+        for end in measured_rows(mut v,field.value,font,width) {
+            let offset=start
+            let active=field.selection.caret>=offset && (field.selection.caret<end || end==field.value.len())
+            let part=paragraph_row(field,offset,end)
+            part.clause.caret=base+offset
+            if active && i==editor.line && editor.range.first!=editor.range.last {
+                part.marked_line=placed_text_value(editor)
+                part.marked=editor.range.selection
+                part.clause.anchor=base+offset
+            }
+            let key=if active {"placed-${kind}-line-${i}"} else {"placed-${kind}-wrap-${i}-${offset}"}
+            v.text_field(key,"",part,ui.FieldSpec {style,h:.Fixed {pt:23.0}},{move c => Msg.PlacedChange(kind.clone(),i,offset,move c)})
+            v.on_input({move ev => match move ev.kind {
+                .Focus => .Send(Msg.PlacedFocus(kind.clone(),i))
+                _ => .Pass
+            }})
+            start=end
+        }
+        base+=field.value.len()+1
+    }
+}
+
+test "placed quote and signature edits preserve body, ordering and draft roundtrip" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},source:"imap",accounts:["imap"],
+        signatures:[Signature {account:"imap",text:"Global",rich:ImportedSignature {html:"<strong>Global</strong>"}}]}
+    compose(mut s,"Compose")
+    body_set(mut s,"My reply")
+    s.body_quote="On Monday, Ada wrote:\n> old"
+    s.include_quote=true
+    s.placed_focus="signature"
+    let _=placed_change(mut s,"signature",0,0,ui.FieldChange {operation:.Select,
+        text:"paragraph-nav:all:right:plain",selection:ui.FieldSelection {}})
+    let _=placed_change(mut s,"signature",0,0,ui.FieldChange {operation:.Type,text:"My name",
+        selection:ui.FieldSelection {anchor:0,caret:6}})
+    assert s.signature=="My name" && s.signature_rich.html.is_empty()
+    assert s.placed_signature_custom && s.signatures[0].text=="Global"
+    s.placed_focus="quote"
+    let _=placed_change(mut s,"quote",0,0,ui.FieldChange {operation:.Select,
+        text:"paragraph-nav:all:right:plain",selection:ui.FieldSelection {}})
+    let _=placed_change(mut s,"quote",1,0,ui.FieldChange {operation:.Paste,text:"Edited history\nSecond line",
+        selection:ui.FieldSelection {anchor:0,caret:5}})
+    assert s.body_quote=="Edited history\nSecond line"
+    assert message_text(s)=="My reply\n\n-- \nMy name\n\nEdited history\nSecond line"
+    let html=message_html(s)
+    assert html.contains("data-bloodmail-history") && html.contains("My name")
+    let .Some(draft)=rich_draft(html,message_text(s),false) else {assert false;return}
+    assert draft.body=="My reply" && draft.signature=="My name" && draft.quote==s.body_quote
+    s.include_quote=false
+    assert message_text(s)=="My reply\n\n-- \nMy name"
+    s.include_quote=true
+    assert message_text(s).ends_with("Edited history\nSecond line")
+}
+
+test "placed text supports line splitting, joining and undo without changing the reply" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},signature:"One",body_quote:"Quote"}
+    body_set(mut s,"Reply")
+    s.placed_focus="signature"
+    let _=placed_change(mut s,"signature",0,0,ui.FieldChange {operation:.Select,
+        selection:ui.FieldSelection {anchor:3,caret:3}})
+    assert placed_line(mut s,0)==1 && s.signature=="One\n"
+    assert placed_line(mut s,-2)==0 && s.signature=="One"
+    assert body_text(s)=="Reply" && s.body_quote=="Quote"
+}
+
+test "forward places the editable original after the signature" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},accounts:["imap"],
+        signatures:[Signature {account:"imap",text:"My signature"}]}
+    let original=Letter {id:"source",account:"imap",sender:"Ada",subject:"Plan",date:"Monday",body:"First\nSecond"}
+    compose_from(mut s,"Forward",.Some(original))
+    assert s.fields[1].value=="Fwd: Plan" && body_text(s)==""
+    assert message_text(s)=="\n\n-- \nMy signature\n\nOn Monday, Ada wrote:\n> First\n> Second"
+    s.placed_focus="quote"
+    let _=placed_change(mut s,"quote",0,0,ui.FieldChange {operation:.Type,text:"Edited ",
+        selection:ui.FieldSelection {anchor:0,caret:0}})
+    assert s.body_quote.starts_with("Edited On Monday")
+    let .Some(draft)=rich_draft(message_html(s),message_text(s),false) else {assert false;return}
+    assert draft.signature=="My signature" && draft.quote==s.body_quote
+}

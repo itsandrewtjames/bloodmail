@@ -19,6 +19,7 @@ struct Mail {
     listUnsubscribePost: str = ""
     attachments: Vec<str> = []
     hasAttachments: bool = false
+    pictureParts: Vec<AttachmentInfo> = []
     sender: str
     subject: str
     body: str
@@ -351,6 +352,8 @@ fn parse_mail_bytes(raw: [u8], id: str, folder: str, unread: bool, starred: bool
         std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n", "\n")
     } else { "" }
     let parts = mime_body(raw, 0)
+    let pictures=Vec.new<AttachmentInfo>()
+    let has=mime_scan(raw,lower(parts.html).replace("%40","@"),0,"",true,mut pictures)
     let message_id = first_message_id(header_value(headers, "message-id"))
     let reference = first_message_id(header_value(headers, "references"))
     let reply = first_message_id(header_value(headers, "in-reply-to"))
@@ -368,7 +371,7 @@ fn parse_mail_bytes(raw: [u8], id: str, folder: str, unread: bool, starred: bool
         sender: decode_words(header_value(headers, "from")),
         subject: decode_words(header_value(headers, "subject")),
         body: if parts.plain.is_empty() { html_text(parts.html) } else { parts.plain },
-        hasAttachments: mime_has_attachments(raw, lower(parts.html).replace("%40", "@"), 0),
+        hasAttachments:has, pictureParts:pictures,
         html: parts.html,
         date: header_value(headers, "date"),
         unread,

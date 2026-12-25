@@ -301,13 +301,17 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
         let selected: Option<Letter> = if s.rows.is_empty() { .None } else { .Some(before.messages[s.rows[s.selected]].clone()) }
         let checked=s.checked.clone()
         let member_key=if s.reading && s.focused_member.is_some() && !s.rows.is_empty() {merge_key(before.messages[reader_index(s)])} else {""}
-        s.mail = merge_snapshot(before,fresh,now,s.job_account,s.job_op)
+        let partial= !fresh.warning.is_empty()
+        s.mail = merge_snapshot(before,fresh,now,s.job_account,if partial {"search"} else {s.job_op.clone()})
         if persist(mut s,before) {
             if selected is .Some(previous) {restore_sync_cursor(mut s,previous,member_key)}
             preserve_checks(mut s,before,checked)
-            if !s.group.accounts.is_empty() {s.group.updated+=1}
+            if !s.group.accounts.is_empty() {
+                s.group.updated+=1
+                if partial {s.group.partial+=1}
+            }
             if !s.accounts.contains(s.job_account) {s.accounts.push(s.job_account.clone())}
-            s.notice = "Updated ${fresh.messages.len()} messages"
+            s.notice = if partial {"Partial update · some messages were unavailable. Refresh to retry."} else {"Updated ${fresh.messages.len()} messages"}
             s.undo = .None
             for item in fresh.messages { if !s.accounts.contains(item.account) {s.accounts.push(item.account.clone())} }
         }

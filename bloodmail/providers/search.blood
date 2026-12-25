@@ -11,12 +11,20 @@ fn search_query(raw: str) -> Option<str> {
 
 fn graph_search_phrase(raw: str) -> Option<str> {
     let .Some(query) = search_query(raw) else { return .None }
-    let safe = query
+    let safe = graph_nfkc(query)
     for ch in ["\"", "\\", "(", ")", ":", "<", ">", "=", "~", "*", "«", "»", "“", "”", "„", "‟", "＂", "：", "（", "）", "＊"] {
         safe = safe.replace(ch, " ")
     }
     let words = Vec.new<str>()
-    for part in safe.split(" ") {
+    let parts=Vec.new<str>()
+    let part=""
+    for c in std.text.chars(safe) {
+        if std.text.is_whitespace(c) {
+            if !part.is_empty() {parts.push(part.clone());part=""}
+        } else {std.text.push_char(mut part,c)}
+    }
+    if !part.is_empty() {parts.push(part)}
+    for part in parts {
         let word = part.trim()
         while word.starts_with("+") || word.starts_with("-") { word = word[1..word.len()].clone() }
         if word.is_empty() { continue }
@@ -25,6 +33,14 @@ fn graph_search_phrase(raw: str) -> Option<str> {
     }
     if words.is_empty() { return .None }
     .Some(std.text.join(["\"", std.text.join(words, " "), "\""], ""))
+}
+
+test "Graph search normalizes before removing KQL syntax" {
+    let .Some(phrase)=graph_search_phrase("ＦＯＯ　ＯＲ　（bar）＊") else {assert false;return}
+    assert phrase=="\"FOO or bar\""
+    let .Some(accent)=graph_search_phrase("cafe\u{0301}\u{2003}ﬁle") else {assert false;return}
+    assert accent=="\"café file\""
+    assert graph_search_phrase("＊＊（）：").is_none()
 }
 
 fn search_row_size(row: Message) -> u64 {

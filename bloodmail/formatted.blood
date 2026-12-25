@@ -3,6 +3,10 @@ namespace bloodmail
 struct MailSpan { anchor:u64=0, text: str, flags: u64 }
 struct MailBlock {
     picture:Option<InlinePicture>=.None
+    grid:ReaderGrid=ReaderGrid {}
+    paints:Vec<ReaderPaint>=[]
+    inline_group:u64=0
+    inline_space:bool=false
     source:str=""
     sender:SenderStyle=SenderStyle {}
     text: str
@@ -17,6 +21,12 @@ struct MailFlow {
     anchor:u64=0
     sender:SenderStyle=SenderStyle {}
     parents:Vec<(str,SenderStyle)>=[]
+    paint_scopes:Vec<(str,Option<ReaderPaint>)>=[]
+    grid:ReaderGrid=ReaderGrid {}
+    grid_cell:bool=false
+    paragraph:u64=0
+    inline_group:u64=0
+    inline_space:bool=false
     blocks: Vec<MailBlock> = []
     spans: Vec<MailSpan> = []
     text: str = ""
@@ -164,15 +174,19 @@ fn mail_flush(mut flow: MailFlow) {
             spans=prefixed
         }
         flow.blocks.push(MailBlock {text,sender:flow.sender.clone(),kind:if flow.cell {5} else {flow.kind},spans,
+            grid:if flow.grid_cell {flow.grid.clone()} else {ReaderGrid {}},paints:reader_active_paints(flow),
+            inline_group:flow.inline_group,inline_space:flow.inline_space,
             row:if flow.cell {flow.row} else {0},column:flow.column,header:flow.header})
     }
     flow.text=""
     flow.spans=[]
     flow.prefix=""
     flow.space=false
+    flow.inline_space=false
 }
 
 fn mail_append(mut flow: MailFlow, chunk: str) {
+    if flow.inline_group!=0 && flow.text.is_empty() && !chunk.is_empty() && mail_space(chunk.byte(0)) {flow.inline_space=true}
     let normalized=""
     if flow.kind==3 {
         normalized=chunk.clone()
@@ -322,11 +336,21 @@ fn parse_reader_blocks(html:str,original:bool,signature:bool,pictures:Vec<Inline
             let id=cid ?? src.trim().clone()
             for picture in pictures {
                 if picture.remote==cid.is_some() || picture.id!=id {continue}
+                let sized=inline_picture_sized(picture.clone(),tag)
+                let box=inline_picture_box(sized,4096.0)
+                let in_line=flow.paragraph!=0 && flow.grid.id==0 && box.w>0.0 && box.h>0.0 && box.w<=48.0 && box.h<=48.0
+                if in_line {flow.inline_group=flow.paragraph}
+                let space=flow.space || flow.inline_space
                 mail_flush(mut flow)
                 if flow.blocks.len()<512 {
-                    flow.blocks.push(MailBlock {kind:6,text:"",picture:.Some(inline_picture_sized(picture.clone(),tag))})
+                    flow.blocks.push(MailBlock {kind:6,text:"",sender:flow.sender.clone(),
+                        grid:if flow.grid_cell {flow.grid.clone()} else {ReaderGrid {}},paints:reader_active_paints(flow),
+                        inline_group:if in_line {flow.inline_group} else {0},inline_space:space,
+                        picture:.Some(sized)})
                     placed+=1
                 }
+                flow.inline_space=false
+                if !in_line {flow.inline_group=0;flow.paragraph=0}
                 break
             }
             continue
@@ -341,6 +365,26 @@ fn parse_reader_blocks(html:str,original:bool,signature:bool,pictures:Vec<Inline
                 continue
             }
         }
+        if original {reader_paint_scope(mut flow,tag,name,closing,offset)}
+        if name=="tr" && !closing && flow.grid.id==0 && (flow.tables.is_empty() || !flow.tables[flow.tables.len()-1]) {
+            let columns=reader_picture_row(html,i,pictures)
+            if columns>=2 {
+                mail_flush(mut flow)
+                flow.grid=ReaderGrid {id:offset,columns}
+            }
+        }
+        if flow.grid.id!=0 && (name=="td" || name=="th") {
+            mail_flush(mut flow)
+            mail_sender_scope(mut flow,tag,name,closing)
+            if closing {flow.grid_cell=false;flow.grid.column+=1} else {flow.grid_cell=true}
+            continue
+        }
+        if flow.grid.id!=0 && name=="tr" && closing {
+            mail_flush(mut flow)
+            if original {mail_sender_scope(mut flow,tag,name,true)}
+            flow.grid=ReaderGrid {};flow.grid_cell=false
+            continue
+        }
         if signature && name=="img" && !closing {
             let flags=flow.flags
             let anchor=flow.anchor
@@ -354,7 +398,7 @@ fn parse_reader_blocks(html:str,original:bool,signature:bool,pictures:Vec<Inline
         if name=="table" {
             mail_flush(mut flow)
             if original {mail_sender_scope(mut flow,tag,name,closing)}
-            if !closing && flow.tables.len()<32 {flow.tables.push(original || mail_table_data(html,i,tag))}
+            if !closing && flow.tables.len()<32 {flow.tables.push(mail_table_data(html,i,tag))}
             else if closing && !flow.tables.is_empty() {let _=flow.tables.pop() ?? false}
             continue
         }
@@ -413,7 +457,7 @@ fn parse_reader_blocks(html:str,original:bool,signature:bool,pictures:Vec<Inline
             for entry in flow.kinds {if entry.0=="div" {quote_div=true}}
         }
         let special=name=="h1" || name=="h2" || name=="h3" || name=="h4" || name=="h5" || name=="h6" || name=="pre" || name=="blockquote" || quote_div
-        let boundary=special || name=="p" || name=="div" || name=="br" || name=="section" ||
+        let boundary=special || name=="p" || name=="div" || name=="center" || name=="br" || name=="section" ||
             name=="article" || name=="header" || name=="footer" || name=="tr" || name=="td" || name=="th" ||
             name=="hr" || name=="caption" || name=="dt" || name=="dd" || name=="figure" || name=="figcaption" ||
             name=="html" || name=="body" || name=="ul" || name=="ol" || name=="li"
@@ -421,7 +465,13 @@ fn parse_reader_blocks(html:str,original:bool,signature:bool,pictures:Vec<Inline
             if flow.cell {flow.space=!flow.text.is_empty()}
             else {mail_flush(mut flow)}
         }
-        if original && boundary && !mail_void(name) && !flow.cell {
+        if name=="p" {
+            flow.paragraph=if closing {0} else {offset}
+            flow.inline_group=0;flow.inline_space=false
+        } else if name=="br" || name=="div" || name=="li" {
+            flow.paragraph=0;flow.inline_group=0;flow.inline_space=false
+        }
+        if (original || name=="center") && boundary && !mail_void(name) && !flow.cell {
             mail_sender_scope(mut flow,tag,name,closing)
         }
         if special {
@@ -482,12 +532,15 @@ fn mail_font(kind: u64, flags: u64, size: f32) -> ui.Font {
 fn mail_style(mut v: ui.View<Msg>, kind: u64, flags: u64, theme: ui.Theme, size: f32, sender:SenderStyle,text:str,selectable:bool) -> ui.StyleId {
     let color=if flags & 128 != 0 {theme.accent} else if kind==4 || flags & 8 != 0 {blend(theme.text,theme.bg,0.25)} else {theme.text}
     let bg:Option<ui.Color>=if flags & 4 != 0 || kind==3 || flags & 32 != 0 { .Some(blend(theme.surface,theme.accent,if flags & 32 != 0 {0.18} else {0.04})) } else {.None}
-    if sender.foreground.is_some() || sender.background.is_some() {
+    if sender.background is .Some(surface) {
+        color=sender_readable(sender.foreground,surface)
+        bg=.None
+    } else if sender.foreground.is_some() {
         let fg=sender.foreground ?? color
         let surface=sender.background ?? theme.bg
         if sender_contrast(fg,surface) {color=fg;bg=.None}
     }
-    if selectable && bg.is_none() {bg=.Some(blend(theme.bg,theme.surface,0.25))}
+    if selectable && bg.is_none() {bg=.Some(sender.background ?? blend(theme.bg,theme.surface,0.25))}
     let align=if sender.align=="right" {ui.TextAlign.Right} else if sender.align=="center" {ui.TextAlign.Center} else {ui.TextAlign.Left}
     v.style(ui.Style {text_align:.Some(align),color:.Some(color),bg,font:script_font(text,mail_font(kind,flags,size)),clip_children:true,
         pad:if selectable {ui.Insets.xy(0.01,0.01)} else {ui.Insets.zero()}})
@@ -562,17 +615,13 @@ fn mail_run_text(mut v:ui.View<Msg>,inline:Option<ReaderInline>,offset:u64,run:M
 }
 
 fn mail_render_block(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool, root_rtl:bool,inline:Option<ReaderInline>,offset:u64) {
-    if block.sender.background is .Some(surface) && sender_contrast(block.sender.foreground ?? theme.text,surface) {
-        let box=v.style(ui.Style {bg:.Some(surface),pad:ui.Insets.xy(5.0,5.0),radius:3.0})
-        v.col(key,ui.Box {w:.Fill,style:box}) {mut v =>
-            mail_render_text(mut v,block,theme,size,width-10.0,"text",header,root_rtl,inline,offset)
-        }
-    } else {mail_render_text(mut v,block,theme,size,width,key,header,root_rtl,inline,offset)}
+    mail_render_text(mut v,block,theme,size,width,key,header,root_rtl,inline,offset)
 }
 
 fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool, root_rtl:bool,inline:Option<ReaderInline>,offset:u64) {
     let rtl=sender_rtl(block.sender,block.text,root_rtl)
     let sender=block.sender.clone()
+    sender.background=if block.paints.is_empty() {.None} else {.Some(block.paints[block.paints.len()-1].background)}
     sender.align=sender_alignment(block.sender,rtl)
     let base_flags=if header {1u64} else {0u64}
     let decorated=block.spans.len()==1 && (block.spans[0].flags & 152 != 0)
@@ -678,19 +727,105 @@ fn formatted_body_render(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,ava
 }
 
 fn render_blocks(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,theme:ui.Theme,size:f32,width:f32,root_rtl:bool,inline:Option<ReaderInline>,offsets:Vec<u64>) {
+    render_layout_range(mut v,blocks,0,blocks.len(),theme,size,width,root_rtl,inline,offsets,0,true)
+}
+
+fn mail_inline_width(mut v:ui.View<Msg>,block:MailBlock,size:f32) -> f32 {
+    if block.picture is .Some(pic) {return inline_picture_box(pic,4096.0).w}
+    if block.kind!=0 || block.spans.len()>1 || block.text.len()>256 {return 0.0}
+    let flags=if block.spans.len()==1 {block.spans[0].flags} else {0u64}
+    let font=script_font(block.text,mail_font(0,flags,size))
+    v.measure_text(block.text,font)+5.0
+}
+
+fn render_layout_range(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,start:u64,stop:u64,theme:ui.Theme,size:f32,width:f32,
+    root_rtl:bool,inline:Option<ReaderInline>,offsets:Vec<u64>,depth:u64,grid_allowed:bool) {
     let quote=v.style(ui.Style {border_w:1.0,border:.Some(blend(theme.text,theme.bg,0.65)),
         pad:ui.Insets.xy(10.0,5.0),radius:3.0,clip_children:true})
     let cell=v.style(ui.Style {bg:.Some(theme.surface),pad:ui.Insets.xy(5.0,4.0),clip_children:true})
     let plain_cell=v.style(ui.Style {pad:ui.Insets.xy(5.0,4.0),clip_children:true})
-    let i=0u64
-    while i<blocks.len() {
+    let i=start
+    let inline_done=0u64
+    while i<stop {
         let block=blocks[i]
-        if block.picture is .Some(picture) {
-            inline_picture(mut v,picture,width,i)
+        if depth<16 && depth<block.paints.len() {
+            let paint=block.paints[depth]
+            let end=i+1
+            while end<stop && blocks[end].paints.len()>depth && blocks[end].paints[depth].id==paint.id {end+=1}
+            let actual=if paint.width>0.0 {std.num.min(width,paint.width)} else {width}
+            let inner=std.num.max(40.0f32,actual-paint.padding.left-paint.padding.right)
+            let style=v.style(ui.Style {bg:.Some(paint.background),pad:paint.padding,radius:paint.radius,clip_children:true})
+            v.col("paint-place-${i}",ui.Box {w:.Fill,align:if paint.center {.Center} else {.Start}}) {mut v =>
+                v.col("paint-${i}",ui.Box {w:if paint.width>0.0 {.Fixed {pt:actual}} else {.Fill},style}) {mut v =>
+                    render_layout_range(mut v,blocks,i,end,theme,size,inner,root_rtl,inline,offsets,depth+1,grid_allowed)
+                }
+            }
+            i=end
+        } else if grid_allowed && block.grid.id!=0 {
+            let end=i+1
+            while end<stop && blocks[end].grid.id==block.grid.id {end+=1}
+            let columns=block.grid.columns
+            let gap=6.0f32
+            let cell_width=(width-(columns-1).to_f32()*gap)/columns.to_f32()
+            if columns>=2 && cell_width>=40.0 {
+                v.row("picture-row-${i}",ui.Box {w:.Fill,gap,align:.Start}) {mut v =>
+                    let at=i
+                    for column in 0..columns {
+                        let next=at
+                        while next<end && blocks[next].grid.column==column {next+=1}
+                        v.col("picture-cell-${column}",ui.Box {w:.Fill,gap:3.0}) {mut v =>
+                            if next>at {render_layout_range(mut v,blocks,at,next,theme,size,cell_width,root_rtl,inline,offsets,depth,false)}
+                        }
+                        at=next
+                    }
+                }
+            } else {render_layout_range(mut v,blocks,i,end,theme,size,width,root_rtl,inline,offsets,depth,false)}
+            i=end
+        } else if i>=inline_done && block.inline_group!=0 {
+            let end=i+1
+            while end<stop && blocks[end].inline_group==block.inline_group {end+=1}
+            let widths=Vec.new<f32>()
+            let total=0.0f32
+            let valid=end-i>=2
+            let images=0u64
+            for j in i..end {
+                let item=blocks[j]
+                let w=mail_inline_width(mut v,item,size)
+                if w<=0.0 {valid=false}
+                if item.picture.is_some() {images+=1}
+                if j>i && item.inline_space {total+=size*0.28}
+                total+=w
+                widths.push(w)
+            }
+            if !valid || images==0 || total>width {
+                inline_done=end
+                continue
+            }
+            let align=block.sender.align
+            v.row("inline-flow-${i}",ui.Box {w:.Fill,align:.Center}) {mut v =>
+                if align=="center" || align=="right" {
+                    let room=width-total
+                    v.spacer("offset",.Fixed {pt:if align=="center" {room/2.0} else {room}},.Hug)
+                }
+                for j in i..end {
+                    let item=blocks[j]
+                    if j>i && item.inline_space {v.spacer("space-${j}",.Fixed {pt:size*0.28},.Hug)}
+                    if item.picture is .Some(pic) {inline_picture(mut v,pic,width,j)}
+                    else {
+                        let w=widths[j-i]
+                        v.col("text-${j}",ui.Box {w:.Fixed {pt:w}}) {mut v =>
+                            mail_render_block(mut v,item,theme,size,w,"content",false,root_rtl,inline,offsets[j])
+                        }
+                    }
+                }
+            }
+            i=end
+        } else if block.picture is .Some(picture) {
+            inline_picture_aligned(mut v,picture,width,i,block.sender.align)
             i+=1
         } else if block.kind==5 {
             let end=i+1
-            while end<blocks.len() && blocks[end].kind==5 && blocks[end].row==block.row {end+=1}
+            while end<stop && blocks[end].kind==5 && blocks[end].row==block.row {end+=1}
             let count=end-i
             if count<=8 && width/count.to_f32()>=45.0 {
                 v.row("table-row-${i}",ui.Box {w:.Fill,gap:2.0}) {mut v =>
@@ -712,10 +847,14 @@ fn render_blocks(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,theme:ui.Theme,size:f3
                 v.col("quote-${i}",ui.Box {w:.Fill,style:quote}) {mut v =>
                     mail_render_block(mut v,block,theme,size,width-22.0,"quote-text",false,root_rtl,inline,offsets[i])
                 }
+            } else if !grid_allowed && block.grid.id!=0 && (block.kind==1 || block.kind==2) {
+                let heading=block.clone()
+                heading.kind=0
+                mail_render_block(mut v,heading,theme,size,width,"formatted-${i}",true,root_rtl,inline,offsets[i])
             } else {mail_render_block(mut v,block,theme,size,width,"formatted-${i}",false,root_rtl,inline,offsets[i])}
             i+=1
         }
-        if i<blocks.len() {v.spacer("formatted-gap-${i}",.Fill,.Fixed {pt:5.0})}
+        if i<stop {v.spacer("formatted-gap-${i}",.Fill,.Fixed {pt:5.0})}
     }
 }
 

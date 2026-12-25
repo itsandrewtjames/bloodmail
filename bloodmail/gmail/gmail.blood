@@ -62,16 +62,17 @@ struct View {
     bcc: str = "", html: str = "", draftId: str = "", draftUnsafe: bool = false, draftNeedsFiles: bool = false, draftRichCandidate:bool=false, inReplyTo: str = "",
     listUnsubscribe: str = "", listUnsubscribePost: str = "", fromAddress: str = "",
     hasAttachments: bool = false
+    pictureParts: Vec<PicturePart> = []
 }
 
 @derive(std.Json)
-struct Inbox { messages: Vec<View> }
+struct Inbox { messages: Vec<View>, warning: str="" }
 
 @derive(std.Json)
 struct SearchPageRequest {query:str, pageToken:str="", pageSize:u64=25}
 
 @derive(std.Json)
-struct SearchPage {messages:Vec<View>, nextPageToken:str, estimate:u64}
+struct SearchPage {messages:Vec<View>, nextPageToken:str, estimate:u64, warning:str=""}
 
 fn search_page_request_valid(req:SearchPageRequest) -> bool {
     if req.query.trim().is_empty() || req.query.len()>8192 || req.pageSize<1 || req.pageSize>100 ||
@@ -90,13 +91,16 @@ fn search_page(store:Store,req:SearchPageRequest) -> Option<SearchPage> needs {s
        (!safe_token(page.nextPageToken) || page.nextPageToken==req.pageToken)) {return .None}
     let seen=Set.new<str>()
     let messages=Vec.new<View>()
+    let warning=""
     for ref in page.messages {
         if !safe_id(ref.id) || !seen.insert(ref.id.clone()) {return .None}
-        let .Some(message)=get_message(store,ref.id) else {return .None}
+        let .Some(message)=get_message(store,ref.id) else {warning="partial";continue}
         messages.push(message)
     }
-    let .Some(inbox)=draft_ids(store,Inbox {messages}) else {return .None}
-    .Some(SearchPage {messages:inbox.messages,nextPageToken:page.nextPageToken,estimate:page.resultSizeEstimate})
+    let inbox=if draft_ids(store,Inbox {messages:messages.clone()}) is .Some(resolved) {resolved} else {
+        warning="partial"; incomplete_draft_ids(messages)
+    }
+    .Some(SearchPage {messages:inbox.messages,nextPageToken:page.nextPageToken,estimate:page.resultSizeEstimate,warning})
 }
 
 fn lower(s: str) -> str {
@@ -465,7 +469,7 @@ fn unfolded_header(p: Part, name: str) -> str {
 }
 
 fn views_json(raw: str) -> str {
-    raw.replace(",\"hasAttachments\":false","")
+    raw.replace(",\"pictureParts\":[]","").replace(",\"hasAttachments\":false","")
         .replace(",\"draftRichCandidate\":false","")
         .replace(",\"listUnsubscribe\":\"\"","").replace(",\"listUnsubscribePost\":\"\"","")
         .replace("\"listUnsubscribe\":\"\",","").replace("\"listUnsubscribePost\":\"\",","")
@@ -513,6 +517,32 @@ fn payload_has_attachments(p: Part, html: str, depth: u64) -> bool {
     embedded || !p.filename.is_empty()
 }
 
+@derive(std.Json)
+struct PicturePart { part:str, name:str, contentType:str, size:u64, contentId:str }
+
+fn picture_hint(mime:str,name:str) -> bool {
+    if lower(mime).starts_with("image/") {return true}
+    let filename=lower(name)
+    for suffix in [".png",".jpg",".jpeg",".webp",".bmp",".gif"] {
+        if filename.ends_with(suffix) {return true}
+    }
+    false
+}
+
+fn gmail_pictures(payload: Part) -> Vec<PicturePart> {
+    let files=Vec.new<Attachment>()
+    collect_attachments(payload,mut files,0)
+    let pictures=Vec.new<PicturePart>()
+    for file in files {
+        if pictures.len()>=32 {break}
+        if !picture_hint(file.mimeType,file.filename) || file.size<0 || file.filename.len()>1024 ||
+            file.mimeType.len()>256 || file.id.len()>1024 || file.contentId.len()>255 {continue}
+        pictures.push(PicturePart {part:file.id.clone(),name:file.filename.clone(),contentType:file.mimeType.clone(),
+            size:file.size.to_u64(),contentId:file.contentId.clone()})
+    }
+    pictures
+}
+
 fn view(m: Message) -> View {
     let p = m.payload ?? Part {}
     let html = html_body(p, 0) ?? ""
@@ -522,7 +552,7 @@ fn view(m: Message) -> View {
         recipient:unfolded_header(p,"to"),cc:unfolded_header(p,"cc"),bcc:unfolded_header(p,"bcc"),replyTo:unfolded_header(p,"reply-to"),
         inReplyTo:unfolded_header(p,"in-reply-to"),
         listUnsubscribe:unfolded_header(p,"list-unsubscribe"),listUnsubscribePost:unfolded_header(p,"list-unsubscribe-post"),
-        html: html, hasAttachments: payload_has_attachments(p, lower(html).replace("%40", "@"), 0),
+        html: html, pictureParts:gmail_pictures(p), hasAttachments: payload_has_attachments(p, lower(html).replace("%40", "@"), 0),
         labelIds:m.labelIds.clone(),draftUnsafe: m.labelIds.contains("DRAFT") && !editable_draft(p) && !draft_with_files(p),
         draftNeedsFiles: m.labelIds.contains("DRAFT") && draft_with_files(p),
         draftRichCandidate: m.labelIds.contains("DRAFT") && draft_has_rich(p),
@@ -928,18 +958,39 @@ fn draft_ids(store: Store, inbox: Inbox) -> Option<Inbox> needs { std.sys.Proces
     for message in inbox.messages {
         messages.push(if message.folder == "Drafts" { attach_draft_id(message, refs) } else { message.clone() })
     }
-    .Some(Inbox { messages: messages })
+    .Some(Inbox { messages: messages, warning:inbox.warning.clone() })
+}
+
+fn incomplete_draft_ids(messages:Vec<View>) -> Inbox {
+    let rows=Vec.new<View>()
+    for message in messages {
+        rows.push(if message.folder=="Drafts" {
+            View {draftUnsafe:true,draftId:"",..message.clone()}
+        } else {message.clone()})
+    }
+    Inbox {messages:rows,warning:"partial"}
+}
+
+test "Incomplete draft lookup preserves messages and blocks unsafe draft edits" {
+    let draft=View {id:"d1",sender:"",subject:"",body:"",date:"",unread:false,starred:false,
+        folder:"Drafts",thread:"",recipient:"",cc:"",replyTo:"",messageId:"",references:"",draftId:"draft1"}
+    let inbox=View {id:"m1",folder:"Inbox",..draft.clone()}
+    let partial=incomplete_draft_ids([draft,inbox])
+    assert partial.warning=="partial" && partial.messages.len()==2
+    assert partial.messages[0].draftUnsafe && partial.messages[0].draftId.is_empty()
+    assert !partial.messages[1].draftUnsafe
 }
 
 fn sync_drafts(store: Store) -> Option<Inbox> needs { std.sys.Process } {
     let .Some(refs) = draft_refs(store) else { return .None }
     let messages = Vec.new<View>()
+    let warning=""
     for draft in refs {
-        let .Some(message) = get_draft(store, draft.id) else { return .None }
-        if message.id != draft.message.id { return .None }
+        let .Some(message) = get_draft(store, draft.id) else { warning="partial";continue }
+        if message.id != draft.message.id { warning="partial";continue }
         messages.push(message)
     }
-    .Some(Inbox { messages: messages })
+    .Some(Inbox { messages: messages,warning })
 }
 
 fn folder_label(folder: str) -> Option<str> {
@@ -958,6 +1009,7 @@ fn sync(store: Store, folder: str, search: str) -> Option<Inbox> needs { std.sys
     if folder == "drafts" { return sync_drafts(store) }
     let .Some(label) = folder_label(folder) else { return .None }
     let messages = Vec.new<View>()
+    let warning=""
     let page = ""
     let cursors = Set.new<str>()
     let ids = Set.new<str>()
@@ -976,10 +1028,14 @@ fn sync(store: Store, folder: str, search: str) -> Option<Inbox> needs { std.sys
         let result = try { std.json.decode<MessagePage>(raw)? } catch { _ => return .None }
         for ref in result.messages {
             if !safe_id(ref.id) || !ids.insert(ref.id.clone()) {return .None}
-            let .Some(message) = get_message(store, ref.id) else { return .None }
+            let .Some(message) = get_message(store, ref.id) else { warning="partial";continue }
             messages.push(message)
         }
-        if result.nextPageToken.is_empty() { return draft_ids(store, Inbox { messages: messages }) }
+        if result.nextPageToken.is_empty() {
+            let inbox=Inbox {messages:messages.clone(),warning}
+            if draft_ids(store,inbox) is .Some(resolved) {return .Some(resolved)}
+            return .Some(incomplete_draft_ids(messages))
+        }
         if !safe_token(result.nextPageToken) || !cursors.insert(result.nextPageToken.clone()) { return .None }
         page = result.nextPageToken.clone()
     }
@@ -2218,4 +2274,10 @@ test "Gmail calendar replies use a bounded MIME alternative" {
     assert !calendar_reply_safe(Compose {calendar:.Some(CalendarReplyPart {method:"REQUEST",..calendar.clone()})})
     assert !calendar_reply_safe(Compose {calendar:.Some(CalendarReplyPart {text:"untrusted",..calendar})})
     assert !compose_body(Compose {body:"ordinary"},[]).contains("text/calendar")
+}
+
+test "picture tiles use attachment locators without body data" {
+    let file=Part {mimeType:"image/jpeg",filename:"trip.jpg",body:.Some(PartBody {attachmentId:"abc",size:.Some(42)})}
+    let parts=gmail_pictures(Part {parts:[Part {mimeType:"text/plain"},file]})
+    assert parts.len()==1 && parts[0].part=="abc" && parts[0].size==42
 }

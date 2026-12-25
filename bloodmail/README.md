@@ -43,7 +43,7 @@ Use your actual address. For other providers use `./run-linux sync imap`, `sync 
 
 Choose Reader for a narrow text column, Original for supported sender colors, alignment and table layouts, or Plain text for the alternative body. Scripts and external stylesheets stay inactive. Large HTML messages open in plain text when available. Select Show formatting anyway to expand one message. Preferences also lets you change the default. The native renderer still limits complex documents to 512 blocks and 480,000 markup bytes. Use Ctrl+=, Ctrl+- and Ctrl+0 to adjust or reset message zoom. N and P move within a thread.
 
-Local image attachments can show thumbnails in the reader. For remote attachments, use Show picture previews to request the images. Select a thumbnail to open it. Left and Right step through the current message’s pictures, including remote destinations when available. Crossing into remote pictures shows the destinations for approval. Use + or − to zoom, 0 to fit and Esc to return. HEY attachment downloads stay in HEY.
+Local image attachments can show thumbnails in the reader. Gmail, JMAP and IMAP messages can show file types from cached attachment details. Opening the message does not download the pictures. When these details are missing, select Show picture previews to request the list. Selecting a supported picture tile loads that image. Left and Right step through the current message’s pictures, including remote destinations when available. Crossing into remote pictures shows the destinations for approval. Use + or − to zoom, 0 to fit and Esc to return. HEY attachment downloads stay in HEY.
 
 Open in another app creates a private copy and passes it to the desktop’s default application. BloodMail checks file content before opening common images, PDF, UTF-8 or BOM-marked UTF-16 text, Markdown, CSV, TSV, JSON, audio, video and supported Office documents. It refuses active content, spreadsheet formulas, Office macros and external relationships. Some PDFs and Office documents use structures outside the conservative checks. Save those files to Downloads if you need to inspect them separately.
 
@@ -112,6 +112,8 @@ In Compose, Alt+S opens the sender and Reply-To fields. Ctrl+R there fetches Gma
 In Accounts, choose the mailbox name for settings. Disconnect keeps the local cache. Google grant revocation may affect apps using the same OAuth project. HEY signs out the shared CLI. Google contacts require separate consent.
 
 ## Signatures
+
+To change just this message, click the signature or quoted history below your reply and edit it directly. Editing the text of a formatted signature replaces its formatting for this message. Alt+Q hides or restores the quoted history.
 
 Press Alt+F in Compose to edit the sending account’s signature. Enter adds a line. Ctrl+O opens a local HTML or image file and Ctrl+S saves the signature. Imported formatting uses supported text styles and links. External image URLs and active content are discarded. Review the plain text alternative separately. Choose Omit from this message to leave the saved account preference unchanged. HEY uses plain text.
 

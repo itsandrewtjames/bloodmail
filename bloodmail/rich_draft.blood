@@ -25,6 +25,12 @@ fn rich_draft_history(input:str) -> bool {
     lines.len()>1 && lines[0].ends_with(" wrote:") && lines[1].starts_with(">")
 }
 
+fn rich_draft_marked_history(input:str) -> bool {
+    let .Some(segment)=rich_draft_segment(input,"<br><blockquote data-bloodmail-history=\"1\">","</blockquote>") else {return false}
+    let .Some(text)=rich_draft_text(segment.0,true) else {return false}
+    !text.is_empty() && segment.1.is_empty()
+}
+
 // Only the markup emitted by message_html is editable. Other HTML stays in
 // the provider's draft so unsupported formatting cannot be discarded.
 fn rich_draft_native(html:str, plain:str, derived:bool) -> Option<RichDraft> {
@@ -36,7 +42,7 @@ fn rich_draft_native(html:str, plain:str, derived:bool) -> Option<RichDraft> {
     let quote=""
     while !rest.is_empty() {
         if lines.len()>=4096 {return .None}
-        if rest.starts_with("<br><div>-- <br>") || rich_draft_history(rest) {break}
+        if rest.starts_with("<br><div>-- <br>") || rich_draft_history(rest) || rich_draft_marked_history(rest) {break}
         if rest.starts_with("<br>") {
             lines.push("");styles.push("Normal");rest=rest[4..].clone();continue
         }
@@ -63,6 +69,10 @@ fn rich_draft_native(html:str, plain:str, derived:bool) -> Option<RichDraft> {
         let .Some(segment)=rich_draft_segment(rest,"<br><blockquote>","</blockquote>") else {return .None}
         let .Some(text)=rich_draft_text(segment.0,true) else {return .None}
         if text.is_empty() {return .None}
+        quote=text;rest=segment.1.clone()
+    } else if rich_draft_marked_history(rest) {
+        let .Some(segment)=rich_draft_segment(rest,"<br><blockquote data-bloodmail-history=\"1\">","</blockquote>") else {return .None}
+        let .Some(text)=rich_draft_text(segment.0,true) else {return .None}
         quote=text;rest=segment.1.clone()
     }
     if !rest.is_empty() {return .None}

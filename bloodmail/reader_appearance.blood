@@ -10,7 +10,7 @@ struct SenderStyle {
 
 fn sender_style(tag:str,parent:SenderStyle) -> SenderStyle {
     let style=parent.clone()
-    let align=mail_attr(tag,"align") ?? ""
+    let align=if mail_tag_name(tag)=="center" {"center"} else {mail_attr(tag,"align") ?? ""}
     let dir=std.text.ascii_lower_str((mail_attr(tag,"dir") ?? "").trim())
     let css_dir=""
     let fg=mail_attr(tag,"color") ?? ""
@@ -36,9 +36,15 @@ fn sender_style(tag:str,parent:SenderStyle) -> SenderStyle {
     }
     if dir=="rtl" || dir=="ltr" || dir=="auto" {style.direction=dir}
     else if css_dir=="rtl" || css_dir=="ltr" {style.direction=css_dir}
-    if fg.len()==7 && hex_color("'${fg}'") is .Some(c) {style.foreground=.Some(c)}
-    if bg.len()==7 && hex_color("'${bg}'") is .Some(c) {style.background=.Some(c)}
+    if reader_color(fg) is .Some(c) {style.foreground=.Some(c)}
+    if reader_color(bg) is .Some(c) {style.background=.Some(c)}
     style
+}
+
+fn sender_readable(foreground:Option<ui.Color>,background:ui.Color) -> ui.Color {
+    if foreground is .Some(fg) && sender_contrast(fg,background) {return fg}
+    let white=ui.Color.srgb(255,255,255,1.0)
+    if sender_contrast(white,background) {white} else {ui.Color.srgb(26,26,26,1.0)}
 }
 
 fn sender_rtl(sender:SenderStyle,text:str,root_rtl:bool) -> bool {

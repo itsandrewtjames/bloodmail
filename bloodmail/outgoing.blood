@@ -35,6 +35,7 @@ fn set_signature(mut s:State) needs {std.sys.Fs} {
         return
     }
     signature_load(mut s)
+    s.placed_signature_custom=false
     s.dirty=true
     s.panel="Compose"
 }
@@ -51,7 +52,9 @@ fn message_text(s:State) -> str {
 }
 
 fn message_html(s:State) -> str {
-    if s.signature_rich.html.is_empty() && !s.styles.contains("Heading") && !s.styles.contains("Quote") && !s.styles.contains("Code") && !s.styles.contains("Bold") {return ""}
+    let styled=!s.signature_rich.html.is_empty() || s.styles.contains("Heading") || s.styles.contains("Quote") || s.styles.contains("Code") || s.styles.contains("Bold")
+    let history=s.include_quote && !s.body_quote.is_empty()
+    if !styled && (s.source=="hey" || (!history && s.signature.is_empty())) {return ""}
     let html="<div>"
     for i in 0..s.lines.len() {
         let text=escape_mail(s.lines[i].value)
@@ -71,7 +74,8 @@ fn message_html(s:State) -> str {
     }
     if s.include_quote && !s.body_quote.is_empty() {
         let quote=escape_mail(s.body_quote).replace("\n","<br>")
-        html.push("<br><blockquote>${quote}</blockquote>")
+        let open=if placed_quote_legacy(s.body_quote) {"<br><blockquote>"} else {"<br><blockquote data-bloodmail-history=\"1\">"}
+        html.push("${open}${quote}</blockquote>")
     }
     html.push("</div>")
     html
@@ -124,7 +128,7 @@ fn format_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,primar
 test "outgoing formatting never evaluates user markup and keeps a text alternative" {
     let s=State {theme:dark_palette(),mail:Mailbox {},path:"",source:"imap",signature:"A & B"}
     body_set(mut s,"<img src=x>\nnext")
-    assert message_html(s)==""
+    assert message_html(s)=="<div><div>&lt;img src=x&gt;</div><div>next</div><br><div>-- <br>A &amp; B</div></div>"
     s.styles[0]="Heading"
     assert message_html(s)=="<div><h2>&lt;img src=x&gt;</h2><div>next</div><br><div>-- <br>A &amp; B</div></div>"
     assert message_text(s)=="<img src=x>\nnext\n\n-- \nA & B"
@@ -176,6 +180,7 @@ test "reply history toggles independently of a signature and survives re-edit" {
 fn omit_signature(mut s:State) {
     s.signature=""
     s.signature_rich=ImportedSignature {}
+    s.placed_signature_custom=true
     s.dirty=true
     s.panel="Compose"
 }

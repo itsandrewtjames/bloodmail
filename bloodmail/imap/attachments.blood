@@ -91,7 +91,38 @@ fn mime_content_id(raw: str) -> str {
     value
 }
 
+fn picture_hint(mime:str,name:str) -> bool {
+    if lower(mime).starts_with("image/") {return true}
+    let filename=lower(name)
+    for suffix in [".png",".jpg",".jpeg",".webp",".bmp",".gif"] {
+        if filename.ends_with(suffix) {return true}
+    }
+    false
+}
+
 fn mime_has_attachments(raw: [u8], html: str, depth: u64) -> bool {
+    let unused=Vec.new<AttachmentInfo>()
+    mime_scan(raw,html,depth,"",false,mut unused)
+}
+
+// Compute the size used by the preview identity check without allocating
+// a decoded image for the common binary or base64 cases.
+fn picture_size(body:[u8],encoding:str) -> u64 {
+    if encoding=="base64" {
+        let digits=0u64
+        for c in body {
+            if c!=10 && c!=13 && c!=32 && c!=9 && c!=61 {digits+=1}
+        }
+        return digits*6/8
+    }
+    if encoding=="quoted-printable" {
+        if decode_part(body,encoding) is .Some(bytes) {return bytes.len()}
+    }
+    body.len()
+}
+
+// Share the MIME walk with the attachment indicator. Only keep metadata.
+fn mime_scan(raw:[u8],html:str,depth:u64,prefix:str,pictures:bool,mut hints:Vec<AttachmentInfo>) -> bool {
     if depth > 16 { return false }
     let .Some(sep) = mime_separator(raw) else { return false }
     let headers = std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n", "\n")
@@ -99,14 +130,29 @@ fn mime_has_attachments(raw: [u8], html: str, depth: u64) -> bool {
     let kind = lower(content.split(";")[0].trim())
     let disposition = header_value(headers, "content-disposition")
     let mode = lower(disposition.split(";")[0].trim())
-    if mode == "attachment" { return true }
     if kind.starts_with("multipart/") {
+        let found=mode=="attachment"
+        let index=0u64
         for range in multipart_ranges(raw[sep.1..], parameter(content, "boundary")) {
             let body = raw[sep.1..]
-            if mime_has_attachments(body[range.0..range.1], html, depth+1) { return true }
+            index+=1
+            let section=if prefix.is_empty() {"${index}"} else {"${prefix}.${index}"}
+            if mime_scan(body[range.0..range.1],html,depth+1,section,pictures,mut hints) {found=true}
+            if found && (!pictures || hints.len()>=32) {break}
         }
-        return false
+        return found
     }
+    if pictures && hints.len()<32 && kind.len()<=256 && (kind.starts_with("image/") || mime_named_part(disposition,content)) {
+        let section=if prefix.is_empty() {"1"} else {prefix.clone()}
+        let name=if mime_filename(disposition,content).is_empty() {unnamed_attachment(kind,section)}
+            else {attachment_name(disposition,content)}
+        let cid=if mode=="attachment" {""} else {mime_content_id(header_value(headers,"content-id"))}
+        if name.len()<=1024 && cid.len()<=255 && picture_hint(kind,name) {
+            let size=picture_size(raw[sep.1..],lower(header_value(headers,"content-transfer-encoding")))
+            hints.push(AttachmentInfo {part:section,name,contentType:kind.clone(),size,contentId:cid})
+        }
+    }
+    if mode=="attachment" {return true}
     let cid = lower(header_value(headers, "content-id")).replace("<", "").replace(">", "")
     if kind.starts_with("image/") && (mode == "inline" || !cid.is_empty()) && cid_in_html(cid, html) { return false }
     mime_named_part(disposition, content) || kind == "text/calendar" ||

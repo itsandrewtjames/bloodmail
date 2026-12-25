@@ -202,6 +202,19 @@ fn inline_picture(mut v:ui.View<Msg>,pic:InlinePicture,width:f32,index:u64) {
     v.end(move tile)
 }
 
+fn inline_picture_aligned(mut v:ui.View<Msg>,pic:InlinePicture,width:f32,index:u64,align:str) {
+    let box=inline_picture_box(pic,width)
+    let remaining=std.num.max(0.0f32,width-box.w)
+    if (align!="center" && align!="right") || remaining<=0.0 {
+        inline_picture(mut v,pic,width,index)
+        return
+    }
+    v.row("image-place-${index}",ui.Box {w:.Fill}) {mut v =>
+        v.spacer("offset",.Fixed {pt:if align=="center" {remaining/2.0} else {remaining}},.Hug)
+        inline_picture(mut v,pic,width,index)
+    }
+}
+
 test "approved inline pictures stay between paragraphs and omit hidden and external references" {
     let html="<p>Before</p><img src='cid:test%40mail'><img hidden src='cid:test%40mail'><img src='https://example.org/pixel'><img src='cid:unknown'><p>After</p>"
     assert styled_blocks(html,false).len()==2

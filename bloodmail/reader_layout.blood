@@ -1,0 +1,272 @@
+namespace bloodmail
+
+struct ReaderGrid {id:u64=0, column:u64=0, columns:u64=0}
+
+struct ReaderPaint {
+    id:u64
+    background:ui.Color
+    padding:ui.Insets=ui.Insets.zero()
+    radius:f32=0.0
+    width:f32=0.0
+    center:bool=false
+    table:bool=false
+}
+
+fn reader_css(tag:str,property:str) -> str {
+    let value=""
+    if mail_attr(tag,"style") is .Some(style) {
+        for entry in style.split(";") {
+            let at=try {entry.find(":")?} catch {_=>continue}
+            if lower(entry[0..at].trim())==property {
+                value=entry[at+1..entry.len()].trim().replace("!important","").trim().clone()
+            }
+        }
+    }
+    value
+}
+
+fn reader_pixels(raw:str,limit:u64) -> u64 {
+    let value=lower(raw.trim())
+    if value.ends_with("px") {value=value[0..value.len()-2].clone()}
+    let parts=value.split(".")
+    if parts.len()>2 || parts[0].is_empty() || parts[0].len()>4 {return 0}
+    for part in parts {
+        if part.is_empty() {return 0}
+        for i in 0..part.len() {if part.byte(i)<48 || part.byte(i)>57 {return 0}}
+    }
+    let n=mail_number(parts[0])
+    let rounded=if parts.len()==2 && parts[1].byte(0)>=53 {n+1} else {n}
+    std.num.min(rounded,limit)
+}
+
+fn reader_color(raw:str) -> Option<ui.Color> {
+    let value=lower(raw.trim())
+    let rgba=value.starts_with("rgba(")
+    if (rgba || value.starts_with("rgb(")) && value.ends_with(")") {
+        let parts=value[if rgba {5u64} else {4u64}..value.len()-1].clone().split(",")
+        if parts.len()!=(if rgba {4} else {3}) {return .None}
+        let channels=[0u8,0u8,0u8]
+        for i in 0..3 {
+            let part=parts[i].trim()
+            if part.is_empty() || part.len()>3 {return .None}
+            for j in 0..part.len() {if part.byte(j)<48 || part.byte(j)>57 {return .None}}
+            channels[i]=std.num.min(mail_number(part),255u64).to_u8()
+        }
+        if rgba {
+            let alpha=parts[3].trim().split(".")
+            if alpha.len()>2 || alpha[0].len()>1 || alpha[0].is_empty() {return .None}
+            for part in alpha {for i in 0..part.len() {if part.byte(i)<48 || part.byte(i)>57 {return .None}}}
+            if alpha[0]!="1" && (alpha[0]!="0" || alpha.len()!=2 || alpha[1].is_empty() || alpha[1].byte(0)<53) {return .None}
+        }
+        return .Some(ui.Color.srgb(channels[0],channels[1],channels[2],1.0))
+    }
+    let hex=if value.starts_with("#") && value.len()==4 {
+        "#${value[1..2]}${value[1..2]}${value[2..3]}${value[2..3]}${value[3..4]}${value[3..4]}"
+    } else if value=="white" {"#ffffff"} else if value=="black" {"#000000"} else if value=="red" {"#ff0000"}
+        else if value=="green" {"#008000"} else if value=="blue" {"#0000ff"} else if value=="yellow" {"#ffff00"}
+        else if value=="gray" || value=="grey" {"#808080"} else if value=="navy" {"#000080"}
+        else if value=="lightgray" || value=="lightgrey" {"#d3d3d3"} else if value=="orange" {"#ffa500"}
+        else if value=="silver" {"#c0c0c0"} else if value=="maroon" {"#800000"} else if value=="purple" {"#800080"}
+        else if value=="teal" {"#008080"} else if value=="olive" {"#808000"} else if value=="lime" {"#00ff00"}
+        else if value=="aqua" {"#00ffff"} else if value=="fuchsia" {"#ff00ff"} else if value=="whitesmoke" {"#f5f5f5"}
+        else if value=="gainsboro" {"#dcdcdc"} else if value=="darkgray" || value=="darkgrey" {"#a9a9a9"}
+        else {value.clone()}
+    hex_color("'${hex}'")
+}
+
+fn reader_padding(tag:str) -> ui.Insets {
+    let sides=[0u64,0u64,0u64,0u64]
+    let all=reader_css(tag,"padding").split(" ")
+    if all.len()>=1 && all.len()<=4 && !all[0].is_empty() {
+        sides[0]=reader_pixels(all[0],48)
+        sides[1]=if all.len()>1 {reader_pixels(all[1],48)} else {sides[0]}
+        sides[2]=if all.len()>2 {reader_pixels(all[2],48)} else {sides[0]}
+        sides[3]=if all.len()>3 {reader_pixels(all[3],48)} else {sides[1]}
+    }
+    for i in 0..4 {
+        let raw=reader_css(tag,"padding-${["top","right","bottom","left"][i]}")
+        if !raw.is_empty() {sides[i]=reader_pixels(raw,48)}
+    }
+    ui.Insets {top:sides[0].to_f32(),right:sides[1].to_f32(),bottom:sides[2].to_f32(),left:sides[3].to_f32()}
+}
+
+fn reader_box_tag(name:str) -> bool {
+    name=="body" || name=="div" || name=="p" || name=="center" || name=="table" || name=="td" || name=="th" ||
+        name=="h1" || name=="h2" || name=="h3" || name=="h4" || name=="h5" || name=="h6" || name=="section" ||
+        name=="article" || name=="header" || name=="footer" || name=="main" || name=="aside" || name=="address"
+}
+
+fn reader_paint(tag:str,name:str,id:u64) -> Option<ReaderPaint> {
+    if !reader_box_tag(name) {return .None}
+    let bg=reader_color(reader_css(tag,"background-color"))
+    let bg=if bg.is_some() {bg} else {reader_color(reader_css(tag,"background"))}
+    if bg.is_none() {
+        for part in reader_css(tag,"background").split(" ") {
+            if reader_color(part) is .Some(color) {bg=.Some(color);break}
+        }
+    }
+    let bg=if bg.is_some() {bg} else {reader_color(mail_attr(tag,"bgcolor") ?? "")}
+    let .Some(background)=bg else {return .None}
+    let width=mail_attr(tag,"width") ?? reader_css(tag,"width")
+    let center=name=="table" && (lower(mail_attr(tag,"align") ?? "")=="center" || lower(reader_css(tag,"text-align"))=="center")
+    .Some(ReaderPaint {id,background,padding:reader_padding(tag),radius:reader_pixels(reader_css(tag,"border-radius"),24).to_f32(),
+        width:reader_pixels(width,4096).to_f32(),center,table:name=="table"})
+}
+
+fn reader_active_paints(flow:MailFlow) -> Vec<ReaderPaint> {
+    let result=Vec.new<ReaderPaint>()
+    for scope in flow.paint_scopes {if scope.1 is .Some(paint) {result.push(paint.clone())}}
+    result
+}
+
+fn reader_paint_scope(mut flow:MailFlow,tag:str,name:str,closing:bool,id:u64) {
+    if !reader_box_tag(name) || flow.grid.id!=0 || flow.cell {return}
+    if (name=="td" || name=="th") && !flow.tables.is_empty() && flow.tables[flow.tables.len()-1] {return}
+    if closing {
+        let i=flow.paint_scopes.len()
+        while i>0 {
+            i-=1
+            if flow.paint_scopes[i].0!=name {continue}
+            let changes=false
+            for j in i..flow.paint_scopes.len() {if flow.paint_scopes[j].1.is_some() {changes=true}}
+            if changes {mail_flush(mut flow)}
+            while flow.paint_scopes.len()>i {let _=flow.paint_scopes.pop() ?? ("",.None)}
+            return
+        }
+    } else if !tag.ends_with("/") && flow.paint_scopes.len()<48 {
+        let paint=reader_paint(tag,name,id)
+        if name=="table" && flow.sender.align=="center" && paint is .Some(_) {
+            let centered=paint ?? return
+            centered.center=true
+            paint=.Some(centered)
+        }
+        if paint.is_some() {mail_flush(mut flow)}
+        flow.paint_scopes.push((name.clone(),paint))
+    }
+}
+
+fn reader_grid_tag(name:str,story:bool) -> bool {
+    name=="img" || name=="a" || name=="br" || name=="span" || name=="b" || name=="strong" || name=="i" ||
+        name=="em" || name=="small" || name=="font" || name=="p" || name=="div" ||
+        (story && (name=="h1" || name=="h2" || name=="h3" || name=="h4" || name=="h5" || name=="h6"))
+}
+
+fn reader_approved_image(tag:str,pictures:Vec<InlinePicture>) -> bool {
+    let .Some(src)=visible_image_src(tag) else {return false}
+    let cid=inline_cid_value(src)
+    let id=cid ?? src.trim().clone()
+    for pic in pictures {if pic.remote!=cid.is_some() && pic.id==id {return true}}
+    false
+}
+
+// Only rows made of approved pictures and short captions are laid out as columns.
+fn reader_picture_row(html:str,start:u64,pictures:Vec<InlinePicture>) -> u64 {
+    if pictures.is_empty() {return 0}
+    let pos=start
+    let limit=std.num.min(std.num.min(html.len(),480000u64),start+32768)
+    let in_cell=false
+    let cells=0u64
+    let images=0u64
+    let cell_images=0u64
+    let cell_text=""
+    let picture_ok=true
+    let story_ok=true
+    let picture_only=true
+    let story_only=true
+    while pos<limit {
+        if html.byte(pos)!=60 {
+            let end=pos
+            while end<limit && html.byte(end)!=60 {end+=1}
+            if in_cell {cell_text.push(html[pos..end])}
+            else if !html[pos..end].trim().is_empty() {return 0}
+            pos=end
+            continue
+        }
+        let end=mail_tag_end(html,pos+1)
+        if end>=limit {return 0}
+        let tag=html[pos+1..end].trim()
+        let name=mail_tag_name(tag)
+        let closing=tag.starts_with("/")
+        pos=end+1
+        if name=="tr" && closing {
+            if in_cell || cells<2 || cells>8 || images<2 {return 0}
+            return if picture_only && cells<=8 {cells} else if story_only && cells<=3 {cells} else {0}
+        }
+        if name=="td" || name=="th" {
+            if !closing {
+                if in_cell {return 0}
+                in_cell=true;cell_text="";cell_images=0;picture_ok=true;story_ok=true
+            } else {
+                if !in_cell {return 0}
+                let length=mail_entities(cell_text).trim().len()
+                if cell_images==0 && length>0 {return 0}
+                if cell_images>0 {images+=1}
+                picture_only=picture_only && picture_ok && length<=80
+                story_only=story_only && story_ok && length<=240
+                cells+=1;in_cell=false
+            }
+        } else if in_cell {
+            if !reader_grid_tag(name,false) {picture_ok=false}
+            if !reader_grid_tag(name,true) {story_ok=false}
+            if name=="img" && !closing {
+                if !reader_approved_image(tag,pictures) {return 0}
+                cell_images+=1
+            }
+            if name=="table" || name=="tr" {return 0}
+        } else if name!="tbody" {return 0}
+    }
+    0
+}
+
+test "Reader picture rows preserve approved story columns and reject unrelated cells" {
+    let pictures:Vec<InlinePicture>=[
+        InlinePicture {id:"one",index:0,image:ui.ImageId {raw:1},width:120,height:80},
+        InlinePicture {id:"two",index:1,image:ui.ImageId {raw:2},width:120,height:80}]
+    let html="<table role='presentation'><tr><td align='center'><img src='cid:one'><h2>First</h2><p>Short story.</p></td><td><img src='cid:two'><h2>Second</h2><p>Another story.</p></td></tr></table>"
+    let blocks=parse_reader_blocks(html,true,false,pictures)
+    assert blocks.len()>=6
+    let first=blocks[0]
+    assert first.picture.is_some() && first.grid.id!=0 && first.grid.columns==2 && first.grid.column==0
+    assert first.sender.align=="center"
+    let second=false
+    for block in blocks {
+        if block.picture is .Some(pic) && pic.id=="two" {
+            assert block.grid.id==first.grid.id && block.grid.column==1
+            second=true
+        }
+    }
+    assert second
+    let (document,offsets)=reader_blocks_document(blocks)
+    assert document=="First\nShort story.\tSecond\nAnother story." && offsets.len()==blocks.len()
+    assert reader_picture_row("<td><img src='cid:one'></td><td>Long unrelated text</td></tr>",0,pictures)==0
+    assert reader_picture_row("<td><img src='cid:one'></td><td><img src='https://unapproved.test/a'></td></tr>",0,pictures)==0
+    assert reader_picture_row("<td><img src='cid:one'></td><td><table><tr></tr></table></td></tr>",0,pictures)==0
+}
+
+test "Reader painted boxes preserve bounded dimensions and nested scope" {
+    let tag="table bgcolor='#fff' align='center' width='320' style='padding: 4px 8px 12px; padding-left: 90px; border-radius: 40px'"
+    let paint=reader_paint(tag,"table",12) ?? return
+    assert paint.width==320.0 && paint.radius==24.0 && paint.center
+    assert paint.padding.top==4.0 && paint.padding.right==8.0 && paint.padding.bottom==12.0 && paint.padding.left==48.0
+    assert reader_color("rgba(12, 34, 56, 0.8)").is_some()
+    assert reader_color("rgba(12, 34, 56, 0.2)").is_none()
+    assert reader_color("url(https://unapproved.test/a)").is_none()
+    let blocks=styled_blocks("<div style='background-color:#123456;padding:10px'><p>One</p><p style='background-color:white'>Two</p><p>Three</p></div><p>End</p>",true)
+    assert blocks.len()==4 && blocks[0].paints.len()==1 && blocks[1].paints.len()==2
+    assert blocks[2].paints.len()==1 && blocks[3].paints.is_empty()
+    assert blocks[0].paints[0].id==blocks[2].paints[0].id
+}
+
+test "Reader inline icons preserve text spacing and leave large pictures as blocks" {
+    let pictures:Vec<InlinePicture>=[
+        InlinePicture {id:"icon",index:0,image:ui.ImageId {raw:1},width:20,height:20},
+        InlinePicture {id:"large",index:1,image:ui.ImageId {raw:2},width:400,height:200}]
+    let blocks=parse_reader_blocks("<p>Hello <img src='cid:icon'> world</p><p>A<img src='cid:icon'>B</p><p>Before<img src='cid:large'>After</p>",false,false,pictures)
+    assert blocks.len()==9
+    assert blocks[0].inline_group!=0 && blocks[0].inline_group==blocks[1].inline_group && blocks[1].inline_group==blocks[2].inline_group
+    assert blocks[1].inline_space && blocks[2].inline_space
+    assert blocks[3].inline_group==blocks[4].inline_group && !blocks[4].inline_space && !blocks[5].inline_space
+    assert blocks[6].inline_group==0 && blocks[7].inline_group==0 && blocks[8].inline_group==0
+    let (document,_)=reader_blocks_document(blocks)
+    assert document=="Hello world\nAB\nBefore\nAfter"
+}

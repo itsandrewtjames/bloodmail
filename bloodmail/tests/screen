@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ " $* " == *" ime-search "* || " $* " == *" ime-compose "* ]]; then
+if [[ " $* " == *" placed-"* || " $* " == *" picture-open "* ]]; then
+    tmp=$(mktemp -d /tmp/bm-placed-screen-XXXXXXXX)
+elif [[ " $* " == *" ime-search "* || " $* " == *" ime-compose "* ]]; then
     tmp=$(mktemp -d /tmp/bm-ime-XXXXXXXX)
 else
     tmp=$(mktemp -d)
 fi
 trap 'kill ${pid:-} ${sw:-} 2>/dev/null || true; wait || true; rm -rf "$tmp"' EXIT
+if [[ $tmp == /tmp/bm-placed-screen-* ]]; then
+    sed 's|/bm-row-screen-|/bm-placed-screen-|g' tests/row-pointer.c > "$tmp/pointer.c"
+    cc -Wall -Wextra -O2 "$tmp/pointer.c" -lwayland-client -o "$tmp/pointer"
+    export BLOODMAIL_ROW_TEST_POINTER=1 POINTER="$tmp/pointer"
+fi
 export BLOODMAIL_NOTIFICATIONS=0
 export HOME=$tmp XDG_CACHE_HOME=$tmp/cache XDG_RUNTIME_DIR=$tmp XDG_DATA_HOME=$tmp/data XDG_CONFIG_HOME=$tmp/config XDG_STATE_HOME=$tmp/state
 unset DISPLAY SWAYSOCK WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS HYPRLAND_INSTANCE_SIGNATURE
@@ -60,6 +67,41 @@ case ${DATA:-demo} in
         export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_DIR"
         cp tests/demo.json "$tmp/mail.json" ;;
+    layout-fixture)
+        export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_DIR"
+        python3 tests/layout_fixture.py
+        echo '{"bodyMode":"Original"}' > "$tmp/mail.json.settings" ;;
+    picture-tiles)
+        export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
+        chmod 700 "$BLOODMAIL_DIR"
+        mkdir -p "$BLOODMAIL_ROOT/imap"
+        cat >"$BLOODMAIL_ROOT/imap/parts-worker" <<'MOCK'
+#!/bin/bash
+set -eu
+echo "$2 $3 $4 $5" >> "$HOME/requested"
+base="$BLOODMAIL_DIR/parts-$1"
+jq -e '.attachment.part=="2" and .attachment.name=="proof.png" and .attachment.size==140' "$base.request"
+python3 -c 'import sys; sys.stdout.buffer.write(bytes((63,132,205,255))*128*64)' > "$base.rgba"
+echo '{"width":128,"height":64}' > "$base.ready"
+MOCK
+        chmod +x "$BLOODMAIL_ROOT/imap/parts-worker"
+        for tool in worker preview-worker; do
+            printf '#!/bin/sh\ntouch "$HOME/requested"\nexit 1\n' > "$BLOODMAIL_ROOT/$tool"
+            chmod +x "$BLOODMAIL_ROOT/$tool"
+        done
+        jq '.messages=[.messages[0] | .account="imap" | .id="42.1:INBOX" | .unread=false |
+            .hasAttachments=true | .pictureParts=[
+              {part:"2",name:"proof.png",contentType:"image/png",size:140},
+              {part:"3",name:"photo.heic",contentType:"image/heic",size:5000}]]' tests/demo.json > "$tmp/mail.json" ;;
+    placed)
+        export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
+        jq '.messages=[.messages[0] | .sender="Ada <ada@example.test>" |
+            .body="First original line\nSecond original line" | .date="Monday" |
+            .unread=false | .folder="Inbox"]' tests/demo.json > "$tmp/mail.json"
+        echo '{"signatures":[{"account":"Demo","text":"Global signature"}]}' > "$tmp/mail.json.settings" ;;
     boundaries) jq '.messages=[range(0;6) as $i | .messages[0] | .id=($i|tostring) | .thread=.id | .unread=true]' tests/demo.json >"$tmp/mail.json" ;;
     many) jq ' .messages=[range(0;80) as $i | .messages[0] | .id=($i|tostring) | .thread=.id | .subject=("Conversation "+.id)]' tests/demo.json >"$tmp/mail.json" ;;
     interrupted)
@@ -821,6 +863,69 @@ CHECK_CENTER
             [[ $DATA == cloud ]]
             wtype -s 200 -k b -s 450
             grep -Fxq 'https://mail.google.com/mail/u/0/#all/a1' "$tmp/opened-url" ;;
+        picture-tiles)
+            [[ $DATA == picture-tiles && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 250 -k Return -s 800
+            test ! -e "$HOME/requested" ;;
+        layout-settle) sleep 5 ;;
+        picture-open)
+            [[ $DATA == picture-tiles && ! -e $HOME/requested ]]
+            "$POINTER" 560 424
+            sleep 1
+            [[ $(cat "$HOME/requested") == "imap preview 42.1:INBOX 2" ]] ;;
+        placed-reply) wtype -s 250 -k r -s 800 ;;
+        placed-forward) wtype -s 250 -k f -s 800 ;;
+        placed-edit)
+            [[ $DATA == placed && $SWAYSOCK == "$tmp"/sway-ipc* && $WAYLAND_DISPLAY == wayland-1 ]]
+            "$POINTER" 420 310
+            wtype -s 200 -d 55 "My reply" -s 350
+            "$POINTER" 420 352
+            wtype -s 200 -M ctrl -k a -m ctrl -s 200 -d 55 "Personal signature" -s 350
+            "$POINTER" 480 395
+            wtype -s 200 -k Home -s 150 -d 55 "Edited " -s 350
+            "$POINTER" 440 420
+            wtype -s 200 -k Home -s 150 -M shift -k End -m shift -s 150 -d 55 "> Revised original" -s 350 ;;
+        placed-save)
+            wtype -s 250 -M ctrl -k s -m ctrl -s 650
+            jq -e '.messages[] | select(.folder=="Drafts") |
+                .signature=="Personal signature" and .bodyQuote=="Edited On Monday, Ada <ada@example.test> wrote:\n> Revised original\n> Second original line" and
+                .body=="My reply\n\n-- \nPersonal signature\n\nEdited On Monday, Ada <ada@example.test> wrote:\n> Revised original\n> Second original line"' "$tmp/mail.json"
+            jq -e '.signatures[0].text=="Global signature"' "$tmp/mail.json.settings" ;;
+        placed-reopen)
+            "$POINTER" 55 340
+            sleep .5
+            "$POINTER" 300 145
+            wtype -s 200 -k r -s 800 ;;
+        placed-reedit)
+            "$POINTER" 420 352
+            wtype -s 200 -M ctrl -k a -k c -m ctrl -s 400
+            [[ $(timeout 3 wl-paste -n) == "Personal signature" ]]
+            "$POINTER" 440 420
+            wtype -s 200 -k Home -M shift -k End -m shift -s 180 -M ctrl -k c -m ctrl -s 400
+            [[ $(timeout 3 wl-paste -n) == "> Revised original" ]]
+            wtype -s 200 -d 55 "> Reviewed again" -s 350 -M ctrl -k s -m ctrl -s 650
+            jq -e '[.messages[] | select(.folder=="Drafts")] | length==1 and
+                .[0].signature=="Personal signature" and
+                .[0].bodyQuote=="Edited On Monday, Ada <ada@example.test> wrote:\n> Reviewed again\n> Second original line"' "$tmp/mail.json"
+            jq -e '.signatures[0].text=="Global signature"' "$tmp/mail.json.settings" ;;
+        placed-forward-edit)
+            [[ $DATA == placed && $SWAYSOCK == "$tmp"/sway-ipc* && $WAYLAND_DISPLAY == wayland-1 ]]
+            "$POINTER" 410 180
+            wtype -s 200 -d 55 "reader@example.test" -k Return -s 350
+            "$POINTER" 420 310
+            wtype -s 200 -d 55 "Forward note" -s 350
+            "$POINTER" 420 352
+            wtype -s 200 -M ctrl -k a -k c -m ctrl -s 400
+            [[ $(timeout 3 wl-paste -n) == "Global signature" ]]
+            wtype -s 200 -d 55 "Forward signature" -s 350
+            "$POINTER" 450 395
+            wtype -s 200 -k Home -M shift -k End -m shift -s 180 -M ctrl -k c -m ctrl -s 400
+            [[ $(timeout 3 wl-paste -n) == "On Monday, Ada <ada@example.test> wrote:" ]]
+            wtype -s 200 -d 55 "Forwarded history" -s 350 -M ctrl -k s -m ctrl -s 650
+            jq -e '.messages[] | select(.folder=="Drafts") |
+                .recipient=="reader@example.test" and .signature=="Forward signature" and
+                .body=="Forward note\n\n-- \nForward signature\n\nForwarded history\n> First original line\n> Second original line"' "$tmp/mail.json"
+            jq -e '.signatures[0].text=="Global signature"' "$tmp/mail.json.settings" ;;
         quote-off) wtype -s 150 -M alt -k q -m alt -s 200 ;;
         embedded-gallery)
             [[ $DATA == embedded-gallery && $BLOODMAIL_ROOT == "$tmp/mock" ]]
@@ -1032,6 +1137,10 @@ SIGNATURE
         label-delete-confirm)
             [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 450 -M ctrl -k Return -m ctrl -s 1900
+            for i in {1..60}; do
+                if [[ -e $HOME/removed-label ]] && jq -e '.labels | length==0' "$BLOODMAIL_DIR/label-monitor-settings.json" >/dev/null; then break; fi
+                sleep .1
+            done
             test -e "$HOME/removed-label"
             jq -e '.labels | length == 0' "$BLOODMAIL_DIR/label-monitor-settings.json" ;;
         new-label)

@@ -1,0 +1,105 @@
+namespace bloodmail_provider
+
+fn nfkc_hex(data:str,at:u64,width:u64) -> u64 {
+    let value=0u64
+    for i in at..at+width {
+        let byte=data.byte(i)
+        let digit=if byte>=48 && byte<=57 {(byte-48).to_u64()} else {(byte-87).to_u64()}
+        value=value*16+digit
+    }
+    value
+}
+
+fn nfkc_find(data:str,record:u64,key_width:u64,key:u64) -> Option<u64> {
+    let lo=0u64
+    let hi=data.len()/record
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        let value=nfkc_hex(data,mid*record,key_width)
+        if value==key {return .Some(mid*record)}
+        if value<key {lo=mid+1} else {hi=mid}
+    }
+    .None
+}
+
+fn nfkc_class(cp:u32) -> u64 {
+    if cp<0x300 {return 0}
+    let data=nfkc_class_data()
+    let .Some(at)=nfkc_find(data,8,6,cp.to_u64()) else {return 0}
+    nfkc_hex(data,at+6,2)
+}
+
+fn nfkc_ordered(mut output:Vec<u32>,cp:u32) {
+    let class=nfkc_class(cp)
+    let at=output.len()
+    if class==0 {output.push(cp);return}
+    while at>0 {
+        let prior=nfkc_class(output[at-1])
+        if prior==0 || prior<=class {break}
+        at-=1
+    }
+    let _=try {output.insert_copy(at,cp)?;true} catch {_=>false}
+}
+
+fn nfkc_decompose(mut output:Vec<u32>,cp:u32) {
+    if cp>=0xac00 && cp<0xd7a4 {
+        let index=cp-0xac00
+        nfkc_ordered(mut output,0x1100+index/588)
+        nfkc_ordered(mut output,0x1161+(index%588)/28)
+        if index%28!=0 {nfkc_ordered(mut output,0x11a7+index%28)}
+        return
+    }
+    if cp<128 {output.push(cp);return}
+    let index=nfkc_decomp_index()
+    let .Some(at)=nfkc_find(index,12,6,cp.to_u64()) else {nfkc_ordered(mut output,cp);return}
+    let first=nfkc_hex(index,at+6,6)
+    let end=nfkc_hex(index,at+18,6)
+    let data=nfkc_decomp_data()
+    for i in first..end {nfkc_ordered(mut output,nfkc_hex(data,i*6,6).to_u32())}
+}
+
+fn nfkc_compose(a:u32,b:u32) -> Option<u32> {
+    if a>=0x1100 && a<0x1113 && b>=0x1161 && b<0x1176 {
+        return .Some(0xac00+(a-0x1100)*588+(b-0x1161)*28)
+    }
+    if a>=0xac00 && a<0xd7a4 && (a-0xac00)%28==0 && b>0x11a7 && b<0x11c3 {
+        return .Some(a+b-0x11a7)
+    }
+    let data=nfkc_pair_data()
+    let key=a.to_u64()*0x1000000+b.to_u64()
+    let .Some(at)=nfkc_find(data,18,12,key) else {return .None}
+    .Some(nfkc_hex(data,at+12,6).to_u32())
+}
+
+fn graph_nfkc(input:str) -> str {
+    if std.text.is_ascii(input) {return input.clone()}
+    let decomposed=Vec.new<u32>()
+    for cp in std.text.chars(input) {nfkc_decompose(mut decomposed,cp)}
+    let output=Vec.new<u32>()
+    let starter=0u64
+    let have_starter=false
+    let last_class=0u64
+    for cp in decomposed {
+        let class=nfkc_class(cp)
+        if have_starter && (last_class==0 || last_class<class) {
+            if nfkc_compose(output[starter],cp) is .Some(composed) {
+                let _=try {output.set(starter,composed)?;true} catch {_=>false}
+                continue
+            }
+        }
+        if class==0 {starter=output.len();have_starter=true}
+        output.push(cp)
+        last_class=class
+    }
+    let result=""
+    for cp in output {result.push(std.text.from_scalar(cp))}
+    result
+}
+
+test "Graph search normalizes compatibility forms and canonical sequences" {
+    assert graph_nfkc("ＦＯＯ　① ﬁ K")=="FOO 1 fi K"
+    assert graph_nfkc("e\u{0301} A\u{030a}")=="é Å"
+    assert graph_nfkc("a\u{0315}\u{0300}")=="à\u{0315}"
+    assert graph_nfkc("각")=="각"
+    assert graph_nfkc("日本語 😀")=="日本語 😀"
+}

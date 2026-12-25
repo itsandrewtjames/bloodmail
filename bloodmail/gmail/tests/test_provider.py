@@ -192,6 +192,10 @@ def fake_curl():
         del drafts[request["id"]]
         save_drafts(drafts)
         result = {"id": "sent1", "threadId": "thread1"}
+    elif os.environ.get("MOCK_PARTIAL") and (url.endswith("/messages/m2?format=full") or
+            (os.environ.get("MOCK_PARTIAL_ALL") and url.endswith("/messages/m1?format=full"))):
+        sys.stdout.write("{}\n404")
+        return
     elif "/messages?" in url:
         if "labelIds=INBOX" in url and "labelIds=UNREAD" in url:
             result = {"messages":[{"id":"m1"}]}
@@ -199,6 +203,8 @@ def fake_curl():
                 result["messages"].append({"id":"m1"})
         elif os.environ.get("MOCK_LIST_DRAFTS"):
             result = {"messages": [{"id": item["message"]["id"]} for item in draft_store().values()]}
+        elif os.environ.get("MOCK_PARTIAL"):
+            result = {"messages": [{"id": "m1"}, {"id": "m2"}], "resultSizeEstimate": 2}
         elif os.environ.get("MOCK_SEARCH_PAGE"):
             second = "pageToken=" in url
             result = {"messages": [{"id": "m2" if second else "m1"}], "resultSizeEstimate": 4}
@@ -860,6 +866,22 @@ class ProviderTest(unittest.TestCase):
                         dict(request, query="\ninvalid"), dict(request, pageToken="bad token")):
             self.cli("search-page", data=json.dumps(invalid), ok=False)
         self.assertEqual(len(self.requests()), before)
+
+    def test_partial_message_reads_keep_successes_and_report_unavailable(self):
+        self.connect()
+        self.env["MOCK_PARTIAL"] = "1"
+        request = {"query": "subject:synthetic", "pageToken": "", "pageSize": 2}
+        page = json.loads(self.cli("search-page", data=json.dumps(request)).stdout)
+        self.assertEqual([message["id"] for message in page["messages"]], ["m1"])
+        self.assertEqual(page["warning"], "partial")
+        self.assertEqual(page["estimate"], 2)
+        sync = json.loads(self.cli("sync").stdout)
+        self.assertEqual([message["id"] for message in sync["messages"]], ["m1"])
+        self.assertEqual(sync["warning"], "partial")
+        self.env["MOCK_PARTIAL_ALL"] = "1"
+        empty = json.loads(self.cli("search-page", data=json.dumps(request)).stdout)
+        self.assertEqual(empty["messages"], [])
+        self.assertEqual(empty["warning"], "partial")
 
     def test_thread_cards_fetch_only_minimal_metadata(self):
         self.connect()

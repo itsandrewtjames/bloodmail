@@ -104,7 +104,13 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         if !hey_thread_reply(s) {v.key(.Char {ch:115},ui.Mods {opt:true},.SenderAction(.Show))}
         v.key(.Char {ch:102},ui.Mods {opt:true},.Format)
         if !s.detached {v.key(.Char {ch:100},ui.Mods {opt:true},.DetachWindow)}
-        if s.compose_focus>=5 {
+        if !s.placed_focus.is_empty() {
+            v.key(.Enter,plain,.PlacedLine(0))
+            v.key(.Enter,ui.Mods {shift:true},.PlacedLine(0))
+            v.key(.Char {ch:106},ui.Mods {cmd:true},.PlacedLine(-2))
+            v.key(.Up,ui.Mods {opt:true},.PlacedLine(-1))
+            v.key(.Down,ui.Mods {opt:true},.PlacedLine(1))
+        } else if s.compose_focus>=5 {
             v.key(.Enter,plain,.Line(0))
             v.key(.Enter,ui.Mods {shift:true},.Line(0))
             v.key(.Char {ch:106},ui.Mods {cmd:true},.Line(-2))
@@ -734,13 +740,15 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                             wrapped_paragraph(s,mut v,i,s.lines[i],style,font,usable,paragraph_base)
                             paragraph_base+=s.lines[i].value.len()+1
                         }
+                        if !s.signature.is_empty() || !s.signature_rich.html.is_empty() || s.placed_focus=="signature" {
+                            placed_text_view(s,mut v,"signature",usable,line,ui.Font {size_pt:15.0},hint)
+                        }
+                        if s.include_quote && (!s.body_quote.is_empty() || s.placed_focus=="quote") {
+                            placed_text_view(s,mut v,"quote",usable,line,ui.Font {size_pt:15.0},hint)
+                        }
                     }
-                    if !s.body_quote.is_empty() {
+                    if !s.body_quote.is_empty() || !s.placed_quote.lines.is_empty() {
                         v.button_box("quote",if s.include_quote {"Original included   ·   Remove"} else {"Include original message"},.Fill,.Hug,field,.ToggleQuote)
-                    }
-                    if !s.signature.is_empty() || !s.signature_rich.html.is_empty() {
-                        let label=if s.signature.is_empty() {"Image signature"} else {clipped(s.signature.replace("\n"," · "),55)}
-                        v.text_box("signature",label,.Fill,.Hug,hint)
                     }
                     if !hey_thread_reply(s) {for i in [3u64,4u64] {recipient_chips_view(s,mut v,i,entry,btn,hint)}}
                     if s.forward_files.origin.is_some() {

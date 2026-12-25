@@ -71,7 +71,7 @@ class SearchServer(TLSFixture):
             elif command.startswith('B001 LIST "" "*"'):
                 flags = {"Inbox": "\\HasNoChildren", "Archive": "\\Archive", "Trash": "\\Trash", "Spam": "\\Junk",
                          "All": "\\All"}
-                answer = "".join(f'* LIST ({flags[name]}) "/" "{name}"\r\n' for name in self.rows)
+                answer = "".join(f'* LIST ({flags.get(name, "")}) "/" "{name}"\r\n' for name in self.rows)
             elif command.startswith("B001 EXAMINE "):
                 folder = json.loads(command[len("B001 EXAMINE "):])
                 answer = f"* OK [UIDVALIDITY {self.validity}] stable\r\n"
@@ -176,6 +176,18 @@ class SearchPageTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         result, _ = self.page(dict(req, pageToken=token), validity=43)
         self.assertNotEqual(result.returncode, 0)
+
+    def test_folder_inventory_above_512_is_supported_and_bounded(self):
+        for i in range(600):
+            self.server.rows[f"Folder {i:04}"] = []
+        page, commands = self.page(dict(query="in:inbox", pageSize=10))
+        self.assertEqual([m["id"] for m in page["messages"]], ["42.9:Inbox", "42.8:Inbox", "42.7:Inbox"])
+        self.assertFalse(any('EXAMINE "Folder ' in command for command in commands))
+        for i in range(600, 2049):
+            self.server.rows[f"Folder {i:04}"] = []
+        result, commands = self.page(dict(query="in:inbox", pageSize=10))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any('EXAMINE ' in command for command in commands))
 
     def test_dates_and_mailbox_scopes(self):
         page, commands = self.page(dict(query="in:inbox after:2025/12/24", pageSize=10), all_mail=True)

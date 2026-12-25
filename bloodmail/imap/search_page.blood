@@ -450,7 +450,12 @@ fn imap_page_load(handle: i64, req: ImapPageRequest, host: str, port: u64, user:
     let .Some(groups) = imap_page_groups(req.query, user) else { return .None }
     let .Some(capabilities) = imap_capabilities(handle) else { return .None }
     let .Some(boxes) = mailbox_list(handle, capabilities) else { return .None }
-    if boxes.len() > 512 { return .None }
+    if boxes.len() > 2048 { return .None }
+    let name_bytes=0u64
+    for box in boxes {
+        name_bytes+=box.name.len()
+        if name_bytes>1048576 {return .None}
+    }
     let hits = Vec.new<ImapHit>()
     let count = 0u64
     let total = 0u64

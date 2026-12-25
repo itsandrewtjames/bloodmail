@@ -11,8 +11,12 @@ fn reader_blocks_document(blocks:Vec<MailBlock>) -> (str,Vec<u64>) {
     for block in blocks {
         if !block.text.is_empty() {
             if !text.is_empty() {
-                let same_row=if previous is .Some(prior) {prior.kind==5 && block.kind==5 && prior.row==block.row} else {false}
-                text.push(if same_row {"\t"} else {"\n"})
+                let same_row=if previous is .Some(prior) {
+                    (prior.kind==5 && block.kind==5 && prior.row==block.row) ||
+                        (prior.grid.id!=0 && prior.grid.id==block.grid.id && prior.grid.column!=block.grid.column)
+                } else {false}
+                let same_inline=if previous is .Some(prior) {prior.inline_group!=0 && prior.inline_group==block.inline_group} else {false}
+                text.push(if same_row {"\t"} else if same_inline {if block.inline_space {" "} else {""}} else {"\n"})
             }
             offsets.push(text.len())
             text.push(block.text)

@@ -42,7 +42,10 @@ test "HTML attachments never become message bodies" {
 
 test "Attachment indicators distinguish inline HTML images from files" {
     let base = "Content-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo%40example\">\r\n--x\r\nContent-Type: image/png; name=logo.png\r\nContent-Disposition: inline; filename=logo.png\r\nContent-ID: <logo@example>\r\n\r\nAAAA\r\n--x--\r\n"
-    assert !parse_mail(base, "id", "Inbox", false, false).hasAttachments
+    let inline=parse_mail(base, "id", "Inbox", false, false)
+    assert !inline.hasAttachments
+    assert inline.pictureParts.len()==1 && inline.pictureParts[0].part=="2"
+    assert inline.pictureParts[0].contentId=="logo@example" && inline.pictureParts[0].name=="logo.png"
     let file = base.replace("<logo@example>", "<logo2@example>")
     assert parse_mail(file, "id", "Inbox", false, false).hasAttachments
     assert !parse_mail("Content-Type: text/plain\r\n\r\nHello", "id", "Inbox", false, false).hasAttachments
@@ -179,4 +182,13 @@ test "Invitation preserves the declared Google conference property" {
     parse_invitations(std.bytes.of_str(raw),mut events)
     assert events.len()==1
     assert events[0].conference=="https://meet.google.com/abc-defg-hij"
+}
+
+test "reader picture hints agree with explicit Files for encoded and nested parts" {
+    let raw="Content-Type: multipart/mixed; boundary=q\r\n\r\n--q\r\nContent-Type: text/plain\r\n\r\nHello\r\n--q\r\nContent-Type: image/png; name=cover.png\r\nContent-Transfer-Encoding: base64\r\n\r\nYQ==\r\n--q\r\nContent-Type: application/octet-stream; name=map.JPG\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=41=42\r\n--q--\r\n"
+    let hints=parse_mail(raw,"id","Inbox",false,false).pictureParts
+    let files=Vec.new<Attachment>()
+    collect_attachments(std.bytes.of_str(raw),"",0,mut files)
+    assert hints.len()==2 && files.len()==2 && hints[0].size==1 && hints[1].size==2
+    for i in 0..2u64 {assert std.json.encode(hints[i])==std.json.encode(files[i].info)}
 }

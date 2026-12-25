@@ -49,7 +49,9 @@ fn reader_picture(part: AttachmentPart) -> bool {
 
 fn reader_type_label(part: AttachmentPart) -> str {
     let name=lower(preview_label(part.name)).split(".")
-    let ext=if name.len()>1 {name[name.len()-1].clone()} else {lower(part.contentType.split(";")[0].split("/")[0].trim())}
+    let mime=lower(part.contentType.split(";")[0].trim()).split("/")
+    let ext=if name.len()>1 && !name[name.len()-1].is_empty() {name[name.len()-1].clone()}
+        else if mime.len()==2 {mime[1].clone()} else {""}
     if ext.is_empty() {return "FILE"}
     let result=""
     for i in 0..std.num.min(ext.len(),5u64) {
@@ -238,6 +240,12 @@ fn poll_reader_preview(mut s: State) needs {std.sys.Fs,std.sys.Clock,std.sys.Env
         s.attachments.job.is_empty() && !s.attachments.items.is_empty() {
         reader_preview_record(mut s,s.attachments.items)
     }
+    // Locators already delivered with the message are sufficient for type
+    // tiles. Only an explicit preview action may start a remote request.
+    if !matches && !s.reader_preview.attempted && s.reader_preview.entries.is_empty() &&
+        m.account!="Local" && reader_preview_supported(m) && !m.pictureParts.is_empty() {
+        reader_preview_record(mut s,m.pictureParts)
+    }
     if m.account=="Local" && m.id.starts_with("local:/") && m.hasAttachments && s.reading && !s.reader_preview.attempted &&
         s.reader_preview.entries.is_empty() {
         s.reader_preview.attempted=true
@@ -348,12 +356,13 @@ fn reader_thumbnails(s: State, mut v: ui.View<Msg>, m: Letter,embedded:Vec<u64>)
             for slot in line..std.num.min(count,line+per_row) {
                 let i=gallery[slot]
                 let item=s.reader_preview.entries[i]
-                let group=v.open_col("tile-${i}",ui.Box {w:.Fixed {pt:64.0},h:.Fixed {pt:64.0},style:tile,align:.Center,gap:2.0})
+                let group=v.open_col("tile-${i}",ui.Box {w:.Fixed {pt:64.0},h:.Fixed {pt:64.0},style:tile,align:.Center,justify:.Center,gap:2.0})
                 v.on_click(.Preview(.ReaderOpen(i)))
+                v.describe(0u8,preview_label(item.part.name))
                 if !item.image.is_none() {
                     let scale=if item.width>=item.height {44.0/item.width.to_f32()} else {44.0/item.height.to_f32()}
                     v.image("thumbnail",ui.Size {w:item.width.to_f32()*scale,h:item.height.to_f32()*scale},item.image)
-                } else {v.text_box("type",reader_type_label(item.part),.Fill,.Fill,hint)}
+                } else {v.text("type",reader_type_label(item.part),hint)}
                 v.end(move group)
             }
         }
@@ -374,6 +383,7 @@ test "reader thumbnails retain gallery metadata beyond the strip and isolate ide
         for i in 0..20u64 {parts.push(AttachmentPart {part:"${i}",name:"photo.png",contentType:"image/png",size:10})}
         reader_preview_record(mut s,parts)
         assert s.reader_preview.entries.len()==22
+        assert reader_type_label(AttachmentPart {part:"1",name:"Inline image",contentType:"image/png",size:1})=="PNG"
         assert reader_type_label(s.reader_preview.entries[0].part)=="JPG"
         assert reader_type_label(s.reader_preview.entries[1].part)=="HEIC"
         assert reader_preview_matches(s,m)

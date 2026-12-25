@@ -5,6 +5,7 @@ struct RefreshGroup {
     folder:str=""
     next:u64=0
     updated:u64=0
+    partial:u64=0
 }
 
 fn connected_mailboxes(s:State) -> Vec<str> {
@@ -28,7 +29,10 @@ fn advance_refresh(mut s:State) needs {std.sys.Env,std.sys.Process,std.sys.Fs,st
         }
     }
     let total=s.group.accounts.len()
-    s.notice=if s.group.updated==total {"Updated ${total} mailboxes."}
+    s.notice=if s.group.updated==total && s.group.partial>0 {
+        "Updated ${total} mailboxes · ${s.group.partial} partial. Refresh to retry."
+    } else if s.group.updated==total {"Updated ${total} mailboxes."}
+        else if s.group.partial>0 {"Updated ${s.group.updated} of ${total} mailboxes · ${s.group.partial} partial. Refresh to retry."}
         else {"Updated ${s.group.updated} of ${total} mailboxes. Check the remaining connections."}
     s.group=RefreshGroup {}
 }

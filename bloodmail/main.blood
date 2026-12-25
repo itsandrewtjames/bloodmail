@@ -5,6 +5,7 @@ enum Msg {
     ManageLabel(LabelManageAction), LabelCursor(i64),
     EdgeBack(ui.DragEvent,f32),
     ComposeFocus(u64), FocusHeader(u64), ComposeBody, ComposeTraverse(u64,bool), ComposeControl(str),
+    PlacedFocus(str,u64), PlacedChange(str,u64,u64,ui.FieldChange), PlacedLine(i64),
     ReaderInline(str,u64,u64,ui.FieldChange),
     RowFolderConfirm, RowSwipeHold(u64,u64),
     RowMenuAt(u64,f32,f32),
@@ -13,6 +14,10 @@ enum Msg {
 }
 
 struct State {
+    placed_signature:PlacedText=PlacedText {}
+    placed_quote:PlacedText=PlacedText {}
+    placed_focus:str=""
+    placed_signature_custom:bool=false
     label_monitor:LabelMonitor=LabelMonitor {}
     compose_focus:u64=5
     compose_control:str="people"
@@ -233,6 +238,10 @@ fn compose(mut s: State, kind: str) {
 }
 
 fn compose_from(mut s: State,kind:str,restored:Option<Letter>) {
+    s.placed_signature=PlacedText {}
+    s.placed_quote=PlacedText {}
+    s.placed_focus=""
+    s.placed_signature_custom=false
     s.delivery_uncertain=false
     s.fields = []
     for _ in 0..5u64 { s.fields.push(ui.TextField {}) }
@@ -306,6 +315,7 @@ fn compose_from(mut s: State,kind:str,restored:Option<Letter>) {
                 body_set(mut s,editable_body(m))
                 if m.paragraphStyles.len()==s.lines.len() {s.styles=m.paragraphStyles.clone()}
             }
+            s.placed_signature_custom=s.signature!=signature_for(s)
             s.fields[3].set(m.cc)
             s.fields[4].set(m.bcc)
             draft_files_start(mut s,m)
@@ -314,7 +324,9 @@ fn compose_from(mut s: State,kind:str,restored:Option<Letter>) {
             let original=m.clone()
             forward_begin(mut s,original)
             s.fields[1].set("Fwd: ${original.subject}")
-            body_set(mut s,"Forwarded from ${original.sender}\n\n${original.body}")
+            s.body_quote=quoted_history(original)
+            s.include_quote= !s.body_quote.is_empty()
+            body_set(mut s,"")
         } else {
             s.body_quote=quoted_history(m)
             s.include_quote= !s.body_quote.is_empty()
@@ -734,7 +746,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             follow_link(mut s)
         }
         .DetachWindow => detach_draft(mut s)
-        .ToggleQuote => {s.include_quote= !s.include_quote;s.dirty=true}
+        .ToggleQuote => {s.include_quote= !s.include_quote;s.placed_focus="";s.dirty=true}
         .Format => edit_format(mut s)
         .Style(name) => {if s.range.first!=s.range.last {for i in s.range.first..s.range.last+1 {s.styles[i]=name.clone()}} else {s.styles[s.line]=name.clone()};s.dirty=true;s.panel="Compose"}
         .SignatureEdit(i,c) => {
@@ -1006,7 +1018,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 if account == s.source { next = "" }
             }
             if next.is_empty() { for account in s.accounts { if can_send(account) { next=account.clone(); break } } }
-            if !next.is_empty() && next!=s.source { s.source=move next; s.sender=SenderChoice {}; signature_load(mut s); s.reply_thread=""; s.parent=""; s.refs=""; s.dirty=true }
+            if !next.is_empty() && next!=s.source { s.source=move next; s.sender=SenderChoice {}; if !s.placed_signature_custom {signature_load(mut s)}; s.reply_thread=""; s.parent=""; s.refs=""; s.dirty=true }
         }
         .OpenGrid(mode,available,compact) => {
             if (s.panel=="Month" || s.panel=="Calendar") && (mode=="day" || mode=="week") {
@@ -1053,9 +1065,32 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             calendar_event_edit(mut s,i,c)
             if i==5 && c.operation is .Select && (s.panel=="Event" || s.panel=="New event") {calendar_description_focus(s,mut cmds)}
         }
-        .ComposeFocus(field) => keyboard_compose_remember(mut s,field)
+        .ComposeFocus(field) => {s.placed_focus="";keyboard_compose_remember(mut s,field)}
         .ComposeControl(control) => {
-            if s.panel=="Compose" {s.compose_focus=2;s.compose_control=control.clone()}
+            if s.panel=="Compose" {s.placed_focus="";s.compose_focus=2;s.compose_control=control.clone()}
+        }
+        .PlacedFocus(kind,index) => {
+            if s.panel=="Compose" && (kind=="signature" || kind=="quote") {
+                let editor=placed_current(s,kind)
+                if index<editor.lines.len() {
+                    editor.line=index
+                    placed_store(mut s,kind,editor)
+                    s.placed_focus=kind.clone()
+                    s.compose_focus=2
+                }
+            }
+        }
+        .PlacedChange(kind,index,offset,c) => {
+            if s.panel=="Compose" {
+                let line=placed_change(mut s,kind,index,offset,c)
+                if line!=index || offset>0 || c.operation is .Select {
+                    cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("body").child("placed-${kind}-line-${line}"))
+                }
+            }
+        }
+        .PlacedLine(delta) => {
+            let line=placed_line(mut s,delta)
+            cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("body").child("placed-${s.placed_focus}-line-${line}"))
         }
         .ComposeTraverse(field,reverse) => {
             if field==0 || field==3 || field==4 {
