@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Manage BloodMail's optional mailto and Omarchy mail bindings."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+MIME = "x-scheme-handler/mailto"
+DESKTOP = "bloodmail.desktop"
+START = "-- BloodMail mail bindings begin"
+END = "-- BloodMail mail bindings end"
+
+
+def xdg_path(variable, fallback):
+    path = Path(os.environ.get(variable) or fallback)
+    if not path.is_absolute():
+        raise ValueError(f"{variable} must be an absolute path")
+    return path
+
+
+def read_file(path):
+    if path.is_symlink():
+        raise ValueError(f"Refusing to edit symlink {path}")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError(f"Not a regular file: {path}")
+    return path.read_bytes().decode("utf-8")
+
+
+def write_file(path, text, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to edit symlink {path}")
+    if text is None:
+        path.unlink(missing_ok=True)
+        return
+    if path.exists():
+        mode = path.stat().st_mode & 0o777
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".bloodmail-")
+    try:
+        with os.fdopen(fd, "wb") as output:
+            os.fchmod(output.fileno(), mode)
+            output.write(text.encode("utf-8"))
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def mime_entry(text):
+    """Return the exact default entry and its line number, if present."""
+    lines = (text or "").splitlines(keepends=True)
+    section = None
+    found = None
+    default_sections = 0
+    for index, line in enumerate(lines):
+        header = re.fullmatch(r"\s*\[([^\]]+)\]\s*", line)
+        if header:
+            section = header.group(1)
+            default_sections += section == "Default Applications"
+        elif section == "Default Applications" and re.match(
+                r"\s*" + re.escape(MIME) + r"\s*=", line):
+            if found is not None:
+                raise ValueError("Duplicate mailto defaults in mimeapps.list")
+            found = (index, line)
+    if default_sections > 1:
+        raise ValueError("Duplicate Default Applications sections in mimeapps.list")
+    return lines, found
+
+
+def set_mime_entry(text, entry):
+    lines, found = mime_entry(text)
+    if found:
+        if entry is None:
+            del lines[found[0]]
+        else:
+            lines[found[0]] = entry
+        return "".join(lines)
+    if entry is None:
+        return text
+    section = None
+    insert = None
+    for index, line in enumerate(lines):
+        header = re.fullmatch(r"\s*\[([^\]]+)\]\s*", line)
+        if header:
+            if section == "Default Applications":
+                insert = index
+                break
+            section = header.group(1)
+    if insert is None and section == "Default Applications":
+        insert = len(lines)
+    if insert is None:
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines[-1] += "\n"
+        lines.extend(["[Default Applications]\n", entry])
+    else:
+        if insert and not lines[insert - 1].endswith(("\n", "\r")):
+            lines[insert - 1] += "\n"
+        lines.insert(insert, entry)
+    return "".join(lines)
+
+
+def binding_block(app):
+    command = shlex.quote(str(app))
+    lua = lambda value: json.dumps(value, ensure_ascii=False)
+    return (
+        f"\n{START}\n"
+        f'o.rebind("SUPER + SHIFT + E", "BloodMail", {lua(command)})\n'
+        f'o.rebind("SUPER + SHIFT + ALT + E", "New email", {lua(command + " --compose")})\n'
+        f"{END}\n"
+    )
+
+
+def run_command(arguments):
+    result = subprocess.run(arguments, capture_output=True, text=True, timeout=10)
+    if result.returncode:
+        raise ValueError(f"{arguments[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
+    return result.stdout.strip()
+
+
+def reload_hyprland():
+    run_command(["hyprctl", "reload"])
+    errors = json.loads(run_command(["hyprctl", "-j", "configerrors"]))
+    if not isinstance(errors, list) or errors:
+        raise ValueError(f"Hyprland configuration errors: {errors}")
+
+
+def state_from_disk(path):
+    contents = read_file(path)
+    if contents is None:
+        return None
+    state = json.loads(contents)
+    if not isinstance(state, dict) or state.get("version") != 1:
+        raise ValueError(f"Unrecognized state in {path}")
+    for key in ("block", "old_mime", "new_mime", "old_entry"):
+        if key not in state or not (isinstance(state[key], str) or state[key] is None):
+            raise ValueError(f"Invalid state in {path}")
+    if not state["block"] or not state["new_mime"]:
+        raise ValueError(f"Invalid state in {path}")
+    return state
+
+
+def restore_mime(current, state):
+    if current == state["new_mime"]:
+        return state["old_mime"]
+    _, found = mime_entry(current)
+    _, installed = mime_entry(state["new_mime"])
+    if not found or found[1] != installed[1]:
+        if (found[1] if found else None) == state["old_entry"]:
+            return current
+        raise ValueError("The mailto default changed since enable. Leaving it untouched.")
+    return set_mime_entry(current, state["old_entry"])
+
+
+def manage(action, app, config, state_path):
+    mime_path = config / "mimeapps.list"
+    bindings_path = config / "hypr" / "bindings.lua"
+    state = state_from_disk(state_path)
+    already_managed = state is not None
+    mime = read_file(mime_path)
+    bindings = read_file(bindings_path)
+    if action == "status":
+        _, entry = mime_entry(mime)
+        print(f"Mailto: {entry[1].strip() if entry else 'no user default'}")
+        print(f"Omarchy bindings: {'enabled' if state and bindings and state['block'] in bindings else 'not enabled'}")
+        return
+
+    if action == "undo":
+        if not state:
+            print("BloodMail mail defaults are not enabled.")
+            return
+        new_mime = restore_mime(mime, state)
+        block = state["block"]
+        if bindings is None or block not in bindings:
+            if bindings and (START in bindings or END in bindings):
+                raise ValueError("BloodMail bindings were edited. Leaving them untouched.")
+            new_bindings = bindings
+        else:
+            new_bindings = bindings.replace(block, "", 1)
+        write_file(mime_path, new_mime)
+        if new_bindings != bindings:
+            write_file(bindings_path, new_bindings)
+        write_file(state_path, None)
+        try:
+            reload_hyprland()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Warning: settings restored, but Hyprland reload failed: {error}", file=sys.stderr)
+        print("BloodMail mail defaults restored.")
+        return
+
+    if bindings is None:
+        raise ValueError(f"An existing Omarchy bindings file is required: {bindings_path}")
+    executable = Path(app) if app else Path(shutil.which("bloodmail") or "")
+    if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
+        raise ValueError("Provide an absolute executable path with --app")
+    if any(ord(char) < 32 or ord(char) == 127 for char in str(executable)):
+        raise ValueError("The app path contains control characters")
+    block = binding_block(executable)
+    if state:
+        if state["block"] != block:
+            raise ValueError("A different BloodMail binding is already managed. Undo it first.")
+    else:
+        if START in bindings or END in bindings:
+            raise ValueError("Unmanaged BloodMail bindings already exist.")
+        _, entry = mime_entry(mime)
+        new_mime = set_mime_entry(mime, f"{MIME}={DESKTOP};\n")
+        state = {"version": 1, "block": block, "old_mime": mime,
+                 "new_mime": new_mime, "old_entry": entry[1] if entry else None}
+        write_file(state_path, json.dumps(state, ensure_ascii=False) + "\n")
+
+    _, entry = mime_entry(mime)
+    current_entry = entry[1] if entry else None
+    _, desired = mime_entry(state["new_mime"])
+    if current_entry not in (state["old_entry"], desired[1]):
+        raise ValueError("The mailto default changed since enable. Undo before enabling again.")
+    if block not in bindings and (START in bindings or END in bindings):
+        raise ValueError("BloodMail bindings were edited. Leaving them untouched.")
+    new_mime = set_mime_entry(mime, desired[1])
+    new_bindings = bindings if block in bindings else bindings + block
+    try:
+        if new_mime != mime:
+            write_file(mime_path, new_mime)
+        if new_bindings != bindings:
+            write_file(bindings_path, new_bindings)
+        actual = run_command(["xdg-mime", "query", "default", MIME])
+        if actual != DESKTOP:
+            raise ValueError(f"Desktop reports {actual or 'no mailto handler'} as the default")
+        reload_hyprland()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if read_file(mime_path) == new_mime and new_mime != mime:
+            write_file(mime_path, mime)
+        if read_file(bindings_path) == new_bindings and new_bindings != bindings:
+            write_file(bindings_path, bindings)
+        try:
+            run_command(["hyprctl", "reload"])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        if read_file(mime_path) == mime and read_file(bindings_path) == bindings:
+            # Keep an existing record if this was a retry of an earlier enable.
+            if not already_managed:
+                write_file(state_path, None)
+        raise
+    print("BloodMail mailto and Omarchy mail bindings enabled.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("enable", "undo", "status"))
+    parser.add_argument("--app", help="Absolute path to the installed BloodMail executable")
+    args = parser.parse_args()
+    if args.app and args.action != "enable":
+        parser.error("--app is only valid with enable")
+    home = Path.home()
+    config = xdg_path("XDG_CONFIG_HOME", home / ".config")
+    state_dir = xdg_path("XDG_STATE_HOME", home / ".local/state") / "bloodmail"
+    state_path = state_dir / "mail-default.json"
+    if args.action == "status":
+        manage(args.action, args.app, config, state_path)
+        return
+    if args.action == "undo" and not state_path.exists():
+        print("BloodMail mail defaults are not enabled.")
+        return
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = state_dir / "mail-default.lock"
+    if lock_path.is_symlink():
+        raise ValueError(f"Refusing symlink {lock_path}")
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        manage(args.action, args.app, config, state_path)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"mail-default: {error}", file=sys.stderr)
+        sys.exit(1)

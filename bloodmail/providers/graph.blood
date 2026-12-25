@@ -67,13 +67,19 @@ fn graph_message(row: GraphMessage, folder: str) -> Message {
         sender = if name.is_empty() { address } else { std.text.join([name, " <", address, ">"], "") }
     }
     let body = ""
-    if row.body is .Some(value) { body = value.content.clone() }
+    let html = ""
+    if row.body is .Some(value) {
+        if std.text.ascii_lower_str(value.contentType) == "html" {
+            html = value.content.clone()
+            body = html_plain(html)
+        } else { body = value.content.clone() }
+    }
     let starred = false
     if row.flag is .Some(flag) { starred = flag.flagStatus == "flagged" }
     Message {
         id: row.id.clone(), thread: row.conversationId.clone(), sender: sender,
         subject: (row.subject ?? "").clone(), body: body, date: row.receivedDateTime.clone(),
-        unread: !row.isRead, starred: starred, folder: folder.clone()
+        unread: !row.isRead, starred: starred, folder: folder.clone(), html: html
     }
 }
 
@@ -114,7 +120,7 @@ fn graph_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
         let url = std.text.join([base.clone(), "?$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag"], "")
         let completed = false
         for _ in 0..1000 {
-            let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\", outlook.body-content-type=\"text\"") else { return .None }
+            let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\", outlook.body-content-type=\"html\"") else { return .None }
             let page = try { std.json.decode<GraphPage>(raw)? } catch { _ => return .None }
             for row in page.value { messages.push(graph_message(row, folder.displayName)) }
             let .Some(next) = graph_next(raw, base) else { completed = true; break }

@@ -1,0 +1,72 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct GmailLabel { id:str, name:str }
+
+@derive(std.Json)
+struct GmailLabels { labels: Vec<GmailLabel> = [] }
+
+@derive(std.Json)
+struct LabelRequest { id:str, label:str, action:str }
+
+fn start_labels(mut s: State) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    if s.rows.is_empty() || s.pending.is_some() || !s.job.is_empty() {return}
+    let m=s.mail.messages[s.rows[s.selected]]
+    if !m.account.starts_with("gmail:") || m.id.starts_with("local-") {
+        s.notice="Gmail labels require a synced Gmail message."
+        return
+    }
+    s.remote=.Some(m.clone())
+    s.panel="Gmail labels"
+    s.labels=[]
+    if !launch(mut s,"labels",m.account) {s.notice="Could not load labels."}
+}
+
+fn labels_view(s: State,mut v: ui.View<Msg>,hint:ui.StyleId,btn:ui.StyleId) {
+    let .Some(m)=s.remote else {return}
+    v.text_box("message",clipped(m.subject,64),.Fill,.Hug,hint)
+    v.text_box("info","Apply a change to this message in Gmail.",.Fill,.Hug,hint)
+    v.scroll("labels",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+        for i in 0..s.labels.len() {
+            let label=s.labels[i]
+            let verb=if m.labelIds.contains(label.id) {"Remove"} else {"Add"}
+            v.button_box("label-${i}","${verb}    ${label.name}",.Fill,.Hug,btn,.Label(i))
+        }
+    }
+    v.text_box("status",s.notice,.Fill,.Hug,hint)
+}
+
+fn finish_labels(mut s: State, ready:str, ok:bool) needs {std.sys.Fs} {
+    if s.job_op=="labels" {
+        s.notice="Could not retrieve Gmail labels."
+        if !ok {return}
+        let labels=try {
+            let raw=std.sys.Fs.read_regular_bounded_nofollow(ready,4194304)?
+            std.json.decode<GmailLabels>(raw.to_str()?)?
+        } catch { _ => return }
+        for label in labels.labels {if label.id.starts_with("Label_") {s.labels.push(label.clone())}}
+        s.notice=if s.labels.is_empty() {"No custom Gmail labels."} else {""}
+        return
+    }
+    s.notice="Label change unconfirmed. Refresh before retrying."
+    if !ok {return}
+    let .Some(m)=s.remote else {return}
+    let old=s.mail.clone()
+    for i in 0..s.mail.messages.len() {
+        let x=s.mail.messages[i]
+        if m.account!=x.account || m.id!=x.id {continue}
+        let labels=Vec.new<str>()
+        for id in x.labelIds {if id!=s.label_id {labels.push(id.clone())}}
+        if !m.labelIds.contains(s.label_id) {labels.push(s.label_id.clone())}
+        s.mail.messages[i].labelIds=move labels
+        s.undo=.None
+        if persist(mut s,old) {s.notice="Updated Gmail labels"}
+        break
+    }
+}
+
+fn gmail_source(s: State) -> str {
+    if s.account.starts_with("gmail:") {return s.account.clone()}
+    if s.account.is_empty() && s.accounts.len()==1 && s.accounts[0].starts_with("gmail:") {return s.accounts[0].clone()}
+    ""
+}

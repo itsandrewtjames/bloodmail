@@ -30,6 +30,18 @@ Run `./bloodmail-provider graph logout` to remove the saved token. Alternatively
 
 Supported actions are `read`, `unread`, `star`, `unstar`, `archive`, `restore` and `trash`. Use the ID returned by sync. A confirmed or already-satisfied action returns `{"applied":true}`. An unconfirmed write exits 6. Sync before retrying. Restore moves mail to the Inbox. JMAP needs the corresponding mailbox roles.
 
+## Receiving attachments
+
+```sh
+./bloodmail-provider graph parts <message-id>
+./bloodmail-provider jmap attachment <message-id> <part-id> <new-absolute-path>
+./bloodmail-provider graph invitation <message-id>
+```
+
+Both providers accept all three commands. Parts returns an `attachments` array of objects with `part`, `name`, `contentType` and `size`. Attachment returns `{"ok":true}` after creating a new private file. It refuses existing destinations and paths through symbolic links. Downloads are limited to 16 MiB. Invitation returns `{"events":[...]}` using the IMAP calendar parser. The installed `imap/bloodmail-imap` executable must remain alongside the providers directory.
+
+Graph lists file attachments, including inline files. Graph item and reference attachments are not supported. Graph invitations are read from the message MIME. JMAP downloads require a session `downloadUrl` on the configured HTTPS origin. Sync includes an optional `html` field when the provider supplies an HTML body. Graph derives the plain fallback from its HTML response.
+
 ## Sending
 
 Each provider accepts one JSON object on standard input.

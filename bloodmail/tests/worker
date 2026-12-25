@@ -24,3 +24,36 @@ diff -u <(printf '%s\n' graph action trash msg-two) "$XDG_DATA_HOME/args"
 if "$tmp/worker" 3 send Demo; then exit 1; fi
 [[ -e $dir/job-3.failed ]]
 echo "Provider routing, unconfirmed changes and offline protection passed."
+cat >"$tmp/run-linux" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+    "gmail setup /tmp/test client.json") echo configured >"$XDG_DATA_HOME/client" ;;
+    "gmail login") test -e "$XDG_DATA_HOME/client" ;;
+    "graph login") echo 'Open https://microsoft.com/devicelogin and enter ABC-1234' >&2 ;;
+    "gmail --account reader@example.test draft-send draft-7") jq -e '(.draftId|not) and .body=="Reviewed"' >"$XDG_DATA_HOME/accepted" ;;
+    "gmail --account reader@example.test labels") echo '{"labels":[{"id":"Label_4","name":"Studio"}]}' ;;
+    "gmail --account reader@example.test label msg-7 add Label_4") echo '{"ok":true}' ;;
+    "gmail --account reader@example.test search subject:Project review") [[ $# == 5 ]] && echo '{"messages":[{"id":"msg-7","date":""}]}' ;;
+    "gmail --account reader@example.test sync drafts") echo '{"messages":[{"id":"id","date":"","localFiles":["/never"],"draftId":"draft-7"}]}' ;;
+    *) exit 2 ;;
+esac
+MOCK
+printf '/tmp/test client.json' >"$dir/job-4.request"
+"$tmp/worker" 4 login gmail
+[[ -e $dir/job-4.ready && ! -e $dir/job-4.request ]]
+"$tmp/worker" 5 login graph
+[[ $(<"$dir/job-5.code") == ABC-1234 ]]
+echo '{"draftId":"draft-7","body":"Reviewed"}' >"$dir/job-6.request"
+"$tmp/worker" 6 send gmail:reader@example.test
+[[ -e $dir/job-6.ready && -s $XDG_DATA_HOME/accepted ]]
+"$tmp/worker" 7 sync-drafts gmail:reader@example.test
+jq -e '.messages[0] | .draftId=="draft-7" and .account=="gmail:reader@example.test" and (.localFiles|not)' "$dir/job-7.ready"
+"$tmp/worker" 8 labels gmail:reader@example.test
+jq -e '.labels[0].name=="Studio"' "$dir/job-8.ready"
+echo '{"id":"msg-7","action":"add","label":"Label_4"}' >"$dir/job-9.request"
+"$tmp/worker" 9 label gmail:reader@example.test
+jq -e '.ok' "$dir/job-9.ready"
+printf 'subject:Project review' >"$dir/job-10.request"
+"$tmp/worker" 10 search gmail:reader@example.test
+jq -e '.messages[0].id=="msg-7"' "$dir/job-10.ready"

@@ -10,15 +10,43 @@ exec </dev/null >/dev/null 2>&1
 trap 'rm -f "$path.request" "$path.tmp"; printf failed >"$path.failed"' EXIT
 account=$3
 case "$account" in
+    gmail) [[ $2 == login ]] || exit 2; provider=(./run-linux gmail) ;;
     imap|jmap|graph|hey) provider=(./run-linux "$account") ;;
     gmail:*@*) provider=(./run-linux gmail --account "${account#gmail:}") ;;
     *) exit 2 ;;
 esac
 case "$2" in
-    sync)
-        "${provider[@]}" sync | jq -ce --arg account "$account" '
+    login)
+        if [[ $account == gmail ]]; then
+            client=$(<"$path.request")
+            if [[ -n $client ]]; then [[ $client == /* ]] || exit 2; "${provider[@]}" setup "$client"; fi
+            "${provider[@]}" login
+            rm -f "$path.request"
+        elif [[ $account == graph ]]; then
+            "${provider[@]}" login 2>&1 | while IFS= read -r line; do
+                if [[ $line =~ ^Open\ https://microsoft.com/devicelogin\ and\ enter\ ([A-Za-z0-9-]{4,32})$ ]]; then
+                    printf '%s' "${BASH_REMATCH[1]}" >"$path.code"
+                fi
+            done
+        else exit 2; fi
+        printf '{}' >"$path.tmp" ;;
+    labels)
+        [[ $account == gmail:* ]] || exit 2
+        "${provider[@]}" labels >"$path.tmp" ;;
+    label)
+        [[ $account == gmail:* ]] || exit 2
+        "${provider[@]}" label "$(jq -er .id "$path.request")" "$(jq -er .action "$path.request")" "$(jq -er .label "$path.request")" >"$path.tmp"
+        rm -f "$path.request" ;;
+    search|sync|sync-drafts|sync-sent|sync-spam|sync-trash|sync-starred|sync-archive|sync-all)
+        args=(sync)
+        if [[ $2 == search ]]; then
+            [[ $account == gmail:* ]] || exit 2
+            args=(search "$(<"$path.request")")
+            rm -f "$path.request"
+        elif [[ $2 != sync ]]; then [[ $account == gmail:* ]] || exit 2; args+=("${2#sync-}"); fi
+        "${provider[@]}" "${args[@]}" | jq -ce --arg account "$account" '
            if (.messages|type)!="array" then error("Invalid mail") else . end |
-           .messages |= map(del(.localFiles) | .account=$account |
+           .messages |= map(del(.localFiles,.localEdits) | .account=$account |
              if (.date|test("^[0-9]{13}$")) then .date=(.date|tonumber / 1000|strflocaltime("%Y-%m-%d %H:%M")) else . end)' >"$path.tmp" ;;
     apply-read|apply-unread|apply-star|apply-unstar|apply-archive|apply-restore|apply-trash)
         id=$(<"$path.request")
@@ -27,8 +55,18 @@ case "$2" in
         "${provider[@]}" "${2#apply-}" "$id" >/dev/null
         rm -f "$path.request"
         printf '{}' >"$path.tmp" ;;
+    draft)
+        [[ $account == gmail:* ]] || exit 2
+        "${provider[@]}" draft <"$path.request" | jq -ce 'if (.id|type)=="string" and (.id|length)>0 then {id} else error("Missing draft id") end' >"$path.tmp"
+        rm -f "$path.request" ;;
     send)
-        "${provider[@]}" send <"$path.request" >/dev/null
+        draft=$(jq -r '.draftId // ""' "$path.request")
+        if [[ -n $draft ]]; then
+            [[ $account == gmail:* ]] || exit 2
+            jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" draft-send "$draft" >/dev/null
+        else
+            jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" send >/dev/null
+        fi
         rm -f "$path.request"
         printf '{"messages":[]}' >"$path.tmp" ;;
     *) exit 2 ;;

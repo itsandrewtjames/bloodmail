@@ -1,28 +1,59 @@
 namespace bloodmail
 
 fn body_set(mut s: State, text: str) {
-    s.lines = text.replace("\r\n","\n").split("\n")
-    if s.lines.is_empty() { s.lines.push("") }
-    s.line = 0
-    s.fields[2].set(s.lines[0])
+    s.lines=[]
+    for line in text.replace("\r\n","\n").split("\n") {
+        let f=ui.TextField {}
+        f.set(line)
+        s.lines.push(move f)
+    }
+    if s.lines.is_empty() {s.lines.push(ui.TextField {})}
+    s.line=0
 }
 
 fn body_text(s: State) -> str {
-    let lines = s.lines.clone()
-    lines[s.line] = s.fields[2].value.clone()
-    std.text.join(lines,"\n")
+    let out=Vec.new<str>()
+    for f in s.lines {out.push(f.value.clone())}
+    std.text.join(out,"\n")
 }
 
 fn change_line(mut s: State, delta: i64) {
-    s.lines[s.line] = s.fields[2].value.clone()
-    if delta==0 {
-        s.line=s.lines.len()
-        s.lines.push("")
-        s.dirty=true
-    } else {
-        s.line = std.num.clamp(s.line.to_i64()+delta,0i64,s.lines.len().to_i64()-1).to_u64()
+    if delta==1 || delta== -1 {
+        s.line=std.num.clamp(s.line.to_i64()+delta,0i64,s.lines.len().to_i64()-1).to_u64()
+        return
     }
-    s.fields[2].set(s.lines[s.line])
+    if delta== -2 && s.line==0 {return}
+    let out=Vec.new<ui.TextField>()
+    for i in 0..s.lines.len() {
+        let f=s.lines[i]
+        if i!=s.line {out.push(f.clone());continue}
+        if delta== -2 {
+            let left=s.lines[i-1].value.clone()
+            out[i-1].set("${left}${f.value}")
+            out[i-1].select(left.len(),left.len())
+        } else {
+            let left=ui.TextField {}
+            let right=ui.TextField {}
+            left.set(f.value[0..f.selection.start()])
+            right.set(f.value[f.selection.end()..])
+            right.select(0,0)
+            out.push(move left)
+            out.push(move right)
+        }
+    }
+    s.line=if delta== -2 {s.line-1} else {s.line+1}
+    s.lines=move out
+    s.dirty=true
+}
+
+test "split and join paragraphs at a UTF-8 selection" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    body_set(mut s,"été xyz")
+    s.lines[0].select(5,6)
+    change_line(mut s,0)
+    assert body_text(s)=="été\nxyz"
+    change_line(mut s,-2)
+    assert body_text(s)=="étéxyz"
 }
 
 test "paragraphs survive editing and blank lines" {
@@ -31,9 +62,9 @@ test "paragraphs survive editing and blank lines" {
     body_set(mut s,"hello\r\n\r\nworld")
     change_line(mut s,1)
     change_line(mut s,1)
-    s.fields[2].set("there")
+    s.lines[s.line].set("there")
     change_line(mut s,0)
-    s.fields[2].set("goodbye")
+    s.lines[s.line].set("goodbye")
     assert body_text(s)=="hello\n\nthere\ngoodbye"
 }
 

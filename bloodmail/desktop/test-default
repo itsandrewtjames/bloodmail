@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+COMMAND = Path(__file__).resolve().with_name("mail-default")
+
+MOCK = '''#!{python}
+import os
+from pathlib import Path
+import sys
+
+name = Path(sys.argv[0]).name
+with open(os.environ["CALLS"], "a") as log:
+    log.write(name + " " + " ".join(sys.argv[1:]) + "\\n")
+if name == "xdg-mime":
+    if os.environ.get("FAIL_MIME"):
+        print("other.desktop")
+    else:
+        text = (Path(os.environ["XDG_CONFIG_HOME"]) / "mimeapps.list").read_text()
+        print(next((line.split("=", 1)[1].split(";")[0] for line in text.splitlines()
+                    if line.startswith("x-scheme-handler/mailto=")), ""))
+elif name == "hyprctl":
+    if sys.argv[1:] == ["-j", "configerrors"]:
+        print('["bad config"]' if os.environ.get("FAIL_HYPR") else "[]")
+    elif sys.argv[1:] == ["reload"]:
+        print("ok")
+    else:
+        sys.exit(2)
+'''
+
+
+class MailDefaultTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.home = root / "home"
+        self.config = self.home / ".config"
+        self.bindings = self.config / "hypr/bindings.lua"
+        self.bindings.parent.mkdir(parents=True)
+        self.bindings.write_text("-- user bindings\n")
+        self.mime = self.config / "mimeapps.list"
+        self.mime.write_text("[Default Applications]\ntext/plain=editor.desktop;\n"
+                             "x-scheme-handler/mailto=previous.desktop;\n"
+                             "[Added Associations]\ntext/plain=editor.desktop;\n")
+        self.original_mime = self.mime.read_bytes()
+        self.original_bindings = self.bindings.read_bytes()
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        (self.bin / "python3").symlink_to(sys.executable)
+        for name in ("xdg-mime", "hyprctl"):
+            mock = self.bin / name
+            mock.write_text(MOCK.format(python=sys.executable))
+            mock.chmod(0o755)
+        self.app = root / "Mail's folder" / "bloodmail"
+        self.app.parent.mkdir()
+        self.app.write_text("#!/bin/sh\nexit 0\n")
+        self.app.chmod(0o755)
+        self.calls = root / "calls"
+        self.env = {"HOME": str(self.home), "XDG_CONFIG_HOME": str(self.config),
+                    "XDG_STATE_HOME": str(self.home / ".state"), "PATH": str(self.bin),
+                    "CALLS": str(self.calls)}
+
+    def run_command(self, *args, ok=True, extra=None):
+        result = subprocess.run([str(COMMAND), *map(str, args)], env=self.env | (extra or {}),
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result
+
+    def test_installed_launcher_enables_only_with_mailto_and_reverts(self):
+        root = self.home / "Mail Suite"
+        env = self.env | {"PREFIX": str(root), "PATH": str(self.bin) + ":/usr/bin:/bin"}
+        app = root / "bin/bloodmail"
+        install = COMMAND.parent.parent / "install-linux"
+        subprocess.run([install], env=env, check=True, capture_output=True)
+        refusal = subprocess.run([app, "default", "enable"], env=env, capture_output=True)
+        self.assertEqual(refusal.returncode, 2)
+        self.assertFalse(self.calls.exists())
+        subprocess.run([install, "--with-mailto"], env=env, check=True, capture_output=True)
+        for action in ("enable", "status", "undo"):
+            subprocess.run([app, "default", action], env=env, check=True, capture_output=True)
+            if action == "enable":
+                self.assertIn(str(app), self.bindings.read_text())
+        self.assertEqual(self.bindings.read_bytes(), self.original_bindings)
+        self.assertEqual(self.mime.read_bytes(), self.original_mime)
+
+    def test_enable_repeat_and_undo(self):
+        self.assertIn("not enabled", self.run_command("status").stdout)
+        self.assertFalse(self.calls.exists())
+        self.run_command("enable", "--app", self.app)
+        self.assertIn("x-scheme-handler/mailto=bloodmail.desktop;", self.mime.read_text())
+        bindings = self.bindings.read_text()
+        self.assertIn('o.rebind("SUPER + SHIFT + E", "BloodMail",', bindings)
+        self.assertIn('o.rebind("SUPER + SHIFT + ALT + E", "New email",', bindings)
+        self.assertIn("--compose", bindings)
+        self.assertIn("enabled", self.run_command("status").stdout)
+        self.run_command("enable", "--app", self.app)
+        self.assertEqual(self.bindings.read_text(), bindings)
+        self.run_command("undo")
+        self.assertEqual(self.mime.read_bytes(), self.original_mime)
+        self.assertEqual(self.bindings.read_bytes(), self.original_bindings)
+        self.run_command("undo")
+
+    def test_preserves_unrelated_changes(self):
+        self.run_command("enable", "--app", self.app)
+        with self.mime.open("a") as output:
+            output.write("image/png=viewer.desktop;\n")
+        with self.bindings.open("a") as output:
+            output.write("-- later user binding\n")
+        self.run_command("undo")
+        self.assertIn("previous.desktop;", self.mime.read_text())
+        self.assertIn("image/png=viewer.desktop;", self.mime.read_text())
+        self.assertEqual(self.bindings.read_text(), "-- user bindings\n-- later user binding\n")
+
+    def test_failed_validation_restores_files(self):
+        for failure in ("FAIL_MIME", "FAIL_HYPR"):
+            with self.subTest(failure=failure):
+                self.run_command("enable", "--app", self.app, ok=False, extra={failure: "1"})
+                self.assertEqual(self.mime.read_bytes(), self.original_mime)
+                self.assertEqual(self.bindings.read_bytes(), self.original_bindings)
+                self.assertFalse((self.home / ".state/bloodmail/mail-default.json").exists())
+
+    def test_changed_managed_values_are_preserved(self):
+        self.run_command("enable", "--app", self.app)
+        self.mime.write_text(self.mime.read_text().replace("bloodmail.desktop;", "another.desktop;"))
+        self.run_command("undo", ok=False)
+        self.assertIn("another.desktop;", self.mime.read_text())
+        self.assertIn("BloodMail mail bindings begin", self.bindings.read_text())
+
+    def test_missing_mime_file_is_removed_on_undo(self):
+        self.mime.unlink()
+        self.run_command("enable", "--app", self.app)
+        self.run_command("undo")
+        self.assertFalse(self.mime.exists())
+
+    def test_empty_bindings_and_invalid_app(self):
+        self.bindings.write_text("")
+        self.run_command("enable", "--app", "relative", ok=False)
+        self.assertFalse(self.calls.exists())
+        self.run_command("enable", "--app", self.app)
+        self.run_command("undo")
+        self.assertEqual(self.bindings.read_text(), "")
+
+    def test_symlink_is_never_overwritten(self):
+        other = self.home / "other.lua"
+        self.bindings.rename(other)
+        self.bindings.symlink_to(other)
+        self.run_command("enable", "--app", self.app, ok=False)
+        self.assertTrue(self.bindings.is_symlink())
+        self.assertEqual(other.read_bytes(), self.original_bindings)
+
+
+if __name__ == "__main__":
+    unittest.main()

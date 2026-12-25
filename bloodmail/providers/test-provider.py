@@ -29,12 +29,24 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.calls.append((self.path, self.headers.get("Authorization")))
+        if self.path.startswith("/blob/"):
+            blob = self.path.split("/")[3]
+            data = self.server.blobs.get(blob)
+            if data is None:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if self.path != "/session":
             self.send_error(404)
             return
         self.reply({
             "apiUrl": self.server.api_url,
             "uploadUrl": self.server.upload_url,
+            "downloadUrl": self.server.download_url,
             "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct", "urn:ietf:params:jmap:submission": "acct"},
         })
 
@@ -57,6 +69,10 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
             data = {"ids": ["m1", "m2"] if args["position"] == 0 else [],
                     "queryState": "state1"}
         elif method == "Email/get":
+            if "attachments" in args["properties"]:
+                data = {"list": [{"id":"m1", "attachments":self.server.parts}], "notFound":[]}
+                self.reply({"methodResponses": [[method, data, tag]]})
+                return
             if "textBody" not in args["properties"]:
                 self.reply({"methodResponses": [[method, {"list": [self.server.state], "notFound": []}, tag]]})
                 return
@@ -70,6 +86,11 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
                  "subject": None, "receivedAt": "2026-01-02T12:00:00Z",
                  "textBody": [], "bodyValues": {}},
             ], "notFound": []}
+            if self.server.html_body:
+                data["list"][0]["htmlBody"] = [{"partId":"html"}]
+                data["list"][0]["bodyValues"]["html"] = {"value":"<p>Hi &amp; 雪</p>"}
+                data["list"][1]["htmlBody"] = [{"partId":"only-html"}]
+                data["list"][1]["bodyValues"]["only-html"] = {"value":"<p>Only &amp; HTML</p>"}
         elif method == "Identity/get":
             data = {"list": [{"id": "ident", "email": "me@example.org", "name": "Me"}]}
         elif method == "Email/set":
@@ -118,8 +139,18 @@ class ProviderTests(unittest.TestCase):
             server.calls = []
             server.uploads = []
             server.state = {"id":"m1", "mailboxIds":{"in":True}, "keywords":{}}
+            server.html_body = False
             server.api_url = f"https://localhost:{server.server_port}/api"
             server.upload_url = f"https://localhost:{server.server_port}/upload/{{accountId}}"
+            server.download_url = f"https://localhost:{server.server_port}/blob/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"
+            calendar = (b"BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:test-1\r\n"
+                        b"SUMMARY:Project review\r\nDTSTART:20261228T140000Z\r\n"
+                        b"DTEND:20261228T150000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+            server.blobs = {"blob-a":b"\x00\xffbinary\n", "blob-cal":calendar}
+            server.parts = [
+                {"partId":"p2", "blobId":"blob-a", "name":"report.bin", "type":"application/octet-stream", "size":9},
+                {"partId":"p3", "blobId":"blob-cal", "name":"meeting.ics", "type":"text/calendar", "size":len(calendar)},
+            ]
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
@@ -136,6 +167,35 @@ class ProviderTests(unittest.TestCase):
                 ]})
                 self.assertTrue(all(call[1] == "Bearer synthetic-token" for call in server.calls))
                 self.assertTrue(any(call[0] == "/api" for call in server.calls))
+                server.html_body = True
+                result = self.run_cli(["jmap", "sync"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                messages = json.loads(result.stdout)["messages"]
+                self.assertEqual((messages[0]["body"], messages[0]["html"]), ("Hi 雪", "<p>Hi &amp; 雪</p>"))
+                self.assertEqual((messages[1]["body"], messages[1]["html"]), ("Only & HTML", "<p>Only &amp; HTML</p>"))
+                server.html_body = False
+                result = self.run_cli(["jmap", "parts", "m1"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"attachments":[
+                    {"part":"p2","name":"report.bin","contentType":"application/octet-stream","size":9},
+                    {"part":"p3","name":"meeting.ics","contentType":"text/calendar","size":len(calendar)},
+                ]})
+                destination = pathlib.Path(tmp) / "saved.bin"
+                result = self.run_cli(["jmap", "attachment", "m1", "p2", str(destination)], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"ok":True})
+                self.assertEqual(destination.read_bytes(), server.blobs["blob-a"])
+                self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+                self.assertNotEqual(self.run_cli(["jmap", "attachment", "m1", "p2", str(destination)], env).returncode, 0)
+                self.assertEqual(destination.read_bytes(), server.blobs["blob-a"])
+                result = self.run_cli(["jmap", "invitation", "m1"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["events"][0]["summary"], "Project review")
+                server.download_url = "https://evil.example/blob/{accountId}/{blobId}"
+                server.calls.clear()
+                self.assertNotEqual(self.run_cli(["jmap", "parts", "m1"], env).returncode, 0)
+                self.assertEqual(len(server.calls), 1)
+                server.download_url = f"https://localhost:{server.server_port}/blob/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"
                 server.calls.clear()
                 payload = {"recipient":"a@example.org", "cc":"b@example.org", "bcc":"c@example.org",
                            "subject":"Hello", "body":"Hello 雪"}
@@ -207,6 +267,52 @@ class ProviderTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join()
+
+    def test_graph_inbound_parts_and_html(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            curl = root / "curl"
+            curl.write_text(FAKE_CURL)
+            curl.chmod(0o755)
+            calendar = (b"BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:test-1\r\n"
+                        b"SUMMARY:Project review\r\nDTSTART:20261228T140000Z\r\n"
+                        b"DTEND:20261228T150000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+            (root / "calendar.ics").write_bytes(calendar)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_GRAPH_TOKEN="synthetic-token")
+            result = self.run_cli(["graph", "parts", "m1"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"attachments":[
+                {"part":"a1","name":"report.bin","contentType":"application/octet-stream","size":9},
+                {"part":"cal","name":"meeting.ics","contentType":"text/calendar","size":len(calendar)},
+            ]})
+            destination = root / "saved.bin"
+            result = self.run_cli(["graph", "attachment", "m1", "a1", str(destination)], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"ok":True})
+            self.assertEqual(destination.read_bytes(), b"\x00\xffbinary\n")
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+            link = root / "link"
+            link.symlink_to(root, target_is_directory=True)
+            for path in (destination, link / "new.bin", root / ".." / "outside.bin"):
+                self.assertNotEqual(self.run_cli(["graph", "attachment", "m1", "a1", str(path)], env).returncode, 0)
+            self.assertFalse((root / "new.bin").exists())
+            self.assertEqual(destination.read_bytes(), b"\x00\xffbinary\n")
+            missing = root / "missing.bin"
+            self.assertNotEqual(self.run_cli(["graph", "attachment", "m1", "unknown", str(missing)], env).returncode, 0)
+            self.assertFalse(missing.exists())
+            result = self.run_cli(["graph", "invitation", "m1"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["events"][0]["summary"], "Project review")
+            (root / "evil-parts").touch()
+            self.assertNotEqual(self.run_cli(["graph", "parts", "m1"], env).returncode, 0)
+            calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+            self.assertFalse(any("evil.example" in call["url"] for call in calls))
+            (root / "html-body").touch()
+            result = self.run_cli(["graph", "sync"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            message = json.loads(result.stdout)["messages"][0]
+            self.assertEqual(message["html"], "<p>Hello &amp; 雪</p><script>bad()</script>")
+            self.assertEqual(message["body"], "Hello & 雪")
 
     def test_graph_sync_send_and_refusals(self):
         with tempfile.TemporaryDirectory() as tmp:

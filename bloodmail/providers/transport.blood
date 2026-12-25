@@ -29,6 +29,10 @@ fn safe_token(token: str) -> bool {
 struct HttpResult { status: u64, body: str }
 
 fn transport(method: str, url: str, token: str, body: str, prefer: str, form: bool, upload_path: str, upload_mime: str) -> Option<HttpResult> needs { std.sys.Env, std.sys.Process } {
+    transport_to(method, url, token, body, prefer, form, upload_path, upload_mime, "")
+}
+
+fn transport_to(method: str, url: str, token: str, body: str, prefer: str, form: bool, upload_path: str, upload_mime: str, output_path: str) -> Option<HttpResult> needs { std.sys.Env, std.sys.Process } {
     if origin(url).is_none() || (!token.is_empty() && !safe_token(token)) { return .None }
     let config = std.text.join([
         "url = ", std.json.encode(url), "\nrequest = ", std.json.encode(method),
@@ -37,6 +41,11 @@ fn transport(method: str, url: str, token: str, body: str, prefer: str, form: bo
     if !token.is_empty() {
         config.push("header = ")
         config.push(std.json.encode(std.text.join(["Authorization: Bearer ", token.clone()], "")))
+        config.push("\n")
+    }
+    if !output_path.is_empty() {
+        config.push("output = ")
+        config.push(std.json.encode(output_path))
         config.push("\n")
     }
     if !prefer.is_empty() {

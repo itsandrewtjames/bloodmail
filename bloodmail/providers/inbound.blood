@@ -1,0 +1,220 @@
+namespace bloodmail_provider
+
+@derive(std.Json)
+struct PartInfo { part: str, name: str, contentType: str, size: u64 }
+
+@derive(std.Json)
+struct PartList { attachments: Vec<PartInfo> }
+
+struct ProviderPart { info: PartInfo, locator: str }
+
+@derive(std.Json)
+struct GraphPart { id: str, name: Option<str> = .None, contentType: Option<str> = .None, size: u64 }
+
+@derive(std.Json)
+struct GraphParts { value: Vec<GraphPart> }
+
+@derive(std.Json)
+struct JmapPart {
+    partId: Option<str> = .None, blobId: Option<str> = .None,
+    name: Option<str> = .None, r#type: str = "", size: u64 = 0
+}
+
+@derive(std.Json)
+struct JmapPartsEmail { id: str, attachments: Vec<JmapPart> = [] }
+
+@derive(std.Json)
+struct JmapParts { list: Vec<JmapPartsEmail>, notFound: Vec<str> = [] }
+
+struct PartsSource { parts: Vec<ProviderPart>, endpoint: str, origin: str, account: str, token: str, graph: bool }
+
+fn add_part(mut parts: Vec<ProviderPart>, id: str, name: str, mime: str, size: u64, locator: str) -> bool {
+    if !valid_message_id(id) || !valid_message_id(locator) || parts.len() >= 100 { return false }
+    for part in parts { if part.info.part == id { return false } }
+    let info = PartInfo {
+        part: id.clone(), name: if name.is_empty() { "attachment" } else { name.clone() },
+        contentType: if mime.is_empty() { "application/octet-stream" } else { mime.clone() }, size
+    }
+    parts.push(ProviderPart { info, locator: locator.clone() })
+    true
+}
+
+fn graph_parts(id: str) -> Option<PartsSource> needs { std.sys.Env, std.sys.Process } {
+    let .Some(token) = graph_token() else { return .None }
+    let base = std.text.join(["https://graph.microsoft.com/v1.0/me/messages/", graph_escape(id), "/attachments"], "")
+    let url = std.text.join([base.clone(), "?$$top=100&$$select=id,name,contentType,size"], "")
+    let parts = Vec.new<ProviderPart>()
+    for _ in 0..100 {
+        let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\"") else { return .None }
+        let page = try { std.json.decode<GraphParts>(raw)? } catch { _ => return .None }
+        let cursor = std.json.Cursor.new(std.bytes.of_str(raw))
+        for i in 0..page.value.len() {
+            let row = page.value[i]
+            let kind = try { cursor.field("value")?.index(i)?.opt_str("@odata.type")? } catch { _ => return .None }
+            if kind is .Some(t) {
+                if t != "#microsoft.graph.fileAttachment" { continue }
+            }
+            if !add_part(mut parts, row.id.clone(), (row.name ?? "").clone(),
+                (row.contentType ?? "").clone(), row.size, row.id.clone()) { return .None }
+        }
+        let .Some(next) = graph_next(raw, base) else {
+            return .Some(PartsSource { parts, endpoint: base, origin: "https://graph.microsoft.com", account: "", token, graph: true })
+        }
+        if next == "invalid" { return .None }
+        url = next
+    }
+    .None
+}
+
+fn jmap_parts(id: str) -> Option<PartsSource> needs { std.sys.Env, std.sys.Process } {
+    let url = std.sys.Env.var("BLOODMAIL_JMAP_URL") ?? ""
+    let token = std.sys.Env.var("BLOODMAIL_JMAP_TOKEN") ?? ""
+    let .Some(base) = origin(url) else { return .None }
+    let .Some(raw) = request("GET", url, token, "", "") else { return .None }
+    let session = try { std.json.decode<Session>(raw)? } catch { _ => return .None }
+    if (origin(session.apiUrl) ?? "") != base { return .None }
+    let .Some(account) = session.primaryAccounts.lookup("urn:ietf:params:jmap:mail") else { return .None }
+    let .Some(template) = session.downloadUrl else { return .None }
+    if !template.contains("{accountId}") || !template.contains("{blobId}") ||
+        (origin(template.replace("{accountId}", "a").replace("{blobId}", "b").replace("{name}", "n").replace("{type}", "t")) ?? "") != base { return .None }
+    let args = std.text.join(["{\"accountId\":", std.json.encode(account),
+        ",\"ids\":[", std.json.encode(id), "],\"properties\":[\"id\",\"attachments\"]}"], "")
+    let .Some(raw_parts) = jmap_call(session.apiUrl, token, "Email/get", args) else { return .None }
+    let .Some(result) = jmap_response<JmapParts>(raw_parts, "Email/get") else { return .None }
+    if !result.notFound.is_empty() || result.list.len() != 1 || result.list[0].id != id { return .None }
+    let parts = Vec.new<ProviderPart>()
+    for row in result.list[0].attachments {
+        let .Some(part) = row.partId else { return .None }
+        let .Some(blob) = row.blobId else { return .None }
+        if !add_part(mut parts, part, (row.name ?? "").clone(), row.r#type, row.size, blob) { return .None }
+    }
+    .Some(PartsSource { parts, endpoint: template, origin: base, account, token, graph: false })
+}
+
+fn part_url(source: PartsSource, part: ProviderPart) -> Option<str> {
+    if source.graph {
+        return .Some(std.text.join([source.endpoint.clone(), "/", graph_escape(part.locator), "/$$value"], ""))
+    }
+    let url = source.endpoint.replace("{accountId}", graph_escape(source.account))
+        .replace("{blobId}", graph_escape(part.locator))
+        .replace("{name}", "attachment").replace("{type}", "application%2Foctet-stream")
+    if url.contains("{") || url.contains("}") || (origin(url) ?? "") != source.origin { return .None }
+    .Some(url)
+}
+
+fn download_bytes(url: str, token: str, prefer: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let temp = try { std.fs_ops.TempFile.create("bloodmail-download")? } catch { _ => return .None }
+    let response = transport_to("GET", url, token, "", prefer, false, "", "", temp.path())
+    let bytes: Option<Vec<u8>> = if response is .Some(result) {
+        if result.status >= 200 && result.status < 300 {
+            try { .Some(std.sys.Fs.read_regular_bounded_nofollow(temp.path(), 16777216)?.into_vec()) } catch { _ => .None }
+        } else { .None }
+    } else { .None }
+    temp.remove()
+    bytes
+}
+
+fn download_part(source: PartsSource, part: ProviderPart) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if part.info.size > 16777216 { return .None }
+    let .Some(url) = part_url(source, part) else { return .None }
+    let bytes = download_bytes(url, source.token, if source.graph { "IdType=\"ImmutableId\"" } else { "" })
+    if bytes is .Some(data) {
+        if data.len() != part.info.size { return .None }
+        return .Some(data)
+    }
+    .None
+}
+
+fn save_part(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !path.starts_with("/") || path.len() < 2 || path.len() >= 4096 { return false }
+    for i in 0..path.len() { if path.byte(i) < 32 || path.byte(i) == 127 { return false } }
+    let parts = path[1..].clone().split("/")
+    for part in parts { if part.is_empty() || part == "." || part == ".." { return false } }
+    let name = parts[parts.len()-1].clone()
+    let dir = try { std.os.DirFd.open_dir_nofollow("/")? } catch { _ => return false }
+    for i in 0..parts.len()-1 {
+        let next = try { dir.open_dir_at_nofollow(parts[i])? } catch {
+            _ => { std.os.DirFd.close_quiet(move dir); return false }
+        }
+        std.os.DirFd.close_quiet(move dir)
+        dir = next
+    }
+    let fd = try {
+        dir.borrow_dir().open_at_bytes(std.bytes.of_str(name),
+            std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC, 384)?
+    } catch { _ => { std.os.DirFd.close_quiet(move dir); return false } }
+    let wrote = try { std.sys.Fs.write_all(fd, data)?; std.sys.Fs.sync(fd, .Stable)?; true } catch { _ => false }
+    std.os.close_quiet(move fd)
+    if !wrote { let _ = try { dir.borrow_dir().unlink_at(name, 0)?; true } catch { _ => false } }
+    std.os.DirFd.close_quiet(move dir)
+    wrote
+}
+
+@derive(std.Json)
+struct ProviderInvitation {
+    uid: str = "", method: str = "", summary: str = "", start: str = "", end: str = "",
+    timezone: str = "", location: str = "", description: str = "", organizer: str = "",
+    attendees: Vec<str> = [], recurrence: str = "", recurrenceId: str = "", status: str = ""
+}
+
+@derive(std.Json)
+struct ProviderInvitations { events: Vec<ProviderInvitation> }
+
+fn parse_calendar(data: Vec<u8>, message: bool) -> Option<ProviderInvitations> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(exe) = (try { .Some(std.sys.Process.self_path()?) } catch { _ => .None }) else { return .None }
+    let names = exe.split("/")
+    if names.len() < 2 { return .None }
+    let dir = exe[0..exe.len()-names[names.len()-1].len()].clone()
+    let program = std.text.join([dir, "../imap/bloodmail-imap"], "")
+    let temp = try { std.fs_ops.TempFile.create("bloodmail-calendar")? } catch { _ => return .None }
+    let wrote = try { temp.write_all(data)?; true } catch { _ => false }
+    let result = if wrote {
+        let cmd = std.sys.command(program)
+        cmd.env = .Some([])
+        std.sys.arg(mut cmd, if message { "invitation" } else { "ics" })
+        std.sys.arg(mut cmd, if message { std.text.join(["local:", temp.path()], "") } else { temp.path() })
+        std.sys.timeout(mut cmd, 5000000000)
+        let out = try { std.sys.Process.run(cmd)? } catch { _ => { temp.remove(); return .None } }
+        if out.timed_out || !(out.status is .Code { code: 0 }) { .None }
+        else { try { .Some(std.json.decode<ProviderInvitations>(out.stdout)?) } catch { _ => .None } }
+    } else { .None }
+    temp.remove()
+    result
+}
+
+fn provider_parts(provider: str, action: str, id: str, requested: str, destination: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if provider == "graph" && action == "invitation" {
+        let .Some(token) = graph_token() else { return failed() }
+        let url = std.text.join(["https://graph.microsoft.com/v1.0/me/messages/", graph_escape(id), "/$$value"], "")
+        let .Some(data) = download_bytes(url, token, "IdType=\"ImmutableId\"") else { return failed() }
+        let .Some(parsed) = parse_calendar(data, true) else { return failed() }
+        return emit(std.json.encode(parsed))
+    }
+    let source = if provider == "graph" { graph_parts(id) } else { jmap_parts(id) }
+    let .Some(source) = source else { return failed() }
+    if action == "parts" {
+        let info = Vec.new<PartInfo>()
+        for part in source.parts { info.push(part.info.clone()) }
+        return emit(std.json.encode(PartList { attachments: info }))
+    }
+    if action == "attachment" {
+        for part in source.parts {
+            if part.info.part == requested {
+                let .Some(data) = download_part(source, part) else { return failed() }
+                if !save_part(destination, data) { std.sys.Stdio.eprintln("Cannot create destination. Use a new absolute path without links."); return 4 }
+                return emit("{\"ok\":true}")
+            }
+        }
+        return failed()
+    }
+    let events = Vec.new<ProviderInvitation>()
+    for part in source.parts {
+        let mime = std.text.ascii_lower_str(part.info.contentType)
+        if mime != "text/calendar" && mime != "application/ics" && mime != "application/icalendar" { continue }
+        let .Some(data) = download_part(source, part) else { return failed() }
+        let .Some(parsed) = parse_calendar(data, false) else { return failed() }
+        for event in parsed.events { events.push(event.clone()) }
+    }
+    emit(std.json.encode(ProviderInvitations { events }))
+}

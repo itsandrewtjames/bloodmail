@@ -6,7 +6,20 @@ test "Encoded headers and alternative bodies produce plain mail" {
     assert mail.sender == "Ada Mail <ada@example.test>"
     assert mail.subject == "Hello ✓"
     assert mail.body == "Hello world"
+    assert mail.html == "<p>Other</p>"
     assert mail.thread == "<a@example.test>"
+}
+
+test "HTML-only mail keeps its source and a plain fallback" {
+    let mail = parse_mail("From: a@example.test\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<h1>Hello</h1><p>One=20two</p>", "id", "Inbox", false, false)
+    assert mail.html == "<h1>Hello</h1><p>One two</p>"
+    assert mail.body == "HelloOne two"
+}
+
+test "HTML attachments never become message bodies" {
+    let mail = parse_mail("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=page.html\r\n\r\n<p>Attachment</p>\r\n--x\r\nContent-Type: text/plain\r\n\r\nVisible\r\n--x--\r\n", "id", "Inbox", false, false)
+    assert mail.body == "Visible"
+    assert mail.html.is_empty()
 }
 
 test "Message identities retain colons in folder names" {

@@ -25,18 +25,54 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="Attach files" { v.key(.Enter,plain,.Visit(s.picker.path.value.clone())) }
     if s.panel=="Save draft?" { v.key(.Enter,plain,.Save) }
     if s.panel == "Compose" {
+        if s.source.starts_with("gmail:") {v.key(.Char {ch:115},ui.Mods {cmd:true,shift:true},.CloudSave)}
         v.key(.Char {ch:111},ui.Mods {cmd:true},.Attach)
+        if !s.suggestions.is_empty() {
+            v.key(.Enter,plain,.Complete(s.suggestion))
+            v.key(.Down,plain,.Suggest(1))
+            v.key(.Up,plain,.Suggest(-1))
+        } else {v.key(.Enter,plain,.Line(0))}
         v.key(.Enter,ui.Mods {shift:true},.Line(0))
+        v.key(.Char {ch:106},ui.Mods {cmd:true},.Line(-2))
         v.key(.Up,ui.Mods {opt:true},.Line(-1))
         v.key(.Down,ui.Mods {opt:true},.Line(1))
         v.key(.Enter,ui.Mods { cmd:true },.Send)
         v.key(.Char {ch:115},ui.Mods {cmd:true},.Save)
     }
+    if s.panel=="Month" {
+        v.key(.Left,plain,.Month(-1))
+        v.key(.Right,plain,.Month(1))
+        v.key(.Char {ch:104},plain,.Month(-1))
+        v.key(.Char {ch:108},plain,.Month(1))
+        v.key(.Char {ch:116},plain,.Month(0))
+        v.key(.Char {ch:99},plain,.Event(s.month.rows.len()))
+        v.key(.Char {ch:97},plain,.Calendar)
+    }
+    if s.panel=="Calendar" {v.key(.Char {ch:109},plain,.Month(0))}
+    if s.panel=="New event" || s.panel=="Event" {v.key(.Enter,ui.Mods {cmd:true},.CalendarSave)}
+    if s.panel=="Assistant" {v.key(.Enter,ui.Mods {cmd:true},.AssistantAsk)}
     if !s.panel.is_empty() { return }
     v.key(.Up,plain,.Step(-1))
     v.key(.Down,plain,.Step(1))
     v.key(.Enter,plain,.Pick(s.selected))
-    if s.searching { return }
+    if s.searching {v.key(.Enter,ui.Mods {cmd:true},.OnlineSearch); return}
+    v.key(.Char {ch:118},plain,.Labels)
+    for i in 0..10u64 {v.key(.Char {ch:48+i.to_u32()},ui.Mods {opt:true},.Switch(i))}
+    v.key(.Space,plain,.Mark(false))
+    v.key(.Char {ch:111},plain,.Pick(s.selected))
+    v.key(.Right,plain,.Pick(s.selected))
+    v.key(.Char {ch:111},ui.Mods {cmd:true},.Pick(s.selected))
+    v.key(.Down,ui.Mods {cmd:true},.Pick(s.selected))
+    v.key(.Left,plain,.Close)
+    v.key(.Up,ui.Mods {cmd:true},.Close)
+    v.key(.Backspace,ui.Mods {cmd:true},.Act("Trash"))
+    v.key(.Char {ch:105},ui.Mods {shift:true},.Act("Read"))
+    v.key(.Char {ch:73},ui.Mods {shift:true},.Act("Read"))
+    v.key(.Char {ch:103},ui.Mods {opt:true},.Act("Assistant"))
+    v.key(.Down,ui.Mods {shift:true},.Extend(1))
+    v.key(.Up,ui.Mods {shift:true},.Extend(-1))
+    v.key(.Char {ch:110},plain,.Member(1))
+    v.key(.Char {ch:112},plain,.Member(-1))
     v.key(.Home,plain,.Step(-1000000))
     v.key(.End,plain,.Step(1000000))
     v.key(.Up,ui.Mods {opt:true},.Step(-1000000))
@@ -64,7 +100,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:100},plain,.Act("Trash"))
     v.key(.Char {ch:101},plain,.Act("Archive"))
     v.key(.Char {ch:115},plain,.Act("Star"))
-    v.key(.Char {ch:117},plain,.Act("Read"))
+    if s.reading {v.key(.Char {ch:117},plain,.Close)} else {v.key(.Char {ch:117},plain,.Act("Read"))}
     v.key(.Char {ch:85},ui.Mods {shift:true},.Act("Unread"))
     v.key(.Char {ch:117},ui.Mods {shift:true},.Act("Unread"))
     v.key(.Char {ch:122},plain,.Act("Undo"))
@@ -98,7 +134,7 @@ fn rail(s: State, mut v: ui.View<Msg>) {
             }
         }
         v.button_box("calendar","BloodCal",.Fill,.Hug,control(mut v,p,false),.Calendar)
-        v.button_box("accounts",if s.account.is_empty() {"All accounts"} else {clipped(s.account,17)},.Fill,.Hug,control(mut v,p,false),.Account)
+        v.button_box("accounts",if s.account.is_empty() {"All accounts"} else {clipped(mailbox_name(s.account),17)},.Fill,.Hug,control(mut v,p,false),.Account)
     }
 }
 
@@ -113,7 +149,7 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
     let w = if wide { ui.Sizing.Fixed {pt:334.0} } else { ui.Sizing.Fill }
     v.col("listing",ui.Box {w,h:.Fill,pad:ui.Insets.xy(12.0,14.0),gap:9.0}) { mut v =>
         v.row("label",ui.Box {w:.Fill,align:.Center,gap:10.0,pad:ui.Insets.xy(7.0,1.0)}) { mut v =>
-            v.text("name",if s.query.value.is_empty() {s.folder.clone()} else {"Results"},title)
+            v.text("name",if s.query.value.is_empty() {s.folder.clone()} else if s.online {"Gmail results"} else {"Results"},title)
             v.text("count","${items}",accent)
         }
         let per = if v.height() < 410.0 {2u64} else { ((v.height()-188.0)/87.0).to_u64() }
@@ -190,18 +226,26 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
             }
             v.scroll("message-${s.rows[s.selected]}",ui.Box {w:.Fill,h:.Fill,gap:14.0}) { mut v =>
                 v.text_box("subject",if m.subject.is_empty() {"(No subject)"} else {m.subject.clone()},.Fill,.Hug,hero)
-                for i in 0..s.mail.messages.len() {
+                for offset in 0..s.mail.messages.len() {
+                    let i=(s.rows[s.selected]+offset)%s.mail.messages.len()
                     let item = s.mail.messages[i]
                     if !related(m,item) || (item.folder=="Trash" && m.folder!="Trash") { continue }
                     v.col("message-${i}",ui.Box {w:.Fill,gap:8.0}) { mut v =>
                         v.text_box("from",item.sender,.Fill,.Hug,label)
-                        v.text_box("date","${item.date}    ·    ${item.account}",.Fill,.Hug,detail)
+                        v.text_box("date","${item.date}    ·    ${mailbox_name(item.account)}",.Fill,.Hug,detail)
                         v.spacer("gap",.Fill,.Fixed {pt:6.0})
+                        if !item.html.is_empty() {
+                            v.button_box("format",if s.plain {"Show formatting"} else {"Plain text"},.Hug,.Hug,btn,.ToggleHtml)
+                        }
+                        if !item.html.is_empty() && !s.plain {
+                            formatted_body(mut v,item.html,p,s.zoom)
+                        } else {
                         let lines = item.body.lines()
                         for j in 0..lines.len() {
                             let line = lines[j]
                             if line.is_empty() { v.spacer("break-${j}",.Fill,.Fixed {pt:6.0}) }
                             else { v.text_box("body-${j}",line,.Fill,.Hug,body) }
+                        }
                         }
                     }
                 }
@@ -239,26 +283,39 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     v.button_box("close","Esc",.Hug,.Hug,btn,.Close)
                 }
                 if s.panel=="Compose" {
-                    if s.accounts.len()>1 { v.button_box("account","Change sender    ${s.source}",.Fill,.Hug,field,.Source) }
-                    else { v.text_box("sender",if can_send(s.source) {"From    ${s.source}"} else {"Offline draft"},.Fill,.Hug,hint) }
-                    let titles = ["To","Subject","Message","Cc","Bcc"]
-                    for i in [0u64,1u64,2u64,3u64,4u64] {
-                        v.text_field("field-${i}",titles[i],s.fields[i],ui.FieldSpec {style:field,h:.Fixed {pt:if i==2 {52.0} else {36.0}}},{ move change => Msg.Edit(i,move change) })
+                    if s.accounts.len()>1 && s.gmail_draft.is_empty() { v.button_box("account","Change sender    ${mailbox_name(s.source)}",.Fill,.Hug,field,.Source) }
+                    else { v.text_box("sender",if can_send(s.source) {"From    ${mailbox_name(s.source)}"} else {"Offline draft"},.Fill,.Hug,hint) }
+                    let titles=["To","Subject","Message","Cc","Bcc"]
+                    for i in [0u64,1u64] {
+                        v.text_field("field-${i}",titles[i],s.fields[i],ui.FieldSpec {style:field},{ move change => Msg.Edit(i,move change) })
                     }
-                    v.row("lines",ui.Box {w:.Fill,gap:6.0,align:.Center}) { mut v =>
-                        v.text_box("line","Line ${s.line+1} of ${s.lines.len()}",.Fill,.Hug,hint)
-                        v.button_box("prev","Prev",.Hug,.Hug,btn,.Line(-1))
-                        v.button_box("next","Next",.Hug,.Hug,btn,.Line(1))
-                        v.button_box("add","+ Line",.Hug,.Hug,btn,.Line(0))
+                    if !s.suggestions.is_empty() {
+                        v.scroll("suggestions",ui.Box {w:.Fill,h:.Fixed {pt:66.0},gap:2.0}) {mut v =>
+                            for i in 0..s.suggestions.len() {
+                                v.button_box("suggest-${i}",s.suggestions[i],.Fill,.Hug,if i==s.suggestion {primary} else {btn},.Complete(i))
+                            }
+                        }
+                    }
+                    let paper=v.style(ui.Style {bg:.Some(p.bg),radius:7.0,pad:ui.Insets.xy(10.0,7.0)})
+                    let line=v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),font:ui.Font {size_pt:15.0},text_align:.Some(.Left)})
+                    v.scroll("body",ui.Box {w:.Fill,h:.Fill,style:paper,gap:2.0}) {mut v =>
+                        for i in 0..s.lines.len() {
+                            v.text_field("line-${i}",if i==0 {"Write a message"} else {""},s.lines[i],ui.FieldSpec {style:line,h:.Fixed {pt:23.0}},{move c => Msg.Paragraph(i,move c)})
+                        }
+                    }
+                    v.row("copies",ui.Box {w:.Fill,gap:8.0}) {mut v =>
+                        for i in [3u64,4u64] {v.text_field("field-${i}",titles[i],s.fields[i],ui.FieldSpec {style:field},{move c => Msg.Edit(i,move c)})}
                     }
                     v.button_box("files",if s.picker.files.is_empty() {"Attach files…"} else {"${s.picker.files.len()} attached   ·   Edit…"},.Fill,.Hug,field,.Attach)
                     v.text_box("status",s.notice,.Fill,.Hug,hint)
+                    if s.source.starts_with("gmail:") {v.button_box("cloud","Save to Gmail",.Fill,.Hug,btn,.CloudSave)}
                     v.row("save",ui.Box {w:.Fill,gap:8.0}) { mut v =>
                         v.button_box("save","Save draft",.Hug,.Hug,primary,.Save)
                         if can_send(s.source) { v.button_box("send","Review send…",.Hug,.Hug,btn,.Send) }
                     }
                 } else if s.panel=="Attach files" {
                     picker_view(s,mut v,btn,field,hint)
+                } else if s.panel=="Gmail labels" {labels_view(s,mut v,hint,field)
                 } else if s.panel=="Server actions" {
                     if s.remote is .Some(m) {
                         v.text_box("source",m.account,.Fill,.Hug,hint)
@@ -282,22 +339,35 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         v.button_box("calendar","BloodCal",.Fill,.Hug,field,.Calendar)
                         for box in folders() { v.button_box(box,box,.Fill,.Hug,field,.Box(box.clone())) }
                     }
+                } else if s.panel.starts_with("Connect ") {connect_view(s,mut v,field,primary,hint)
+                } else if s.panel=="Mail defaults" {
+                    let text=ink(mut v,p.text,14.0,false)
+                    v.text_box("about","Use BloodMail for mailto links, Super Shift E for the inbox and Super Shift Alt E for a new message. This changes your MIME defaults and Omarchy bindings.",.Fill,.Hug,text)
+                    v.text_box("state",s.notice,.Fill,.Hug,hint)
+                    v.button_box("enable","Set as default and enable hotkeys",.Fill,.Hug,primary,.DefaultMail("enable"))
+                    v.button_box("undo","Undo BloodMail defaults",.Fill,.Hug,btn,.DefaultMail("undo"))
                 } else if s.panel=="Accounts" {
-                    if !s.accounts.contains("Demo") {
-                        v.button_box("auto",if s.auto_sync {"Automatic refresh   ·   Every 5 minutes"} else {"Automatic refresh   ·   Off"},.Fill,.Hug,field,.AutoSync)
-                    }
-                    v.text_box("hint","Choose a mailbox to refresh. Sign in with the provider first.",.Fill,.Hug,hint)
-                    v.scroll("sources",ui.Box {w:.Fill,h:.Fill,gap:7.0}) { mut v =>
-                        for account in ["imap","graph","jmap","hey"] {
-                            v.button_box(account,"Check ${account}",.Fill,.Hug,field,.Sync(account.clone()))
+                    if s.accounts.contains("Demo") {
+                        v.text_box("offline","Demo mail stays offline. Open BloodMail without --demo to connect an account.",.Fill,.Hug,hint)
+                    } else {
+                        v.text_box("heading","Add an account",.Fill,.Hug,hint)
+                        v.row("connect",ui.Box {w:.Fill,gap:7.0}) {mut v =>
+                            v.button_box("google","Gmail…",.Fill,.Hug,btn,.Act("Connect Gmail"))
+                            v.button_box("ms","Microsoft…",.Fill,.Hug,btn,.Act("Connect Microsoft"))
                         }
-                        for name in s.accounts {
-                            if name.starts_with("gmail:") {
-                                v.button_box(name,"Check ${name}",.Fill,.Hug,field,.Sync(name.clone()))
+                        v.button_box("auto",if s.auto_sync {"Automatic refresh   ·   Every 5 minutes"} else {"Automatic refresh   ·   Off"},.Fill,.Hug,field,.AutoSync)
+                        v.text_box("refresh","Refresh a configured mailbox",.Fill,.Hug,hint)
+                        v.scroll("sources",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+                            for name in s.accounts {
+                                if name.starts_with("gmail:") {v.button_box(name,mailbox_name(name),.Fill,.Hug,field,.Sync(name.clone()))}
+                            }
+                            for account in ["imap","graph","jmap","hey"] {
+                                v.button_box(account,mailbox_name(account),.Fill,.Hug,field,.Sync(account.clone()))
                             }
                         }
+                        v.button_box("defaults","Default mail client and hotkeys…",.Fill,.Hug,btn,.DefaultMail("status"))
+                        v.text_box("account-status",s.notice,.Fill,.Hug,hint)
                     }
-                    v.text_box("setup","Gmail setup in a terminal\nbloodmail gmail setup CLIENT.json\nbloodmail gmail login",.Fill,.Hug,hint)
                 } else if s.panel=="Save draft?" {
                     v.text_box("desc","Keep your edits in local Drafts?",.Fill,.Hug,hint)
                     v.row("choices",ui.Box {w:.Fill,gap:8.0}) { mut v =>
@@ -308,7 +378,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                 } else if s.panel=="Confirm" {
                     let body = ink(mut v,p.text,15.0,false)
                     v.scroll("review",ui.Box {w:.Fill,h:.Fill,gap:8.0}) { mut v =>
-                        v.text_box("from","From    ${s.source}",.Fill,.Hug,hint)
+                        v.text_box("from","From    ${mailbox_name(s.source)}",.Fill,.Hug,hint)
                         v.text_box("target","To    ${s.fields[0].value}",.Fill,.Hug,hint)
                         if !s.fields[3].value.is_empty() {v.text_box("cc","Cc    ${s.fields[3].value}",.Fill,.Hug,hint)}
                         if !s.fields[4].value.is_empty() {v.text_box("bcc","Bcc    ${s.fields[4].value}",.Fill,.Hug,hint)}
@@ -319,12 +389,11 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         v.text_box("message",body_text(s),.Fill,.Hug,body)
                     }
                     v.button_box("send","Send message",.Hug,.Hug,primary,.Confirm)
+                } else if s.panel=="Help" {keyboard_guide(s,mut v,hint)
                 } else {
                     v.scroll("commands",ui.Box {w:.Fill,h:.Fill,gap:5.0}) { mut v =>
+                        v.button_box("labels","Gmail labels    V",.Fill,.Hug,field,.Labels)
                         v.button_box("parts","Attachments and invites    I",.Fill,.Hug,field,.Parts(.Open))
-                        if s.panel=="Help" {
-                            v.text_box("keys","J / K    Navigate       Enter    Open\n/    Search       X    Select       Ctrl A    Select all\nCtrl 1–9    Folders       Alt A    Accounts\nF5    Refresh       Alt C    BloodCal       Alt M    Month\nCtrl K    Commands       Alt Z    Cancel sending\nCtrl O    Attach       Ctrl S    Save draft       Ctrl Enter    Review / send\nShift Enter    Add line       Alt Up / Down    Edit line",.Fill,.Hug,hint)
-                        }
                         let names = ["Compose","Reply","Reply all","Forward","Archive","Star","Trash","Read","Unread","Snooze","Spam","Inbox","Undo","Assistant","Server actions"]
                         let hints = ["C","R","A","F","E","S","D","U","Shift U","1h","","","Z","","M"]
                         for i in 0..names.len() {
@@ -355,6 +424,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 else { v.button_box("boxes","Folders",.Hug,.Hug,btn,.Act("Mailboxes")) }
                 if s.searching {
                     v.text_field("search","Search mail",s.query,ui.FieldSpec {style:field},{move c => Msg.Filter(move c)})
+                    if !gmail_source(s).is_empty() {v.button_box("online","Gmail",.Hug,.Hug,btn,.OnlineSearch)}
                 } else { v.button_box("find","Search mail     /",.Fill,.Fixed {pt:35.0},field,.Search) }
                 if !sidebar { v.button_box("new","Compose",.Hug,.Hug,btn,.Act("Compose")) }
                 if v.width() > 730.0 { v.button_box("sync","Refresh",.Hug,.Hug,btn,.Sync("")) }

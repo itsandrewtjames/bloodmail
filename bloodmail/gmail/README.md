@@ -22,10 +22,13 @@ The provider stores the account in `$XDG_DATA_HOME/bloodmail-gmail`, or `~/.loca
 - `sync [inbox|sent|drafts|trash|spam|starred|archive|all]` prints a JSON object containing `messages`. The default folder is Inbox.
 - `get ID` prints one message as JSON without marking it read.
 - `send` reads JSON from standard input. The object contains `recipient`, `subject`, `body`, and optional `cc` and `bcc` strings.
+- `draft` reads the same JSON and creates a draft. Set `draftId` to replace an existing draft.
+- `draft-get DRAFT_ID` prints a draft as a message view.
+- `draft-send DRAFT_ID` reads reviewed compose JSON and sends it as the specified draft.
 - `archive ID`, `trash ID`, `restore ID`, `read ID`, `unread ID`, `star ID`, and `unstar ID` update a message.
 - `labels` lists labels. `label ID add|remove LABEL` changes label membership.
 
-Message dates use Gmail's Unix millisecond timestamp when available. Message bodies contain the first inline plain-text part or the Gmail snippet. The provider does not download attachments or render HTML. Sending supports plain text only. A failed send may have reached Gmail. Check Sent before retrying.
+Message dates use Gmail's Unix millisecond timestamp when available. Message bodies contain the first inline plain-text part or the Gmail snippet. Views also include `html` when an inline HTML part is available. Treat HTML as untrusted. Render it in an isolated context that blocks scripts and network requests. Sending supports plain text only. A failed send may have reached Gmail. Check Sent before retrying.
 
 Tests use a local fake `curl` and a loopback OAuth callback. They do not contact Google.
 
@@ -35,7 +38,9 @@ Run `login` again to connect another Google account. The most recently connected
 
 `search QUERY` uses Gmail search syntax and prints the same JSON shape as `sync`. `reply-info ID` prints the thread ID, original subject, reply recipient, and headers for a reply. Pass `threadId`, `inReplyTo`, and `references` in the JSON for `send` or `draft` to preserve the thread. Gmail also requires a matching subject for a threaded reply.
 
-`draft` creates an unsent draft from the same JSON as `send`. Both commands accept plain-text bodies.
+Gmail assigns separate IDs to drafts and their messages. Updating a draft can change its message ID. Use `draftId` for draft commands and `id` for message commands. Draft views include `bcc`, `inReplyTo`, `references`, and `thread` for resuming replies. Pass `thread` as `threadId` when composing.
+
+`draftUnsafe` is true when a draft cannot be safely represented as plain text. Examples include drafts with attachments, HTML, or incomplete body data. Avoid replacing such drafts with the plain-text compose JSON. A failed draft creation may have reached Gmail. Check Drafts before retrying.
 
 ## Attachments
 

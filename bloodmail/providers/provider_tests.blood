@@ -29,3 +29,19 @@ test "HEY topic extraction stops at the first non-digit" {
     assert (hey_topic("https://app.hey.com/topics/123?x=1") ?? "") == "123"
     assert hey_topic("https://app.hey.com/topics/not-an-id").is_none()
 }
+
+test "JMAP download substitution cannot change the credential origin" {
+    let part = ProviderPart {
+        info: PartInfo { part: "p1", name: "file", contentType: "application/octet-stream", size: 1 },
+        locator: "blob"
+    }
+    let source = PartsSource {
+        parts: [], endpoint: "https://{accountId}:443/blob/{blobId}", origin: "https://localhost:443",
+        account: "elsewhere", token: "synthetic", graph: false
+    }
+    assert part_url(source, part).is_none()
+}
+
+test "HTML fallback excludes hidden content and preserves block boundaries" {
+    assert html_plain("<head><style>bad</style></head><p>Hi &amp; bye</p><br>Next") == "Hi & bye\n\nNext"
+}

@@ -5,11 +5,13 @@ prefix=${PREFIX:-"$HOME/.local"}
 destdir=${DESTDIR:-}
 mailto=false
 theme=false
+widget=false
 for arg in "$@"; do
     case "$arg" in
         --with-mailto) mailto=true ;;
         --omarchy-theme) theme=true ;;
-        *) echo "Usage: $0 [--with-mailto] [--omarchy-theme]" >&2; exit 2 ;;
+        --omarchy-widget) widget=true ;;
+        *) echo "Usage: $0 [--with-mailto] [--omarchy-theme] [--omarchy-widget]" >&2; exit 2 ;;
     esac
 done
 valid_absolute() {
@@ -21,9 +23,9 @@ prefix=${prefix%/}
 destdir=${destdir%/}
 target="$destdir$prefix"
 config=${XDG_CONFIG_HOME:-"$HOME/.config"}
-if $theme; then valid_absolute "$config" || { echo 'XDG_CONFIG_HOME must be absolute.' >&2; exit 2; }; fi
+if $theme || $widget; then valid_absolute "$config" || { echo 'XDG_CONFIG_HOME must be absolute.' >&2; exit 2; }; fi
 
-files=(bloodmail run-linux worker mailto-draft gmail/bloodmail-gmail imap/bloodmail-imap imap/mail-parts
+files=(bloodmail run-linux desktop/mail-default worker mailto-draft gmail/bloodmail-gmail imap/bloodmail-imap imap/mail-parts
        providers/bloodmail-provider providers/bloodmail-provider.bin assistant/bloodmail-assistant assistant/worker)
 if [[ -e imap/parts-worker ]]; then files+=(imap/parts-worker); fi
 for file in "${files[@]}"; do
@@ -61,5 +63,11 @@ PY
 ln -sfn ../lib/bloodmail/run-linux "$target/bin/bloodmail"
 if $theme; then
     install -Dm644 desktop/bloodmail.svg.tpl "$destdir${config%/}/omarchy/icons/papercraft/bloodmail.svg.tpl"
+fi
+if $widget; then
+    plugin="$destdir${config%/}/omarchy/plugins/bloodmail.inbox"
+    for name in manifest.json Inbox.qml; do
+        install -Dm644 "desktop/bloodmail.inbox/$name" "$plugin/$name"
+    done
 fi
 echo "Installed BloodMail under $target."

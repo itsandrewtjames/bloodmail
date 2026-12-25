@@ -1,0 +1,170 @@
+namespace bloodmail
+
+struct MailBlock {
+    text: str
+    kind: u64
+}
+
+fn mail_tag_end(html: str, start: u64) -> u64 {
+    let i = start
+    let quote = 0u8
+    while i < html.len() {
+        let c = html.byte(i)
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+        } else if c == 34u8 || c == 39u8 { quote = c }
+        else if c == 62u8 { return i }
+        i += 1
+    }
+    html.len()
+}
+
+fn mail_entities(s: str) -> str {
+    s.replace("&nbsp;", " ").replace("&#160;", " ").replace("&lt;", "<")
+     .replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+     .replace("&apos;", "'").replace("&ndash;", "–").replace("&mdash;", "—")
+     .replace("&hellip;", "…").replace("&copy;", "©").replace("&amp;", "&")
+}
+
+fn add_mail_block(mut blocks: Vec<MailBlock>, text: str, kind: u64) {
+    let cleaned = text.trim()
+    if !cleaned.is_empty() && blocks.len() < 512 {
+        blocks.push(MailBlock {text:cleaned, kind})
+    }
+}
+
+fn mail_blocks(html: str) -> Vec<MailBlock> {
+    let blocks = Vec.new<MailBlock>()
+    let stack = Vec.new<(str, u64)>()
+    let text = ""
+    let kind = 0u64
+    let hidden = ""
+    let i = 0u64
+    let space = false
+    let bullet = false
+    let limit = html.floor_char_boundary(std.num.min(html.len(), 120000u64))
+    while i < limit && blocks.len() < 512 {
+        if html.byte(i) == 60u8 {
+            if html[i..].starts_with("<!--") {
+                let end = try { html.find_from("-->", i + 4)? } catch { _ => limit }
+                if end >= limit { break }
+                i = end + 3
+                continue
+            }
+            let end = mail_tag_end(html, i + 1)
+            if end >= limit { break }
+            let tag = html[(i + 1)..end].trim()
+            let closing = tag.starts_with("/")
+            let start = if closing { 1u64 } else { 0u64 }
+            let n = start
+            while n < tag.len() {
+                let c = tag.byte(n)
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 47u8 { break }
+                n += 1
+            }
+            let name = std.text.ascii_lower_str(tag[start..n].clone())
+            i = end + 1
+            if !hidden.is_empty() {
+                if closing && name == hidden { hidden = "" }
+                continue
+            }
+            if !closing && (name == "script" || name == "style" || name == "head" ||
+                name == "template" || name == "iframe" || name == "object" || name == "svg" ||
+                name == "noscript") {
+                hidden = name
+                continue
+            }
+            let special = name == "h1" || name == "h2" || name == "h3" ||
+                name == "h4" || name == "h5" || name == "h6" || name == "pre" || name == "blockquote"
+            let boundary = special || name == "p" || name == "div" || name == "br" ||
+                name == "li" || name == "tr" || name == "section" || name == "hr"
+            if boundary {
+                if bullet && !text.trim().is_empty() { text = "• ${text.trim()}" }
+                add_mail_block(mut blocks, text, kind)
+                text = ""
+                space = false
+                bullet = name == "li" && !closing
+            }
+            if special {
+                if !closing && stack.len() < 64 {
+                    stack.push((name.clone(), kind))
+                    kind = if name == "pre" {3} else if name == "blockquote" {4}
+                        else if name == "h1" || name == "h2" {1} else {2}
+                } else if closing {
+                    let j = stack.len()
+                    while j > 0 {
+                        j -= 1
+                        if stack[j].0 == name {
+                            kind = stack[j].1
+                            while stack.len() > j { let _ = stack.pop() ?? ("", 0u64) }
+                            break
+                        }
+                    }
+                }
+            }
+            if (name == "td" || name == "th") && closing && !text.is_empty() {
+                text.push(" · ")
+                space = false
+            }
+        } else {
+            let end = i
+            while end < limit && html.byte(end) != 60u8 { end += 1 }
+            let chunk = mail_entities(html[i..end].clone())
+            if hidden.is_empty() {
+                let at = 0u64
+                while at < chunk.len() {
+                    let next = at + 1
+                    while next < chunk.len() && !chunk.is_char_boundary(next) { next += 1 }
+                    let c = chunk.byte(at)
+                    if kind == 3 {
+                        text.push(chunk[at..next])
+                    } else if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+                        space = !text.is_empty()
+                    } else {
+                        if space { text.push(" "); space = false }
+                        text.push(chunk[at..next])
+                    }
+                    at = next
+                }
+            }
+            i = end
+        }
+    }
+    if bullet && !text.trim().is_empty() { text = "• ${text.trim()}" }
+    add_mail_block(mut blocks, text, kind)
+    if (i < html.len() && hidden.is_empty()) || blocks.len() >= 512 {
+        blocks.push(MailBlock {text:"Message content truncated.", kind:4})
+    }
+    blocks
+}
+
+fn formatted_body(mut v: ui.View<Msg>, html: str, theme: ui.Theme, zoom: i64) {
+    let size = zoom.to_f32()
+    let normal = v.style(ui.Style {color:.Some(theme.text), font:ui.Font {size_pt:size}, clip_children:true})
+    let heading = v.style(ui.Style {color:.Some(theme.text), font:ui.Font {size_pt:size + 6.0, explicit_face:true, face:ui.FACE_BOLD}, clip_children:true})
+    let subheading = v.style(ui.Style {color:.Some(theme.text), font:ui.Font {size_pt:size + 3.0, explicit_face:true, face:ui.FACE_SEMIBOLD}, clip_children:true})
+    let code = v.style(ui.Style {color:.Some(theme.text), bg:.Some(theme.surface), font:ui.Font {size_pt:size, explicit_face:true, face:ui.FACE_MONO}, pad:ui.Insets.xy(8.0,5.0), radius:4.0, clip_children:true})
+    let quote = v.style(ui.Style {color:.Some(blend(theme.text,theme.bg,0.2)), font:ui.Font {size_pt:size}, pad:ui.Insets.xy(10.0,2.0), clip_children:true})
+    let blocks = mail_blocks(html)
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        let style = if block.kind == 1 {heading} else if block.kind == 2 {subheading}
+            else if block.kind == 3 {code} else if block.kind == 4 {quote} else {normal}
+        v.text_box("formatted-${i}",block.text,.Fill,.Hug,style)
+        if i + 1 < blocks.len() { v.spacer("formatted-gap-${i}",.Fill,.Fixed {pt:5.0}) }
+    }
+}
+
+test "Formatted mail preserves visible structure and ignores active resources" {
+    let blocks = mail_blocks("<head><title>Hidden</title></head><h1>News &amp; notes</h1><p>Hello <a href='https://example.test/a>b'>reader</a></p><script>alert(1)</script><style>bad</style><ul><li>First</li><li>Second</li></ul><img src='https://example.test/pixel' alt='tracker'>")
+    assert blocks.len() == 4
+    assert blocks[0].text == "News & notes" && blocks[0].kind == 1
+    assert blocks[1].text == "Hello reader"
+    assert blocks[2].text == "• First" && blocks[3].text == "• Second"
+}
+
+test "Malformed active markup never becomes a resource" {
+    let blocks = mail_blocks("<p>Safe &lt;img&gt;</p><script>bad <p>also hidden")
+    assert blocks.len() == 1
+    assert blocks[0].text == "Safe <img>"
+}

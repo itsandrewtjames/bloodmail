@@ -39,6 +39,35 @@ elif "/me?$select=mail,userPrincipalName" in url:
 elif "/me/mailFolders/" in url and "?$select=id" in url:
     folder = url.split("/mailFolders/")[1].split("?")[0]
     result = {"id":{"archive":"ar","inbox":"in","deleteditems":"tr"}[folder]}
+elif url.endswith("/me/messages/m1/$value"):
+    if "output" not in values:
+        sys.exit(1)
+    Path(values["output"][0]).write_bytes(b"Content-Type: text/calendar\r\n\r\n" + (root / "calendar.ics").read_bytes())
+    sys.stdout.write("\n200")
+    sys.exit()
+elif "/me/messages/m1/attachments" in url:
+    if "/$value" in url:
+        if "output" not in values:
+            sys.exit(1)
+        if url.endswith("/attachments/a1/$value"):
+            data = b"\x00\xffbinary\n"
+        elif url.endswith("/attachments/cal/$value"):
+            data = (root / "calendar.ics").read_bytes()
+        else:
+            sys.exit(1)
+        Path(values["output"][0]).write_bytes(data)
+        sys.stdout.write("\n200")
+        sys.exit()
+    result = {"value":[
+        {"@odata.type":"#microsoft.graph.fileAttachment","id":"a1","name":"report.bin",
+         "contentType":"application/octet-stream","size":9},
+        {"@odata.type":"#microsoft.graph.fileAttachment","id":"cal","name":"meeting.ics",
+         "contentType":"text/calendar","size":len((root / "calendar.ics").read_bytes()) if (root / "calendar.ics").exists() else 0},
+        {"@odata.type":"#microsoft.graph.itemAttachment","id":"item","name":"item",
+         "contentType":"message/rfc822","size":10},
+    ]}
+    if (root / "evil-parts").exists():
+        result["@odata.nextLink"] = "https://evil.example/steal"
 elif "/me/messages/m1" in url:
     state_path = root / "graph-state.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {
@@ -61,6 +90,8 @@ elif "/in/messages?" in url:
         "isRead":False,"flag":{"flagStatus":"flagged"}}]}
     if os.path.exists(os.path.join(os.path.dirname(__file__), "evil")):
         result["@odata.nextLink"] = "https://evil.example/steal"
+    if (root / "html-body").exists():
+        result["value"][0]["body"] = {"contentType":"html", "content":"<p>Hello &amp; 雪</p><script>bad()</script>"}
 elif "/child/messages?" in url:
     result = {"value":[]}
 elif url.endswith("/me/sendMail") and method == "POST":

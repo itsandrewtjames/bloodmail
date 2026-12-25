@@ -12,6 +12,7 @@ struct Mail {
     sender: str
     subject: str
     body: str
+    html: str = ""
     date: str
     unread: bool
     starred: bool
@@ -260,7 +261,7 @@ fn mime_body(raw: [u8], depth: u64) -> BodyParts {
     let encoding = lower(header_value(headers, "content-transfer-encoding"))
     let .Some(bytes) = decode_part(body, encoding) else { return result }
     let text = decoded_text(bytes, parameter(content, "charset")).trim()
-    if type_name == "text/html" { result.html = html_text(text) }
+    if type_name == "text/html" { result.html = text }
     else { result.plain = text }
     result
 }
@@ -295,7 +296,8 @@ fn parse_mail_bytes(raw: [u8], id: str, folder: str, unread: bool, starred: bool
         messageId:message_id.clone(), references:header_value(headers,"references"),
         sender: decode_words(header_value(headers, "from")),
         subject: decode_words(header_value(headers, "subject")),
-        body: if parts.plain.is_empty() { parts.html } else { parts.plain },
+        body: if parts.plain.is_empty() { html_text(parts.html) } else { parts.plain },
+        html: parts.html,
         date: header_value(headers, "date"),
         unread,
         starred,

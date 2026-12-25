@@ -34,7 +34,9 @@ case ${DATA:-demo} in
         export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
         ./run-linux import "$PWD/imap/fixtures/invitation.eml"
         cp "$BLOODMAIL_DIR/mail.json" "$tmp/mail.json" ;;
-    mock)
+    rich)
+        jq '.messages[0].html="<h1>Lakefront review</h1><p>Open the notes before the review.</p><h2>Next steps</h2><ul><li>Approve the proofs</li><li>Book the studio</li></ul><blockquote>Thanks for your help.</blockquote><script>Never display me</script><img src=\"https://example.test/pixel\">"' tests/demo.json >"$tmp/mail.json" ;;
+    mock|cloud)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
         cp worker "$BLOODMAIL_ROOT/"
@@ -42,13 +44,18 @@ case ${DATA:-demo} in
 #!/bin/bash
 set -eu
 case "$*" in
+  'gmail --account reader@example.test draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted"; echo '{"id":"draft-7"}' ;;
   'imap sync') jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
   'imap send') jq -e '.recipient=="mail@example.test" and .subject=="News" and .body=="Hello"' > "$HOME/submitted" ;;
   *) exit 2 ;;
 esac
 MOCK
         chmod +x "$BLOODMAIL_ROOT/run-linux"
-        jq '.messages |= map(.account="imap")' tests/demo.json >"$tmp/mail.json" ;;
+        if [[ $DATA == cloud ]]; then
+            jq '.messages |= map(.account="gmail:reader@example.test") | .messages[0].sender="Maya Chen <maya@example.test>"' tests/demo.json >"$tmp/mail.json"
+        else
+        jq '.messages |= map(.account="imap")' tests/demo.json >"$tmp/mail.json"
+        fi ;;
     *) exit 2 ;;
 esac
 if [[ ${DATA:-} == mailto ]]; then
@@ -62,6 +69,8 @@ kill -0 "$pid"
 export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
+        accounts) wtype -s 200 -M ctrl -k comma -m ctrl -s 250 ;;
+        assistant) wtype -s 200 -M alt -k g -m alt -s 250 ;;
         month) wtype -s 180 -M alt -k m -m alt -s 400 ;;
         attach)
             echo "Synthetic sample" > "$tmp/test.txt"
@@ -73,6 +82,10 @@ for k in "${@:2}"; do
             [[ ${DATA:-} == mock ]] || exit 2
             wtype -s 180 -k c -s 300 -d 70 "mail@example.test" -k Tab -s 160 "News" -k Tab -s 160 "Hello" -s 300 -M ctrl -k Return -m ctrl -s 450 -M ctrl -k Return -m ctrl -s 450
             if [[ $k == cancel ]]; then wtype -s 180 -M alt -k z -m alt -s 350; else sleep 12; test -s "$tmp/submitted"; fi ;;
+        cloud-save) wtype -s 200 -M ctrl -M shift -k s -m shift -m ctrl -s 2600 ;;
+        completion) wtype -s 180 -k c -s 200 -d 80 "maya" -s 150 -k Return -s 200 -M ctrl -k s -m ctrl -s 300 ;;
+        paragraphs) wtype -s 180 -k c -s 220 -d 55 "mail@example.test" -k Tab -s 120 "News" -k Tab -s 160 "First" -k Return -s 230 "Second" -s 200 ;;
+        save) wtype -s 150 -M ctrl -k s -m ctrl -s 300 ;;
         draft) wtype -s 180 -k c -s 300 -d 70 "mail@example.test" -k Tab -s 160 "News" -k Tab -s 160 "Hello" -s 300 -k Escape -s 400 -k Return -s 400 ;;
         save-link)
             wtype -s 180 -M ctrl -k s -m ctrl -s 500

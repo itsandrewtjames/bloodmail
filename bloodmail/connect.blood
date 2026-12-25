@@ -1,0 +1,66 @@
+namespace bloodmail
+
+fn connect_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.StyleId, hint: ui.StyleId) {
+    let text=ink(mut v,s.theme.text,14.0,false)
+    if s.panel=="Connect Gmail" {
+        v.text_box("about","Use a Google desktop OAuth client with the Gmail API enabled.",.Fill,.Hug,text)
+        v.text_box("path-label","Client JSON path",.Fill,.Hug,hint)
+        v.text_field("path","Leave blank to use your configured client",s.client_path,ui.FieldSpec {style:field},{move c => Msg.ClientPath(move c)})
+        v.text_box("privacy","A new path replaces the configured client. Google will open in your browser for approval.",.Fill,.Hug,text)
+        v.button_box("sign-in","Continue with Google",.Hug,.Hug,btn,.Login("gmail"))
+    } else {
+        v.text_box("about","Set BLOODMAIL_GRAPH_CLIENT_ID and BLOODMAIL_GRAPH_ACCOUNT before launching. The address must match the Microsoft account you choose.",.Fill,.Hug,text)
+        if !s.device_code.is_empty() {
+            v.text_box("code","Open microsoft.com/devicelogin and enter ${s.device_code}",.Fill,.Hug,hint)
+        } else {
+            v.button_box("sign-in","Request Microsoft sign-in code",.Hug,.Hug,btn,.Login("graph"))
+        }
+    }
+    v.text_box("status",s.notice,.Fill,.Hug,hint)
+}
+
+fn start_login(mut s: State, provider: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    if s.accounts.contains("Demo") || !s.job.is_empty() || s.pending.is_some() {
+        s.notice="Sign-in is unavailable during another job or in demo mode."
+        return
+    }
+    if provider=="gmail" && !s.client_path.value.is_empty() && !s.client_path.value.starts_with("/") {
+        s.notice="Enter the full path to the client JSON."
+        return
+    }
+    s.device_code=""
+    if launch(mut s,"login",provider) {s.notice="Waiting for sign-in…"}
+    else {s.notice="Sign-in could not start."}
+}
+
+fn check_device_code(mut s: State) needs {std.sys.Fs} {
+    if s.job_account!="graph" || !s.device_code.is_empty() {return}
+    let path="${s.job}.code"
+    let code=try {std.sys.Fs.read_regular_bounded_nofollow(path,80)?.to_str()?} catch { _ => return }
+    s.device_code=code.trim().clone()
+}
+
+fn finish_login(mut s: State, ok: bool) needs {std.sys.Fs,std.sys.Process,std.sys.Env} {
+    s.device_code=""
+    if !ok {s.notice="Sign-in unconfirmed. Check your client settings and keyring.";return}
+    if s.job_account=="gmail" {
+        for name in known_mailboxes() {if !s.accounts.contains(name) {s.accounts.push(name.clone())}}
+        s.client_path.set("")
+    } else if !s.accounts.contains("graph") {s.accounts.push("graph")}
+    if s.panel.starts_with("Connect ") {s.panel="Accounts"}
+    s.notice="Signed in. Choose the mailbox to refresh."
+}
+
+fn mail_default(action:str) -> str needs {std.sys.Env,std.sys.Process} {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return "Open the installed app to change mail defaults."}
+    let cmd=std.sys.command("${root}/run-linux")
+    std.sys.arg(mut cmd,"default")
+    std.sys.arg(mut cmd,action.clone())
+    std.sys.timeout(mut cmd,10000000000u64)
+    try {
+        let r=std.sys.Process.run(cmd)?
+        if r.timed_out {return "Check your mail defaults before trying again."}
+        if r.status is .Code {code:0} {return r.stdout.trim().clone()}
+        clipped(r.stderr,240)
+    } catch { _ => "Could not check desktop settings." }
+}

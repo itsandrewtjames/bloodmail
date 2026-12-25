@@ -2,7 +2,8 @@ namespace bloodmail_provider
 
 @derive(std.Json)
 struct Session {
-    apiUrl: str, primaryAccounts: std.Map<str, str>, uploadUrl: Option<str> = .None
+    apiUrl: str, primaryAccounts: std.Map<str, str>, uploadUrl: Option<str> = .None,
+    downloadUrl: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -30,7 +31,7 @@ struct Email {
     id: str, threadId: str, mailboxIds: std.Map<str, bool>,
     keywords: std.Map<str, bool>, r#from: Option<Vec<Address>> = .None,
     subject: Option<str> = .None, receivedAt: str = "",
-    textBody: Vec<Part> = [], bodyValues: Option<std.Map<str, BodyValue>> = .None
+    textBody: Vec<Part> = [], htmlBody: Vec<Part> = [], bodyValues: Option<std.Map<str, BodyValue>> = .None
 }
 
 @derive(std.Json)
@@ -48,7 +49,7 @@ struct QueryArgs {
 @derive(std.Json)
 struct GetArgs {
     accountId: str, ids: Vec<str>, properties: Vec<str>,
-    fetchTextBodyValues: bool = true, maxBodyValueBytes: u64 = 4194304
+    fetchTextBodyValues: bool = true, fetchHTMLBodyValues: bool = true, maxBodyValueBytes: u64 = 4194304
 }
 
 fn jmap_response<T: std.Json>(raw: str, expected: str) -> Option<T> {
@@ -93,6 +94,7 @@ fn jmap_message(email: Email, boxes: Vec<Mailbox>) -> Option<Message> {
         }
     }
     let body = ""
+    let html = ""
     if email.bodyValues is .Some(values) {
         for part in email.textBody {
             if part.partId is .Some(id) {
@@ -103,10 +105,20 @@ fn jmap_message(email: Email, boxes: Vec<Mailbox>) -> Option<Message> {
                 }
             }
         }
+        for part in email.htmlBody {
+            if part.partId is .Some(id) {
+                if values.lookup(id) is .Some(value) {
+                    if value.isTruncated { return .None }
+                    if !html.is_empty() { html.push("\n") }
+                    html.push(value.value)
+                }
+            }
+        }
     } else if !email.textBody.is_empty() { return .None }
+    if body.is_empty() && !html.is_empty() { body = html_plain(html) }
     .Some(Message {
         id: email.id.clone(), thread: email.threadId.clone(), sender: sender,
-        subject: (email.subject ?? "").clone(), body: body, date: email.receivedAt.clone(),
+        subject: (email.subject ?? "").clone(), body: body, html: html, date: email.receivedAt.clone(),
         unread: !(email.keywords.lookup("$$seen") ?? false),
         starred: email.keywords.lookup("$$flagged") ?? false,
         folder: folder_for(email, boxes)
@@ -138,7 +150,7 @@ fn jmap_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
         position += query.ids.len()
         let args = GetArgs {
             accountId: account.clone(), ids: query.ids.clone(),
-            properties: ["id", "threadId", "mailboxIds", "keywords", "from", "subject", "receivedAt", "textBody", "bodyValues"]
+            properties: ["id", "threadId", "mailboxIds", "keywords", "from", "subject", "receivedAt", "textBody", "htmlBody", "bodyValues"]
         }
         let .Some(raw_emails) = jmap_call(session.apiUrl, token, "Email/get", std.json.encode(args)) else { return .None }
         let .Some(emails) = jmap_response<Emails>(raw_emails, "Email/get") else { return .None }

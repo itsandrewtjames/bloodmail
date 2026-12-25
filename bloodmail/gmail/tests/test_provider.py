@@ -25,6 +25,37 @@ def unb64(data):
     return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
 
 
+def mime_part(message):
+    part = {
+        "mimeType": message.get_content_type(),
+        "filename": message.get_filename() or "",
+        "headers": [{"name": name, "value": str(value)} for name, value in message.items()],
+    }
+    if message.is_multipart():
+        part["parts"] = [mime_part(child) for child in message.iter_parts()]
+    else:
+        data = message.get_payload(decode=True) or b""
+        part["body"] = {"data": b64(data), "size": len(data)}
+    return part
+
+
+def draft_store():
+    path = Path(os.environ["MOCK_DRAFTS"])
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def save_drafts(drafts):
+    Path(os.environ["MOCK_DRAFTS"]).write_text(json.dumps(drafts))
+
+
+def draft_message(raw, draft_id, revision, thread):
+    message = BytesParser(policy=policy.default).parsebytes(unb64(raw))
+    return {
+        "id": f"message{draft_id}_{revision}", "threadId": thread or "thread1",
+        "labelIds": ["DRAFT"], "payload": mime_part(message),
+    }
+
+
 def fake_curl():
     config = {}
     for line in sys.stdin.read().splitlines():
@@ -51,8 +82,46 @@ def fake_curl():
         result = {"emailAddress": os.environ.get("MOCK_EMAIL", "me@example.com")}
     elif url.endswith("/labels"):
         result = {"labels": [{"id": "Label_1", "name": "Work"}]}
+    elif url.endswith("/drafts?maxResults=100") or "/drafts?maxResults=100&pageToken=" in url:
+        drafts = list(draft_store().values())
+        if len(drafts) > 1 and "pageToken=" not in url:
+            result = {"drafts": [{"id": drafts[0]["id"], "message": {
+                "id": drafts[0]["message"]["id"]}}], "nextPageToken": "next+page"}
+        else:
+            remaining = drafts[1:] if "pageToken=" in url else drafts
+            result = {"drafts": [{"id": item["id"], "message": {
+                "id": item["message"]["id"]}} for item in remaining]}
+    elif "/drafts/" in url and url.endswith("?format=full"):
+        draft_id = url.split("/drafts/", 1)[1].split("?")[0]
+        result = draft_store().get(draft_id)
+        if result is None:
+            sys.stdout.write("{}\n404")
+            return
+    elif url.endswith("/drafts") or ("/drafts/" in url and method == "PUT"):
+        drafts = draft_store()
+        draft_id = f"draft{len(drafts) + 1}" if method == "POST" else url.rsplit("/", 1)[1]
+        if method == "PUT" and draft_id not in drafts:
+            sys.stdout.write("{}\n404")
+            return
+        revision = drafts.get(draft_id, {}).get("revision", 0) + 1
+        message = json.loads(body)["message"]
+        result = {"id": draft_id, "revision": revision, "message": draft_message(
+            message["raw"], draft_id, revision, message.get("threadId"))}
+        drafts[draft_id] = result
+        save_drafts(drafts)
+    elif url.endswith("/drafts/send"):
+        request = json.loads(body)
+        drafts = draft_store()
+        if request["id"] not in drafts or "message" not in request:
+            sys.stdout.write("{}\n404")
+            return
+        del drafts[request["id"]]
+        save_drafts(drafts)
+        result = {"id": "sent1", "threadId": "thread1"}
     elif "/messages?" in url:
-        if "pageToken=" in url:
+        if os.environ.get("MOCK_LIST_DRAFTS"):
+            result = {"messages": [{"id": item["message"]["id"]} for item in draft_store().values()]}
+        elif "pageToken=" in url:
             result = {"messages": [{"id": "m2"}]}
         else:
             result = {"messages": [{"id": "m1"}], "nextPageToken": "page+2"}
@@ -60,7 +129,8 @@ def fake_curl():
         result = {"data": b64(bytes([0, 255, 1, 2])), "size": 4}
     elif url.endswith("?format=full"):
         mid = url.split("/")[-1].split("?")[0]
-        result = {
+        matching = [item["message"] for item in draft_store().values() if item["message"]["id"] == mid]
+        result = matching[0] if matching else {
             "id": mid, "threadId": "thread1", "internalDate": "1760000000000",
             "labelIds": ["INBOX", "UNREAD", "STARRED"] if mid == "m1" else ["INBOX"],
             "snippet": "fallback",
@@ -75,8 +145,6 @@ def fake_curl():
                           {"mimeType": "application/octet-stream", "filename": "file.bin", "body": {"attachmentId": "att1", "size": 4}}]
             }
         }
-    elif url.endswith("/drafts"):
-        result = {"id": "draft1"}
     elif url.endswith("/messages/send"):
         result = {"id": "sent1", "threadId": "thread1"}
     elif url.endswith(("/modify", "/trash", "/untrash")):
@@ -84,6 +152,9 @@ def fake_curl():
     else:
         sys.stdout.write("{}\n404")
         return
+    if os.environ.get("MOCK_BAD_RECEIPT") and method in ("POST", "PUT") and (
+            url.endswith("/drafts") or "/drafts/" in url):
+        result = {"id": "wrong/id"}
     sys.stdout.write(json.dumps(result) + "\n200")
 
 
@@ -111,7 +182,7 @@ class ProviderTest(unittest.TestCase):
             script.chmod(0o755)
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         BLOODMAIL_GMAIL_DIR=str(self.root / "state"), MOCK_LOG=str(self.root / "requests"),
-                        MOCK_CHALLENGE=str(self.root / "challenge"))
+                        MOCK_CHALLENGE=str(self.root / "challenge"), MOCK_DRAFTS=str(self.root / "drafts"))
         self.env.pop("DBUS_SESSION_BUS_ADDRESS", None)
         self.client = self.root / "client.json"
         self.client.write_text(json.dumps({"installed": {"client_id": "synthetic-client", "client_secret": "synthetic-secret"}}))
@@ -141,11 +212,12 @@ class ProviderTest(unittest.TestCase):
         messages = json.loads(self.cli("sync").stdout)["messages"]
         self.assertEqual(len(messages), 2)
         self.assertEqual(messages[0], {
-            "id": "m1", "sender": "Example <a@example.com>", "subject": "Synthetic subject",
+            "labelIds": ["INBOX", "UNREAD", "STARRED"], "id": "m1", "sender": "Example <a@example.com>", "subject": "Synthetic subject",
             "body": "Hello, 世界\nSecond line", "date": "1760000000000", "unread": True,
             "starred": True, "folder": "Inbox", "thread": "thread1",
             "recipient": "", "cc": "", "replyTo": "reply@example.com",
-            "messageId": "<message@example.com>", "references": "<previous@example.com>"
+            "messageId": "<message@example.com>", "references": "<previous@example.com>",
+            "bcc": "", "html": "", "draftId": "", "draftUnsafe": False, "inReplyTo": ""
         })
         self.assertFalse(messages[1]["unread"])
         self.assertEqual(json.loads(self.cli("get", "m1").stdout), messages[0])
@@ -236,6 +308,120 @@ class ProviderTest(unittest.TestCase):
             self.assertEqual(parts[0].get_content(), "Hello")
             self.assertEqual(parts[1].get_filename(), attachment.name)
             self.assertEqual(parts[1].get_payload(decode=True), attachment.read_bytes())
+
+    def test_remote_draft_lifecycle_uses_draft_ids_and_reviewed_content(self):
+        self.connect()
+        compose = {
+            "recipient": "a@example.com", "cc": "c@example.com", "bcc": "b@example.com",
+            "subject": "Re: Thread 世界", "body": "First version",
+            "threadId": "thread1", "inReplyTo": "<message@example.com>",
+            "references": "<previous@example.com> <message@example.com>"
+        }
+        created = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)
+        draft_id = created["id"]
+        first_message_id = created["message"]["id"]
+        self.assertNotEqual(draft_id, first_message_id)
+        resumed = json.loads(self.cli("draft-get", draft_id).stdout)
+        self.assertEqual(resumed["draftId"], draft_id)
+        self.assertEqual(resumed["id"], first_message_id)
+        self.assertEqual(resumed["bcc"], compose["bcc"])
+        self.assertEqual(resumed["inReplyTo"], compose["inReplyTo"])
+        self.assertEqual(resumed["references"], compose["references"])
+        self.assertFalse(resumed["draftUnsafe"])
+        self.assertEqual(json.loads(self.cli("sync", "drafts").stdout)["messages"], [resumed])
+        self.env["MOCK_LIST_DRAFTS"] = "1"
+        self.assertEqual(json.loads(self.cli("get", first_message_id).stdout), resumed)
+        self.assertEqual(json.loads(self.cli("sync", "all").stdout)["messages"], [resumed])
+        self.env.pop("MOCK_LIST_DRAFTS")
+
+        compose.update(draftId=draft_id, body="Edited draft")
+        updated = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)
+        self.assertEqual(updated["id"], draft_id)
+        self.assertNotEqual(updated["message"]["id"], first_message_id)
+        self.assertEqual(self.requests()[-1]["method"], "PUT")
+        self.assertTrue(self.requests()[-1]["url"].endswith("/drafts/" + draft_id))
+        self.assertEqual(json.loads(self.cli("draft-get", draft_id).stdout)["body"], "Edited draft")
+
+        compose.pop("draftId")
+        compose["body"] = "Reviewed final text"
+        self.cli("draft-send", draft_id, data=json.dumps(compose))
+        request = self.requests()[-1]
+        self.assertTrue(request["url"].endswith("/drafts/send"))
+        sent = json.loads(request["body"])
+        self.assertEqual(sent["id"], draft_id)
+        self.assertEqual(sent["message"]["threadId"], "thread1")
+        message = BytesParser(policy=policy.default).parsebytes(unb64(sent["message"]["raw"]))
+        self.assertEqual(message.get_content(), "Reviewed final text")
+        self.assertEqual(message["Bcc"], "b@example.com")
+        self.assertEqual(message["In-Reply-To"], compose["inReplyTo"])
+        self.assertEqual(json.loads(self.cli("sync", "drafts").stdout)["messages"], [])
+
+    def test_draft_pagination_and_incomplete_drafts(self):
+        self.connect()
+        first = json.loads(self.cli("draft", data=json.dumps({"body": "Unaddressed"})).stdout)
+        second = json.loads(self.cli("draft", data=json.dumps({"recipient": "a@example.com"})).stdout)
+        messages = json.loads(self.cli("sync", "drafts").stdout)["messages"]
+        self.assertEqual([m["draftId"] for m in messages], [first["id"], second["id"]])
+        self.assertEqual(messages[0]["recipient"], "")
+        self.assertEqual(messages[0]["body"], "Unaddressed")
+        self.assertFalse(messages[0]["draftUnsafe"])
+        self.assertTrue(any("pageToken=next%2Bpage" in r["url"] for r in self.requests()))
+        count = len(self.requests())
+        self.cli("draft-send", first["id"], data=json.dumps({"body": "Unaddressed"}), ok=False)
+        self.cli("draft-send", "../bad", data=json.dumps({"recipient": "a@example.com"}), ok=False)
+        self.cli("draft", data=json.dumps({"recipient": "a@example.com", "draftId": "../bad"}), ok=False)
+        self.cli("send", data=json.dumps({"recipient": "a@example.com", "draftId": first["id"]}), ok=False)
+        self.assertEqual(len(self.requests()), count)
+
+    def test_remote_html_and_unsafe_drafts(self):
+        self.connect()
+        raw_html = '<p>Hello <strong>world</strong></p><img src="https://example.invalid/track">'
+        plain = {"mimeType": "text/plain", "body": {"data": b64(b"Hello world"), "size": 11}}
+        html = {"mimeType": "text/html", "body": {"data": b64(raw_html.encode()), "size": len(raw_html)}}
+        attachment = {"mimeType": "text/html", "filename": "file.html",
+                      "body": {"data": b64(b"<p>Attachment</p>"), "size": 17}}
+        fixtures = {
+            "html": {"mimeType": "multipart/alternative", "parts": [plain, html, attachment]},
+            "truncated": {"mimeType": "text/plain", "body": {"data": b64(b"Hi"), "size": 100}},
+            "missing": {"mimeType": "text/plain"},
+            "missing-body": {"mimeType": "text/plain", "body": {}},
+            "missing-data": {"mimeType": "text/plain", "body": {"size": 5}},
+            "attached": {"mimeType": "multipart/mixed", "parts": [plain, attachment]},
+            "only-attachment": {"mimeType": "multipart/mixed", "parts": [attachment]},
+        }
+        drafts = {}
+        for key, payload in fixtures.items():
+            drafts[key] = {"id": key, "message": {"id": "message_" + key, "threadId": "thread1",
+                          "labelIds": ["DRAFT"], "payload": payload}}
+        Path(self.env["MOCK_DRAFTS"]).write_text(json.dumps(drafts))
+        for key in fixtures:
+            view = json.loads(self.cli("draft-get", key).stdout)
+            self.assertTrue(view["draftUnsafe"], key)
+            self.assertEqual(view["html"], raw_html if key == "html" else "")
+        self.assertEqual(json.loads(self.cli("draft-get", "html").stdout)["body"], "Hello world")
+
+    def test_draft_subject_decodes_rfc2047_words(self):
+        self.connect()
+        payload = {
+            "mimeType": "text/plain", "body": {"data": b64(b"Hello"), "size": 5},
+            "headers": [{"name": "Subject", "value": "=?UTF-8?B?SGVsbG8g4pyT?=  =?UTF-8?Q?_world?="}],
+        }
+        Path(self.env["MOCK_DRAFTS"]).write_text(json.dumps({
+            "draft1": {"id": "draft1", "message": {"id": "message1", "labelIds": ["DRAFT"], "payload": payload}}
+        }))
+        view = json.loads(self.cli("draft-get", "draft1").stdout)
+        self.assertEqual(view["subject"], "Hello ✓ world")
+        self.assertFalse(view["draftUnsafe"])
+
+    def test_unconfirmed_draft_effects_report_uncertainty(self):
+        self.connect()
+        compose = {"recipient": "a@example.com", "body": "Draft"}
+        created = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)
+        self.env["MOCK_BAD_RECEIPT"] = "1"
+        result = self.cli("draft", data=json.dumps(dict(compose, draftId=created["id"])), ok=False)
+        self.assertIn("Check Drafts", result.stderr)
+        result = self.cli("draft-send", created["id"], data=json.dumps(compose), ok=False)
+        self.assertIn("Check Sent", result.stderr)
 
     def test_attachment_boundaries_refuse_before_network(self):
         self.connect()
