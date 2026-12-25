@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Run isolated Microsoft calendar jobs outside the UI event loop."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+
+ACCOUNT = re.compile(r"(?:graph|outlook)(?::[a-f0-9]{16,32})?\Z")
+TOKEN = re.compile(r"[0-9]{1,32}\Z")
+CODE = re.compile(r"Open https://microsoft\.com/devicelogin and enter ([A-Za-z0-9-]{1,64})\s*\Z")
+
+
+def read_json(path, limit=16 * 1024 * 1024, default=None):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return default
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > limit:
+            raise ValueError("Invalid private file")
+        return json.loads(f.read(limit + 1))
+
+
+def write_json(path, value):
+    temp = path.with_name("." + path.name + "." + secrets.token_hex(12))
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(value, f, separators=(",", ":"), ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def call(root, account, action, request=None, progress=None):
+    if not ACCOUNT.fullmatch(account):
+        raise ValueError("Invalid account")
+    with tempfile.TemporaryFile() as output:
+        proc = subprocess.Popen([str(root / "run-linux"), account, "calendar-" + action],
+                                stdin=subprocess.PIPE, stdout=output, stderr=subprocess.PIPE)
+        def watch():
+            with proc.stderr:
+                for line in iter(proc.stderr.readline, b""):
+                    match = CODE.fullmatch(line.decode("ascii", "ignore"))
+                    if match and progress:
+                        write_json(progress, {"code": match.group(1)})
+                    elif progress:
+                        url = line.decode("ascii", "ignore").strip()
+                        if (url.startswith("https://login.microsoftonline.com/") and
+                                "/oauth2/v2.0/authorize?" in url and len(url) <= 8192 and
+                                all(32 < ord(c) < 127 for c in url)):
+                            write_json(progress, {"url": url})
+        reader = threading.Thread(target=watch, daemon=True)
+        reader.start()
+        try:
+            proc.stdin.write(json.dumps(request).encode() if request is not None else b"")
+            proc.stdin.close()
+            proc.wait(timeout=3700 if action == "login" else 240 if action == "browser-login" else 210)
+        except (subprocess.TimeoutExpired, BrokenPipeError):
+            proc.kill()
+            proc.wait()
+            raise ValueError("Calendar operation timed out.") from None
+        finally:
+            reader.join(timeout=2)
+        output.seek(0)
+        stdout = output.read(32 * 1024 * 1024 + 1)
+    if proc.returncode != 0 or len(stdout) > 32 * 1024 * 1024:
+        raise ValueError("Calendar authorization or request failed.")
+    result = json.loads(stdout)
+    if not isinstance(result, dict):
+        raise ValueError("Invalid calendar response.")
+    return result
+
+
+def run(root, directory, token):
+    request_path = directory / ("mscal-job-" + token + ".request")
+    result_path = directory / ("mscal-job-" + token + ".result")
+    progress = directory / ("mscal-job-" + token + ".progress")
+    linked_path = directory / "mscal-linked.json"
+    cache_path = directory / "mscal-cache.json"
+    lock = os.open(directory / ".mscal.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        st = os.fstat(lock)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("Invalid calendar lock.")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        job = read_json(request_path, 65536)
+        linked = read_json(linked_path, 65536, {"accounts": []})["accounts"]
+        if not isinstance(linked, list) or any(not isinstance(a, str) or not ACCOUNT.fullmatch(a) for a in linked):
+            raise ValueError("Invalid linked accounts.")
+        action = job["action"]
+        account = job.get("account", "")
+        if action in ("login", "browser-login"):
+            if not ACCOUNT.fullmatch(account):
+                raise ValueError("Invalid account.")
+            answer = call(root, account, action, progress=progress)
+            if answer.get("signedIn") is not True:
+                raise ValueError("Calendar sign-in failed.")
+            if account not in linked:
+                linked.append(account)
+            write_json(linked_path, {"accounts": linked})
+            result = {"ok": True}
+        elif action == "logout":
+            if account not in linked:
+                raise ValueError("Calendar is not linked.")
+            answer = call(root, account, "logout")
+            if answer.get("signedIn") is not False:
+                raise ValueError("Calendar sign-out failed.")
+            linked.remove(account)
+            write_json(linked_path, {"accounts": linked})
+            cache = read_json(cache_path, default={"sources": [], "rows": []})
+            cache["sources"] = [s for s in cache["sources"] if s["account"] != account]
+            from urllib.parse import quote
+            prefix = "mscal:" + quote(account, safe="") + ":"
+            cache["rows"] = [r for r in cache["rows"] if not r["sourceId"].startswith(prefix)]
+            write_json(cache_path, cache)
+            result = {"ok": True}
+        elif action == "sync":
+            sources, rows = [], []
+            for account in linked:
+                answer = call(root, account, "request", {"operation": "sync", "from": job["from"], "to": job["to"]})
+                if answer.get("ok") is not True:
+                    raise ValueError("Microsoft Calendar refresh failed.")
+                sources.extend(answer.get("sources", []))
+                rows.extend(answer.get("rows", []))
+            cache = {"from": job["from"], "to": job["to"], "sources": sources, "rows": rows}
+            write_json(cache_path, cache)
+            result = {"ok": True, **cache}
+        elif action == "request":
+            if account not in linked:
+                raise ValueError("Calendar is not linked.")
+            request = job["request"]
+            try:
+                result = call(root, account, "request", request)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                if request.get("operation") in ("create", "update", "delete"):
+                    result = {"ok": False, "uncertain": True,
+                              "error": "The calendar change could not be confirmed. Refresh before retrying."}
+                else:
+                    raise
+            if result.get("ok") is True or result.get("uncertain") is True:
+                if request.get("operation") in ("update", "delete"):
+                    from urllib.parse import quote
+                    parts = [account, request.get("calendarId", ""), request.get("eventId", ""), request.get("etag", "")]
+                    source = "mscal:" + ":".join(quote(part, safe="") for part in parts)
+                    cache = read_json(cache_path, default={"sources": [], "rows": []})
+                    cache["rows"] = [row for row in cache["rows"] if row["sourceId"] != source]
+                    write_json(cache_path, cache)
+        else:
+            raise ValueError("Unsupported calendar action.")
+        write_json(result_path, result)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        write_json(result_path, {"ok": False, "error": "Microsoft Calendar operation failed."})
+    finally:
+        request_path.unlink(missing_ok=True)
+        progress.unlink(missing_ok=True)
+        os.close(lock)
+
+
+def main():
+    if len(sys.argv) != 2 or not TOKEN.fullmatch(sys.argv[1]):
+        return 2
+    directory = Path(os.environ.get("BLOODMAIL_DIR", ""))
+    root = Path(os.environ.get("BLOODMAIL_ROOT", ""))
+    try:
+        st = directory.lstat()
+        if not directory.is_absolute() or not root.is_absolute() or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            return 2
+        run(root, directory, sys.argv[1])
+    except (OSError, ValueError):
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -36,7 +36,7 @@ case "$*" in
     "gmail --account reader@example.test label msg-7 add Label_4") echo '{"ok":true}' ;;
     "gmail --account reader@example.test move msg-7 Label_4 Label_3") echo '{"ok":true,"id":"msg-7"}' ;;
     "gmail --account reader@example.test search subject:Project review") [[ $# == 5 ]] && echo '{"messages":[{"id":"msg-7","date":""}]}' ;;
-    "gmail --account reader@example.test sync drafts") echo '{"messages":[{"id":"id","date":"","localFiles":["/never"],"draftId":"draft-7"}]}' ;;
+    "gmail --account reader@example.test sync drafts") echo '{"messages":[{"id":"id","date":"","localFiles":["/never"],"draftOriginalFiles":["/never"],"draftRevision":"stale","draftId":"draft-7"}]}' ;;
     *) exit 2 ;;
 esac
 MOCK
@@ -64,7 +64,7 @@ echo '{"draftId":"draft-7","body":"Reviewed"}' >"$dir/job-6.request"
 "$tmp/worker" 6 send gmail:reader@example.test
 [[ -e $dir/job-6.ready && -s $XDG_DATA_HOME/accepted ]]
 "$tmp/worker" 7 sync-drafts gmail:reader@example.test
-jq -e '.messages[0] | .draftId=="draft-7" and .account=="gmail:reader@example.test" and (.localFiles|not)' "$dir/job-7.ready"
+jq -e '.messages[0] | .draftId=="draft-7" and .account=="gmail:reader@example.test" and (.localFiles|not) and (.draftOriginalFiles|not) and (.draftRevision|not)' "$dir/job-7.ready"
 TZ=America/New_York "$tmp/worker" 701 sync gmail:reader@example.test
 jq -e '.messages[0] | .date=="2026-11-01 01:50" and .receivedAt=="1793512200123"' "$dir/job-701.ready"
 jq -e '.messages[1] | .date=="2026-11-01 01:10" and .receivedAt=="1793513400987"' "$dir/job-701.ready"

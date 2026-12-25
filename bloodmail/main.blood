@@ -1,14 +1,16 @@
 namespace bloodmail
 
 enum Msg {
-    SignatureBreak(u64), SignatureImport, SignaturePlain, Recipient(RecipientMsg), CalendarDavEdit(u64,ui.FieldChange), InlineLink(str,u64), CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), ReviewAssistantEvent(u64), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), LinkStep(i64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), PreviewRow(u64), DraftChoice(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
+    CancelSignIn, FocusDetached, RetryDraftFiles, SubjectExpand(str), ExitRoot, SignatureBreak(u64), SignatureImport, SignaturePlain, Recipient(RecipientMsg), CalendarDavEdit(u64,ui.FieldChange), InlineLink(str,u64), CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), ReviewAssistantEvent(u64), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), LinkStep(i64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftTenant(ui.FieldChange), MicrosoftWork, MicrosoftMethod, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Tick, Pick(u64), PreviewRow(u64), DraftChoice(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
     Paragraph(u64,u64,ui.FieldChange), HeaderDetails, CopyHeader(str,str), RenderHeavy, ExpandBody(str), CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Interval(i64), PageSize(i64), Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), GoogleReminderEdit(ui.FieldChange), OAuthPortEdit(ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str), CalendarDrag(CalendarDragInput), CalendarSlotDrag(CalendarSlotInput)
 }
 
 struct State {
     forward_files:ForwardFiles = ForwardFiles {}
+    draft_files:DraftFiles=DraftFiles {}
     body_quote:str = ""
     include_quote:bool = false
+    expanded_subject:str=""
     inline_review:bool=false
     link_from:str=""
     link_index:u64=0
@@ -16,9 +18,11 @@ struct State {
     url:str = ""
     list_message:Option<Letter> = .None
     contacts:ContactsState = ContactsState {}
+    ms_tenant:ui.TextField = ui.TextField {}
     ms_client:ui.TextField = ui.TextField {}
     ms_address:ui.TextField = ui.TextField {}
     ms_work:bool=false
+    ms_device:bool=false
     ms_saved:Option<MicrosoftProfile> = .None
     sender:SenderChoice = SenderChoice {}
     managed:str=""
@@ -42,6 +46,7 @@ struct State {
     offline:Set<str> = Set.new<str>()
     setup:SetupForm = SetupForm {}
     detached: bool = false
+    opening_detached:bool=false
     checkpoint: str = ""
     window_id: str = ""
     month: MonthState = MonthState {}
@@ -99,6 +104,7 @@ struct State {
     signature: str = ""
     signature_rich:ImportedSignature=ImportedSignature {}
     edit_rich:ImportedSignature=ImportedSignature {}
+    delivery_uncertain:bool=false
     signature_note:str=""
     signature_previews:Vec<SignaturePreview> = []
     signature_fields: Vec<ui.TextField> = []
@@ -127,6 +133,7 @@ struct State {
     job_account: str = ""
     job: str = ""
     recipient_editors:RecipientEditors=RecipientEditors {}
+    msCalendar:MsCalendarState=MsCalendarState {}
     calendarDav:CalendarDavSetupState=CalendarDavSetupState {}
     access:CalendarAccessState = CalendarAccessState {}
     group:RefreshGroup = RefreshGroup {}
@@ -186,11 +193,17 @@ fn persist(mut s: State, old: Mailbox) -> bool needs { std.sys.Fs } {
 }
 
 fn compose(mut s: State, kind: str) {
+    compose_from(mut s,kind,.None)
+}
+
+fn compose_from(mut s: State,kind:str,restored:Option<Letter>) {
+    s.delivery_uncertain=false
     s.fields = []
     for _ in 0..5u64 { s.fields.push(ui.TextField {}) }
     s.suggestions=[]
     s.picker=Picker {}
     s.forward_files=ForwardFiles {}
+    s.draft_files=DraftFiles {}
     s.sender=SenderChoice {}
     s.dirty=false
     s.body_quote=""
@@ -204,8 +217,8 @@ fn compose(mut s: State, kind: str) {
     s.source = s.account.clone()
     if s.source.is_empty() && !s.accounts.is_empty() { s.source = s.accounts[0].clone() }
     signature_load(mut s)
-    if kind != "Compose" && !s.rows.is_empty() {
-        let m = s.mail.messages[reader_index(s)]
+    if kind != "Compose" && (restored.is_some() || !s.rows.is_empty()) {
+        let m=if restored is .Some(letter) {letter.clone()} else {s.mail.messages[reader_index(s)].clone()}
         s.source = m.account.clone()
         signature_load(mut s)
         if m.folder == "Drafts" {
@@ -227,6 +240,8 @@ fn compose(mut s: State, kind: str) {
             }
             s.fields[0].set(m.recipient)
             s.fields[1].set(m.subject)
+            s.sender.route=m.replyRoute.clone()
+            s.delivery_uncertain=m.deliveryUncertain
             s.signature=m.signature.clone()
             s.signature_rich=m.signatureRich.clone()
             s.body_quote=m.bodyQuote.clone()
@@ -235,6 +250,7 @@ fn compose(mut s: State, kind: str) {
             if m.paragraphStyles.len()==s.lines.len() {s.styles=m.paragraphStyles.clone()}
             s.fields[3].set(m.cc)
             s.fields[4].set(m.bcc)
+            draft_files_start(mut s,m)
         } else if kind == "Forward" {
             let original=m.clone()
             forward_begin(mut s,original)
@@ -252,7 +268,7 @@ fn compose(mut s: State, kind: str) {
     }
     s.notice = ""
     recipient_chips_load(mut s)
-    s.panel = "Compose"
+    s.panel = if draft_files_ready(s) {"Compose"} else {"Restore attachments"}
 }
 
 
@@ -260,9 +276,9 @@ fn draft_message(s: State) -> Letter needs { std.sys.Clock } {
     let stamp = std.time.wall_ns()
     Letter { id: if s.draft.is_empty() { "local-${stamp}" } else { s.draft.clone() },
         sender:"Me", fromAddress:s.sender.alias.clone(),replyTo:s.sender.reply.value.trim().clone(), account:s.source.clone(), recipient:s.fields[0].value.clone(),
-        subject:s.fields[1].value.clone(), body:message_text(s),bodyQuote:s.body_quote.clone(),includeQuote:s.include_quote,html:message_html(s),signature:s.signature.clone(),signatureRich:s.signature_rich.clone(),paragraphStyles:s.styles.clone(),
+        subject:s.fields[1].value.clone(), body:message_text(s),bodyQuote:s.body_quote.clone(),includeQuote:s.include_quote,html:message_html(s),signature:s.signature.clone(),signatureRich:s.signature_rich.clone(),deliveryUncertain:s.delivery_uncertain,replyRoute:s.sender.route.clone(),paragraphStyles:s.styles.clone(),
         cc:s.fields[3].value.clone(), bcc:s.fields[4].value.clone(),
-        draftId:s.provider_draft.clone(), localEdits:true,localFiles:s.picker.files.clone(),inReplyTo:s.parent.clone(),references:s.refs.clone(),date:"Draft", folder:"Drafts", unread:false, thread:s.reply_thread.clone() }
+        draftId:s.provider_draft.clone(),draftOriginalFiles:s.draft_files.originals.clone(),draftRevision:s.draft_files.revision.clone(), localEdits:true,hasAttachments:!s.picker.files.is_empty(),localFiles:s.picker.files.clone(),inReplyTo:s.parent.clone(),references:s.refs.clone(),date:"Draft", folder:"Drafts", unread:false, thread:s.reply_thread.clone() }
 }
 
 fn store_draft(mut s: State, m: Letter) -> bool needs { std.sys.Fs } {
@@ -329,15 +345,15 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
     if op=="Notification settings" {s.panel=op.clone();s.notice="";return}
     if op=="Toggle notification preview" {if s.panel=="Notification settings" {notification_toggle_preview(mut s)};return}
     if op=="Toggle notifications" {if s.panel=="Notification settings" {notification_toggle(mut s)};return}
-    if op=="Connect IMAP" || op=="Connect JMAP" {open_setup(mut s,if op=="Connect IMAP" {"imap"} else {"jmap"});return}
+    if op=="Connect IMAP" || op=="Connect JMAP" {open_setup(mut s,if op=="Connect IMAP" {"imap"} else {"jmap"});s.notice=setup_tools(op);return}
     if op=="Connect Microsoft" || op=="Connect Outlook" {
         microsoft_form(mut s,if op=="Connect Microsoft" {"graph"} else {"outlook"})
         s.panel=op.clone()
-        s.notice=""
+        s.notice=setup_tools(op)
         return
     }
-    if op=="Connect Gmail" || op=="Connect HEY" {s.panel=op.clone();s.notice="";return}
-    if op == "Mailboxes" || op == "Accounts" || op == "Help" || op == "Commands" { s.panel = op.clone(); return }
+    if op=="Connect Gmail" || op=="Connect HEY" {s.panel=op.clone();s.notice=setup_tools(op);return}
+    if op == "Mailboxes" || op == "Accounts" || op == "Help" || op == "Commands" || op=="Message actions" { s.panel = op.clone(); return }
     if op == "Server actions" && !s.rows.is_empty() {
         let m=s.mail.messages[s.rows[s.selected]]
         if !m.sendToken.is_empty() || m.id==s.window_id {s.notice="Finish editing the detached draft first.";return}
@@ -438,6 +454,10 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
+    if s.sender.saveAfterLookup && !(msg is .Tick) {
+        s.sender.saveAfterLookup=false
+        s.notice="Draft changed. Save online again when ready."
+    }
     match msg {
         .Recipient(action) => {cmds=recipient_chips_handle(mut s,move action,move cmds)}
         .CalendarDavEdit(i,c) => {calendar_dav_setup_edit(mut s,i,c)}
@@ -471,14 +491,20 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .Folder(action) => folder_action(mut s,action)
         .About(action) => about_action(mut s,action)
+        .FocusDetached => {
+            if s.detached && s.panel=="Compose" && !s.dirty {
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("body").child("line-0"))
+            }
+        }
         .Tick => {
+            if s.opening_detached {s.opening_detached=false;cmds.after(std.time.millis(35),.FocusDetached)}
             signature_preview_tick(mut s)
             refresh_appearance(mut s)
             let now = std.time.wall_ns() / 1000000000
             checkpoint_draft(mut s)
             poll_outbox(mut s,now)
             poll_job(mut s,now)
-            if !s.detached {calendar_dav_setup_tick(mut s);google_calendar_tick(mut s);calendar_reminder_tick(mut s);google_invite_save_tick(mut s)}
+            if !s.detached {ms_calendar_tick(mut s);calendar_dav_setup_tick(mut s);google_calendar_tick(mut s);calendar_reminder_tick(mut s);google_invite_save_tick(mut s)}
             flush_open_reads(mut s)
             poll_assistant(mut s)
             poll_event_scan(mut s)
@@ -488,6 +514,14 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             poll_reader_preview(mut s)
             poll_remote_images(mut s)
             poll_forward_files(mut s)
+            if s.panel=="Restore attachments" {
+                if s.draft_files.phase is .Pending {draft_files_launch(mut s)}
+                poll_draft_files(mut s)
+                if s.draft_files.phase is .Ready {
+                    s.panel="Compose"
+                    cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("body").child("line-0"))
+                }
+            }
             if !s.detached {
                 collect_window(mut s)
                 let editing=s.panel=="Compose"
@@ -524,6 +558,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .OnlineSearch => begin_search(mut s)
         .ListAction(action) => list_action(mut s,action)
+        .RetryDraftFiles => {
+            if s.panel=="Restore attachments" && (s.draft_files.phase is .Failed) {draft_files_launch(mut s)}
+        }
         .ForwardFiles(msg) => handle_forward_files(mut s,move msg)
         .WebMessage => {
             if !s.rows.is_empty() {
@@ -612,6 +649,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if client {let _=s.ms_client.apply_change(c)} else {let _=s.ms_address.apply_change(c)}
         }
         .GraphSending(enable) => graph_sending(mut s,enable)
+        .CancelSignIn => cancel_microsoft_login(mut s)
+        .MicrosoftMethod => {if s.job.is_empty() {s.ms_device= !s.ms_device}}
+        .MicrosoftTenant(c) => {let _=s.ms_tenant.apply_change(c)}
         .MicrosoftWork => {s.ms_work= !s.ms_work}
         .ClientPath(c) => {let _=s.client_path.apply_change(c)}
         .Login(provider) => start_login(mut s,provider)
@@ -641,7 +681,6 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .Member(delta) => member(mut s,delta)
         .Suggest(delta) => {if !s.suggestions.is_empty() {s.suggestion=std.num.clamp(s.suggestion.to_i64()+delta,0i64,s.suggestions.len().to_i64()-1).to_u64()}}
-        .Complete(i) => {complete_recipient(mut s,i);recipient_chips_after_completion(mut s)}
         .ReadScroll(delta) => {
             if s.panel.is_empty() && !s.searching && !s.rows.is_empty() {
                 let key=ui.key("window").child("base").child("content").child("reader").child("message-${reader_index(s)}")
@@ -690,7 +729,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .Sync(source) => {
             if s.pending.is_some() {s.notice="Finish the pending send first."; return move cmds}
-            s.panel = ""
+            if !source.is_empty() {s.panel=""}
+            if !s.panel.is_empty() && connected_mailboxes(s).is_empty() {s.notice="No connected mailboxes.";return move cmds}
             let account = if source.is_empty() { s.account.clone() } else { source.clone() }
             if account.is_empty() && s.accounts.len()==1 { account=s.accounts[0].clone() }
             if s.accounts.contains("Demo") { s.notice = "Demo mail stays offline." }
@@ -700,6 +740,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .CommandStep(delta) => select_command(mut s,delta)
         .LocalCommand(index) => {s.assistant.command_index=index;select_command(mut s,0)}
         .AssistantEdit(c) => {
+            s.assistant.commands_hidden=false
             let _ = s.assistant.question.apply_change(c)
             s.assistant.command_index=0
         }
@@ -790,7 +831,11 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if open_suite("BloodCal") {s.panel=""} else {s.notice="Cannot open BloodCal"}
         }
         .Join(url) => { if open_suite(url) {s.panel=""} }
-        .UndoSend => cancel_latest(mut s)
+        .UndoSend => {
+            if cancel_latest(mut s) {
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("body").child("line-0"))
+            }
+        }
         .Delay(d) => {load_preferences(mut s);s.delay=undo_seconds(s.delay+d);save_preferences(mut s)}
         .Zoom(d) => { s.zoom = if d==0 {100} else {reader_percent(s.zoom+d*10)}; save_preferences(mut s) }
         .Sidebar => { s.sidebar = !s.sidebar; save_preferences(mut s) }
@@ -847,6 +892,10 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if op=="Preferences" && s.panel!="Preferences" {s.settings_return=s.panel.clone()}
             if op!="Toggle notifications" && op!="Toggle notification preview" {s.panel = ""}
             act(mut s,op)
+            if s.panel=="Connect Microsoft" || s.panel=="Connect Outlook" || s.panel=="Connect Gmail" {
+                let key=if s.panel=="Connect Gmail" {"path"} else if s.ms_client.value.is_empty() {"client"} else {"email"}
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child(key))
+            }
             if s.panel=="Assistant" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("question"))}
             if s.panel=="Connect IMAP" || s.panel=="Connect JMAP" {
                 let key=if s.panel=="Connect IMAP" {"input-5"} else {"input-2"}
@@ -859,7 +908,18 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 else {cmds.focus(dialog.child("body").child("line-0"))}
             }
         }
+        .ExitRoot => {
+            if at_mail_root(s) {
+                if s.pending.is_some() || !s.job.is_empty() || !s.assistant.job.is_empty() {
+                    s.notice="Wait for the current operation to finish."
+                } else {cmds.quit()}
+            }
+        }
         .Close => {
+            if s.panel.starts_with("Connect ") && microsoft_login_pending(s) {
+                cancel_microsoft_login(mut s)
+                return move cmds
+            }
             if (s.panel=="Event" || s.panel=="New event") && !s.month.guestSuggestions.is_empty() {s.month.guestSuggestions=[];return move cmds}
             if s.panel=="Preferences" {
                 s.panel=s.settings_return.clone()
@@ -870,12 +930,16 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 return move cmds
             }
             if s.panel=="Assistant" && !s.assistant.job.is_empty() {cancel_assistant(mut s);return move cmds}
+            if s.panel=="Assistant" && assistant_leave_layer(mut s.assistant) {return move cmds}
             if s.panel=="Compose" && !s.suggestions.is_empty() {s.suggestions=[];return move cmds}
             if s.panel.starts_with("Connect ") && first_run(s) {
                 s.panel="Add a mailbox";s.notice="";return move cmds
             }
             if s.panel=="Review suggestion" {s.panel="Assistant"}
-            else if s.panel=="Assistant" {close_assistant(mut s)}
+            else if s.panel=="Assistant" {
+                close_assistant(mut s)
+                if s.panel=="Compose" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("body").child("line-${s.line}"))}
+            }
             else if s.panel=="Google Calendar" {s.panel="Accounts"}
             else if s.panel=="Disconnect calendar?" || s.panel=="Additional calendars?" {calendar_access(mut s,.Cancel)}
             else if s.panel=="Disconnect mailbox?" {s.panel="Mailbox settings"}
@@ -913,6 +977,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             else { s.reading = false; s.notice = "" }
         }
         .Discard => { clear_recovery(mut s); s.panel=""; s.notice="Changes discarded" }
+        .SubjectExpand(key) => {s.expanded_subject=if key==s.expanded_subject {""} else {key.clone()}}
         .HeaderDetails => {s.header_details= !s.header_details;save_preferences(mut s)}
         .CopyHeader(key,kind) => copy_header(mut s,key,kind)
         .RenderHeavy => {s.render_heavy= !s.render_heavy;s.expanded_body="";save_preferences(mut s)}
@@ -942,6 +1007,13 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 s.suggestions=if i==0 || i==3 || i==4 {contact_recipient_matches(s,s.source,s.fields[i].value)} else {[]}
             } } }
         .CloudSave => {
+            if !check_attached_files(mut s) || !draft_files_ready(s) {return move cmds}
+            if !s.detached && s.panel=="Compose" && sender_loading(s) && s.job_op=="send-as" && !s.job.is_empty() && s.job_account==s.source {
+                s.sender.saveAfterLookup=true
+                s.notice="Waiting for sender addresses before saving online…"
+                return move cmds
+            }
+            if sender_blocked(s) {s.notice=sender_reason(s);return move cmds}
             if s.offline.contains(s.source) {s.notice="Reconnect the account before saving online.";return move cmds}
             if is_jmap(s.source) && s.receive_only.contains(s.source) {s.notice="This JMAP account is read only. Save the draft locally.";return move cmds}
             if !sender_valid(s) {s.notice="Check the Reply-To address.";return move cmds}
@@ -958,6 +1030,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         }
         .Save => {
+            if !draft_files_ready(s) {return move cmds}
             let m = draft_message(s)
             if store_draft(mut s,m) { s.panel = ""; s.notice = "Draft saved locally" }
             else if s.panel=="Save draft?" {
@@ -966,6 +1039,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         }
         .Send => {
+            if !check_attached_files(mut s) || !draft_files_ready(s) {return move cmds}
+            if sender_blocked(s) {s.notice=sender_reason(s);return move cmds}
             if !sender_valid(s) {s.notice="Check the Reply-To address.";return move cmds}
             if !s.job.is_empty() {s.notice="Wait for the current job to finish."}
             else if s.receive_only.contains(s.source) {s.notice=if is_jmap(s.source) {"This JMAP account has no sending identity. Choose another account."} else {"Receive-only mailbox. Add an outgoing server in Accounts."}}
@@ -982,6 +1057,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             } else {s.notice="Enter a To address and check each recipient in To, Cc and Bcc."}
         }
         .Confirm => queue_delivery(mut s)
+    }
+    refresh_sender(mut s)
+    if s.sender.saveAfterLookup && s.job.is_empty() {
+        s.sender.saveAfterLookup=false
+        if s.panel=="Compose" && !sender_blocked(s) {cmds.send(.CloudSave)}
+        else {s.notice="Sender unavailable. The draft was not uploaded."}
     }
     if s.detached && s.panel.is_empty() && s.pending.is_none() && s.job.is_empty() {cmds.quit()}
     move cmds
@@ -1032,6 +1113,7 @@ pub fn main() -> u8 {
             state.folder="Drafts"
             refresh(mut state)
             compose(mut state,"Edit")
+            state.opening_detached=true
         } else if read_box("${state.path}.window") is .Some(open) && open.messages.len()==1 {
             state.window_id=open.messages[0].id.clone()
         }
@@ -1049,6 +1131,7 @@ pub fn main() -> u8 {
             win.run_with(mut scene, mut state,16,draw,{ mut st, move msg, move cmd => on(mut st, move msg, move cmd) })
             if state.panel=="Remote images" {remote_images_close(mut state)}
             if state.panel=="Image preview" {preview_close(mut state)}
+            if microsoft_login_pending(state) {cancel_microsoft_login(mut state)}
             save_open_draft(mut state)
             0u8
         }

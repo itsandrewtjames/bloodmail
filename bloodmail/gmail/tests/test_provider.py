@@ -351,7 +351,7 @@ class ProviderTest(unittest.TestCase):
             "starred": True, "folder": "Inbox", "thread": "thread1",
             "recipient": "", "cc": "", "replyTo": "reply@example.com",
             "messageId": "<message@example.com>", "references": "<previous@example.com>",
-            "bcc": "", "html": "", "draftId": "", "draftUnsafe": False, "inReplyTo": "", "hasAttachments": True
+            "bcc": "", "html": "", "draftId": "", "draftUnsafe": False, "draftNeedsFiles": False, "inReplyTo": "", "hasAttachments": True
         })
         self.assertFalse(messages[1]["unread"])
         self.assertTrue(messages[1]["hasAttachments"])
@@ -752,7 +752,7 @@ class ProviderTest(unittest.TestCase):
         }
         created = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)
         draft_id = created["id"]
-        first_message_id = created["message"]["id"]
+        first_message_id = created["draftRevision"]
         self.assertNotEqual(draft_id, first_message_id)
         resumed = json.loads(self.cli("draft-get", draft_id).stdout)
         self.assertEqual(resumed["draftId"], draft_id)
@@ -770,7 +770,7 @@ class ProviderTest(unittest.TestCase):
         compose.update(draftId=draft_id, body="Edited draft")
         updated = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)
         self.assertEqual(updated["id"], draft_id)
-        self.assertNotEqual(updated["message"]["id"], first_message_id)
+        self.assertNotEqual(updated["draftRevision"], first_message_id)
         self.assertEqual(self.requests()[-1]["method"], "PUT")
         self.assertTrue(self.requests()[-1]["url"].endswith("/drafts/" + draft_id))
         self.assertEqual(json.loads(self.cli("draft-get", draft_id).stdout)["body"], "Edited draft")
@@ -869,6 +869,51 @@ class ProviderTest(unittest.TestCase):
         first.write_bytes(b"first\x00\xff")
         compose.pop("draftId")
         self.cli("draft-send", draft_id, data=json.dumps(compose))
+
+    def test_draft_file_edits_require_matching_original_revision(self):
+        self.connect()
+        original = self.root / "original.bin"
+        original.write_bytes(b"old bytes")
+        (self.root / "remote-file").write_bytes(original.read_bytes())
+        added = self.root / "added.bin"
+        added.write_bytes(b"new bytes")
+        compose = {"recipient": "a@example.org", "body": "First", "attachments": [str(original)]}
+        created = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)
+        path = Path(self.env["MOCK_DRAFTS"])
+        drafts = json.loads(path.read_text())
+        part = drafts[created["id"]]["message"]["payload"]["parts"][1]
+        part["body"] = {"attachmentId": "syntheticDraftFile", "size": len(original.read_bytes())}
+        path.write_text(json.dumps(drafts))
+        edit = dict(compose, draftId=created["id"], draftRevision=created["draftRevision"],
+                    draftOriginalFiles=[str(original)], attachments=[str(added)])
+        count = len(self.requests())
+        self.cli("draft", data=json.dumps(dict(edit, draftRevision="stale")), ok=False)
+        self.assertFalse(any(r["method"] == "PUT" for r in self.requests()[count:]))
+        saved = json.loads(self.cli("draft", data=json.dumps(edit)).stdout)
+        self.assertEqual(saved["id"], created["id"])
+        self.assertNotEqual(saved["draftRevision"], created["draftRevision"])
+        updated = json.loads(path.read_text())[saved["id"]]["message"]["payload"]["parts"][1]
+        self.assertEqual(updated["filename"], "added.bin")
+
+    def test_inline_encoded_file_can_be_restored_from_a_draft(self):
+        self.connect()
+        original = self.root / "original.bin"
+        original.write_bytes(b"original\x00\xff")
+        compose = {"recipient": "a@example.org", "body": "First", "attachments": [str(original)]}
+        created = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)
+        path = Path(self.env["MOCK_DRAFTS"])
+        drafts = json.loads(path.read_text())
+        message = drafts[created["id"]]["message"]
+        message["payload"]["parts"][1]["partId"] = "1"
+        path.write_text(json.dumps(drafts))
+        view = json.loads(self.cli("draft-get", created["id"]).stdout)
+        self.assertTrue(view["draftNeedsFiles"])
+        self.assertFalse(view["draftUnsafe"])
+        parts = json.loads(self.cli("attachments", message["id"]).stdout)["attachments"]
+        self.assertEqual(parts[0]["id"], "file~1")
+        dest = self.root / "restored"
+        self.cli("download", message["id"], "file~1", str(dest))
+        self.assertEqual(dest.read_bytes(), original.read_bytes())
 
     def test_stale_unsafe_or_non_draft_cannot_be_replaced(self):
         self.connect()

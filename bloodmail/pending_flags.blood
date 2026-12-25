@@ -1,11 +1,11 @@
 namespace bloodmail
 
-struct RowFlags { unread:bool,starred:bool }
+struct RowFlags { unread:bool,starred:bool, count:u64=1, files:bool=false }
 
 // Optimistic state belongs to the view. A refused request simply drops the
 // pending batch, leaving the persisted message as it was before the action.
 fn display_flags(batch:Changes,m:Letter) -> RowFlags {
-    let flags=RowFlags {unread:m.unread,starred:m.starred}
+    let flags=RowFlags {unread:m.unread,starred:m.starred,files:m.hasAttachments}
     for change in batch.items {
         if change.account!=m.account || change.id!=m.id {continue}
         if change.verb=="read" || change.verb=="unread" {flags.unread=change.verb=="unread"}
@@ -47,7 +47,9 @@ fn conversation_flags(mail:Mailbox) -> std.Map<str,RowFlags> {
     for m in mail.messages {
         if !threaded(m) {continue}
         let key=conversation_key(m)
-        let flags=result.get_cloned(key) ?? RowFlags {unread:false,starred:false}
+        let flags=result.get_cloned(key) ?? RowFlags {unread:false,starred:false,count:0}
+        flags.count+=1
+        if m.hasAttachments {flags.files=true}
         let op=pending.get_cloned("${m.account.len()}:${m.account}${m.id}") ?? ""
         if op=="unread" || (op!="read" && m.unread) {flags.unread=true}
         if op=="star" || (op!="unstar" && m.starred) {flags.starred=true}

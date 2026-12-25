@@ -1,0 +1,32 @@
+namespace bloodmail_provider
+
+test "Microsoft browser PKCE encoding uses unpadded URL-safe SHA256" {
+    let verifier="dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert ms_base64url(std.crypto.sha256(std.bytes.of_str(verifier)))=="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "Microsoft browser callbacks require the loopback host, path, and unique matching state" {
+    let request="GET /oauth2callback?state=secret&code=a%2Bb%3D HTTP/1.1\r\nHost: 127.0.0.1:23456\r\n\r\n"
+    assert ms_callback(request,"secret",23456)==.Some("a+b=")
+    assert ms_callback(request,"wrong",23456) is .None
+    assert ms_callback(request,"secret",23457) is .None
+    assert ms_callback(request.replace("/oauth2callback","/other"),"secret",23456) is .None
+    assert ms_callback(request.replace("GET ","POST "),"secret",23456) is .None
+    assert ms_callback(request.replace("state=secret","state=secret&state=secret"),"secret",23456) is .None
+    assert ms_callback(request.replace("code=a%2Bb%3D","code=a&code=b"),"secret",23456) is .None
+    assert ms_callback(request.replace("code=a%2Bb%3D","code=%xx"),"secret",23456) is .None
+    assert ms_callback(request.replace("Host:","Host: 127.0.0.1:23456\r\nHost:"),"secret",23456) is .None
+    assert ms_callback(request.replace("code=a%2Bb%3D","error=access_denied"),"secret",23456)==.Some("")
+    assert ms_callback(request.replace("code=a%2Bb%3D","code=a&error=access_denied"),"secret",23456) is .None
+}
+
+test "Microsoft tenant accepts GUIDs and DNS names and rejects URL components" {
+    assert ms_tenant_valid("12345678-1234-1234-1234-123456789abc")
+    assert ms_tenant_valid("contoso.onmicrosoft.com")
+    assert !ms_tenant_valid("contoso.example/other")
+    assert !ms_tenant_valid("contoso..example")
+    assert !ms_tenant_valid("-contoso.example")
+    assert !ms_tenant_valid("contoso-.example")
+    assert !ms_tenant_valid("common")
+    assert !ms_tenant_valid("example.org?x=1")
+}

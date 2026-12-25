@@ -1,0 +1,94 @@
+namespace bloodmail
+
+fn ms_calendar_option(mut s:State,option:str) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !option.starts_with("ms-calendar-") {return false}
+    if s.panel!="Calendar settings" {return true}
+    if option=="ms-calendar-copy-url" {
+        if !s.msCalendar.url.is_empty() && s.msCalendar.url.starts_with("https://login.microsoftonline.com/") {
+            let cmd=std.sys.command("wl-copy")
+            std.sys.timeout(mut cmd,2000000000)
+            let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>{s.notice="Clipboard unavailable.";return true}}
+            let wrote=try {child.write_all(std.bytes.of_str(s.msCalendar.url))?;true} catch {_=>false}
+            child.close_stdin()
+            let out=try {child.close()?} catch {_=>{s.notice="Clipboard unavailable.";return true}}
+            s.notice=if wrote && !out.timed_out && (out.status is .Code {code:0}) {"Sign-in link copied."} else {"Clipboard unavailable."}
+        }
+        return true
+    }
+    if option=="ms-calendar-cancel" {
+        s.msCalendar.confirmAccount=""
+        s.msCalendar.confirmAction=""
+        return true
+    }
+    if option=="ms-calendar-confirm" {
+        let account=s.msCalendar.confirmAccount.clone()
+        let action=s.msCalendar.confirmAction.clone()
+        s.msCalendar.confirmAccount=""
+        s.msCalendar.confirmAction=""
+        if !microsoft_profile(account) || !s.accounts.contains(account) || (action!="login" && action!="browser-login" && action!="logout") {return true}
+        let linked=ms_calendar_links().contains(account)
+        if ((action=="login" || action=="browser-login") && linked) || (action=="logout" && !linked) {return true}
+        let _=ms_calendar_start(mut s,MsCalendarJob {action,account})
+        return true
+    }
+    let action=if option.starts_with("ms-calendar-connect|") {"browser-login"} else if option.starts_with("ms-calendar-device|") {"login"} else if option.starts_with("ms-calendar-disconnect|") {"logout"} else {""}
+    if action.is_empty() {return true}
+    let prefix=if action=="browser-login" {20u64} else if action=="login" {19u64} else {23u64}
+    let i=try {std.num.parse_u64(option[prefix..option.len()])?} catch {_=>return true}
+    if i>=s.accounts.len() || !microsoft_profile(s.accounts[i]) || s.msCalendar.pending is .Some(_) {return true}
+    let linked=ms_calendar_links().contains(s.accounts[i])
+    if ((action=="login" || action=="browser-login") && linked) || (action=="logout" && !linked) {return true}
+    s.msCalendar.confirmAccount=s.accounts[i].clone()
+    s.msCalendar.confirmAction=action
+    true
+}
+
+fn ms_calendar_settings_view(s:State,mut v:ui.View<Msg>,button:ui.StyleId,active:ui.StyleId,field:ui.StyleId,hint:ui.StyleId) {
+    let found=false
+    for account in s.accounts {if microsoft_profile(account) {found=true}}
+    if !found {return}
+    v.text_box("ms-calendar-title","Microsoft calendars",.Fill,.Hug,hint)
+    v.text_box("ms-calendar-help","Calendar access is optional. Connect each Microsoft account to discover its calendars and edit events where permitted.",.Fill,.Hug,field)
+    for i in 0..s.accounts.len() {
+        let account=s.accounts[i]
+        if !microsoft_profile(account) {continue}
+        let linked=s.msCalendar.linked.contains(account)
+        v.text_box("ms-calendar-account-${i}",account_title(s,account),.Fill,.Hug,hint)
+        if s.msCalendar.pending is .Some(_) {
+            v.text_box("ms-calendar-pending-${i}",if s.msCalendar.code.is_empty() {s.msCalendar.status.clone()} else {"Open https://microsoft.com/devicelogin and enter ${s.msCalendar.code}"},.Fill,.Hug,field)
+            if !s.msCalendar.url.is_empty() {
+                v.text_box("ms-calendar-browser-help-${i}","Finish sign-in in your browser.",.Fill,.Hug,field)
+                v.button_box("ms-calendar-copy-${i}","Copy sign-in link",.Hug,.Hug,button,.CalendarOption("ms-calendar-copy-url"))
+            }
+            continue
+        }
+        if s.msCalendar.confirmAccount==account {
+            if s.msCalendar.confirmAction=="login" || s.msCalendar.confirmAction=="browser-login" {
+                v.text_box("ms-calendar-consent-${i}","Microsoft will request permission to read and write your calendars and verify your account identity. Sign in to the account shown above.",.Fill,.Hug,field)
+            } else {
+                v.text_box("ms-calendar-consent-${i}","Remove this app's local calendar sign-in and cached calendar data. Your mail sign-in remains connected.",.Fill,.Hug,field)
+            }
+            v.button_box("ms-calendar-confirm-${i}","Confirm",.Hug,.Hug,active,.CalendarOption("ms-calendar-confirm"))
+            v.button_box("ms-calendar-cancel-${i}","Cancel",.Hug,.Hug,button,.CalendarOption("ms-calendar-cancel"))
+        } else if linked {
+            v.button_box("ms-calendar-disconnect-${i}","Disconnect calendar",.Hug,.Hug,button,.CalendarOption("ms-calendar-disconnect|${i}"))
+        } else {
+            v.button_box("ms-calendar-connect-${i}","Connect in browser",.Hug,.Hug,button,.CalendarOption("ms-calendar-connect|${i}"))
+            v.button_box("ms-calendar-device-${i}","Use device code",.Hug,.Hug,button,.CalendarOption("ms-calendar-device|${i}"))
+        }
+    }
+    if !s.msCalendar.status.is_empty() {v.text_box("ms-calendar-status",s.msCalendar.status,.Fill,.Hug,field)}
+}
+
+test "Microsoft calendar source and event identities are canonical and scoped" {
+    let account="graph:0123456789abcdef"
+    let source=ms_calendar_source_id(account,"calendar+/=")
+    assert ms_calendar_target(source).is_some()
+    assert ms_calendar_target("mscal:graph:bad%0A").is_none()
+    let event="mscal:graph%3A0123456789abcdef:calendar%2B%2F%3D:event%2Fid:W%2F%22revision%22"
+    let .Some(id)=ms_calendar_event_id(event) else {assert false;return}
+    assert id.account==account && id.calendar=="calendar+/=" && id.event=="event/id"
+    assert ms_calendar_event_id("mscal:graph:calendar:event:%0A").is_none()
+    assert ms_calendar_event_id("mscal:graph:calendar:event:%22rev%22%20").is_none()
+    assert calendar_choice_owner(source)=="mscal:${account}"
+}

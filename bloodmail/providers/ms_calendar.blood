@@ -1,0 +1,314 @@
+namespace bloodmail_provider
+
+@derive(std.Json)
+struct MsCalendarSource {account:str,id:str,name:str,writable:bool,primary:bool}
+@derive(std.Json)
+struct MsCalendarWireSource {id:str,name:str,canEdit:bool=false,isDefaultCalendar:bool=false}
+@derive(std.Json)
+struct MsCalendarSourcePage {value:Vec<MsCalendarWireSource>}
+@derive(std.Json)
+struct MsCalendarTime {dateTime:str,timeZone:str=""}
+@derive(std.Json)
+struct MsCalendarLocation {displayName:str=""}
+@derive(std.Json)
+struct MsCalendarWireEvent {
+    id:str,subject:str="",start:MsCalendarTime,end:MsCalendarTime,isAllDay:bool=false,isCancelled:bool=false,
+    r#type:str="singleInstance",iCalUId:str="",body:Option<GraphBody>=.None,bodyPreview:str="",
+    location:Option<MsCalendarLocation>=.None,organizer:Option<GraphSender>=.None
+}
+@derive(std.Json)
+struct MsCalendarEventPage {value:Vec<MsCalendarWireEvent>}
+@derive(std.Json)
+struct MsCalendarDetails {title:str,date:str,time:str,endTime:str,endDate:str,location:str,description:str}
+@derive(std.Json)
+struct MsCalendarRequest {
+    operation:str,calendarId:str="",eventId:str="",etag:str="",from:str="",to:str="",
+    details:Option<MsCalendarDetails>=.None,allDay:bool=false,transactionId:str=""
+}
+@derive(std.Json)
+struct MsCalendarRow {
+    eventId:u64=0,sourceId:str,title:str,date:str,time:str,endTime:str,endDate:str,allDay:bool,
+    location:str,description:str,calendar:str,recurring:bool,startMs:Option<i64>,uid:str,organizer:str,
+    canEdit:bool,canDelete:bool
+}
+@derive(std.Json)
+struct MsCalendarResult {
+    ok:bool=false,error:str="",uncertain:bool=false,sources:Vec<MsCalendarSource>=[],rows:Vec<MsCalendarRow>=[]
+}
+
+fn ms_calendar_id(value:str) -> bool {value.len()<=1024 && safe_token(value) && value!="." && value!=".."}
+fn ms_calendar_prefer() -> str {"IdType=\"ImmutableId\", outlook.timezone=\"UTC\", outlook.body-content-type=\"text\""}
+fn ms_calendar_etag(raw:str) -> Option<str> {
+    let cursor=std.json.Cursor.new(std.bytes.of_str(raw))
+    let value=try {cursor.opt_str("@odata.etag")?} catch {_=>return .None}
+    if value is .Some(tag) && ms_calendar_id(tag) && tag.len()<=512 {return .Some(tag.clone())}
+    .None
+}
+fn ms_calendar_source_url() -> str {"https://graph.microsoft.com/v1.0/me/calendars"}
+fn ms_calendar_catalog(token:str,account:str) -> Option<Vec<MsCalendarSource>> needs {std.sys.Env,std.sys.Process} {
+    let base=ms_calendar_source_url()
+    let url="${base}?$$select=id,name,canEdit,isDefaultCalendar&$$top=100"
+    let sources=Vec.new<MsCalendarSource>()
+    let seen=Set.new<str>()
+    let visited=Set.new<str>()
+    for _ in 0..30 {
+        if !visited.insert(url.clone()) {return .None}
+        let .Some(raw)=request("GET",url,token,"",ms_calendar_prefer()) else {return .None}
+        let page=try {std.json.decode<MsCalendarSourcePage>(raw)?} catch {_=>return .None}
+        for item in page.value {
+            if !ms_calendar_id(item.id) || item.name.is_empty() || item.name.len()>512 || !seen.insert(item.id.clone()) || sources.len()>=256 {return .None}
+            sources.push(MsCalendarSource {account:account.clone(),id:item.id.clone(),name:item.name.clone(),writable:item.canEdit,primary:item.isDefaultCalendar})
+        }
+        let next=graph_next(raw,base)
+        if next is .None {return .Some(sources)}
+        url=next ?? ""
+        if url=="invalid" {return .None}
+    }
+    .None
+}
+fn ms_calendar_day(raw:str) -> Option<std.time.Date> {
+    if raw.len()!=10 {return .None}
+    let d=try {std.time.parse_date(raw)?} catch {_=>return .None}
+    if std.time.format_date(d)!=raw {return .None}
+    .Some(d)
+}
+fn ms_calendar_utc(raw:str) -> Option<i64> {
+    if raw.len()<19 || raw.byte(10)!=84 || raw.byte(13)!=58 || raw.byte(16)!=58 {return .None}
+    for i in 0..raw.len() {if raw.byte(i)>127 {return .None}}
+    let .Some(d)=ms_calendar_day(raw[0..10]) else {return .None}
+    if d.year<1900 || d.year>2100 {return .None}
+    let h=try {std.num.parse_i64(raw[11..13])?} catch {_=>return .None}
+    let m=try {std.num.parse_i64(raw[14..16])?} catch {_=>return .None}
+    let s=try {std.num.parse_i64(raw[17..19])?} catch {_=>return .None}
+    if h<0 || h>23 || m<0 || m>59 || s<0 || s>59 {return .None}
+    if raw.len()>19 {
+        let i=19u64
+        if raw.byte(i)==46 {
+            i+=1
+            let start=i
+            while i<raw.len() && raw.byte(i)>=48 && raw.byte(i)<=57 {i+=1}
+            if i==start {return .None}
+        }
+        if i<raw.len() && !(i+1==raw.len() && raw.byte(i)==90) {return .None}
+    }
+    .Some(std.time.days_from_civil(d)*86400+h*3600+m*60+s)
+}
+fn ms_calendar_pad(n:i64) -> str {if n<10 {"0${n}"} else {"${n}"}}
+fn ms_calendar_local(epoch:i64) -> Option<(str,str)> needs {std.sys.Clock} {
+    let stamp=std.time.Timestamp {ns:epoch*1000000000}
+    let local=try {std.time.local(stamp)?} catch {_=>return .None}
+    .Some((std.time.format_date(local.date),"${ms_calendar_pad(local.time.hour.to_i64())}:${ms_calendar_pad(local.time.minute.to_i64())}"))
+}
+
+fn ms_calendar_field(row:std.json.Cursor,key:str) -> str {
+    try {row.opt_str(key)? ?? ""} catch {_=>""}
+}
+fn ms_calendar_row(cursor:std.json.Cursor,source:MsCalendarSource) -> Option<MsCalendarRow> needs {std.sys.Clock} {
+    let id=ms_calendar_field(cursor,"id")
+    let etag=ms_calendar_field(cursor,"@odata.etag")
+    if !ms_calendar_id(id) || !ms_calendar_id(etag) || etag.len()>512 ||
+        (try {cursor.opt_bool("isCancelled")?} catch {_=>.Some(true)})==.Some(true) {return .None}
+    let e=try {
+        let a=cursor.field("start")?
+        let b=cursor.field("end")?
+        let body=try {cursor.field("body")?.opt_str("content")? ?? ms_calendar_field(cursor,"bodyPreview")} catch {_=>ms_calendar_field(cursor,"bodyPreview")}
+        let place=try {cursor.field("location")?.opt_str("displayName")? ?? ""} catch {_=>""}
+        let organizer=try {cursor.field("organizer")?.field("emailAddress")?.opt_str("address")? ?? ""} catch {_=>""}
+        (a.field("dateTime")?.as_str()?,b.field("dateTime")?.as_str()?,body,place,organizer)
+    } catch {_=>return .None}
+    let .Some(start)=ms_calendar_utc(e.0) else {return .None}
+    let .Some(end)=ms_calendar_utc(e.1) else {return .None}
+    if end<=start {return .None}
+    let all=(try {cursor.opt_bool("isAllDay")?} catch {_=>.None}) ?? false
+    let date=e.0[0..10].clone()
+    let last=e.1[0..10].clone()
+    let time=""
+    let endTime=""
+    let startMs:Option<i64> = .None
+    if all {
+        let .Some(d)=ms_calendar_day(last) else {return .None}
+        last=std.time.format_date(std.time.add_days(d,-1))
+    } else {
+        let .Some((d,t))=ms_calendar_local(start) else {return .None}
+        let .Some((ed,et))=ms_calendar_local(end) else {return .None}
+        date=d;last=ed;time=t;endTime=et;startMs=.Some(start*1000)
+    }
+    let kind=ms_calendar_field(cursor,"type")
+    let editable=source.writable && (kind=="singleInstance" || kind=="occurrence" || kind=="exception")
+    let subject=ms_calendar_field(cursor,"subject")
+    let sourceId=std.text.join(["mscal",graph_escape(source.account),graph_escape(source.id),graph_escape(id),graph_escape(etag)],":")
+    .Some(MsCalendarRow {sourceId,title:if subject.is_empty() {"Untitled event"} else {subject},date:date.clone(),time,endTime,
+        endDate:if last==date {""} else {last},allDay:all,location:e.3,description:e.2,
+        calendar:"${source.name} · ${source.account}",recurring:kind=="occurrence" || kind=="exception" || kind=="seriesMaster",
+        startMs,uid:ms_calendar_field(cursor,"iCalUId"),organizer:e.4,canEdit:editable,canDelete:editable})
+}
+fn ms_calendar_sync(token:str,req:MsCalendarRequest,sources:Vec<MsCalendarSource>) -> MsCalendarResult needs {std.sys.Env,std.sys.Process,std.sys.Clock} {
+    let .Some(first)=ms_calendar_day(req.from) else {return MsCalendarResult {error:"Invalid calendar range."}}
+    let .Some(last)=ms_calendar_day(req.to) else {return MsCalendarResult {error:"Invalid calendar range."}}
+    let span=std.time.days_from_civil(last)-std.time.days_from_civil(first)
+    if span<0 || span>62 || first.year<1900 || last.year>2100 {return MsCalendarResult {error:"Invalid calendar range."}}
+    let from=std.time.format_date(std.time.add_days(first,-1))
+    let to=std.time.format_date(std.time.add_days(last,2))
+    let rows=Vec.new<MsCalendarRow>()
+    for source in sources {
+        let base=std.text.join([ms_calendar_source_url(),"/",graph_escape(source.id),"/calendarView"],"")
+        let url="${base}?startDateTime=${from}T00:00:00Z&endDateTime=${to}T00:00:00Z&$$top=100"
+        let visited=Set.new<str>()
+        let complete=false
+        for _ in 0..30 {
+            if !visited.insert(url.clone()) {break}
+            let .Some(raw)=request("GET",url,token,"",ms_calendar_prefer()) else {break}
+            let root=std.json.Cursor.new(std.bytes.of_str(raw))
+            let page=try {root.field("value")?} catch {_=>break}
+            if (try {page.kind()?} catch {_=>.Null})!=.Array {break}
+            let count=0u64
+            for i in 0..1000 {
+                let entry=try {page.index(i)?} catch {_=>break}
+                count+=1
+                if rows.len()>=5000 {return MsCalendarResult {error:"Too many calendar events."}}
+                if ms_calendar_row(entry,source) is .Some(row) {
+                    let end=if row.endDate.is_empty() {row.date.clone()} else {row.endDate.clone()}
+                    if row.date<=req.to && end>=req.from {rows.push(row)}
+                }
+            }
+            if count==1000 {break}
+            let next=graph_next(raw,base)
+            if next is .None {complete=true;break}
+            url=next ?? ""
+            if url=="invalid" {break}
+        }
+        if !complete {return MsCalendarResult {error:"Calendar refresh failed."}}
+    }
+    MsCalendarResult {ok:true,sources:sources.clone(),rows,..MsCalendarResult {error:""}}
+}
+fn ms_calendar_date_command(raw:str,format:str) -> Option<str> needs {std.sys.Process} {
+    let cmd=std.sys.command("date")
+    for arg in ["--date",raw.clone(),format.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let result=try {std.sys.Process.run(cmd)?} catch {_=>return .None}
+    if result.timed_out || !(result.status is .Code {code:0}) {return .None}
+    .Some(result.stdout.trim().clone())
+}
+fn ms_calendar_minute(raw:str) -> bool {
+    if raw.len()!=5 || raw.byte(2)!=58 {return false}
+    for i in [0u64,1u64,3u64,4u64] {if raw.byte(i)<48 || raw.byte(i)>57 {return false}}
+    let hour=try {std.num.parse_u64(raw[0..2])?} catch {_=>return false}
+    let minute=try {std.num.parse_u64(raw[3..5])?} catch {_=>return false}
+    hour<24 && minute<60
+}
+fn ms_calendar_local_stamp(date:str,time:str) -> Option<str> needs {std.sys.Process} {
+    if ms_calendar_day(date) is .None || !ms_calendar_minute(time) {return .None}
+    let .Some(raw)=ms_calendar_date_command("${date} ${time}:00","+%s|%Y-%m-%dT%H:%M:%S") else {return .None}
+    let fields=raw.split("|")
+    if fields.len()!=2 || fields[1]!="${date}T${time}:00" {return .None}
+    let epoch=try {std.num.parse_i64(fields[0])?} catch {_=>return .None}
+    for offset in [-3600i64,-1800i64,1800i64,3600i64] {
+        let .Some(other)=ms_calendar_date_command("@${epoch+offset}","+%Y-%m-%dT%H:%M") else {return .None}
+        if other=="${date}T${time}" {return .None}
+    }
+    ms_calendar_date_command("@${epoch}","+%Y-%m-%dT%H:%M:%S")
+}
+fn ms_calendar_details(d:MsCalendarDetails,all:bool,original:Option<MsCalendarRow>) -> Option<str> needs {std.sys.Process} {
+    if d.title.trim().is_empty() || d.title.len()>1024 || d.location.len()>2048 || d.description.len()>65536 {return .None}
+    let .Some(first)=ms_calendar_day(d.date) else {return .None}
+    let last=if d.endDate.is_empty() {d.date.clone()} else {d.endDate.clone()}
+    let .Some(endday)=ms_calendar_day(last) else {return .None}
+    if first.year<1900 || endday.year>2100 || std.time.days_from_civil(endday)<std.time.days_from_civil(first) {return .None}
+    let fields=Vec.new<str>()
+    let title=true
+    let location=true
+    let description=true
+    let times=true
+    if original is .Some(row) {
+        title=d.title.trim()!=row.title
+        location=d.location!=row.location
+        description=d.description!=row.description
+        times=d.date!=row.date || d.time!=row.time || d.endTime!=row.endTime || d.endDate!=row.endDate
+    }
+    if title {fields.push("\"subject\":${std.json.encode(d.title.trim())}")}
+    if location {fields.push("\"location\":{\"displayName\":${std.json.encode(d.location)}}")}
+    if description {fields.push("\"body\":{\"contentType\":\"text\",\"content\":${std.json.encode(d.description)}}")}
+    if times {
+        let start=""
+        let end=""
+        if all {
+            if !d.time.is_empty() || !d.endTime.is_empty() {return .None}
+            start="${d.date}T00:00:00"
+            end="${std.time.format_date(std.time.add_days(endday,1))}T00:00:00"
+        } else {
+            start=ms_calendar_local_stamp(d.date,d.time) ?? ""
+            end=ms_calendar_local_stamp(last,d.endTime) ?? ""
+            if start.is_empty() || end.is_empty() || (ms_calendar_utc(end) ?? 0)<=(ms_calendar_utc(start) ?? 0) {return .None}
+        }
+        if original is .None {fields.push(if all {"\"isAllDay\":true"} else {"\"isAllDay\":false"})}
+        fields.push("\"start\":{\"dateTime\":${std.json.encode(start)},\"timeZone\":\"UTC\"}")
+        fields.push("\"end\":{\"dateTime\":${std.json.encode(end)},\"timeZone\":\"UTC\"}")
+    }
+    .Some("{${std.text.join(fields,",")}}")
+}
+fn ms_calendar_execute(token:str,account:str,req:MsCalendarRequest) -> MsCalendarResult needs {std.sys.Env,std.sys.Process,std.sys.Clock} {
+    let .Some(sources)=ms_calendar_catalog(token,account) else {return MsCalendarResult {error:"Calendar discovery failed."}}
+    if req.operation=="sync" {return ms_calendar_sync(token,req,sources)}
+    if req.operation!="create" && req.operation!="update" && req.operation!="delete" {return MsCalendarResult {error:"Unsupported calendar operation."}}
+    let selected:Option<MsCalendarSource> = .None
+    for source in sources {if source.id==req.calendarId && source.writable {selected=.Some(source.clone())}}
+    let .Some(calendar)=selected else {return MsCalendarResult {error:"This calendar is read-only or unavailable."}}
+    let base=std.text.join([ms_calendar_source_url(),"/",graph_escape(req.calendarId),"/events"],"")
+    let url=base.clone()
+    let body=""
+    let method="POST"
+    let etag=""
+    if req.operation=="create" {
+        if !safe_token(req.transactionId) || req.transactionId.len()>64 {return MsCalendarResult {error:"Invalid event transaction."}}
+        let .Some(details)=req.details else {return MsCalendarResult {error:"Enter event details."}}
+        let .Some(payload)=ms_calendar_details(details,req.allDay,.None) else {return MsCalendarResult {error:"Enter valid event details."}}
+        body="${payload[0..payload.len()-1]},\"transactionId\":${std.json.encode(req.transactionId)}}"
+    } else {
+        if !ms_calendar_id(req.eventId) || !ms_calendar_id(req.etag) {return MsCalendarResult {error:"Invalid event identity."}}
+        url=std.text.join([base,"/",graph_escape(req.eventId)],"")
+        let .Some(raw)=request("GET",url,token,"",ms_calendar_prefer()) else {return MsCalendarResult {error:"Cannot verify the current event."}}
+        let current=std.json.Cursor.new(std.bytes.of_str(raw))
+        let kind=ms_calendar_field(current,"type")
+        if ms_calendar_field(current,"id")!=req.eventId || ms_calendar_field(current,"@odata.etag")!=req.etag ||
+            (kind!="singleInstance" && kind!="occurrence" && kind!="exception") ||
+            (try {current.opt_bool("isCancelled")?} catch {_=>.None})==.Some(true) {
+            return MsCalendarResult {error:"The event changed. Refresh before editing."}
+        }
+        etag=req.etag.clone()
+        if req.operation=="delete" {method="DELETE"}
+        else {
+            method="PATCH"
+            let all=(try {current.opt_bool("isAllDay")?} catch {_=>.None}) ?? false
+            let .Some(details)=req.details else {return MsCalendarResult {error:"Enter event details."}}
+            let .Some(row)=ms_calendar_row(current,calendar) else {return MsCalendarResult {error:"Cannot verify the current event."}}
+            let .Some(payload)=ms_calendar_details(details,all,.Some(row)) else {return MsCalendarResult {error:"Enter valid event details."}}
+            if payload=="{}" {return MsCalendarResult {ok:true}}
+            body=payload
+        }
+    }
+    let .Some(result)=transport_checked(method,url,token,body,ms_calendar_prefer(),false,"","","",etag) else {
+        return MsCalendarResult {error:"The calendar change could not be confirmed. Refresh before retrying.",uncertain:true}
+    }
+    if result.status>=200 && result.status<300 {return MsCalendarResult {ok:true}}
+    if result.status==412 {return MsCalendarResult {error:"The event changed. Refresh before editing."}}
+    if result.status>=500 {return MsCalendarResult {error:"The calendar change could not be confirmed. Refresh before retrying.",uncertain:true}}
+    MsCalendarResult {error:"Calendar request was refused."}
+}
+
+fn ms_calendar_cli(provider:str,action:str) -> u8 needs {MsSocket,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
+    let auth=if provider=="graph" {graph_auth()} else if provider=="outlook" {outlook_auth()} else {Option<GraphAuth>.None}
+    let .Some(config)=auth else {return failed()}
+    config.calendar_consent=true
+    if action=="calendar-browser-login" {return microsoft_browser_login(config)}
+    if action=="calendar-login" {return microsoft_login(config)}
+    if action=="calendar-logout" {return microsoft_logout(config)}
+    if action=="calendar-probe" {
+        return emit(if keyring_read(config).is_some() {"{\"granted\":true}"} else {"{\"granted\":false}"})
+    }
+    if action!="calendar-request" {return 2}
+    let raw=try {std.sys.Stdio.read_all_bytes(65536)?} catch {_=>return 2}
+    let req=try {std.json.decode<MsCalendarRequest>(raw.to_str()?)?} catch {_=>return 2}
+    let .Some(access)=microsoft_refresh(config) else {return failed()}
+    let account=if config.profile.is_empty() {provider} else {config.profile}
+    emit(std.json.encode(ms_calendar_execute(access,account,req)))
+}

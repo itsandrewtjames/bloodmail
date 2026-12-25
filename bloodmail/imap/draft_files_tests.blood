@@ -1,0 +1,13 @@
+namespace bloodmail_imap
+
+test "Draft attachment classification accepts only complete preservable files" {
+    let raw="Content-Type: multipart/mixed; boundary=abc\r\n\r\n--abc\r\nContent-Type: text/plain\r\n\r\nHello\r\n--abc\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=notes.txt\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--abc--\r\n"
+    assert editable_draft_files(std.bytes.of_str(raw))
+    assert !editable_draft_files(std.bytes.of_str(raw.replace("--abc--","--other--")))
+    assert !editable_draft_files(std.bytes.of_str(raw.replace("filename=notes.txt","filename=../notes.txt")))
+    assert !editable_draft_files(std.bytes.of_str(raw.replace("attachment;","inline;")))
+    let mail=parse_mail(raw,"42.7:Drafts","Drafts",false,false)
+    mark_draft(mut mail,std.bytes.of_str(raw))
+    assert mail.draftNeedsFiles
+    assert !mail.draftUnsafe
+}

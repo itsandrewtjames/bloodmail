@@ -1,0 +1,100 @@
+namespace bloodmail_provider
+
+fn draft_file_name(name: str) -> bool {
+    if name.is_empty() || name.len()>120 || name.starts_with(".") || name.starts_with("-") ||
+        name.starts_with(" ") || name.ends_with(".") || name.ends_with("-") || name.ends_with(" ") {return false}
+    for i in 0..name.len() {
+        let c=name.byte(i)
+        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==46 || c==95 || c==32 || c==45) {return false}
+    }
+    true
+}
+
+fn draft_file_type(name: str, mime: str) -> bool {
+    draft_file_name(name) && std.text.ascii_lower_str(mime)==(std.mime.from_path(name) ?? "application/octet-stream")
+}
+
+fn draft_mime_headers(raw: str) -> Option<(str,str,str)> {
+    let end=try {raw.find("\r\n\r\n")?} catch { _ => return .None }
+    if end>65536 {return .None}
+    let content=""
+    let disposition=""
+    let cid=""
+    let sensitive=false
+    for line in raw[0..end].clone().split("\r\n") {
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if sensitive {return .None}
+            continue
+        }
+        let colon=try {line.find(":")?} catch { _ => return .None }
+        let name=std.text.ascii_lower_str(line[0..colon].clone())
+        let value=line[colon+1..].trim().clone()
+        sensitive=name=="content-type" || name=="content-disposition" || name=="content-id"
+        if name=="content-type" {
+            if !content.is_empty() {return .None}
+            content=value
+        } else if name=="content-disposition" {
+            if !disposition.is_empty() {return .None}
+            disposition=value
+        } else if name=="content-id" {
+            if !cid.is_empty() {return .None}
+            cid=value
+        }
+    }
+    if content.is_empty() {return .None}
+    .Some((content,disposition,cid))
+}
+
+fn draft_mixed_count(raw: str) -> Option<u64> {
+    let .Some((content,disposition,cid))=draft_mime_headers(raw) else {return .None}
+    let fields=content.split(";")
+    if fields.len()!=2 || std.text.ascii_lower_str(fields[0].trim())!="multipart/mixed" ||
+        !disposition.is_empty() || !cid.is_empty() {return .None}
+    let field=fields[1].trim()
+    if !std.text.ascii_lower_str(field).starts_with("boundary=") {return .None}
+    let boundary=field[9..].trim().clone()
+    if boundary.starts_with("\"") && boundary.ends_with("\"") && boundary.len()>=2 {boundary=boundary[1..boundary.len()-1].clone()}
+    if boundary.is_empty() || boundary.len()>70 {return .None}
+    for i in 0..boundary.len() {
+        let c=boundary.byte(i)
+        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==45 || c==95 || c==61 || c==46) {return .None}
+    }
+    let end=try {raw.find("\r\n\r\n")?} catch { _ => return .None }
+    let body=raw[end+4..].clone()
+    let parts="\r\n${body}".split("\r\n--${boundary}")
+    if parts.len()<4 || parts.len()>13 || !parts[0].is_empty() || parts[parts.len()-1].trim()!="--" {return .None}
+    for i in 1..parts.len()-1 {
+        if !parts[i].starts_with("\r\n") {return .None}
+        let part=parts[i][2..].clone()
+        let .Some((type_name,disp,id))=draft_mime_headers(part) else {return .None}
+        let kind=std.text.ascii_lower_str(type_name.split(";")[0].trim())
+        if !id.is_empty() || kind.starts_with("multipart/") {return .None}
+        if i==1 {
+            if kind!="text/plain" || !disp.is_empty() {return .None}
+        } else if std.text.ascii_lower_str(disp.split(";")[0].trim())!="attachment" {return .None}
+    }
+    .Some(parts.len()-3)
+}
+
+fn graph_draft_files(id: str, token: str, count: u64) -> bool needs { std.sys.Env, std.sys.Process } {
+    if count==0 || count>10 {return false}
+    let base=std.text.join(["https://graph.microsoft.com/v1.0/me/messages/",graph_escape(id),"/attachments"],"")
+    let url=std.text.join([base.clone(),"?$$top=100&$$select=id,name,contentType,size,isInline,contentId"],"")
+    let .Some(raw)=request("GET",url,token,"","IdType=\"ImmutableId\"") else {return false}
+    if graph_next(raw,base).is_some() {return false}
+    let page=try {std.json.decode<GraphParts>(raw)?} catch { _ => return false }
+    if page.value.len()!=count {return false}
+    let cursor=std.json.Cursor.new(std.bytes.of_str(raw))
+    let seen=Set.new<str>()
+    let total=0u64
+    for i in 0..page.value.len() {
+        let item=page.value[i]
+        let kind=try {cursor.field("value")?.index(i)?.opt_str("@odata.type")?} catch { _ => return false }
+        if (kind ?? "")!="#microsoft.graph.fileAttachment" || item.isInline!=.Some(false) ||
+            !(item.contentId ?? "").is_empty() || !draft_file_type(item.name ?? "",item.contentType ?? "") ||
+            !seen.insert(item.id.clone()) || item.size>2097152 {return false}
+        total+=item.size
+        if total>2097152 {return false}
+    }
+    true
+}

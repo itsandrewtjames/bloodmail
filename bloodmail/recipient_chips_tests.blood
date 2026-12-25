@@ -53,3 +53,18 @@ test "recipient completion and reload use the active account and clear stale edi
     assert s.recipient_editors.done[2][0].text=="private@example.test"
     assert s.fields[4].value=="private@example.test"
 }
+
+test "recipient chips preserve invalid unfinished headers and ignore empty separators" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},source:"work"}
+    for _ in 0..5u64 {s.fields.push(ui.TextField {})}
+    s.fields[0].set("\"unfinished")
+    recipient_chips_load(mut s)
+    assert s.recipient_editors.done[0].len()==1 && s.recipient_editors.done[0][0].invalid
+    assert s.fields[0].value=="\"unfinished" && compose_recipients(s) is .None
+    let cmds=ui.Cmds.new<Msg>()
+    cmds=recipient_chips_handle(mut s,.Remove(0,0),move cmds)
+    cmds=recipient_chips_handle(mut s,.Text(0,",;",0),move cmds)
+    assert s.fields[0].value.is_empty() && s.recipient_editors.inputs[0].value.is_empty()
+    cmds=recipient_chips_handle(mut s,.Text(0,"valid@example.test",0),move cmds)
+    assert s.fields[0].value=="valid@example.test" && compose_recipients(s) is .Some(_)
+}

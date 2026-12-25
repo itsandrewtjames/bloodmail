@@ -17,6 +17,8 @@ Reference revision `bb6168b` of [Omamail](../README.md), with its [keyboard guid
 
 ## Linux validation notes
 
+Checkpoint `48e0423` passed 190 native app tests, 28 IMAP model and 27 IMAP integration tests, 35 CLI tests, 29 Gmail transport tests, eight calendar model and 26 simulated calendar tests, plus 14 native and 21 simulated provider checks. The isolated desktop run produced 113 captures. The RSVP fixture passed after adding time for keyboard initialization. The signature editor was rechecked after fixing an Alt shortcut that inserted a letter into the recipient field. These checks used simulated accounts.
+
 Headless Sway with synthetic accounts verified selection by Shift-click, the right-click menu, saved sender alias and Reply-To, leaving the draft assistant without changing two paragraphs, and sign-out followed by restart with cached mail and blocked archive. A fake browser recorded the reviewed unsubscribe URL. The email option saved an unsent draft. Isolated provider tests used fake network transports. No live delivery or real credential revocation is covered by these checks.
 
 The follow-up checks used a temporary Sway session and the native EGL renderer. With 80 conversations, wheel input moved the list independently and End selected the final row. Keyboard input into a new Gmail label created the expected two-word name. The Graph fixture selected a custom folder by its stable ID. HEY refreshed Feed without losing the label index. IMAP move confirmation adopted the returned destination ID. Cancelling preserved the original. Account tests verified that a receive-only IMAP profile had no SMTP variables.

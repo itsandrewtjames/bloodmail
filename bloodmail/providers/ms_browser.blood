@@ -1,0 +1,283 @@
+namespace bloodmail_provider
+
+extern service MsSocket {
+    fn socket(domain:i32, kind:i32, protocol:i32) -> i32 = "socket"
+    fn setsockopt(fd:i32, level:i32, option:i32, value:[u8], len:u32) -> i32 = "setsockopt"
+    fn bind(fd:i32, address:[u8]) -> i32 = "bind"
+    fn listen(fd:i32, backlog:i32) -> i32 = "listen"
+    fn accept(fd:i32, address:i64, len:i64) -> i32 = "accept"
+    fn recv(fd:i32, mut data:[u8], flags:i32) -> i64 = "recv"
+    fn send(fd:i32, data:[u8], flags:i32) -> i64 = "send"
+    fn close(fd:i32) -> i32 = "close"
+}
+
+@derive(std.Json)
+struct MsOAuthPort {port:i64=-1}
+
+struct MsListener {fd:i32,port:u64}
+
+fn ms_oauth_port() -> Option<i64> needs {std.sys.Env,std.sys.Fs} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .Some(0)}
+    let path=std.path.join(dir,"oauth-settings.json")
+    try {
+        if !std.sys.Fs.exists(path)? {return .Some(0)}
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,4096)?
+        let prefs=std.json.decode<MsOAuthPort>(raw.to_str()?)?
+        if prefs.port==0 || (prefs.port>=1024 && prefs.port<=65535) {.Some(prefs.port)} else {.None}
+    } catch {_=>.None}
+}
+
+fn ms_listener_at(port:u64) -> Option<MsListener> needs {MsSocket} {
+    if port<1024 || port>65535 {return .None}
+    let address=std.bytes.Bytes.new()
+    for b in [2u8,0u8,(port/256).to_u8(),(port%256).to_u8(),127u8,0u8,0u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8] {
+        address.push_byte(b)
+    }
+    // Nonblocking and close-on-exec keep the listener bounded and out of the browser process.
+    let fd=MsSocket.socket(2,526337,0)
+    if fd<0 {return .None}
+    let reuse=[1u8,0u8,0u8,0u8]
+    if MsSocket.setsockopt(fd,1,2,reuse,4)==0 && MsSocket.bind(fd,address.view_of())==0 && MsSocket.listen(fd,4)==0 {
+        return .Some(MsListener {fd,port})
+    }
+    let _=MsSocket.close(fd)
+    .None
+}
+
+fn ms_listener() -> Option<MsListener> needs {MsSocket,std.sys.Env,std.sys.Fs,std.sys.Random} {
+    let .Some(port)=ms_oauth_port() else {return .None}
+    if port!=0 {return ms_listener_at(port.to_u64())}
+    for _ in 0..32 {
+        let port=try {std.rand.below(40000)?} catch {_=>return .None}
+        if ms_listener_at(port+20000) is .Some(listener) {return .Some(listener)}
+    }
+    .None
+}
+
+fn ms_base64url(bytes:[u8]) -> str {
+    let alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out=""
+    let i=0u64
+    while i<bytes.len() {
+        let a=bytes[i].to_u64()
+        let b=if i+1<bytes.len() {bytes[i+1].to_u64()} else {0}
+        let c=if i+2<bytes.len() {bytes[i+2].to_u64()} else {0}
+        let x=a/4
+        let y=(a%4)*16+b/16
+        let z=(b%16)*4+c/64
+        let w=c%64
+        out.push(alphabet[x..x+1])
+        out.push(alphabet[y..y+1])
+        if i+1<bytes.len() {out.push(alphabet[z..z+1])}
+        if i+2<bytes.len() {out.push(alphabet[w..w+1])}
+        i+=3
+    }
+    out
+}
+
+fn ms_random() -> Option<str> needs {std.sys.Random} {
+    let a=try {std.rand.below(10000000000000000000u64)?} catch {_=>return .None}
+    let b=try {std.rand.below(10000000000000000000u64)?} catch {_=>return .None}
+    let c=try {std.rand.below(10000000000000000000u64)?} catch {_=>return .None}
+    let d=try {std.rand.below(10000000000000000000u64)?} catch {_=>return .None}
+    .Some(ms_base64url(std.crypto.sha256(std.bytes.of_str("${a}-${b}-${c}-${d}"))))
+}
+
+fn ms_hex(c:u8) -> Option<u8> {
+    if c>=48 && c<=57 {return .Some(c-48)}
+    if c>=65 && c<=70 {return .Some(c-55)}
+    if c>=97 && c<=102 {return .Some(c-87)}
+    .None
+}
+
+fn ms_query_decode(value:str) -> Option<str> {
+    let out=std.bytes.Bytes.new()
+    let i=0u64
+    while i<value.len() {
+        let c=value.byte(i)
+        if c==37 {
+            if i+2>=value.len() {return .None}
+            let .Some(a)=ms_hex(value.byte(i+1)) else {return .None}
+            let .Some(b)=ms_hex(value.byte(i+2)) else {return .None}
+            out.push_byte(a*16+b)
+            i+=3
+        } else {
+            out.push_byte(if c==43 {32u8} else {c})
+            i+=1
+        }
+    }
+    try {.Some(out.to_str()?)} catch {_=>.None}
+}
+
+// Invalid requests leave the listener open for the genuine browser callback.
+fn ms_callback(request:str,state:str,port:u64) -> Option<str> {
+    if request.len()>8192 || !request.ends_with("\r\n\r\n") {return .None}
+    let lines=request.split("\r\n")
+    if lines.is_empty() {return .None}
+    let fields=lines[0].split(" ")
+    if fields.len()!=3 || fields[0]!="GET" ||
+        (fields[2]!="HTTP/1.1" && fields[2]!="HTTP/1.0") ||
+        !fields[1].starts_with("/oauth2callback?") {return .None}
+    let target=fields[1]
+    for i in 0..target.len() {
+        let c=target.byte(i)
+        if c<33 || c>126 || c==35 {return .None}
+    }
+    let hosts=0u64
+    for i in 1..lines.len() {
+        let line=lines[i]
+        if line.is_empty() {break}
+        let colon=try {line.find(":")?} catch {_=>return .None}
+        if ascii_lower(line[0..colon])=="host" {
+            hosts+=1
+            if line[colon+1..line.len()].trim()!="127.0.0.1:${port}" {return .None}
+        }
+    }
+    if hosts!=1 {return .None}
+    let seen_state=false
+    let code:Option<str>=.None
+    let error=false
+    let query=target[16..target.len()].clone()
+    for item in query.split("&") {
+        let eq=try {item.find("=")?} catch {_=>return .None}
+        let key=item[0..eq]
+        let .Some(value)=ms_query_decode(item[eq+1..item.len()]) else {return .None}
+        if key=="state" {
+            if seen_state || value!=state {return .None}
+            seen_state=true
+        } else if key=="code" {
+            if code.is_some() || !safe_token(value) || value.len()>4096 {return .None}
+            code=.Some(value)
+        } else if key=="error" {
+            if error || value.is_empty() {return .None}
+            error=true
+        } else if key.contains("%") {return .None}
+    }
+    if !seen_state || (error && code.is_some()) {return .None}
+    if error {.Some("")} else {code}
+}
+
+fn ms_read_callback(fd:i32,state:str,port:u64,started:i64) -> Option<str> needs {MsSocket,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    let ticks=1800u64
+    while ticks>0 {
+        ticks-=1
+        if !ms_attempt_active() {return .None}
+        if std.time.wall_ns()-started>=180000000000 {return .None}
+        let client=MsSocket.accept(fd,0,0)
+        if client<0 {
+            std.time.sleep(std.time.Duration {ns:100000000})
+            continue
+        }
+        let bytes=std.bytes.Bytes.new()
+        let buf=[0u8;1024]
+        let complete=false
+        for _ in 0..40 {
+            if ticks==0 || !ms_attempt_active() || std.time.wall_ns()-started>=180000000000 {break}
+            ticks-=1
+            let n=MsSocket.recv(client,mut buf,64)
+            if n==0 {break}
+            if n<0 {
+                std.time.sleep(std.time.Duration {ns:100000000})
+                continue
+            }
+            if bytes.view_of().len()+n.to_u64()>8192 {break}
+            for i in 0..n.to_u64() {bytes.push_byte(buf[i])}
+            let view=bytes.view_of()
+            let len=view.len()
+            if len>=4 && view[len-4]==13 && view[len-3]==10 && view[len-2]==13 && view[len-1]==10 {
+                complete=true
+                break
+            }
+        }
+        let code:Option<str>=if complete {
+            try {ms_callback(bytes.to_str()?,state,port)} catch {_=>.None}
+        } else {.None}
+        let reply=if code.is_some() {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nSign-in received. You may close this tab."
+        } else {
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+        let _=MsSocket.send(client,std.bytes.of_str(reply),16448)
+        let _=MsSocket.close(client)
+        if code.is_some() {return code}
+    }
+    .None
+}
+
+fn ms_scope_has(scopes:str,permission:str,resource:str) -> bool {
+    let bare=ascii_lower(permission)
+    let full=ascii_lower("${resource}/${permission}")
+    for scope in scopes.split(" ") {
+        let value=ascii_lower(scope)
+        if value==bare || value==full {return true}
+    }
+    false
+}
+
+fn ms_browser_scopes(auth:GraphAuth,scopes:str) -> bool {
+    if auth.calendar_consent {return microsoft_calendar_scopes(scopes)}
+    if auth.outlook && auth.graph_consent {return outlook_graph_scopes(scopes)}
+    if auth.outlook {
+        return (ms_scope_has(scopes,"IMAP.AccessAsUser.All","https://outlook.office.com") ||
+            ms_scope_has(scopes,"IMAP.AccessAsUser.All","https://outlook.office365.com")) &&
+            (ms_scope_has(scopes,"SMTP.Send","https://outlook.office.com") ||
+            ms_scope_has(scopes,"SMTP.Send","https://outlook.office365.com"))
+    }
+    ms_scope_has(scopes,"Mail.ReadWrite","https://graph.microsoft.com") &&
+        ms_scope_has(scopes,"Mail.Send","https://graph.microsoft.com") &&
+        ms_scope_has(scopes,"User.Read","https://graph.microsoft.com")
+}
+
+fn ms_browser_environment() -> Vec<str> needs {std.sys.Env} {
+    let values=Vec.new<str>()
+    for key in ["PATH","HOME","DISPLAY","WAYLAND_DISPLAY","XAUTHORITY","XDG_RUNTIME_DIR",
+        "XDG_CURRENT_DESKTOP","XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_SESSION_TYPE",
+        "DESKTOP_SESSION","DBUS_SESSION_BUS_ADDRESS","BROWSER"] {
+        if std.sys.Env.var(key) is .Some(value) {values.push("${key}=${value}")}
+    }
+    values
+}
+
+fn microsoft_browser_login(auth:GraphAuth) -> u8 needs {MsSocket,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
+    if !ms_attempt_active() {return 4}
+    let .Some(verifier)=ms_random() else {return failed()}
+    let .Some(state)=ms_random() else {return failed()}
+    let challenge=ms_base64url(std.crypto.sha256(std.bytes.of_str(verifier)))
+    let .Some(listener)=ms_listener() else {
+        std.sys.Stdio.eprintln("Could not open the Microsoft sign-in port. Check the sign-in port in Preferences.")
+        return 4
+    }
+    let redirect="http://127.0.0.1:${listener.port}/oauth2callback"
+    let tenant=microsoft_tenant(auth)
+    let url="https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize?client_id=${auth.client}&response_type=code&response_mode=query&redirect_uri=${graph_escape(redirect)}&scope=${auth_scope(auth)}&state=${state}&code_challenge=${challenge}&code_challenge_method=S256&login_hint=${graph_escape(auth.account)}&prompt=select_account"
+    let code:Option<str>=.None
+    {
+        defer MsSocket.close(listener.fd)
+        std.sys.Stdio.eprintln("Open this URL to sign in to Microsoft.\n${url}")
+        let cmd=std.sys.command("xdg-open")
+        cmd.env=.Some(ms_browser_environment())
+        std.sys.arg(mut cmd,url)
+        std.sys.timeout(mut cmd,5000000000)
+        let _=try {std.sys.Process.run(cmd)?; true} catch {_=>false}
+        code=ms_read_callback(listener.fd,state,listener.port,std.time.wall_ns())
+    }
+    if !ms_attempt_active() {return 4}
+    let .Some(received)=code else {
+        std.sys.Stdio.eprintln("Microsoft sign-in expired or the callback failed.")
+        return 4
+    }
+    if received.is_empty() {
+        std.sys.Stdio.eprintln("Microsoft sign-in was declined.")
+        return 4
+    }
+    if !ms_attempt_active() {return 4}
+    let body="client_id=${auth.client}&grant_type=authorization_code&code=${graph_escape(received)}&redirect_uri=${graph_escape(redirect)}&code_verifier=${graph_escape(verifier)}&scope=${auth_scope(auth)}"
+    let .Some(response)=oauth_post_tenant(tenant,"token",body) else {return failed()}
+    if response.status<200 || response.status>=300 {return failed()}
+    let .Some(reply)=oauth_reply(response.body) else {return failed()}
+    if !ms_browser_scopes(auth,reply.scope ?? "") {
+        std.sys.Stdio.eprintln("Microsoft sign-in did not grant the requested permissions.")
+        return 4
+    }
+    microsoft_finish(auth,reply)
+}

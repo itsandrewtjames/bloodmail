@@ -1,0 +1,251 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct MsCalendarLinks {accounts:Vec<str>=[]}
+@derive(std.Json)
+struct MsCalendarSource {account:str,id:str,name:str,writable:bool,primary:bool}
+@derive(std.Json)
+struct MsCalendarCache {from:str="",to:str="",sources:Vec<MsCalendarSource>=[],rows:Vec<MonthEvent>=[]}
+@derive(std.Json)
+struct MsCalendarDetails {title:str,date:str,time:str,endTime:str,endDate:str,location:str,description:str}
+@derive(std.Json)
+struct MsCalendarRequest {
+    operation:str,calendarId:str="",eventId:str="",etag:str="",from:str="",to:str="",
+    details:Option<MsCalendarDetails>=.None,allDay:bool=false,transactionId:str=""
+}
+@derive(std.Json)
+struct MsCalendarJob {
+    action:str,account:str="",from:str="",to:str="",request:Option<MsCalendarRequest>=.None
+}
+@derive(std.Json)
+struct MsCalendarResult {ok:bool=false,error:str="",uncertain:bool=false}
+@derive(std.Json)
+struct MsCalendarProgress {code:str="",url:str=""}
+
+struct MsCalendarEventId {account:str,calendar:str,event:str,etag:str}
+struct MsCalendarPending {token:str,action:str,account:str,identity:str="",from:str="",to:str="",started:i64}
+struct MsCalendarState {
+    pending:Option<MsCalendarPending>=.None,confirmAccount:str="",confirmAction:str="",code:str="",url:str="",status:str="",linked:Vec<str>=[],initialized:bool=false
+}
+
+fn ms_calendar_safe(value:str) -> bool {
+    if value.is_empty() || value.len()>1024 || value=="." || value==".." {return false}
+    for i in 0..value.len() {if value.byte(i)<33 || value.byte(i)>126 {return false}}
+    true
+}
+fn ms_calendar_source_id(account:str,calendar:str) -> str {
+    std.text.join(["mscal",invite_escape(account),invite_escape(calendar)],":")
+}
+fn ms_calendar_target(source:str) -> Option<(str,str)> {
+    let parts=source.split(":")
+    if parts.len()!=3 || parts[0]!="mscal" {return .None}
+    let .Some(account)=unsubscribe_unescape(parts[1]) else {return .None}
+    let .Some(calendar)=unsubscribe_unescape(parts[2]) else {return .None}
+    if !microsoft_profile(account) || !ms_calendar_safe(calendar) || ms_calendar_source_id(account,calendar)!=source {return .None}
+    .Some((account,calendar))
+}
+fn ms_calendar_event_id(source:str) -> Option<MsCalendarEventId> {
+    let parts=source.split(":")
+    if parts.len()!=5 || parts[0]!="mscal" {return .None}
+    let .Some(account)=unsubscribe_unescape(parts[1]) else {return .None}
+    let .Some(calendar)=unsubscribe_unescape(parts[2]) else {return .None}
+    let .Some(event)=unsubscribe_unescape(parts[3]) else {return .None}
+    let .Some(etag)=unsubscribe_unescape(parts[4]) else {return .None}
+    if !microsoft_profile(account) || !ms_calendar_safe(calendar) || !ms_calendar_safe(event) || !ms_calendar_safe(etag) ||
+        etag.len()>512 || invite_escape(account)!=parts[1] || invite_escape(calendar)!=parts[2] ||
+        invite_escape(event)!=parts[3] || invite_escape(etag)!=parts[4] {return .None}
+    .Some(MsCalendarEventId {account,calendar,event,etag})
+}
+fn ms_calendar_path(name:str) -> Option<str> needs {std.sys.Env} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !dir.starts_with("/") || dir=="/" {return .None}
+    .Some(std.path.join(dir,name))
+}
+fn ms_calendar_links() -> Vec<str> needs {std.sys.Env,std.sys.Fs} {
+    let .Some(path)=ms_calendar_path("mscal-linked.json") else {return []}
+    let links=try {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,65536)?.to_str()?
+        std.json.decode<MsCalendarLinks>(raw)?
+    } catch {_=>MsCalendarLinks {}}
+    let out=Vec.new<str>()
+    for account in links.accounts {if microsoft_profile(account) && !out.contains(account) {out.push(account.clone())}}
+    out
+}
+fn ms_calendar_cache() -> MsCalendarCache needs {std.sys.Env,std.sys.Fs} {
+    let .Some(path)=ms_calendar_path("mscal-cache.json") else {return MsCalendarCache {}}
+    try {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?
+        std.json.decode<MsCalendarCache>(raw)?
+    } catch {_=>MsCalendarCache {}}
+}
+fn ms_calendar_catalog() -> Vec<MsCalendarSource> needs {std.sys.Env,std.sys.Fs} {
+    let linked=ms_calendar_links()
+    let out=Vec.new<MsCalendarSource>()
+    let seen=Set.new<str>()
+    for source in ms_calendar_cache().sources {
+        if !linked.contains(source.account) || !ms_calendar_safe(source.id) || source.name.is_empty() || source.name.len()>512 {continue}
+        let id=ms_calendar_source_id(source.account,source.id)
+        if seen.insert(id) {out.push(source.clone())}
+    }
+    out
+}
+fn ms_calendar_job_path(token:str,suffix:str) -> Option<str> needs {std.sys.Env} {
+    if token.is_empty() || token.len()>32 {return .None}
+    for i in 0..token.len() {if token.byte(i)<48 || token.byte(i)>57 {return .None}}
+    ms_calendar_path("mscal-job-${token}.${suffix}")
+}
+fn ms_calendar_start(mut s:State,job:MsCalendarJob) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if s.msCalendar.pending is .Some(_) {s.msCalendar.status="Wait for the current Microsoft Calendar operation.";return false}
+    if s.detached || s.accounts.contains("Demo") {return false}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    if !root.starts_with("/") {return false}
+    let token="${std.time.wall_ns()}"
+    let .Some(path)=ms_calendar_job_path(token,"request") else {return false}
+    let file=try {std.sys.AtomicFile.create(path,384)?} catch {_=>return false}
+    try {file.write_all(std.bytes.of_str(std.json.encode(job)))?} catch {_=>{file.abort();return false}}
+    if !(try {file.commit()?;true} catch {_=>false}) {return false}
+    let cmd=std.sys.command("setsid")
+    let script="exec \"$1\" \"$2\" </dev/null >/dev/null 2>&1"
+    for arg in ["-f","sh","-c",script,"sh","${root}/ms-calendar-worker",token.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let started=try {let r=std.sys.Process.run(cmd)?;!r.timed_out && (r.status is .Code {code:0})} catch {_=>false}
+    if !started {google_calendar_remove(path);return false}
+    let identity=""
+    if job.action=="request" {
+        if s.panel=="New event" {identity=s.month.googleCreateId.clone()}
+        else if s.month.selected<s.month.rows.len() {identity=s.month.rows[s.month.selected].sourceId.clone()}
+    }
+    s.msCalendar.pending=.Some(MsCalendarPending {token,action:job.action.clone(),account:job.account.clone(),identity,
+        from:job.from.clone(),to:job.to.clone(),started:std.time.wall_ns()/1000000000})
+    s.msCalendar.code=""
+    s.msCalendar.url=""
+    s.msCalendar.status=if job.action=="login" || job.action=="browser-login" {"Waiting for Microsoft sign-in."} else {"Waiting for Microsoft Calendar."}
+    true
+}
+fn ms_calendar_apply(mut s:State) needs {std.sys.Env,std.sys.Fs} {
+    let (first,last)=google_calendar_range(s.month.day,s.month.mode)
+    let rows=Vec.new<MonthEvent>()
+    let catalog=ms_calendar_catalog()
+    for row in s.month.rows {if !row.sourceId.starts_with("mscal:") {rows.push(row.clone())}}
+    for row in ms_calendar_cache().rows {
+        let .Some(id)=ms_calendar_event_id(row.sourceId) else {continue}
+        let found=false
+        for source in catalog {if source.account==id.account && source.id==id.calendar && s.accounts.contains(source.account) {found=true}}
+        let end=if row.endDate.is_empty() {row.date.clone()} else {row.endDate.clone()}
+        if found && row.date<=last && end>=first && !calendar_source_hidden(s.month.prefs,ms_calendar_source_id(id.account,id.calendar)) {
+            rows.push(row.clone())
+        }
+    }
+    s.month.rows=move rows
+}
+fn ms_calendar_open(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    ms_calendar_apply(mut s)
+    if ms_calendar_links().is_empty() || s.msCalendar.pending is .Some(_) {return}
+    let (first,last)=google_calendar_range(s.month.day,s.month.mode)
+    if !ms_calendar_start(mut s,MsCalendarJob {action:"sync",from:first,to:last}) {
+        if s.msCalendar.status.is_empty() {s.month.error="Cannot start Microsoft Calendar refresh."}
+    }
+}
+fn ms_calendar_tick(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !s.msCalendar.initialized {s.msCalendar.linked=ms_calendar_links();s.msCalendar.initialized=true}
+    let .Some(pending)=s.msCalendar.pending.clone() else {return}
+    if ms_calendar_job_path(pending.token,"progress") is .Some(path) {
+        let progress=try {
+            let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16384)?.to_str()?
+            std.json.decode<MsCalendarProgress>(raw)?
+        } catch {_=>MsCalendarProgress {}}
+        s.msCalendar.code=progress.code
+        s.msCalendar.url=progress.url
+    }
+    let .Some(path)=ms_calendar_job_path(pending.token,"result") else {return}
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?.clone()} catch {_=>""}
+    if raw.is_empty() {
+        if std.time.wall_ns()/1000000000-pending.started>3800 {
+            s.msCalendar.pending=.None;s.msCalendar.code="";s.msCalendar.url="";s.msCalendar.status="Calendar operation timed out. Refresh before retrying."
+        }
+        return
+    }
+    let result=try {std.json.decode<MsCalendarResult>(raw)?} catch {_=>MsCalendarResult {error:"Invalid calendar response."}}
+    google_calendar_remove(path)
+    if ms_calendar_job_path(pending.token,"progress") is .Some(progress) {google_calendar_remove(progress)}
+    s.msCalendar.pending=.None
+    s.msCalendar.code=""
+    s.msCalendar.url=""
+    s.msCalendar.status=if result.ok {""} else if result.error.is_empty() {"Microsoft Calendar operation failed."} else {result.error.clone()}
+    if !result.ok {
+        if result.uncertain {s.msCalendar.status="The calendar change could not be confirmed. Refresh before retrying."}
+        if s.panel=="Month" || s.panel=="Event" || s.panel=="New event" {s.month.error=s.msCalendar.status.clone()}
+        if result.uncertain {
+            let (first,last)=google_calendar_range(s.month.day,s.month.mode)
+            let _=ms_calendar_start(mut s,MsCalendarJob {action:"sync",from:first,to:last})
+        }
+        return
+    }
+    if pending.action=="sync" {
+        if s.panel=="Month" {
+            ms_calendar_apply(mut s)
+            let (first,last)=google_calendar_range(s.month.day,s.month.mode)
+            if first!=pending.from || last!=pending.to {let _=ms_calendar_start(mut s,MsCalendarJob {action:"sync",from:first,to:last})}
+        } else if s.panel=="Calendar settings" {s.month.sources=calendar_sources(s);s.month.destinations=calendar_destinations()}
+        return
+    }
+    if pending.action=="login" || pending.action=="browser-login" || pending.action=="logout" {
+        s.msCalendar.linked=ms_calendar_links()
+        s.msCalendar.status=if pending.action=="login" || pending.action=="browser-login" {"Microsoft Calendar connected."} else {"Microsoft Calendar disconnected locally."}
+        if s.panel=="Calendar settings" {s.month.sources=calendar_sources(s);s.month.destinations=calendar_destinations()}
+        if pending.action=="login" || pending.action=="browser-login" {
+            let (first,last)=google_calendar_range(s.month.day,s.month.mode)
+            let _=ms_calendar_start(mut s,MsCalendarJob {action:"sync",from:first,to:last})
+        }
+        return
+    }
+    if pending.action=="request" {
+        let editing= s.panel=="Event" && s.month.selected<s.month.rows.len() &&
+            s.month.rows[s.month.selected].sourceId==pending.identity
+        let creating=s.panel=="New event" && !pending.identity.is_empty() && s.month.googleCreateId==pending.identity
+        if editing || creating {
+            let day=s.month.day
+            let mode=s.month.mode.clone()
+            calendar_open(mut s,day,mode)
+        } else {
+            s.notice="Microsoft Calendar confirmed the change."
+            let (first,last)=google_calendar_range(s.month.day,s.month.mode)
+            let _=ms_calendar_start(mut s,MsCalendarJob {action:"sync",from:first,to:last})
+        }
+    }
+}
+fn ms_calendar_new_target(s:State) -> Option<(str,str)> {
+    if s.panel!="New event" || s.month.destination>=s.month.destinations.len() {return .None}
+    ms_calendar_target(s.month.destinations[s.month.destination].id)
+}
+fn ms_calendar_save(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let editing=s.panel=="Event"
+    let account=""
+    let req=MsCalendarRequest {operation:"create"}
+    if editing {
+        if s.month.selected>=s.month.rows.len() {return}
+        let event=s.month.rows[s.month.selected]
+        let .Some(id)=ms_calendar_event_id(event.sourceId) else {return}
+        if (s.month.deleting && !event.canDelete) || (!s.month.deleting && !event.canEdit) {return}
+        account=id.account.clone()
+        req=MsCalendarRequest {operation:if s.month.deleting {"delete"} else {"update"},calendarId:id.calendar,eventId:id.event,etag:id.etag}
+    } else {
+        let .Some((owner,calendar))=ms_calendar_new_target(s) else {return}
+        account=owner
+        let transaction="${std.time.wall_ns()}"
+        s.month.googleCreateId=transaction.clone()
+        req=MsCalendarRequest {operation:"create",calendarId:calendar,allDay:s.month.allDay,transactionId:transaction}
+    }
+    if !s.accounts.contains(account) || !ms_calendar_links().contains(account) {s.month.error="Microsoft Calendar is disconnected.";return}
+    if req.operation!="delete" {
+        if s.month.fields.len()<7 {return}
+        let f=s.month.fields
+        let d=MsCalendarDetails {title:f[0].value.trim().clone(),date:f[1].value.trim().clone(),
+            time:if editing && s.month.rows[s.month.selected].allDay {""} else if s.month.allDay {""} else {f[2].value.trim().clone()},
+            endTime:if editing && s.month.rows[s.month.selected].allDay {""} else if s.month.allDay {""} else {f[3].value.trim().clone()},
+            location:f[4].value.clone(),description:f[5].value.clone(),endDate:f[6].value.trim().clone()}
+        if d.title.is_empty() || d.date.is_empty() {s.month.error="Enter a title and date.";return}
+        req.details=.Some(d)
+    }
+    if ms_calendar_start(mut s,MsCalendarJob {action:"request",account,request:.Some(req)}) {s.month.error="Waiting for Microsoft Calendar confirmation."}
+}

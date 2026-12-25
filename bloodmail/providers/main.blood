@@ -6,7 +6,7 @@ struct Message {
     unread: bool, starred: bool, folder: str, thread: str, html: str = "",
     recipient: str = "", cc: str = "", bcc: str = "", replyTo: str = "", messageId: str = "",
     inReplyTo: str = "", references: str = "", listUnsubscribe: str = "", listUnsubscribePost: str = "",
-    hasAttachments: bool = false, draftId: str = "", draftUnsafe: bool = false
+    hasAttachments: bool = false, draftId: str = "", draftUnsafe: bool = false, draftNeedsFiles: bool = false
 }
 
 @derive(std.Json)
@@ -22,14 +22,18 @@ fn encode_messages(messages: Messages) -> str {
             row = row.replace(std.text.join([",", std.json.encode(field), ":\"\""], ""), "")
             row = row.replace(std.text.join([std.json.encode(field), ":\"\","], ""), "")
         }
-        if !message.draftUnsafe { row = row.replace(",\"draftUnsafe\":false}", "}") }
+        if !message.draftNeedsFiles { row = row.replace(",\"draftNeedsFiles\":false}", "}") }
+        if !message.draftUnsafe {
+            row = row.replace(",\"draftUnsafe\":false}", "}")
+            row = row.replace(",\"draftUnsafe\":false,", ",")
+        }
         rows.push(row)
     }
     std.text.join(["{\"messages\":[", std.text.join(rows, ","), "]}"], "")
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, MsSocket } {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "unsubscribe" { return unsubscribe_post() }
         if args.len() == 2 && args[0] == "public-image" { return public_image(args[1]) }
@@ -52,6 +56,10 @@ pub fn main() -> u8 {
         }
         if args.len()==2 && args[0]=="hey" && args[1]=="search-page" {return hey_search_page_command()}
         if args.len()==2 && args[0]=="jmap" && args[1]=="send-as" {return jmap_send_as()}
+        if args.len()==2 && (args[0]=="graph" || args[0]=="outlook") &&
+            (args[1]=="calendar-login" || args[1]=="calendar-browser-login" || args[1]=="calendar-logout" || args[1]=="calendar-probe" || args[1]=="calendar-request") {
+            return ms_calendar_cli(args[0],args[1])
+        }
         if args.len()>=2 && args[0]=="outlook" {return outlook_cli(args)}
         if args.len() == 3 && (args[0] == "graph" || args[0] == "jmap" || args[0] == "hey") && args[1] == "search" {
             return provider_search(args[0], args[2])
@@ -107,6 +115,10 @@ pub fn main() -> u8 {
                 else { return 2 }
             let .Some(messages) = result else { return failed() }
             return emit(encode_messages(messages))
+        }
+        if args[0]=="graph" && args[1]=="browser-login" {
+            let .Some(auth)=graph_auth() else {return 2}
+            return microsoft_browser_login(auth)
         }
         if args[0] == "graph" && args[1] == "login" { return graph_login() }
         if args[0] == "graph" && args[1] == "logout" { return graph_logout() }

@@ -7,6 +7,7 @@ struct ForwardAdded { index: u64, path: str }
 struct ForwardFiles {
     identity: str = ""
     account: str = ""
+    inline_ids: Vec<str> = []
     phase: ForwardPhase = .Empty
     items: Vec<AttachmentPart> = []
     selected: Vec<u64> = []
@@ -38,6 +39,16 @@ fn forward_begin(mut s: State, m: Letter) {
         !is_outlook(m.account) && !is_jmap(m.account) && !(m.account=="Local" && m.id.starts_with("local:/")) {return}
     s.forward_files.identity=if m.account.starts_with("gmail:") {"gmail:${m.id}"} else {m.id.clone()}
     s.forward_files.account=m.account.clone()
+    s.forward_files.inline_ids=inline_cid_sources(m.html)
+}
+
+fn forward_visible_parts(items: Vec<AttachmentPart>, inline_ids: Vec<str>) -> Vec<AttachmentPart> {
+    let out=Vec.new<AttachmentPart>()
+    for item in items {
+        if lower(item.contentType).starts_with("image/") && !item.contentId.is_empty() && inline_ids.contains(item.contentId) {continue}
+        out.push(item.clone())
+    }
+    out
 }
 
 fn forward_display_path(path: str) -> str {
@@ -165,7 +176,7 @@ fn poll_forward_files(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
             std.json.decode<ForwardResult>(data.to_str()?)?
         } catch { _ => ForwardResult {} }
         if s.forward_files.operation=="forward-list" {
-            s.forward_files.items=result.attachments
+            s.forward_files.items=forward_visible_parts(result.attachments,s.forward_files.inline_ids)
             s.forward_files.phase=.Choosing
             s.forward_files.notice=if s.forward_files.items.is_empty() {"No original attachments found."} else {""}
         } else {

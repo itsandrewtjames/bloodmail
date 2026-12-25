@@ -29,11 +29,17 @@ esac
 if [[ $1 == outlook && $2 == graph-* ]]; then
     [[ $BLOODMAIL_OUTLOOK_WORK == 1 ]]
     case $2 in
+        graph-browser-login) touch "$HOME/browser-send" ;;
         graph-login) echo "Open https://microsoft.com/devicelogin and enter ABC-1234" >&2 ;;
         graph-probe) echo "{\"granted\":${PROBE:-false}}" ;;
         graph-logout) [[ $BLOODMAIL_OUTLOOK_GRAPH == 1 ]] ;;
         *) exit 3 ;;
     esac
+    exit 0
+fi
+if [[ $2 == browser-login ]]; then
+    [[ ${BLOODMAIL_GRAPH_ACCOUNT:-} == browser@example.test && $BLOODMAIL_GRAPH_CLIENT_ID == test-browser && $BLOODMAIL_GRAPH_TENANT == org.example.test ]]
+    echo '{"signedIn":true}'
     exit 0
 fi
 if [[ $1 == outlook && -n ${EXPECT_GRAPH:-} ]]; then [[ $BLOODMAIL_OUTLOOK_GRAPH == "$EXPECT_GRAPH" ]]; fi
@@ -90,6 +96,19 @@ EXPECT_GRAPH=1 "$tmp/run-linux" "$EXPECTED" sync >/dev/null
 EXPECTED=outlook:2222222222222222 EXPECT_GRAPH=0 BLOODMAIL_OUTLOOK_GRAPH=1 "$tmp/run-linux" outlook:2222222222222222 sync >/dev/null
 "$tmp/worker" 410 graph-logout "$EXPECTED"
 EXPECT_GRAPH=0 "$tmp/run-linux" "$EXPECTED" sync >/dev/null
+PROBE=true "$tmp/worker" 411 graph-browser-login "$EXPECTED"
+[[ -f $tmp/browser-send && ! -f $dir/job-411.code ]]
+jq -e '.graph==true' "$dir/$EXPECTED.profile" >/dev/null
+export EXPECTED=graph:abcdef0123456789
+echo '{"client":"test-browser","account":"browser@example.test","tenant":"org.example.test"}' >"$dir/job-412.request"
+"$tmp/worker" 412 browser-login "$EXPECTED"
+jq -e '.account=="browser@example.test"' "$dir/$EXPECTED.profile" >/dev/null
+echo '{"client":"other","account":"browser@example.test"}' >"$dir/job-413.request"
+if "$tmp/worker" 413 browser-login "$EXPECTED"; then exit 1; fi
+jq -e '.client=="test-browser"' "$dir/$EXPECTED.profile" >/dev/null
+jq '.tenant="other.example.test"' "$dir/$EXPECTED.profile" >"$dir/job-414.request"
+if "$tmp/worker" 414 browser-login "$EXPECTED"; then exit 1; fi
+jq -e '.tenant=="org.example.test"' "$dir/$EXPECTED.profile" >/dev/null
 echo "Outlook work-only Graph consent is isolated and requires a successful probe."
 # Exercise public command dispatch, the HEY adapter and stale flag policy together.
 unset kind

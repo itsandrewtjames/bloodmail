@@ -1,0 +1,107 @@
+namespace bloodmail
+
+// Store the headers needed to resolve late aliases, without keeping another
+// copy of the original message or changing an edited recipient list.
+@derive(std.Json)
+struct ReplyRoute {
+    sender:str="",recipient:str="",cc:str="",replyTo:str="",all:bool=false
+    initialTo:str="",initialCc:str=""
+}
+
+fn route_from(m:Letter,all:bool,fields:ReplyFields) -> ReplyRoute {
+    ReplyRoute {sender:m.sender.clone(),recipient:m.recipient.clone(),cc:m.cc.clone(),replyTo:m.replyTo.clone(),all,
+        initialTo:fields.to.clone(),initialCc:fields.cc.clone()}
+}
+
+fn sender_lookup_required(s:State) -> bool {
+    (s.source.starts_with("gmail:") || is_jmap(s.source)) && !s.receive_only.contains(s.source) &&
+        !s.offline.contains(s.source) && s.accounts.contains(s.source)
+}
+
+fn sender_loading(s:State) -> bool {
+    sender_lookup_required(s) && s.sender.aliases.is_empty() && !s.sender.failed
+}
+
+fn sender_blocked(s:State) -> bool {
+    sender_lookup_required(s) && (s.sender.aliases.is_empty() || s.sender.missing)
+}
+
+fn sender_reason(s:State) -> str {
+    if s.sender.missing {return "Choose an available From address."}
+    if s.sender.failed {return "Couldn’t verify the sender. Open Edit to retry."}
+    "Loading sender addresses…"
+}
+
+fn resolve_sender(mut s:State,aliases:Vec<SenderAlias>) {
+    if s.fields.len()<5 {return}
+    s.sender.failed=aliases.is_empty()
+    s.sender.aliases=aliases.clone()
+    if aliases.is_empty() {return}
+    let pick:Option<SenderAlias>=.None
+    let fixed=s.sender.chosen || !s.sender.alias.is_empty()
+    s.sender.missing=false
+    if fixed {
+        for a in aliases {
+            if (s.sender.alias.is_empty() && a.isPrimary) || lower(a.email)==lower(s.sender.alias) {pick=.Some(a.clone());break}
+        }
+        if pick.is_none() {s.sender.missing=true}
+    }
+    if s.sender.route is .Some(route) {
+        let m=Letter {id:"",subject:"",body:"",account:s.source.clone(),sender:route.sender.clone(),
+            recipient:route.recipient.clone(),cc:route.cc.clone(),replyTo:route.replyTo.clone()}
+        if !fixed {pick=compose_preferred_sender(aliases,m)}
+        if s.fields[0].value==route.initialTo && s.fields[3].value==route.initialCc {
+            let own=Vec.new<str>()
+            if s.source.starts_with("gmail:") {own.push(s.source[6..].clone())}
+            for profile in s.profile_names {if profile.id==s.source {own.push(profile.address.clone())}}
+            for alias in aliases {own.push(alias.email.clone())}
+            let updated=compose_reply_fields(m,own,route.all)
+            if updated.to!=route.initialTo || updated.cc!=route.initialCc {
+                s.fields[0].set(updated.to)
+                s.fields[3].set(updated.cc)
+                recipient_chips_field_load(mut s,0)
+                recipient_chips_field_load(mut s,3)
+            }
+        }
+        s.sender.route=.None
+    } else if !fixed {
+        for a in aliases {if a.isDefault {pick=.Some(a.clone());break}}
+        if pick.is_none() {for a in aliases {if a.isPrimary {pick=.Some(a.clone());break}}}
+        if pick.is_none() && is_jmap(s.source) {pick=.Some(aliases[0].clone())}
+    }
+    if pick is .Some(choice) && !fixed {
+        s.sender.alias=if choice.isPrimary && !is_jmap(s.source) {""} else {choice.email.clone()}
+        if !s.sender.replyEdited && s.sender.reply.value.is_empty() {s.sender.reply.set(choice.replyToAddress)}
+    }
+}
+
+fn refresh_sender(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    if s.panel!="Compose" && s.panel!="Sender" {return}
+    if !sender_loading(s) || s.fields.len()<5 {return}
+    if s.known_senders.get_cloned(s.source) is .Some(known) && !known.is_empty() {
+        resolve_sender(mut s,known)
+        return
+    }
+    if !s.job.is_empty() || s.pending.is_some() {return}
+    let account=s.source.clone()
+    if !launch(mut s,"send-as",account) {s.sender.failed=true}
+}
+
+test "late aliases select the receiving identity and avoid changing typed reply-all fields" {
+    let mailbox="gmail:me@example.org"
+    let m=Letter {id:"1",sender:"client@example.org",recipient:"sales@example.org",cc:"team@example.org",
+        account:mailbox.clone(),subject:"Request",body:""}
+    for edited in [true,false] {
+        let s=State {theme:dark_palette(),path:"",accounts:[mailbox.clone()],mail:Mailbox {messages:[m.clone()]},rows:[0]}
+        compose(mut s,"Reply all")
+        assert sender_blocked(s)
+        s.fields[1].set("Typed subject")
+        if edited {s.fields[0].set("different@example.org")}
+        let cc=s.fields[3].value.clone()
+        resolve_sender(mut s,[SenderAlias {email:"me@example.org",isPrimary:true},SenderAlias {email:"sales@example.org"}])
+        assert !sender_blocked(s) && s.sender.alias=="sales@example.org"
+        assert s.fields[1].value=="Typed subject"
+        if edited {assert s.fields[0].value=="different@example.org" && s.fields[3].value==cc}
+        else {assert s.fields[0].value=="client@example.org" && s.fields[3].value=="team@example.org"}
+    }
+}

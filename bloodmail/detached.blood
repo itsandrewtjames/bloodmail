@@ -1,7 +1,7 @@
 namespace bloodmail
 
 fn detach_draft(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
-    if s.detached || s.panel!="Compose" {return}
+    if !draft_files_ready(s) || s.detached || s.panel!="Compose" {return}
     let path="${s.path}.window"
     if try {std.sys.Fs.exists(path)? || std.sys.Fs.exists("${s.path}.returned")?} catch { _ => true } {
         s.notice="Finish the open draft window first."
@@ -50,8 +50,11 @@ fn collect_window(mut s:State) needs {std.sys.Fs} {
 }
 
 fn editing_draft(s:State) -> bool {
-    s.fields.len()>=5 && s.dirty &&
-        (s.panel=="Compose" || s.editor_context.is_some() || s.panel=="Sender" || s.panel=="Confirm" || s.panel=="Save draft?" || s.panel=="Formatting" || s.panel=="Forward files" || s.panel=="Attach files" || (s.panel=="Contacts" && s.contacts.picking))
+    if !draft_files_ready(s) || s.fields.len()<5 || !s.dirty {return false}
+    let panel=if s.panel=="Preferences" {s.settings_return.clone()} else {s.panel.clone()}
+    s.editor_context.is_some() || panel=="Compose" || panel=="Sender" || panel=="Confirm" ||
+        panel=="Save draft?" || panel=="Formatting" || panel=="Import signature" ||
+        panel=="Forward files" || panel=="Attach files" || (panel=="Contacts" && s.contacts.picking)
 }
 
 fn clear_recovery(mut s:State) needs {std.sys.Fs} {
@@ -61,6 +64,7 @@ fn clear_recovery(mut s:State) needs {std.sys.Fs} {
 
 fn checkpoint_draft(mut s:State) needs {std.sys.Clock,std.sys.Fs} {
     if !editing_draft(s) {return}
+    if s.draft.is_empty() {s.draft="local-${std.time.wall_ns()}"}
     let m=draft_message(s)
     let data=std.json.encode(m)
     if data==s.checkpoint {return}

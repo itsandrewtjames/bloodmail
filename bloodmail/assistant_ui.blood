@@ -42,6 +42,7 @@ struct AssistantRecord {
 struct AssistantIdentity { account: str, message_id: str }
 
 struct AssistantState {
+    commands_hidden:bool=false
     selection: Vec<AssistantSelectedMessage> = []
     selection_account: str = ""
     command_index:u64=0
@@ -485,7 +486,7 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
         v.on_key(.Enter,ui.Mods {cmd:true},.AssistantModelSave)
         v.button_box("model-save","Save model",.Hug,.Hug,btn,.AssistantModelSave)
     }
-    let options=local_choices(s.assistant.question.value)
+    let options=assistant_choices(s.assistant)
     if !options.is_empty() && s.assistant.job.is_empty() {
         v.row("commands",ui.Box {w:.Fill,gap:4.0}) {mut v =>
             for i in 0..options.len() {
@@ -535,7 +536,7 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
         }
     }
     v.text_field("question",if !s.assistant.selection.is_empty() {"Ask about these messages"} else if s.editor_context.is_some() {"Ask about this draft"} else {"Ask about this message"},s.assistant.question,ui.FieldSpec {style:field,h:.Fixed {pt:56.0}},{move c => Msg.AssistantEdit(move c)})
-    if s.assistant.job.is_empty() && local_choices(s.assistant.question.value).is_empty() && !s.assistant.question.value.trim().is_empty() {
+    if s.assistant.job.is_empty() && assistant_choices(s.assistant).is_empty() && !s.assistant.question.value.trim().is_empty() {
         v.on_key(.Enter,ui.Mods {},.AssistantAsk)
     }
     if s.assistant.job.is_empty() {
@@ -827,7 +828,7 @@ fn local_choices(input:str) -> Vec<str> {
 
 fn select_command(mut s:State,step:i64) needs {std.sys.Env,std.sys.Fs} {
     if s.panel!="Assistant" || !s.assistant.job.is_empty() {return}
-    let choices=local_choices(s.assistant.question.value)
+    let choices=assistant_choices(s.assistant)
     if choices.is_empty() {return}
     let count=choices.len().to_i64()
     let index=(s.assistant.command_index.to_i64()+count+step)%count
@@ -843,4 +844,29 @@ test "slash picker only offers known local commands" {
     assert local_choices("/di")[0]=="/diagnose"
     assert local_choices("hello /clear").is_empty()
     assert local_choices("/unknown").is_empty()
+}
+
+fn assistant_choices(a:AssistantState) -> Vec<str> {
+    if a.commands_hidden {return []}
+    local_choices(a.question.value)
+}
+
+fn assistant_leave_layer(mut a:AssistantState) -> bool {
+    if !assistant_choices(a).is_empty() {
+        a.commands_hidden=true
+        a.command_index=0
+        return true
+    }
+    if a.page.is_empty() {return false}
+    a.page=if a.page=="history-chat" {"history"} else {""}
+    true
+}
+
+test "escape dismisses commands and history one step at a time without losing input" {
+    let a=AssistantState {page:"history-chat"}
+    a.question.set("/hi")
+    assert assistant_leave_layer(mut a) && a.question.value=="/hi" && assistant_choices(a).is_empty()
+    assert assistant_leave_layer(mut a) && a.page=="history"
+    assert assistant_leave_layer(mut a) && a.page.is_empty()
+    assert !assistant_leave_layer(mut a)
 }

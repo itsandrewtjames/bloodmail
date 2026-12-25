@@ -122,6 +122,7 @@ fn calendar_source_tone(prefs: CalendarPreferences, id: str, theme: ui.Theme) ->
 fn calendar_source_id(e: MonthEvent) -> str {
     if e.eventId!=0 && e.calendar=="Local" {return "local"}
     if google_calendar_id(e.sourceId) is .Some(id) {return google_calendar_source_id(id.account,id.calendarId)}
+    if ms_calendar_event_id(e.sourceId) is .Some(id) {return ms_calendar_source_id(id.account,id.calendar)}
     let parts=e.sourceId.split(":")
     if parts.len()>=4 && parts[0]=="google" {return "google:${parts[1]}:${parts[2]}"}
     if parts.len()>=4 && parts[0]=="dav" {return "dav:${parts[1]}:${parts[2]}:${e.calendar}"}
@@ -140,6 +141,7 @@ struct CalendarChoice { id: str, name: str, supports_events: bool }
 
 fn calendar_choice_owner(id: str) -> str {
     if id=="local" {return "local"}
+    if ms_calendar_target(id) is .Some((account,_)) {return "mscal:${account}"}
     if google_calendar_id(id) is .Some(_) {return ""}
     if google_calendar_target(id) is .Some((account,_)) {return "google:${account}"}
     let parts=id.split(":")
@@ -171,7 +173,7 @@ fn calendar_choice_default(choices: Vec<CalendarChoice>, prefs: CalendarPreferen
 fn calendar_preferred_destination(choices: Vec<CalendarChoice>, prefs: CalendarPreferences, mailbox: str) -> u64 {
     let owner=if mailbox.starts_with("gmail:") && contact_email_valid(mailbox[6..]) {
         "google:${lower(mailbox[6..])}"
-    } else {""}
+    } else if microsoft_profile(mailbox) {"mscal:${mailbox}"} else {""}
     if calendar_choice_default(choices,prefs,owner) is .Some(i) {return i}
     if !owner.is_empty() {
         for i in 0..choices.len() {
@@ -262,6 +264,10 @@ fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process,std
         calendar_add_source(mut sources,google_calendar_source_id(source.account,source.id),
             if source.primary {"Google · ${source.account}"} else {"${source.name} · ${source.account}"})
     }
+    for source in ms_calendar_catalog() {
+        if !s.accounts.contains(source.account) {continue}
+        calendar_add_source(mut sources,ms_calendar_source_id(source.account,source.id),"${source.name} · ${account_title(s,source.account)}")
+    }
     for e in s.month.rows {calendar_add_source(mut sources,calendar_source_id(e),e.calendar)}
     for source in s.month.prefs.hidden {calendar_add_source(mut sources,source.id,source.name)}
     sources
@@ -305,6 +311,7 @@ fn calendar_reminder_unique(rows: Vec<CalendarReminder>, index: u64) -> bool {
 }
 
 fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if ms_calendar_option(mut s,option) {return true}
     if calendar_dav_setup_option(mut s,option) {return true}
     if calendar_google_reminder_option(mut s,option) {return true}
     if option=="settings" {
@@ -481,6 +488,7 @@ fn calendar_settings_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, act
         }
         if s.month.sources.is_empty() {v.text_box("empty","No calendar sources found.",.Fill,.Hug,field)}
         calendar_dav_setup_view(s,mut v,button,field,hint)
+        ms_calendar_settings_view(s,mut v,button,active,field,hint)
         let has_defaults=false
         for i in 0..s.month.destinations.len() {
             let choice=s.month.destinations[i]
@@ -637,6 +645,25 @@ test "calendar source colors remain scoped and reset to the theme" {
     assert calendar_source_color_key(reset,"gcal:work@example.test")=="red"
     let saved=std.json.decode<CalendarPreferences>(std.json.encode(reset))?
     assert calendar_source_color_key(saved,"gcal:work@example.test")=="red"
+}
+
+test "new Google calendar defaults preserve explicit visibility choices" {
+    let sources=Vec.new<GoogleCalendarSource>()
+    sources.push(GoogleCalendarSource {account:"reader@example.test",id:"primary",name:"Primary",writable:true,primary:true})
+    sources.push(GoogleCalendarSource {account:"reader@example.test",id:"team@example.test",name:"Team",writable:true,primary:false,selected:false})
+    let prefs=calendar_google_defaults(CalendarPreferences {},sources)
+    let team="gcal:reader@example.test:team%40example.test"
+    assert calendar_source_hidden(prefs,team)
+    assert prefs.reminderDisabled.contains(team)
+    assert !calendar_source_hidden(prefs,"gcal:reader@example.test")
+    let visible=prefs.clone()
+    visible.hidden=[]
+    visible.reminderDisabled=[]
+    let again=calendar_google_defaults(visible,sources)
+    assert !calendar_source_hidden(again,team)
+    assert !again.reminderDisabled.contains(team)
+    let target=calendar_invitation_target_set(again,"imap:0123456789abcdef",team) ?? CalendarPreferences {}
+    assert calendar_invitation_target(target,"imap:0123456789abcdef")==.Some(team)
 }
 
 test "reminder snooze requires a unique BloodCal identity" {

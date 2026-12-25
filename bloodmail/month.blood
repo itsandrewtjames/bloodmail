@@ -10,7 +10,7 @@ struct MonthEvent {
     eventId: u64, sourceId: str, title: str, date: str, time: str, endTime: str,
     endDate: str, allDay: bool, location: str, description: str, calendar: str,
     recurring: bool, startMs: Option<i64>, uid: str = "", guests:str="", organizer:str="", canEdit:bool=false, canReply:bool=false,
-    canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,reminderMode:str="default",reminderMinutes:str=""
+    canManageGuests:bool=false,canTransfer:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,reminderMode:str="default",reminderMinutes:str=""
 }
 
 struct MonthState {
@@ -44,6 +44,8 @@ struct MonthState {
     guestHighlight:u64=0
     googleCreateId:str=""
     googleDeleteSeries:Option<MonthEvent>=.None
+    googleMoveDestination:str=""
+    googleMoveSeries:Option<MonthEvent>=.None
 }
 
 fn local_day() -> std.time.Date needs { std.sys.Clock } {
@@ -86,6 +88,7 @@ fn calendar_open(mut s: State, day: std.time.Date, mode: str) needs { std.sys.Pr
         s.month.rows=move visible
     } else {s.month.error="BloodCal is unavailable."}
     google_calendar_open(mut s)
+    ms_calendar_open(mut s)
 }
 
 fn month_open(mut s: State, day: std.time.Date) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
@@ -97,7 +100,7 @@ fn local_event(e: MonthEvent) -> bool {
 }
 
 fn connected_event(e: MonthEvent) -> bool {
-    e.eventId==0 && (e.sourceId.starts_with("google:") || e.sourceId.starts_with("dav:") || google_calendar_id(e.sourceId).is_some())
+    e.eventId==0 && (e.sourceId.starts_with("google:") || e.sourceId.starts_with("dav:") || google_calendar_id(e.sourceId).is_some() || ms_calendar_event_id(e.sourceId).is_some())
 }
 
 fn month_field(mut s: State, index: u64, value: str) {
@@ -112,6 +115,8 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
     s.month.guestHighlight=0
     s.month.googleCreateId=""
     s.month.googleDeleteSeries=.None
+    s.month.googleMoveDestination=""
+    s.month.googleMoveSeries=.None
     s.month.selected=index
     s.month.error=""
     s.month.allDay=false
@@ -141,6 +146,9 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
         s.month.fields.push(move f)
         s.month.baseline.push(value.clone())
     }
+    if index<s.month.rows.len() && s.month.rows[index].canTransfer && google_calendar_id(s.month.rows[index].sourceId).is_some() {
+        s.month.destinations=calendar_destinations()
+    }
     if index<s.month.rows.len() && google_calendar_id(s.month.rows[index].sourceId).is_some() && s.month.fields.len()>7 {
         month_field(mut s,7,s.month.rows[index].guests.clone())
     }
@@ -148,6 +156,7 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
 
 fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     if google_guest_option(mut s,option) {return}
+    if google_calendar_move_option(mut s,option) {return}
     if google_calendar_delete_option(mut s,option) {return}
     if option=="undo" {calendar_undo(mut s);return}
     if calendar_settings_option(mut s,option) {return}
@@ -218,6 +227,12 @@ fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Cloc
 }
 
 fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if !s.month.googleMoveDestination.is_empty() {return}
+    if ms_calendar_new_target(s) is .Some(_) ||
+        (s.month.selected<s.month.rows.len() && ms_calendar_event_id(s.month.rows[s.month.selected].sourceId).is_some()) {
+        ms_calendar_save(mut s)
+        return
+    }
     if s.panel=="New event" && google_calendar_new_account(s) is .Some(_) {
         google_calendar_save_new(mut s)
         return
@@ -450,7 +465,20 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
         let e=s.month.rows[s.month.selected]
         v.scroll("google-event-form",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
             v.text_box("calendar-account",e.calendar,.Fill,.Hug,hint)
-            if s.month.deleting {
+            if !s.month.googleMoveDestination.is_empty() {
+                let series=s.month.googleMoveSeries is .Some(_)
+                v.text_box("move-title",if e.recurring {"Move entire series"} else {"Move event"},.Fill,.Hug,hint)
+                v.text_box("move-target","Destination · ${google_calendar_move_label(s,s.month.googleMoveDestination)}",.Fill,.Hug,text)
+                v.text_box("move-help",if e.recurring {"Every occurrence moves to the destination calendar."} else {"The event moves to the destination calendar."},.Fill,.Hug,text)
+                if s.month.googleMoveSeries is .Some(master) {v.text_box("move-series","Series · ${master.title}",.Fill,.Hug,text)}
+                if s.month.googlePending is .None && (!e.recurring || series) {
+                    v.button_box("move-confirm","Confirm move",.Hug,.Hug,active,.CalendarOption("google-move-confirm"))
+                }
+                if s.month.googlePending is .Some(p) && p.job.operation=="move" {
+                    v.text_box("move-wait","Waiting for Google Calendar confirmation.",.Fill,.Hug,hint)
+                } else {v.button_box("move-cancel","Cancel",.Hug,.Hug,btn,.CalendarOption("google-move-cancel"))}
+                if !s.month.error.is_empty() {v.text_box("move-error",s.month.error,.Fill,.Hug,hint)}
+            } else if s.month.deleting {
                 let series=s.month.googleDeleteSeries is .Some(_)
                 v.text_box("delete-title",if series {"Delete entire series"} else {"Delete event"},.Fill,.Hug,hint)
                 if s.month.googleDeleteSeries is .Some(master) {
@@ -513,15 +541,49 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     for answer in ["yes","maybe","no"] {v.button_box(answer,answer,.Hug,.Hug,btn,.Answer(answer.clone()))}
                 }
             }
-            if e.canDelete && !s.month.deleting {
+            if e.canTransfer && !s.month.deleting && s.month.googleMoveDestination.is_empty() {
+                for i in 0..s.month.destinations.len() {
+                    let choice=s.month.destinations[i]
+                    if google_calendar_move_allowed(e,choice) {
+                        v.button_box("move-google-${i}","Move to · ${choice.name}",.Fill,.Hug,btn,.CalendarOption("google-move|${i}"))
+                    }
+                }
+            }
+            if e.canDelete && !s.month.deleting && s.month.googleMoveDestination.is_empty() {
                 v.button_box("delete-google-event","Delete event...",.Hug,.Hug,btn,.CalendarOption("delete"))
             }
+        }
+    } else if s.panel=="Event" && s.month.selected<s.month.rows.len() &&
+            ms_calendar_event_id(s.month.rows[s.month.selected].sourceId).is_some() {
+        let e=s.month.rows[s.month.selected]
+        v.scroll("microsoft-event-form",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+            v.text_box("calendar-account",e.calendar,.Fill,.Hug,hint)
+            if s.month.deleting {
+                v.text_box("delete-warning",if e.recurring {"Delete this occurrence only?"} else {"Delete this event?"},.Fill,.Hug,hint)
+                if e.canDelete && s.msCalendar.pending is .None {v.button_box("delete-confirm","Confirm deletion",.Hug,.Hug,active,.CalendarSave)}
+                v.button_box("delete-cancel","Cancel",.Hug,.Hug,btn,.CalendarOption("cancel-delete"))
+            } else if e.canEdit && s.month.fields.len()>6 {
+                if e.recurring {v.text_box("instance-help","Changes apply to this occurrence.",.Fill,.Hug,hint)}
+                let labels=["Title","Date (YYYY-MM-DD)","Start (HH:MM)","End (HH:MM)","Location","Description","Last date (YYYY-MM-DD, optional)"]
+                for i in 0..7u64 {
+                    if s.month.allDay && (i==2 || i==3) {continue}
+                    v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
+                    if i!=5 {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
+                }
+                v.button_box("save-ms-event","Save event",.Hug,.Hug,active,.CalendarSave)
+                if e.canDelete {v.button_box("delete-ms-event","Delete event...",.Hug,.Hug,btn,.CalendarOption("delete"))}
+            } else {
+                v.text_box("title-detail",e.title,.Fill,.Hug,hint)
+                v.text_box("details","${e.date}    ${e.time} - ${e.endTime}\n${e.location}\n${e.description}",.Fill,.Hug,text)
+            }
+            if !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}
         }
     } else if !s.month.fields.is_empty() {
         let editing=s.month.selected<s.month.rows.len()
         let recurring=editing && s.month.rows[s.month.selected].recurring
         let google=google_calendar_new_account(s) is .Some(_)
-        let local= (!editing && !google) || (editing && local_event(s.month.rows[s.month.selected]))
+        let ms=ms_calendar_new_target(s) is .Some(_)
+        let local= (!editing && !google && !ms) || (editing && local_event(s.month.rows[s.month.selected]))
         v.scroll("event-form",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
             if !editing {
                 v.text_box("destination-label","Save to calendar",.Fill,.Hug,hint)
@@ -529,7 +591,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     let choice=s.month.destinations[i]
                     v.button_box("destination-${i}",calendar_destination_label(choice),.Fill,.Hug,if i==s.month.destination {active} else {btn},.CalendarOption("destination|${i}"))
                 }
-                if !google && s.month.destination<s.month.destinations.len() && s.month.destinations[s.month.destination].id!="local" {
+                if !google && !ms && s.month.destination<s.month.destinations.len() && s.month.destinations[s.month.destination].id!="local" {
                     v.text_box("guests-help","Add or edit guests in BloodCal after saving.",.Fill,.Hug,hint)
                 }
             }

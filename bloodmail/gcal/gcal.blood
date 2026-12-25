@@ -588,6 +588,7 @@ fn calendar_sources(store: Store) -> Option<Vec<CalendarSourceInfo>> needs {std.
     }
     let seen=Set.new<str>()
     let token=""
+    let primary=false
     for _ in 0..20 {
         let url="https://www.googleapis.com/calendar/v3/users/me/calendarList?showHidden=true&showDeleted=false&maxResults=250"
         if !token.is_empty() {url.push("&pageToken=${escape(token)}")}
@@ -595,8 +596,10 @@ fn calendar_sources(store: Store) -> Option<Vec<CalendarSourceInfo>> needs {std.
         let page=try {std.json.decode<CalendarListPage>(raw)?} catch { _ => return .None }
         for item in page.items {
             if item.deleted || item.accessRole=="freeBusyReader" {continue}
-            if !safe_calendar_id(item.id) || (item.accessRole!="owner" && item.accessRole!="writer" && item.accessRole!="reader") ||
+            if !safe_calendar_id(item.id) || item.id=="primary" || item.summary.len()>512 ||
+                (item.primary && primary) || (item.accessRole!="owner" && item.accessRole!="writer" && item.accessRole!="reader") ||
                 !seen.insert(item.id.clone()) {return .None}
+            if item.primary {primary=true}
             let id=if item.primary {"primary"} else {item.id.clone()}
             out.push(CalendarSourceInfo {account:store.email.clone(),id,name:if item.summary.is_empty() {item.id.clone()} else {item.summary.clone()},
                 writable:item.accessRole=="owner" || item.accessRole=="writer",primary:item.primary,selected:item.selected && !item.hidden})
@@ -630,7 +633,7 @@ struct CalendarRow {
     location:str,description:str,calendar:str,recurring:bool,startMs:Option<i64>,
     uid:str,guests:str,organizer:str,canEdit:bool,canReply:bool,
     canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,
-    reminderLeads:Vec<i64>=[],endMs:Option<i64>=.None,reminderMode:str="default",reminderMinutes:str=""
+    reminderLeads:Vec<i64>=[],endMs:Option<i64>=.None,reminderMode:str="default",reminderMinutes:str="",canTransfer:bool=false
 }
 
 fn stamp(raw: str) -> Option<i64> {
@@ -792,11 +795,13 @@ fn event_row(e: Event, email: str) -> Option<CalendarRow> {
         guests:std.text.join(guests,", "),organizer:e.organizer.email.clone(),
         canEdit:can_edit(e,email),canReply:can_reply(e,email),canManageGuests:can_manage_guests(e,email),guestRows,
         canDelete:can_delete(e),hasOtherGuests:has_other_guests(e,email),
+        canTransfer:!e.locked && e.status!="cancelled" && (e.eventType.is_empty() || e.eventType=="default") && e.organizer.r#self,
         endMs:if all {.None} else {stamp(e.end.dateTime)},reminderMode,reminderMinutes})
 }
 
 fn calendar_row(e: Event, source: CalendarSourceInfo) -> Option<CalendarRow> {
     let .Some(row)=event_row(e,source.account) else {return .None}
+    if !source.writable {row.canTransfer=false}
     if source.primary {return .Some(row)}
     row.sourceId="gcal:${escape(lower(source.account))}:${escape(e.id)}:${escape(e.etag)}:${escape(source.id)}"
     row.calendar="${source.name} · ${source.account}"
@@ -859,7 +864,7 @@ struct ReminderSetting {mode:str,minutes:i64=0}
 @derive(std.Json)
 struct Job {
     operation:str, account:str="", eventId:str="", etag:str="", uid:str="", organizer:str="",
-    calendarId:str="",
+    calendarId:str="",destination:str="",
     guests:Vec<str>=[], notify:Option<bool>=.None, answer:str="", from:str="", to:str="",
     details:Option<EventDetails>=.None,updateGuests:bool=true,recurrence:Option<Recurrence>=.None,
     reminder:Option<ReminderSetting>=.None,invitation:Option<InviteImport>=.None
@@ -1208,6 +1213,28 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
         let .Some(row)=calendar_row(master,source) else {return JobResult {error:"The series is unavailable."}}
         return JobResult {ok:true,rows:[row]}
     }
+    if job.operation=="move" {
+        if !source.writable || e.locked || e.status=="cancelled" || (!e.eventType.is_empty() && e.eventType!="default") ||
+            !e.organizer.r#self || !e.recurringEventId.is_empty() {
+            return JobResult {error:"Only ordinary events you organize can change calendars. Open the entire series first."}
+        }
+        let .Some(destination)=writable_calendar(store,job.destination) else {
+            return JobResult {error:"The destination calendar is unavailable or read-only."}
+        }
+        if job.destination.is_empty() || destination.id==source.id {return JobResult {error:"Choose a different calendar."}}
+        let url="${base}/${escape(job.eventId)}/move?destination=${escape(destination.id)}&sendUpdates=none"
+        let .Some(result)=http("POST",url,store.access_token,"",false,job.etag) else {
+            return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}
+        }
+        if result.status==412 {return JobResult {error:"Event changed. Refresh before moving."}}
+        if result.status>=500 {return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}}
+        if result.status<200 || result.status>=300 {return JobResult {error:"Calendar refused the transfer."}}
+        let moved=try {std.json.decode<Event>(result.body)?} catch {_=>return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}}
+        if moved.iCalUID!=e.iCalUID || !safe_id(moved.id) || !safe_etag(moved.etag) {
+            return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}
+        }
+        return JobResult {ok:true}
+    }
     if job.operation=="delete" {
         if !can_delete(e) {return JobResult {error:"This event cannot be deleted."}}
         let .Some(notify)=job.notify else {return JobResult {error:"Choose whether to notify guests."}}
@@ -1522,7 +1549,8 @@ fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,st
             }
         }
         let .Some(path)=app_path("gcal-calendars.json") else {return JobResult {error:"Calendar source cache is unavailable."}}
-        if !write_private_json(path,std.json.encode(CalendarSourceCache {sources:all})) {return JobResult {error:"Cannot save Google calendar sources."}}
+        let raw=std.json.encode(CalendarSourceCache {sources:all})
+        if raw.len()>2097152 || !write_private_json(path,raw) {return JobResult {error:"Cannot save Google calendar sources."}}
         return JobResult {ok:true,rows}
     }
     if job.operation=="import-invite" {
@@ -1531,7 +1559,7 @@ fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,st
         let .Some(invitation)=job.invitation else {return JobResult {error:"Invalid invitation."}}
         return import_invitation(store,invitation,source.id)
     }
-    if job.operation=="create" || job.operation=="patch" || job.operation=="respond" || job.operation=="delete" || job.operation=="series" {
+    if job.operation=="create" || job.operation=="patch" || job.operation=="respond" || job.operation=="delete" || job.operation=="series" || job.operation=="move" {
         let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
         let .Some(source)=writable_calendar(store,job.calendarId) else {return JobResult {error:"The calendar is unavailable or read-only."}}
         if job.operation=="create" {return create_event(store,job,source)}
@@ -1558,7 +1586,7 @@ fn run_job(dir: str, token: str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys
         execute(dir,job)
     } else {JobResult {error:"Google Calendar storage is busy. Refresh before retrying."}}
     if out.ok && (job.operation=="create" || job.operation=="patch" || job.operation=="delete" ||
-        job.operation=="respond" || job.operation=="import-invite") {
+        job.operation=="respond" || job.operation=="import-invite" || job.operation=="move") {
         if app_path("google-reminder-events.json") is .Some(path) {let _=try {std.sys.Fs.remove(path)?;true} catch { _ => false }}
     }
     let written=try {std.sys.Fs.write_atomic(result,std.bytes.of_str(std.json.encode(out)))?;true} catch { _ => false }

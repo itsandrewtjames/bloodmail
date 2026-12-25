@@ -7,7 +7,7 @@ struct RecipientEditors {
 
 enum RecipientMsg {
     Text(u64,str,u64), Edit(u64,ui.FieldChange), Commit(u64), Remove(u64,u64),
-    Backspace(u64), Focus(u64,i64), Choose(u64,u64)
+    Backspace(u64), Focus(u64,i64), Choose(u64,u64), Step(u64,i64), Dismiss(u64)
 }
 
 fn recipient_slot(field: u64) -> Option<u64> {
@@ -25,7 +25,9 @@ fn recipient_chips_field_load(mut s: State, field: u64) {
     let .Some(slot)=recipient_slot(field) else {return}
     if field>=s.fields.len() {return}
     recipient_chips_ensure(mut s)
-    let parsed=recipient_tokens(recipient_tokens_commit(s.fields[field].value))
+    let parsed=recipient_tokens(s.fields[field].value)
+    let pending=parsed.pending.trim().clone()
+    if !pending.is_empty() {parsed.done.push(recipient_token(pending))}
     s.recipient_editors.done[slot]=move parsed.done
     s.recipient_editors.inputs[slot].set("")
 }
@@ -73,7 +75,7 @@ fn recipient_chips_handle(mut s: State, move action: RecipientMsg, move cmds: ui
             let _=s.recipient_editors.inputs[slot].apply_change(change)
             if previous!=s.recipient_editors.inputs[slot].value {
                 let parsed=recipient_tokens(s.recipient_editors.inputs[slot].value)
-                if !parsed.done.is_empty() {
+                if parsed.separated {
                     for token in parsed.done {s.recipient_editors.done[slot].push(token.clone())}
                     s.recipient_editors.inputs[slot].set(parsed.pending)
                 }
@@ -134,6 +136,13 @@ fn recipient_chips_handle(mut s: State, move action: RecipientMsg, move cmds: ui
                 recipient_chips_focus(mut cmds,field,-1)
             }
         }
+        .Step(field,delta) => {
+            if s.destination==field && !s.suggestions.is_empty() {
+                let count=s.suggestions.len().to_i64()
+                s.suggestion=((s.suggestion.to_i64()+delta+count)%count).to_u64()
+            }
+        }
+        .Dismiss(field) => {if s.destination==field {s.suggestions=[]}}
     }
     move cmds
 }
@@ -181,8 +190,9 @@ fn recipient_chips_view(s: State, mut v: ui.View<Msg>, field: u64, style: ui.Sty
     }
     if s.destination==field && !s.suggestions.is_empty() {
         v.on_key(.Enter,ui.Mods {},.Recipient(.Choose(field,s.suggestion)))
-        v.on_key(.Down,ui.Mods {},.Suggest(1))
-        v.on_key(.Up,ui.Mods {},.Suggest(-1))
+        v.on_key(.Down,ui.Mods {},.Recipient(.Step(field,1)))
+        v.on_key(.Up,ui.Mods {},.Recipient(.Step(field,-1)))
+        v.on_key(.Escape,ui.Mods {},.Recipient(.Dismiss(field)))
     } else {v.on_key(.Enter,ui.Mods {},.Recipient(.Commit(field)))}
     if !pending.is_empty() && compose_address(pending) is .None && (pending.contains("@") || pending.contains("<")) {
         v.text_box("invalid-${field}","${title} contains an incomplete or invalid address.",.Fill,.Hug,invalid)

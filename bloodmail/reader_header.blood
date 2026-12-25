@@ -45,12 +45,23 @@ fn copy_header(mut s:State,key:str,kind:str) needs {ui.WindowHost} {
 }
 
 fn message_header(s:State,mut v:ui.View<Msg>,item:Letter,label:ui.StyleId,detail:ui.StyleId,btn:ui.StyleId,width:f32) {
-    v.row("identity",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
-        let from_style=message_ink(mut v,item.sender,s.theme.accent,14.0,true,resolve_body_rtl(item.sender,s.direction),label)
-        v.text_box("from",item.sender,.Fill,.Hug,from_style)
+    let p=s.theme
+    let circle=v.style(ui.Style {bg:.Some(blend(p.bg,p.accent,0.18)),radius:19.0})
+    let avatar=v.style(ui.Style {color:.Some(p.accent),text_align:.Some(.Center),
+        font:ui.Font.sized(13.0,ui.FACE_SEMIBOLD)})
+    v.row("identity",ui.Box {w:.Fill,align:.Center,gap:11.0}) {mut v =>
+        if width>=380.0 {
+            v.col("avatar",ui.Box {w:.Fixed {pt:38.0},h:.Fixed {pt:38.0},style:circle,pad:ui.Insets.xy(0.0,10.0)}) {mut v =>
+                v.text_box("initials",message_initials(item.sender),.Fill,.Hug,avatar)
+            }
+        }
+        v.col("author",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+            let from_style=message_ink(mut v,item.sender,p.text,15.0,true,resolve_body_rtl(item.sender,s.direction),label)
+            v.text_box("from",item.sender,.Fill,.Hug,from_style)
+            v.text_box("date","${item.date}    ·    ${account_title(s,item.account)}",.Fill,.Hug,detail)
+        }
         v.button_box("details",if s.header_details {"Hide details"} else {"Details"},.Hug,.Hug,btn,.HeaderDetails)
     }
-    v.text_box("date","${item.date}    ·    ${account_title(s,item.account)}",.Fill,.Hug,detail)
     if !s.header_details {
         let summary=header_summary(item)
         if !summary.is_empty() {v.text_box("recipients",clipped(summary,if width<400.0 {40u64} else {76u64}),.Fill,.Hug,detail)}
@@ -71,4 +82,35 @@ test "folded recipients show names while message details preserve full values" {
     assert header_summary(m)=="To: Chen, Maya, Lee    ·    Cc: team@example.test"
     assert header_value(m,"To")==m.recipient
     assert header_value(m,"Bcc").is_empty() && header_value(m,"Other").is_empty()
+}
+
+fn list_sender(m:Letter) -> str {
+    if m.folder=="Drafts" || m.folder=="Sent" {
+        if m.recipient.trim().is_empty() {return "No recipient"}
+        return "To  ${m.recipient}"
+    }
+    let display=contact_name_from_header(m.sender)
+    if !display.is_empty() {return display}
+    if m.sender.trim().is_empty() {return "Unknown sender"}
+    m.sender.clone()
+}
+
+fn message_initials(sender:str) -> str {
+    let display=contact_name_from_header(sender)
+    let name=if display.is_empty() {sender.split("@")[0].trim().clone()} else {display.clone()}
+    let words=name.replace("<","").replace(">","").trim().split(" ")
+    if words.is_empty() || words[0].is_empty() {return "?"}
+    let first=words[0]
+    let last=words[words.len()-1]
+    let result=first[0..first.next_grapheme(0)].clone()
+    if words.len()>1 && !last.is_empty() {result.push(last[0..last.next_grapheme(0)])}
+    std.text.ascii_upper_str(result)
+}
+
+test "inbox and reader identity labels handle display names, addresses and missing senders" {
+    let m=Letter {id:"a",sender:"Maya Chen <maya@example.org>",body:"",subject:""}
+    assert list_sender(m)=="Maya Chen" && message_initials(m.sender)=="MC"
+    assert message_initials("m@example.org")=="M"
+    assert message_initials("")=="?"
+    assert message_initials("李 明")=="李明"
 }

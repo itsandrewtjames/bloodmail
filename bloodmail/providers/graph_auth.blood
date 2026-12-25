@@ -1,6 +1,6 @@
 namespace bloodmail_provider
 
-struct GraphAuth { client: str, account: str, outlook:bool = false, profile: str = "", graph_consent:bool = false }
+struct GraphAuth { client: str, account: str, outlook:bool = false, profile: str = "", tenant:str = "", graph_consent:bool = false, calendar_consent:bool = false }
 
 @derive(std.Json)
 struct DeviceGrant {
@@ -43,6 +43,26 @@ fn client_guid(value: str) -> bool {
     true
 }
 
+fn ms_tenant_valid(value:str) -> bool {
+    if client_guid(value) {return true}
+    if value.len()>253 || !value.contains(".") {return false}
+    for label in value.split(".") {
+        if label.is_empty() || label.len()>63 || label.starts_with("-") || label.ends_with("-") {return false}
+        for i in 0..label.len() {
+            let c=label.byte(i)
+            if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45) {return false}
+        }
+    }
+    true
+}
+
+fn microsoft_configured_tenant(provider:str) -> Option<str> needs {std.sys.Env} {
+    let value=std.sys.Env.var("BLOODMAIL_${provider}_TENANT") ?? ""
+    if value.is_empty() {return .Some("")}
+    if !ms_tenant_valid(value) {return .None}
+    .Some(ascii_lower(value))
+}
+
 fn microsoft_profile(provider: str) -> Option<str> needs { std.sys.Env } {
     let .Some(profile) = std.sys.Env.var("BLOODMAIL_MS_PROFILE") else { return .Some("") }
     let prefix = "${provider}:"
@@ -61,7 +81,8 @@ fn graph_auth() -> Option<GraphAuth> needs { std.sys.Env } {
     let account = std.sys.Env.var("BLOODMAIL_GRAPH_ACCOUNT") ?? ""
     if !client_guid(client) || !valid_address(account) { return .None }
     let .Some(profile) = microsoft_profile("graph") else { return .None }
-    .Some(GraphAuth { client: ascii_lower(client), account: ascii_lower(account), profile: profile })
+    let .Some(tenant)=microsoft_configured_tenant("GRAPH") else {return .None}
+    .Some(GraphAuth { client: ascii_lower(client), account: ascii_lower(account), profile: profile,tenant:tenant })
 }
 
 fn keyring_command(action: str, auth: GraphAuth) -> std.sys.Command {
@@ -73,9 +94,15 @@ fn keyring_command(action: str, auth: GraphAuth) -> std.sys.Command {
     let provider=if auth.outlook {"outlook"} else {"graph"}
     // Secret Service matches subsets, so the base lookup must not match a named profile.
     let provider=if auth.graph_consent && auth.outlook {"outlook-graph"} else {provider}
-    let scope=if auth.profile.is_empty() {provider.clone()} else {"${provider}-profile"}
+    let provider=if auth.calendar_consent {if auth.outlook {"outlook-calendar"} else {"graph-calendar"}} else {provider}
+    let key_space=if auth.tenant.is_empty() {provider.clone()} else {"${provider}-tenant"}
+    let scope=if auth.profile.is_empty() {key_space.clone()} else {"${key_space}-profile"}
     for arg in ["application", "bloodmail", "${scope}-client", auth.client.clone(), "${scope}-account", auth.account.clone()] {
         std.sys.arg(mut cmd, arg.clone())
+    }
+    if !auth.tenant.is_empty() {
+        std.sys.arg(mut cmd, "${provider}-tenant-id")
+        std.sys.arg(mut cmd, auth.tenant.clone())
     }
     if !auth.profile.is_empty() {
         std.sys.arg(mut cmd, "${provider}-profile")
@@ -108,16 +135,25 @@ fn keyring_store(auth: GraphAuth, token: str) -> bool needs { std.sys.Env, std.s
     wrote && !out.timed_out && (out.status is .Code { code: 0 })
 }
 
-fn oauth_post(auth:GraphAuth, endpoint: str, body: str) -> Option<HttpResult> needs { std.sys.Env, std.sys.Process } {
-    let tenant=if auth.outlook {
+fn microsoft_tenant(auth:GraphAuth) -> str needs {std.sys.Env} {
+    if !auth.tenant.is_empty() {return auth.tenant.clone()}
+    if auth.outlook {
         if std.sys.Env.var("BLOODMAIL_OUTLOOK_WORK")==.Some("1") {"organizations"} else {"consumers"}
     } else {"common"}
+}
+
+fn oauth_post_tenant(tenant:str, endpoint:str, body:str) -> Option<HttpResult> needs {std.sys.Env,std.sys.Process} {
+    if tenant!="common" && tenant!="organizations" && tenant!="consumers" && !ms_tenant_valid(tenant) {return .None}
     let url = if endpoint == "device" {
         "https://login.microsoftonline.com/${tenant}/oauth2/v2.0/devicecode"
     } else if endpoint == "token" {
         "https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token"
     } else { return .None }
     transport("POST", url, "", body, "", true, "", "")
+}
+
+fn oauth_post(auth:GraphAuth, endpoint:str, body:str) -> Option<HttpResult> needs {std.sys.Env,std.sys.Process} {
+    oauth_post_tenant(microsoft_tenant(auth),endpoint,body)
 }
 
 fn oauth_reply(body: str) -> Option<OAuthReply> {
@@ -130,10 +166,21 @@ fn oauth_scope(outlook:bool) -> str {
 }
 
 fn auth_scope(auth:GraphAuth) -> str {
+    if auth.calendar_consent {return graph_escape("openid profile email offline_access https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/User.Read")}
     if auth.outlook && auth.graph_consent {
         return graph_escape("openid profile email offline_access https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/User.Read")
     }
     oauth_scope(auth.outlook)
+}
+
+fn microsoft_calendar_scopes(scope:str) -> bool {
+    let calendar=false
+    let user=false
+    for item in scope.split(" ") {
+        if item=="Calendars.ReadWrite" || item=="https://graph.microsoft.com/Calendars.ReadWrite" {calendar=true}
+        if item=="User.Read" || item=="https://graph.microsoft.com/User.Read" {user=true}
+    }
+    calendar && user
 }
 
 fn outlook_graph_scopes(scope:str) -> bool {
@@ -173,6 +220,7 @@ fn microsoft_refresh(auth:GraphAuth) -> Option<str> needs {std.sys.Env,std.sys.P
     let .Some(reply) = oauth_reply(result.body) else { return .None }
     let .Some(access) = reply.access_token else { return .None }
     if !safe_token(access) { return .None }
+    if auth.calendar_consent && (!microsoft_calendar_scopes(reply.scope ?? "") || !graph_identity_matches(access,auth.account)) {return .None}
     if reply.refresh_token is .Some(rotated) {
         if !keyring_store(auth, rotated) { return .None }
     }
@@ -180,7 +228,36 @@ fn microsoft_refresh(auth:GraphAuth) -> Option<str> needs {std.sys.Env,std.sys.P
     .Some(access)
 }
 
-fn graph_login() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+fn ms_attempt_file() -> Option<str> needs {std.sys.Env} {
+    let .Some(path)=std.sys.Env.var("BLOODMAIL_MS_ATTEMPT") else {return .None}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !dir.starts_with("/") {return .None}
+    let prefix=std.path.join(dir,"job-")
+    if !path.starts_with(prefix) || !path.ends_with(".attempt") || path.len()!=prefix.len()+19+8 {return .None}
+    for i in prefix.len()..prefix.len()+19 {
+        let c=path.byte(i)
+        if c<48 || c>57 {return .None}
+    }
+    .Some(path)
+}
+
+fn ms_attempt_active() -> bool needs {std.sys.Env,std.sys.Fs} {
+    if std.sys.Env.var("BLOODMAIL_MS_ATTEMPT").is_none() {return true}
+    let .Some(path)=ms_attempt_file() else {return false}
+    try {
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,16)?
+        bytes.to_str()?=="pending"
+    } catch {_=>false}
+}
+
+fn ms_attempt_claim() -> bool needs {std.sys.Env,std.sys.Fs} {
+    if std.sys.Env.var("BLOODMAIL_MS_ATTEMPT").is_none() {return true}
+    if !ms_attempt_active() {return false}
+    let .Some(path)=ms_attempt_file() else {return false}
+    try {std.sys.Fs.remove(path)?;true} catch {_=>false}
+}
+
+fn graph_login() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let .Some(auth) = graph_auth() else {
         std.sys.Stdio.eprintln("Set a Graph client GUID and account address before signing in.")
         return 2
@@ -188,10 +265,12 @@ fn graph_login() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.
     microsoft_login(auth)
 }
 
-fn microsoft_login(auth:GraphAuth) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock} {
+fn microsoft_login(auth:GraphAuth) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock} {
+    if !ms_attempt_active() {return 4}
     let body = std.text.join(["client_id=", auth.client.clone(), "&scope=", auth_scope(auth)], "")
     let .Some(result) = oauth_post(auth, "device", body) else { return failed() }
     if result.status < 200 || result.status >= 300 { return failed() }
+    if !ms_attempt_active() {return 4}
     let device = try { std.json.decode<DeviceGrant>(result.body)? } catch { _ => return failed() }
     if !safe_token(device.device_code) || !safe_token(device.user_code) || device.user_code.len() > 64 ||
         device.expires_in == 0 || device.expires_in > 3600 || device.interval == 0 || device.interval > 60 ||
@@ -207,35 +286,17 @@ fn microsoft_login(auth:GraphAuth) -> u8 needs {std.sys.Env,std.sys.Process,std.
     ], "")
     for _ in 0..3600 {
         if std.time.wall_ns() - started >= device.expires_in.to_i64() * 1000000000 { break }
-        std.time.sleep(std.time.Duration { ns: interval.to_i64() * 1000000000 })
+        for _ in 0..interval {
+            if !ms_attempt_active() {return 4}
+            std.time.sleep(std.time.Duration {ns:1000000000})
+            if std.time.wall_ns()-started >= device.expires_in.to_i64()*1000000000 {break}
+        }
+        if !ms_attempt_active() {return 4}
         if std.time.wall_ns() - started >= device.expires_in.to_i64() * 1000000000 { break }
         let .Some(response) = oauth_post(auth, "token", poll_body) else { return failed() }
         let .Some(reply) = oauth_reply(response.body) else { return failed() }
         if response.status >= 200 && response.status < 300 {
-            let .Some(access) = reply.access_token else { return failed() }
-            let .Some(refresh) = reply.refresh_token else { return failed() }
-            if !safe_token(access) || !safe_token(refresh) { return failed() }
-            if auth.outlook && auth.graph_consent {
-                if !outlook_graph_scopes(reply.scope ?? "") || !graph_identity_matches(access,auth.account) {
-                    std.sys.Stdio.eprintln("Graph permission or Outlook account verification failed.")
-                    return 4
-                }
-            } else if auth.outlook {
-                if outlook_mail(auth,access,["mailboxes"],"").is_none() {
-                    std.sys.Stdio.eprintln("Outlook mailbox verification failed.")
-                    return 4
-                }
-            } else {
-                if !graph_identity_matches(access,auth.account) {
-                    std.sys.Stdio.eprintln("The signed-in Graph account does not match the configured address.")
-                    return 4
-                }
-            }
-            if !keyring_store(auth, refresh) {
-                std.sys.Stdio.eprintln("Could not save the Microsoft sign-in to the system keyring.")
-                return 4
-            }
-            return emit("{\"signedIn\":true}")
+            return microsoft_finish(auth,reply)
         }
         let error = reply.error ?? ""
         if error != "authorization_pending" && error != "slow_down" { return failed() }
@@ -246,6 +307,40 @@ fn microsoft_login(auth:GraphAuth) -> u8 needs {std.sys.Env,std.sys.Process,std.
     }
     std.sys.Stdio.eprintln("Microsoft sign-in expired.")
     4
+}
+
+fn microsoft_finish(auth:GraphAuth,reply:OAuthReply) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    if !ms_attempt_active() {return 4}
+    let .Some(access) = reply.access_token else { return failed() }
+    let .Some(refresh) = reply.refresh_token else { return failed() }
+    if !safe_token(access) || !safe_token(refresh) { return failed() }
+    if auth.calendar_consent {
+        if !microsoft_calendar_scopes(reply.scope ?? "") || !graph_identity_matches(access,auth.account) {
+            std.sys.Stdio.eprintln("Calendar permission or Microsoft account verification failed.")
+            return 4
+        }
+    } else if auth.outlook && auth.graph_consent {
+        if !outlook_graph_scopes(reply.scope ?? "") || !graph_identity_matches(access,auth.account) {
+            std.sys.Stdio.eprintln("Graph permission or Outlook account verification failed.")
+            return 4
+        }
+    } else if auth.outlook {
+        if outlook_mail(auth,access,["mailboxes"],"").is_none() {
+            std.sys.Stdio.eprintln("Outlook mailbox verification failed.")
+            return 4
+        }
+    } else {
+        if !graph_identity_matches(access,auth.account) {
+            std.sys.Stdio.eprintln("The signed-in Graph account does not match the configured address.")
+            return 4
+        }
+    }
+    if !ms_attempt_claim() {return 4}
+    if !keyring_store(auth, refresh) {
+        std.sys.Stdio.eprintln("Could not save the Microsoft sign-in to the system keyring.")
+        return 4
+    }
+    return emit("{\"signedIn\":true}")
 }
 
 fn graph_logout() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {

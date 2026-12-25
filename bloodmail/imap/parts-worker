@@ -53,14 +53,18 @@ def forward_parts(data):
     result, seen = [], set()
     for index, item in enumerate(items):
         part, name, mime, size = (item[key] for key in ("part", "name", "contentType", "size"))
+        cid = item.get("contentId", "")
         if (not isinstance(part, str) or not part or len(part) > 4096 or
                 any(ord(c) < 32 or ord(c) == 127 for c in part) or part in seen or
                 not isinstance(name, str) or not isinstance(mime, str) or
-                type(size) is not int or size < 0):
+                type(size) is not int or not 0 <= size <= 2**53 or
+                not isinstance(cid, str) or len(cid) > 255 or
+                any(ord(c) <= 32 or ord(c) >= 127 or c in "\\\"'< >" for c in cid)):
             raise ValueError("Invalid attachment metadata.")
         seen.add(part)
         result.append({"part": part, "name": safe_filename(name, index),
-                       "contentType": mime[:128], "size": size})
+                       "contentType": mime[:128], "size": size,
+                       **({"contentId": cid} if cid else {})})
     return result
 
 
@@ -75,7 +79,7 @@ def forward_request(base):
 
 def hydrate(base, token, identity, env):
     request = forward_request(base)
-    selected = request["attachments"]
+    selected = forward_parts(request)
     if not isinstance(selected, list) or not 1 <= len(selected) <= MAX_FORWARD_FILES:
         raise ValueError("Invalid forwarding selection.")
     current = forward_parts(run("parts", identity, env=env, timeout=25))
@@ -89,7 +93,10 @@ def hydrate(base, token, identity, env):
         total += item["size"]
     if total > MAX_FORWARD_BYTES:
         raise ValueError("Attachments exceed the size limit.")
-    stage = base.parent / ("forward-" + token)
+    return hydrate_parts(base.parent / ("forward-" + token), identity, env, selected)
+
+
+def hydrate_parts(stage, identity, env, selected):
     stage.mkdir(mode=0o700)
     try:
         paths, sizes, actual = [], [], 0
@@ -103,6 +110,8 @@ def hydrate(base, token, identity, env):
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("Invalid attachment.")
+                if info.st_size != item["size"]:
+                    raise ValueError("Attachment size changed.")
                 actual += info.st_size
                 sizes.append(info.st_size)
                 if actual > MAX_FORWARD_BYTES:
@@ -114,6 +123,17 @@ def hydrate(base, token, identity, env):
     except BaseException:
         shutil.rmtree(stage)
         raise
+
+
+def draft_fetch(base, token, identity, env):
+    raw = run("parts", identity, env=env, timeout=25)
+    selected = forward_parts(raw)
+    if not 1 <= len(selected) <= MAX_FORWARD_FILES or sum(p["size"] for p in selected) > MAX_FORWARD_BYTES:
+        raise ValueError("Draft attachments exceed the limit.")
+    for original, item in zip(raw["attachments"], selected):
+        if item.get("contentId") or original["name"] != item["name"]:
+            raise ValueError("Draft attachment cannot be preserved.")
+    return hydrate_parts(base.parent / ("draftfiles-" + token), identity, env, selected)
 
 
 def preview_kind(item):
@@ -192,6 +212,8 @@ def main():
             result = {"attachments": forward_parts(run("parts", identity, env=env, timeout=25))}
         elif operation == "forward-fetch":
             result = hydrate(base, token, identity, env)
+        elif operation == "draft-fetch":
+            result = draft_fetch(base, token, identity, env)
         elif operation == "preview":
             result = preview(base, identity, env)
         else:

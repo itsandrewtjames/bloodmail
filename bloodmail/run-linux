@@ -47,17 +47,18 @@ case ${1:-} in
           export BLOODMAIL_MS_PROFILE=$1
       fi
       profile="$dir/$1.profile"
-      if [[ ${2:-} == login && -n ${BLOODMAIL_LOGIN_PROFILE:-} ]]; then profile=$BLOODMAIL_LOGIN_PROFILE; fi
+      if [[ ( ${2:-} == login || ${2:-} == browser-login ) && -n ${BLOODMAIL_LOGIN_PROFILE:-} ]]; then profile=$BLOODMAIL_LOGIN_PROFILE; fi
       if [[ -n ${BLOODMAIL_MS_PROFILE:-} ]]; then [[ -s $profile && ! -L $profile ]] || exit 2; fi
       if [[ -s $profile ]]; then
-          if jq -e '.disabled==true' "$profile" >/dev/null && [[ ${2:-} != login ]]; then exit 2; fi
+          if jq -e '.disabled==true' "$profile" >/dev/null && [[ ${2:-} != login && ${2:-} != browser-login ]]; then exit 2; fi
           client=$(jq -er .client "$profile")
           address=$(jq -er .account "$profile")
+          tenant=$(jq -er '(.tenant // "") | select(type=="string" and (test("[[:cntrl:]]")|not))' "$profile")
           if [[ $kind == graph ]]; then
-              export BLOODMAIL_GRAPH_CLIENT_ID=$client BLOODMAIL_GRAPH_ACCOUNT=$address
+              export BLOODMAIL_GRAPH_TENANT=$tenant BLOODMAIL_GRAPH_CLIENT_ID=$client BLOODMAIL_GRAPH_ACCOUNT=$address
               unset BLOODMAIL_GRAPH_TOKEN
           else
-              export BLOODMAIL_OUTLOOK_CLIENT_ID=$client BLOODMAIL_OUTLOOK_ACCOUNT=$address
+              export BLOODMAIL_OUTLOOK_TENANT=$tenant BLOODMAIL_OUTLOOK_CLIENT_ID=$client BLOODMAIL_OUTLOOK_ACCOUNT=$address
               export BLOODMAIL_OUTLOOK_WORK=0 BLOODMAIL_OUTLOOK_GRAPH=0
               if jq -e '.graph==true' "$profile" >/dev/null; then
                   jq -e '.work==true' "$profile" >/dev/null || exit 2
@@ -134,7 +135,7 @@ jq -e --arg account "$account" --slurpfile fresh "$stage/new" '
    else "" end) as $scope |
   .messages as $prior |
   INDEX($prior[] | select(.account==$account); .id) as $existing |
-  [$fresh[0].messages[] | del(.localFiles,.localEdits,.sendToken,.sendDue,.localFolder,.localStar,.localRead,.readUntil,.starUntil,.due) | .account=$account |
+  [$fresh[0].messages[] | del(.localFiles,.draftOriginalFiles,.draftRevision,.localEdits,.sendToken,.sendDue,.localFolder,.localStar,.localRead,.readUntil,.starUntil,.due) | .account=$account |
     if (.date|test("^[0-9]{13}$")) then .date=(.date|tonumber / 1000|strflocaltime("%Y-%m-%d %H:%M")) else . end |
     . as $m | $existing[.id] as $old |
     if $old.localEdits or (($old.sendToken//"")!="") then $old else

@@ -6,6 +6,12 @@ struct SenderAlias {
 }
 
 struct SenderChoice {
+    route:Option<ReplyRoute>=.None
+    saveAfterLookup:bool=false
+    failed:bool=false
+    chosen:bool=false
+    missing:bool=false
+    replyEdited:bool=false
     alias:str=""
     reply:ui.TextField=ui.TextField {}
     aliases:Vec<SenderAlias> = []
@@ -35,12 +41,14 @@ fn sender_action(mut s:State,move action:SenderAction) needs {std.sys.Fs,std.sys
             if i<s.sender.aliases.len() {
                 let choice=s.sender.aliases[i].clone()
                 s.sender.alias=if choice.isPrimary && !is_jmap(s.source) {""} else {choice.email.clone()}
+                s.sender.chosen=true
+                s.sender.missing=false
                 s.sender.reply.set(choice.replyToAddress)
                 s.dirty=true
                 s.notice=""
             }
         }
-        .Reply(c) => {let _=s.sender.reply.apply_change(c);s.dirty=true}
+        .Reply(c) => {s.sender.replyEdited=true;let _=s.sender.reply.apply_change(c);s.dirty=true}
         .Done => {
             if !sender_valid(s) {s.notice="Use a single email address for replies.";return}
             s.panel="Compose";s.notice=""
@@ -49,16 +57,15 @@ fn sender_action(mut s:State,move action:SenderAction) needs {std.sys.Fs,std.sys
 }
 
 fn finish_senders(mut s:State,ready:str,ok:bool) needs {std.sys.Fs} {
-    if s.source!=s.job_account || s.panel!="Sender" {return}
-    s.notice="Could not load aliases. Check your mailbox permissions."
-    if !ok {return}
-    let values=try {
+    let values=if ok {try {
         let data=std.sys.Fs.read_regular_bounded_nofollow(ready,262144)?
         std.json.decode<Vec<SenderAlias>>(data.to_str()?)?
-    } catch { _ => return }
-    s.known_senders.insert(s.source.clone(),values.clone())
-    s.sender.aliases=values.clone()
-    s.notice=if values.is_empty() {"No verified addresses found."} else {""}
+    } catch { _ => Vec.new<SenderAlias>() }} else {Vec.new<SenderAlias>()}
+    if !values.is_empty() {s.known_senders.insert(s.job_account.clone(),values.clone())}
+    if s.source!=s.job_account {return}
+    if values.is_empty() && !s.sender.aliases.is_empty() {s.notice="Could not refresh sender addresses.";return}
+    resolve_sender(mut s,values)
+    if s.panel=="Sender" {s.notice=if s.sender.failed {"Could not load verified addresses."} else {""}}
 }
 
 fn senders_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
@@ -91,6 +98,7 @@ fn prepare_reply(mut s:State,m:Letter,all:bool) {
     let aliases=s.known_senders.get_cloned(m.account) ?? []
     for a in aliases {own.push(a.email.clone())}
     let fields=compose_reply_fields(m,own,all)
+    if aliases.is_empty() && sender_lookup_required(s) {s.sender.route=.Some(route_from(m,all,fields))}
     s.fields[0].set(fields.to)
     s.fields[3].set(fields.cc)
     if compose_preferred_sender(aliases,m) is .Some(choice) {

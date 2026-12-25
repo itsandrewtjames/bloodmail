@@ -40,3 +40,40 @@ test "the first-run chooser leaves demo, offline and saved mailboxes alone" {
     s.window_id="draft"
     assert !first_run(s)
 }
+
+// Only probe executables. Opening a setup dialog must never prompt for credentials.
+fn setup_tools(panel:str) -> str needs {std.sys.Process} {
+    let check=match panel {
+        "Connect HEY" => "command -v hey >/dev/null || echo hey"
+        "Connect IMAP" | "Connect JMAP" => "if ! command -v secret-tool >/dev/null; then echo keyring; elif ! command -v pinentry-qt >/dev/null && ! command -v pinentry-gnome3 >/dev/null; then echo pinentry; fi"
+        "Connect Microsoft" | "Connect Outlook" => "command -v secret-tool >/dev/null || echo keyring"
+        "Connect Gmail" => "command -v xdg-open >/dev/null || echo browser"
+        _ => return ""
+    }
+    let cmd=std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd,"-c")
+    std.sys.arg(mut cmd,check)
+    std.sys.timeout(mut cmd,500000000u64)
+    try {
+        let result=std.sys.Process.run(cmd)?
+        setup_hint(result.stdout.trim())
+    } catch {_=>""}
+}
+
+fn setup_hint(tool:str) -> str {
+    match tool {
+        "hey" => "Install the official HEY CLI and reopen this setup to sign in."
+        "keyring" => "Install secret-tool and unlock your system keyring to save credentials."
+        "pinentry" => "Install pinentry-qt or pinentry-gnome3 for the secure password prompt."
+        "browser" => "Install xdg-utils to open Google sign-in in your browser."
+        _ => ""
+    }
+}
+
+test "missing sign-in tools have provider-specific instructions" {
+    assert setup_hint("hey").contains("HEY CLI")
+    assert setup_hint("keyring").contains("secret-tool")
+    assert setup_hint("pinentry").contains("pinentry-qt")
+    assert setup_hint("browser").contains("xdg-utils")
+    assert setup_hint("").is_empty()
+}

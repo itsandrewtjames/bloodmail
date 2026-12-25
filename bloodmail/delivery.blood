@@ -1,14 +1,14 @@
 namespace bloodmail
 
 @derive(std.Json)
-struct Envelope { inlineImages:Vec<SignatureImage> = [], fromAddress:str="", replyTo:str="", htmlBody:str = "", recipient: str, subject: str, body: str, cc: str, bcc: str, threadId: str = "", inReplyTo: str = "", references: str = "", draftId: str = "", attachments: Vec<str> = [] }
+struct Envelope { draftOriginalFiles:Vec<str>=[],draftRevision:str="",inlineImages:Vec<SignatureImage> = [], fromAddress:str="", replyTo:str="", htmlBody:str = "", recipient: str, subject: str, body: str, cc: str, bcc: str, threadId: str = "", inReplyTo: str = "", references: str = "", draftId: str = "", attachments: Vec<str> = [] }
 
 fn cloud_drafts(source:str) -> bool {
     can_send(source)
 }
 
 fn envelope(m:Letter) -> str {
-    std.json.encode(Envelope {inlineImages:m.signatureRich.images.clone(),fromAddress:m.fromAddress.clone(),replyTo:m.replyTo.clone(),htmlBody:m.html.clone(),draftId:m.draftId.clone(),recipient:m.recipient.clone(),subject:m.subject.clone(),body:m.body.clone(),cc:m.cc.clone(),bcc:m.bcc.clone(),threadId:m.thread.clone(),inReplyTo:m.inReplyTo.clone(),references:m.references.clone(),attachments:m.localFiles.clone()})
+    std.json.encode(Envelope {draftOriginalFiles:m.draftOriginalFiles.clone(),draftRevision:if m.draftOriginalFiles.is_empty() {""} else {m.draftRevision.clone()},inlineImages:m.signatureRich.images.clone(),fromAddress:m.fromAddress.clone(),replyTo:m.replyTo.clone(),htmlBody:m.html.clone(),draftId:m.draftId.clone(),recipient:m.recipient.clone(),subject:m.subject.clone(),body:m.body.clone(),cc:m.cc.clone(),bcc:m.bcc.clone(),threadId:m.thread.clone(),inReplyTo:m.inReplyTo.clone(),references:m.references.clone(),attachments:m.localFiles.clone()})
 }
 
 fn can_send(source: str) -> bool {
@@ -18,7 +18,7 @@ fn can_send(source: str) -> bool {
 fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     if s.offline.contains(account) && op!="setup" && op!="login" && op!="logout" {return false}
     let calendar=account=="calendar" && (op=="calendar-enable" || op=="calendar-login" || op=="calendar-logout" || op=="calendar-accounts")
-    if !s.job.is_empty() || (!calendar && !can_send(account) && !(op=="check-release" && account=="application") && !(op=="login" && account=="gmail")) { return false }
+    if !s.job.is_empty() || (!calendar && !(op=="unsubscribe" && account=="public" && !s.accounts.contains("Demo")) && !can_send(account) && !(op=="check-release" && account=="application") && !(op=="login" && account=="gmail")) { return false }
     let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
     let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
     let token = "${std.time.wall_ns()}"
@@ -65,7 +65,7 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(data))?} catch { _ => return false }
     }
     if op=="login" && (is_outlook(account) || is_graph(account)) {
-        let params=MicrosoftProfile {client:s.ms_client.value.trim().clone(),account:s.ms_address.value.trim().clone(),work:s.ms_work}
+        let params=MicrosoftProfile {tenant:if is_graph(account) || s.ms_work {lower(s.ms_tenant.value.trim())} else {""},client:s.ms_client.value.trim().clone(),account:s.ms_address.value.trim().clone(),work:s.ms_work}
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(params)))?} catch { _ => return false }
     }
     if op=="login" && account=="gmail" {
@@ -87,10 +87,17 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
         try { std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(data))? } catch { _ => return false }
     }
     let cmd = std.sys.command("setsid")
-    for arg in ["-f","${root}/worker",token,op.clone(),account.clone()] { std.sys.arg(mut cmd,arg.clone()) }
+    let command=login_method(op,account,s.ms_device)
+    for arg in ["-f","${root}/worker",token,command,account.clone()] { std.sys.arg(mut cmd,arg.clone()) }
+    let attempt=microsoft_profile(account) && (op=="login" || op=="graph-login")
+    if attempt {
+        try {std.sys.Fs.write_atomic("${path}.attempt",std.bytes.of_str("pending"))?} catch { _ => return false }
+        std.sys.arg(mut cmd,"consent")
+    }
     std.sys.timeout(mut cmd,2000000000u64)
     let started = try {let res=std.sys.Process.run(cmd)?; !res.timed_out && (res.status is .Code {code:0})} catch { _ => false }
     if !started {
+        if attempt {try {std.sys.Fs.remove("${path}.attempt")?} catch {_=>{}}}
         try { std.sys.Fs.remove("${path}.request")? } catch { _ => {} }
         return false
     }
@@ -168,6 +175,7 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
         if device {check_device_code(mut s)}
         return
     }
+    if microsoft_login_pending(s) {try {std.sys.Fs.remove("${s.job}.attempt")?} catch {_=>{}}}
     if device {try {std.sys.Fs.remove("${s.job}.code")?} catch { _ => {} }}
     s.job = ""
     if s.job_op=="watch-inbox" {
@@ -193,9 +201,7 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     else if s.job_op=="create-label" {finish_create_label(mut s,ok,ready)}
     else if s.job_op=="send-as" {finish_senders(mut s,ready,ok)}
     else if s.job_op=="logout" {finish_disconnect(mut s,ok,ready)}
-    else if s.job_op=="unsubscribe" {
-        s.notice=if ok {"List accepted the unsubscribe request."} else {"Unsubscribe unconfirmed. Check with the sender before retrying."}
-    }
+    else if s.job_op=="unsubscribe" {finish_unsubscribe(mut s,ok)}
     else if s.job_op=="setup" {finish_setup(mut s,ok)}
     else if s.job_op=="login" {finish_login(mut s,ok)}
     else if s.job_op=="graph-login" || s.job_op=="graph-logout" {
@@ -223,6 +229,13 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
                         s.mail.messages[i].id=receipt.id.clone()
                     }
                     s.mail.messages[i].draftId=receipt.id.clone()
+                    if m.account.starts_with("gmail:") || is_graph(m.account) {
+                        if !receipt.draftRevision.is_empty() {
+                            s.mail.messages[i].id=receipt.draftRevision.clone()
+                        }
+                        s.mail.messages[i].draftRevision=receipt.draftRevision.clone()
+                        s.mail.messages[i].draftOriginalFiles=m.localFiles.clone()
+                    }
                     s.mail.messages[i].localEdits= !m.localFiles.is_empty() || !m.html.is_empty()
                     if persist(mut s,old) {
                         s.notice=if receipt.warning=="older-copy" {"Saved online. The previous draft may still be in Drafts."} else {"Saved online"}
@@ -299,7 +312,7 @@ fn notification_watch_enabled(s:State) -> bool needs {std.sys.Env} {
 }
 
 @derive(std.Json)
-struct DraftReceipt {id:str,saved:bool=false,warning:str=""}
+struct DraftReceipt {id:str,draftRevision:str="",saved:bool=false,warning:str=""}
 
 fn merge_key(m: Letter) -> str {
     if !m.draftId.is_empty() {return "${m.account.len()}:${m.account}draft:${m.draftId}"}
@@ -336,4 +349,13 @@ test "refresh accepts server changes independently of pending local flags" {
     let fresh=Letter {localRead:false,unread:true,starred:true,folder:"Archive",..base.clone()}
     let out=merge_mail(Mailbox {messages:[base]},Mailbox {messages:[fresh]})
     assert out.messages[0].starred && !out.messages[0].unread && out.messages[0].folder=="Archive"
+}
+
+test "draft file guards pair a revision with the original snapshot only" {
+    let plain=Letter {id:"1",sender:"",subject:"",body:"Text",draftId:"draft-1",draftRevision:"1"}
+    let with_files=Letter {draftOriginalFiles:["/tmp/original"],localFiles:["/tmp/replacement"],..plain.clone()}
+    let a=try {std.json.decode<Envelope>(envelope(plain))?} catch {_=>{assert false;return}}
+    let b=try {std.json.decode<Envelope>(envelope(with_files))?} catch {_=>{assert false;return}}
+    assert a.draftRevision.is_empty() && a.draftOriginalFiles.is_empty()
+    assert b.draftRevision=="1" && b.draftOriginalFiles==["/tmp/original"] && b.attachments==["/tmp/replacement"]
 }

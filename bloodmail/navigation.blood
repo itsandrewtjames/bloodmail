@@ -238,3 +238,23 @@ test "range changes keep separate checks and use the clicked endpoint state" {
     row_action(mut s,1,"toggle")
     assert !s.checked.contains(2) && s.checked.len()==2
 }
+
+fn at_mail_root(s:State) -> bool {
+    !s.detached && s.panel.is_empty() && !s.reading && !s.searching && s.query.value.is_empty() && s.checked.is_empty()
+}
+
+test "escape cannot quit a window with a draft, reader, selection or search open" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    assert at_mail_root(s)
+    s.reading=true
+    assert !at_mail_root(s)
+    s.reading=false
+    s.panel="Compose"
+    assert !at_mail_root(s)
+    s.panel=""
+    s.checked=[1]
+    assert !at_mail_root(s)
+    s.checked=[]
+    s.query.set("search")
+    assert !at_mail_root(s)
+}

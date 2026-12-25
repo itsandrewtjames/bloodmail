@@ -9,6 +9,7 @@ python3 cli/test_cli.py
 python3 cli/test_worker_batch.py
 python3 imap/test-sent-filing
 python3 imap/test-drafts
+python3 imap/test-draft-parts
 python3 imap/test-watch-inbox
 python3 imap/test-rsvp
 python3 tests/oauth-port
@@ -18,6 +19,10 @@ python3 gmail/tests/test_search_worker.py
 ./gcal/test-gcal
 ./assistant/test-assistant
 ./providers/test
+python3 providers/test-ms-browser.py
+python3 providers/test-draft-file-edits.py
+python3 providers/test-ms-calendar.py
+python3 test-ms-calendar-worker.py
 python3 providers/test-hey-worker.py
 python3 providers/test-hey-pages.py
 python3 providers/test-watch-inbox.py
@@ -32,6 +37,7 @@ python3 tests/mailto-test.py
 ./desktop/test-default
 ./desktop/notify-test
 ./tests/worker
+./tests/outbox-worker
 ./tests/accounts
 ./tests/profiles
 ./tests/preview-worker
@@ -40,6 +46,7 @@ VERIFY='.messages[0].folder=="Archive" and .messages[1].folder=="Archive" and .m
 VERIFY='.messages[1].folder=="Archive"' ./tests/screen "$out/archive.png" j e
 VERIFY='.messages[0].folder=="Archive" and .messages[1].folder=="Archive" and .messages[7].folder=="Sent"' ./tests/screen "$out/menu-archive.png" x j x actions e
 MODE=375x650 ./tests/screen "$out/menu.png" actions
+DATA=hydrate ./tests/screen "$out/draft-files.png" hydrate-fail hydrate-success
 DATA=mock VERIFY='.messages[0].folder=="Drafts" and .messages[0].body=="" and .messages[0].sendToken==""' ./tests/screen "$out/empty-review.png" empty-review
 VERIFY='.messages[1].folder=="Inbox"' ./tests/screen "$out/undo.png" j e z
 VERIFY='.messages[0].body=="First\nSecond!"' ./tests/screen "$out/save-failure.png" paragraphs save-failure save
@@ -89,6 +96,10 @@ DATA=cloud CLOUD_ACCOUNT=hey VERIFY='.heyLabels[0].name=="Travel" and .messages[
 DATA=rich ./tests/screen "$out/assistant.png" assistant
 VERIFY='.messages[0].includeQuote and (.messages[0].body|contains("> Hi Alex"))' ./tests/screen "$out/reply.png" r save
 VERIFY='(.messages[0].includeQuote|not) and .messages[0].body==""' ./tests/screen "$out/no-quote.png" r quote-off save
+DATA=cloud LATE_ALIAS=1 ./tests/screen "$out/reply-route.png" late-alias
+DATA=cloud LATE_ALIAS=1 ./tests/screen "$out/save-during-lookup.png" save-during-lookup
+VERIFY='.messages[0].recipient=="alex@example.org, bruce@example.org"' ./tests/screen "$out/chip-entry.png" c type:alex@example.org Return type:bruce@example.org Return save
+VERIFY='.messages[0].recipient=="alex@example.org"' ./tests/screen "$out/chip-remove.png" c type:alex@example.org Return type:bruce@example.org Return BackSpace save
 DATA=cloud VERIFY='.messages[0].fromAddress=="writer@example.test" and .messages[0].replyTo=="replies@example.test"' ./tests/screen "$out/sender.png" c sender alias save
 DATA=cloud CLOUD_ACCOUNT=jmap VERIFY='.messages[0].fromAddress=="writer@example.test" and .messages[0].replyTo=="replies@example.test"' ./tests/screen "$out/jmap-sender.png" c sender alias save
 DATA=cloud CLOUD_ACCOUNT=graph ./tests/screen "$out/graph-reply-to.png" c sender
@@ -122,12 +133,17 @@ done
 DATA=mock VERIFY='.messages[0].html=="<div><div>First</div><div><strong>Second</strong></div></div>"' ./tests/screen "$out/bold.png" paragraphs bold save
 VERIFY='.messages[0].folder=="Drafts" and .messages[0].body=="First\nSecond"' ./tests/screen "$out/recovered.png" paragraphs crash-restart
 DATA=detach VERIFY='.messages[0].folder=="Drafts" and .messages[0].body=="First\nSecond"' ./tests/screen "$out/detached.png" paragraphs detach rejoin
+DATA=detach ./tests/screen "$out/two-recovered.png" paragraphs detach two-recover
 ./tests/screen "$out/styles.png" paragraphs format
 ./tests/screen "$out/paragraphs.png" paragraphs
 VERIFY='.messages[0].body=="Firx"' ./tests/screen "$out/cross-copy.png" paragraphs range-copy save
 VERIFY='.messages[0].body=="Replaced"' ./tests/screen "$out/body-all.png" paragraphs body-all save
 DATA=mock VERIFY='.messages[0].id=="fresh"' ./tests/screen "$out/sync.png" sync
+DATA=interrupted ./tests/screen "$out/outbox-recovery.png" outbox-verify
+VERIFY='.messages[0].body=="First\nSecond"' ./tests/screen "$out/refresh-compose.png" paragraphs F5 save
+./tests/screen "$out/exit.png" Return F1 Escape Escape root-exit
 DATA=mock VERIFY='.messages[0].folder=="Drafts"' ./tests/screen "$out/cancel.png" cancel
+DATA=mock ./tests/screen "$out/park-cancel.png" park-cancel
 DATA=mock VERIFY='.messages[0].folder=="Sent"' ./tests/screen "$out/delivered.png" deliver
 DATA=mock VERIFY='.messages[0].folder=="Sent"' ./tests/screen "$out/restart-send.png" restart-send
 DATA=mock VERIFY='.messages[0].folder=="Drafts"' ./tests/screen "$out/restart-cancel.png" restart-cancel
@@ -144,6 +160,7 @@ DATA=invite ./tests/screen "$out/invitation.png" parts
 DATA=profiles RSVP_CASE=confirmed ./tests/screen "$out/rsvp-confirmed.png" review-rsvp confirm-rsvp
 DATA=profiles RSVP_CASE=missing ./tests/screen "$out/rsvp-unconfirmed.png" review-rsvp confirm-rsvp
 MODE=375x650 DATA=empty ./tests/screen "$out/first-run.png"
+DATA=ms-login ./tests/screen "$out/ms-cancel.png" ms-cancel
 DATA=empty ./tests/screen "$out/chooser-return.png" i Escape
 DATA=extreme MODE=375x650 ./tests/screen "$out/narrow.png" Return
 DATA=extreme MODE=375x650 ./tests/screen "$out/reader-scroll.png" Return read-down

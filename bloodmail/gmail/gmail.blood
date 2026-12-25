@@ -51,12 +51,15 @@ struct DraftPage { drafts: Vec<DraftRef> = [], nextPageToken: str = "" }
 struct Draft { id: str, message: Message }
 
 @derive(std.Json)
+struct GmailDraftSaved { id: str, draftRevision: str }
+
+@derive(std.Json)
 struct View {
     labelIds: Vec<str> = []
     id: str, sender: str, subject: str, body: str, date: str,
     unread: bool, starred: bool, folder: str, thread: str,
     recipient: str, cc: str, replyTo: str, messageId: str, references: str,
-    bcc: str = "", html: str = "", draftId: str = "", draftUnsafe: bool = false, inReplyTo: str = "",
+    bcc: str = "", html: str = "", draftId: str = "", draftUnsafe: bool = false, draftNeedsFiles: bool = false, inReplyTo: str = "",
     listUnsubscribe: str = "", listUnsubscribePost: str = "", fromAddress: str = "",
     hasAttachments: bool = false
 }
@@ -335,6 +338,44 @@ fn editable_draft(p: Part) -> bool {
     size == decoded.len().to_i64()
 }
 
+fn draft_filename(name: str) -> bool {
+    if name.is_empty() || name.len() > 120 || name.starts_with(".") || name.starts_with("-") ||
+        name.starts_with(" ") || name.ends_with(".") || name.ends_with("-") || name.ends_with(" ") { return false }
+    for i in 0..name.len() {
+        let c=name.byte(i)
+        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==46 || c==95 || c==32 || c==45) { return false }
+    }
+    true
+}
+
+fn draft_with_files(p: Part) -> bool {
+    if lower(p.mimeType)!="multipart/mixed" || !p.filename.is_empty() || !header(p,"content-disposition").is_empty() ||
+        p.parts.len()<2 || p.parts.len()>11 || !editable_draft(p.parts[0]) { return false }
+    let total=0u64
+    let ids=Set.new<str>()
+    for i in 1..p.parts.len() {
+        let part=p.parts[i]
+        if !draft_filename(part.filename) || lower(part.mimeType)!="application/octet-stream" || !part.parts.is_empty() ||
+            lower(header(part,"content-disposition")).split(";")[0].trim()!="attachment" || !header(part,"content-id").is_empty() { return false }
+        let .Some(body)=part.body else { return false }
+        let size=body.size ?? -1
+        if size<0 || size>2097152 {return false}
+        let locator=if !body.attachmentId.is_empty() {
+            if !safe_id(body.attachmentId) || (body.data ?? "")!="" {return false}
+            "attachment~${body.attachmentId}"
+        } else {
+            if !gmail_inline_part_id(part.partId) {return false}
+            let .Some(data)=decode64_bytes(body.data ?? "") else {return false}
+            if data.len().to_i64()!=size {return false}
+            "file~${part.partId}"
+        }
+        if !ids.insert(locator) {return false}
+        total+=size.to_u64()
+        if total>2097152 { return false }
+    }
+    true
+}
+
 fn unfolded_header(p: Part, name: str) -> str {
     let result = ""
     for h in p.headers {
@@ -417,7 +458,8 @@ fn view(m: Message) -> View {
         inReplyTo:unfolded_header(p,"in-reply-to"),
         listUnsubscribe:unfolded_header(p,"list-unsubscribe"),listUnsubscribePost:unfolded_header(p,"list-unsubscribe-post"),
         html: html, hasAttachments: payload_has_attachments(p, lower(html).replace("%40", "@"), 0),
-        labelIds:m.labelIds.clone(),draftUnsafe: m.labelIds.contains("DRAFT") && !editable_draft(p),
+        labelIds:m.labelIds.clone(),draftUnsafe: m.labelIds.contains("DRAFT") && !editable_draft(p) && !draft_with_files(p),
+        draftNeedsFiles: m.labelIds.contains("DRAFT") && draft_with_files(p),
         messageId:unfolded_header(p,"message-id"),references:unfolded_header(p,"references"),subject: decoded_subject(header(p, "subject")),
         body: plain_body(p, 0) ?? m.snippet, date: if m.internalDate.is_empty() { header(p, "date") } else { m.internalDate.clone() },
         unread: m.labelIds.contains("UNREAD"), starred: m.labelIds.contains("STARRED"),
@@ -695,12 +737,46 @@ fn active_store(dir: str, email: str) -> Option<Store> needs { std.sys.Fs, std.s
     .Some(updated)
 }
 
+struct BodyBudget { bytes: u64 = 0, count: u64 = 0 }
+
+fn hydrate_body(store: Store, id: str, p: Part, depth: u64, mut budget: BodyBudget) -> Option<Part> needs { std.sys.Process } {
+    if depth>32 {return .None}
+    if !p.filename.is_empty() || lower(header(p,"content-disposition")).starts_with("attachment") {return .Some(p.clone())}
+    let kind=lower(p.mimeType)
+    if kind=="text/plain" || kind=="text/html" {
+        let .Some(body)=p.body else {return .Some(p.clone())}
+        if body.attachmentId.is_empty() {return .Some(p.clone())}
+        let size=body.size ?? -1
+        if size<0 || size>8388608 {return .None}
+        if !safe_id(body.attachmentId) || !(body.data ?? "").is_empty() || budget.count>=16 ||
+            budget.bytes+size.to_u64()>8388608 {return .None}
+        budget.count+=1
+        budget.bytes+=size.to_u64()
+        let .Some(raw)=http("GET","https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}/attachments/${body.attachmentId}",store.access_token,"",false) else {return .None}
+        let fetched=try {std.json.decode<PartBody>(raw)?} catch { _ => return .None }
+        if !fetched.attachmentId.is_empty() || (fetched.size ?? -1)!=size || (fetched.data ?? "").len()>11184812 {return .None}
+        let .Some(data)=decode64_bytes(fetched.data ?? "") else {return .None}
+        if data.len().to_i64()!=size {return .None}
+        return .Some(Part {body:.Some(fetched),..p.clone()})
+    }
+    if !kind.starts_with("multipart/") {return .Some(p.clone())}
+    let children=Vec.new<Part>()
+    for child in p.parts {
+        let .Some(hydrated)=hydrate_body(store,id,child,depth+1,mut budget) else {return .None}
+        children.push(hydrated)
+    }
+    .Some(Part {parts:children,..p.clone()})
+}
+
 fn get_message(store: Store, id: str) -> Option<View> needs { std.sys.Process } {
     if !safe_id(id) { return .None }
     let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full", store.access_token, "", false) else { return .None }
     let m = try { std.json.decode<Message>(raw)? } catch { _ => return .None }
     if m.id != id { return .None }
-    .Some(view(m))
+    let .Some(payload)=m.payload else {return .None}
+    let budget=BodyBudget {}
+    let .Some(full)=hydrate_body(store,id,payload,0,mut budget) else {return .None}
+    .Some(view(Message {payload:.Some(full),..m.clone()}))
 }
 
 fn draft_refs(store: Store) -> Option<Vec<DraftRef>> needs { std.sys.Process } {
@@ -728,7 +804,8 @@ fn get_draft(store: Store, id: str) -> Option<View> needs { std.sys.Process } {
     let draft = try { std.json.decode<Draft>(raw)? } catch { _ => return .None }
     if draft.id != id || !safe_id(draft.message.id) { return .None }
     let p = draft.message.payload ?? Part {}
-    .Some(View { draftId: id.clone(), folder: "Drafts", draftUnsafe: !editable_draft(p), ..view(draft.message) })
+    .Some(View { draftId: id.clone(), folder: "Drafts", draftUnsafe: !editable_draft(p) && !draft_with_files(p),
+        draftNeedsFiles: draft_with_files(p), ..view(draft.message) })
 }
 
 fn attach_draft_id(message: View, refs: Vec<DraftRef>) -> View {
@@ -810,7 +887,8 @@ fn sync(store: Store, folder: str, search: str) -> Option<Inbox> needs { std.sys
 struct Compose {
     recipient: str = "", subject: str = "", body: str = "", htmlBody: str = "", cc: str = "", bcc: str = "",
     threadId: str = "", inReplyTo: str = "", references: str = "", attachments: Vec<str> = [], draftId: str = "",
-    fromAddress: str = "", replyTo: str = "", inlineImages: Vec<InlineImage> = []
+    fromAddress: str = "", replyTo: str = "", inlineImages: Vec<InlineImage> = [],
+    draftRevision: str = "", draftOriginalFiles: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -1057,11 +1135,15 @@ fn draft_body_with_inline(store: Store, message_id: str, part: Part, has_html: b
     true
 }
 
-fn draft_can_replace(store: Store, id: str, files: Vec<OutgoingFile>, has_html: bool, images: Vec<InlinePart>) -> bool needs { std.sys.Process } {
+fn draft_revision_matches(expected: str, actual: str) -> bool {
+    expected.is_empty() || (safe_id(expected) && expected==actual)
+}
+
+fn draft_can_replace(store: Store, id: str, files: Vec<OutgoingFile>, has_html: bool, images: Vec<InlinePart>, revision: str) -> bool needs { std.sys.Process } {
     if !safe_id(id) { return false }
     let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/drafts/${id}?format=full", store.access_token, "", false) else { return false }
     let draft = try { std.json.decode<Draft>(raw)? } catch { _ => return false }
-    if draft.id != id || !safe_id(draft.message.id) { return false }
+    if draft.id != id || !safe_id(draft.message.id) || !draft_revision_matches(revision,draft.message.id) { return false }
     let is_draft = false
     for label in draft.message.labelIds { if label == "DRAFT" { is_draft = true } }
     if !is_draft { return false }
@@ -1444,7 +1526,8 @@ fn collect_attachments(p: Part, mut result: Vec<Attachment>, depth: u64) {
     if p.body is .Some(b) {
         let cid = gmail_content_id(p)
         let id = if safe_id(b.attachmentId) { b.attachmentId.clone() }
-            else if !cid.is_empty() && b.data.is_some() && gmail_inline_part_id(p.partId) { "inline~${p.partId}" } else { "" }
+            else if !cid.is_empty() && b.data.is_some() && gmail_inline_part_id(p.partId) { "inline~${p.partId}" }
+            else if !p.filename.is_empty() && b.data.is_some() && gmail_inline_part_id(p.partId) { "file~${p.partId}" } else { "" }
         if !id.is_empty() && (!p.filename.is_empty() || !cid.is_empty()) {
             result.push(Attachment { id, filename: if p.filename.is_empty() { "Inline image" } else { p.filename.clone() },
                 mimeType: p.mimeType.clone(), size: b.size ?? 0, contentId: cid })
@@ -1453,16 +1536,17 @@ fn collect_attachments(p: Part, mut result: Vec<Attachment>, depth: u64) {
     for child in p.parts { collect_attachments(child, mut result, depth + 1) }
 }
 
-fn gmail_inline_bodies(p: Part, wanted: str, mut matches: Vec<PartBody>, depth: u64) {
+fn gmail_inline_bodies(p: Part, wanted: str, file: bool, mut matches: Vec<PartBody>, depth: u64) {
     if depth > 32 { return }
-    if p.partId == wanted && !gmail_content_id(p).is_empty() {
+    if p.partId == wanted && (if file {!p.filename.is_empty() && p.body.is_some()} else {!gmail_content_id(p).is_empty()}) {
         if p.body is .Some(body) { if body.data.is_some() { matches.push(body.clone()) } }
     }
-    for child in p.parts { gmail_inline_bodies(child, wanted, mut matches, depth+1) }
+    for child in p.parts { gmail_inline_bodies(child, wanted, file, mut matches, depth+1) }
 }
 
 fn gmail_download_id(id: str) -> bool {
-    safe_id(id) || (id.starts_with("inline~") && gmail_inline_part_id(id[7..].clone()))
+    safe_id(id) || (id.starts_with("inline~") && gmail_inline_part_id(id[7..].clone())) ||
+        (id.starts_with("file~") && gmail_inline_part_id(id[5..].clone()))
 }
 
 fn attachments(store: Store, id: str) -> Option<Attachments> needs { std.sys.Process } {
@@ -1483,12 +1567,14 @@ extern service FileOutput {
 fn download(store: Store, id: str, attachment: str, dest: str) -> bool needs { std.sys.Process, FileOutput } {
     if !safe_id(id) || !gmail_download_id(attachment) || dest.is_empty() || dest.len() > 4096 { return false }
     for i in 0..dest.len() { if dest.byte(i) == 0 { return false } }
-    let body: PartBody = if attachment.starts_with("inline~") {
+    let body: PartBody = if attachment.starts_with("inline~") || attachment.starts_with("file~") {
         let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full", store.access_token, "", false) else { return false }
         let message = try { std.json.decode<Message>(raw)? } catch { _ => return false }
         let .Some(payload) = message.payload else { return false }
         let matches = Vec.new<PartBody>()
-        gmail_inline_bodies(payload, attachment[7..].clone(), mut matches, 0)
+        let file=attachment.starts_with("file~")
+        let part=if file {attachment[5..].clone()} else {attachment[7..].clone()}
+        gmail_inline_bodies(payload, part, file, mut matches, 0)
         if matches.len() != 1 { return false }
         matches[0].clone()
     } else {
@@ -1496,7 +1582,7 @@ fn download(store: Store, id: str, attachment: str, dest: str) -> bool needs { s
         try { std.json.decode<PartBody>(raw)? } catch { _ => return false }
     }
     let .Some(data) = body.data else { return false }
-    if attachment.starts_with("inline~") && data.len() > 22369632 { return false }
+    if (attachment.starts_with("inline~") || attachment.starts_with("file~")) && data.len() > 22369632 { return false }
     let .Some(bytes) = decode64_bytes(data) else { return false }
     let path = std.bytes.Bytes.new()
     path.push_str(dest)
@@ -1643,7 +1729,10 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
            (!c.fromAddress.is_empty() && !safe_email(c.fromAddress)) || !header_safe(c.recipient) || !header_safe(c.cc) ||
            !header_safe(c.bcc) || !header_safe(c.subject) || !header_safe(c.inReplyTo) || !header_safe(c.references) ||
            (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
-           (!c.draftId.is_empty() && (action != "draft" || !safe_id(c.draftId))) || c.body.len() + c.htmlBody.len() > 8388608 ||
+           (!c.draftId.is_empty() && (action != "draft" || !safe_id(c.draftId))) ||
+           (c.draftRevision.is_empty() != c.draftOriginalFiles.is_empty()) ||
+           (!c.draftRevision.is_empty() && (!safe_id(c.draftRevision) || (action != "draft-send" && c.draftId.is_empty()))) ||
+           c.body.len() + c.htmlBody.len() > 8388608 ||
            inline_parts(c.inlineImages.clone(), c.htmlBody.clone()).is_none() {
             std.sys.Stdio.eprintln("Invalid message headers or body.")
             return 2
@@ -1771,7 +1860,11 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         }
         let existing = if action == "draft-send" { args[1].clone() } else if action == "draft" { c.draftId.clone() } else { "" }
         let .Some(images) = inline_parts(c.inlineImages.clone(), c.htmlBody.clone()) else { return 2 }
-        if !existing.is_empty() && !draft_can_replace(store, existing, files, !c.htmlBody.is_empty(), images) {
+        let original=if c.draftRevision.is_empty() {files.clone()} else {
+            let .Some(snapshot)=read_attachments(c.draftOriginalFiles.clone(),0) else {return 4}
+            snapshot
+        }
+        if !existing.is_empty() && !draft_can_replace(store, existing, original, !c.htmlBody.is_empty(), images,c.draftRevision) {
             std.sys.Stdio.eprintln("Gmail draft could not be safely replaced. Refresh Drafts and preserve its existing attachments or formatting.")
             return 4
         }
@@ -1793,6 +1886,9 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
                 std.sys.Stdio.eprintln("Gmail draft was not confirmed. Check Drafts before retrying.")
                 return 1
             }
+            let saved=GmailDraftSaved {id:receipt.id.clone(),draftRevision:receipt.message.id.clone()}
+            if print_json(std.json.encode(saved)) {return 0}
+            return 1
         } else if action == "draft-send" {
             let receipt = try { std.json.decode<MessageRef>(response)? } catch { _ => {
                 std.sys.Stdio.eprintln("Gmail send was not confirmed. Check Sent before retrying.")

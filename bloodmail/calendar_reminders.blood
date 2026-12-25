@@ -113,9 +113,12 @@ fn calendar_google_reminders_load(mut s: State) needs {std.sys.Env,std.sys.Fs,st
     if !prefs.reminders {return}
     let .Some(ledger)=calendar_google_reminder_read() else {return}
     let linked=google_calendar_accounts()
+    let catalog=google_calendar_catalog(linked)
     let now=std.time.wall_ns()/1000000
     for record in ledger.records {
         if record.dismissed || record.delivered<=0 || record.endMs<=now || !linked.contains(lower(record.account)) {continue}
+        let .Some(id)=google_calendar_id(record.sourceId) else {continue}
+        if !google_calendar_in_catalog(id,catalog) {continue}
         if prefs.reminderDisabled.contains(calendar_google_reminder_source(record)) {continue}
         s.calendarReminders.records.push(record.clone())
     }

@@ -1,13 +1,12 @@
 namespace bloodmail
 
 @derive(std.Json)
-struct DeliveryReceipt {warning:str=""}
+struct DeliveryReceipt {messages:Vec<Letter>,warning:str=""}
 
-fn filing_failed(path:str) -> bool needs {std.sys.Fs} {
-    let ack=try {
-        std.json.decode<DeliveryReceipt>(std.sys.Fs.read_regular_bounded_nofollow(path,65536)?.to_str()?)?
-    } catch {_=>return false}
-    ack.warning=="sent-copy-failed"
+fn delivery_receipt(text:str) -> Option<DeliveryReceipt> {
+    let ack=try {std.json.decode<DeliveryReceipt>(text)?} catch {_=>return .None}
+    if !ack.messages.is_empty() || (!ack.warning.is_empty() && ack.warning!="sent-copy-failed" && ack.warning!="older-copy") {return .None}
+    .Some(ack)
 }
 
 fn undo_seconds(value:i64) -> i64 { std.num.clamp(value,0i64,60i64) }
@@ -21,10 +20,11 @@ fn outbox_token(value:str) -> bool {
 }
 
 fn queue_delivery(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    if !draft_files_ready(s) || !check_attached_files(mut s) {s.panel="Compose";return}
     let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {s.notice="Launcher required.";return}
     let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {s.notice="Missing data directory.";return}
     let m=draft_message(s)
-    if !can_send(m.account) || s.panel!="Confirm" {return}
+    if sender_blocked(s) || !can_send(m.account) || s.panel!="Confirm" {return}
     let now=std.time.wall_ns()
     let token="${now}"
     if !outbox_token(token) {s.notice="Check your clock.";return}
@@ -43,7 +43,7 @@ fn queue_delivery(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.s
         !r.timed_out && (r.status is .Code {code:0})
     } catch { _ => false }
     if !started {
-        cancel_latest(mut s)
+        let _=cancel_latest(mut s)
         s.notice="Delivery could not be confirmed. Check Sent before retrying."
         return
     }
@@ -51,12 +51,12 @@ fn queue_delivery(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.s
 }
 
 // Removing the queued file and the worker claiming it by rename are mutually exclusive.
-fn cancel_latest(mut s:State) needs {std.sys.Fs,std.sys.Env} {
-    let .Some(m)=s.pending else {return}
-    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
-    if !outbox_token(m.sendToken) {return}
+fn cancel_latest(mut s:State) -> bool needs {std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    let .Some(m)=s.pending.clone() else {return false}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return false}
+    if !outbox_token(m.sendToken) {return false}
     let path="${dir}/job-${m.sendToken}"
-    try {std.sys.Fs.remove("${path}.queued")?} catch { _ => {s.notice="Delivery already started.";return} }
+    try {std.sys.Fs.remove("${path}.queued")?} catch { _ => {s.notice="Delivery already started.";return false} }
     for i in 0..s.mail.messages.len() {
         if s.mail.messages[i].sendToken==m.sendToken {
             s.mail.messages[i].sendToken=""
@@ -65,43 +65,76 @@ fn cancel_latest(mut s:State) needs {std.sys.Fs,std.sys.Env} {
     }
     s.pending=.None
     s.undo=.None
-    s.notice=if write_box(s.path,s.mail) {"Send canceled. Draft saved."} else {"Canceled. Cache update failed."}
+    if !write_box(s.path,s.mail) {s.notice="Canceled. Cache update failed.";return false}
+    s.notice="Send canceled. Message saved in Drafts."
+    if !s.job.is_empty() || s.uploading.is_some() || (!s.panel.is_empty() && s.panel!="Compose") {return false}
+    let park=s.panel=="Compose" && s.dirty
+    if park {
+        let current=draft_message(s)
+        if !store_draft(mut s,current) {
+            s.notice="Send canceled. Keep editing here until you can save this draft."
+            return false
+        }
+    }
+    let draft=Letter {sendToken:"",sendDue:0,..m.clone()}
+    compose_from(mut s,"Edit",.Some(move draft))
+    if s.panel!="Compose" {return false}
+    s.notice=if park {"Send canceled. Your other message is in Drafts."} else {"Send canceled."}
+    true
 }
 
 fn poll_outbox(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env} {
     let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
     s.pending=.None
     let receipts=Vec.new<str>()
+    let before:Option<Mailbox>=.None
     for i in 0..s.mail.messages.len() {
         let m=s.mail.messages[i]
         if m.folder!="Drafts" || !outbox_token(m.sendToken) {continue}
         let path="${dir}/job-${m.sendToken}"
-        let ok=try {std.sys.Fs.exists("${path}.ready")?} catch { _ => false }
+        let ready=try {std.sys.Fs.exists("${path}.ready")?} catch { _ => false }
         let failed=try {std.sys.Fs.exists("${path}.failed")?} catch { _ => false }
-        if !ok && !failed && now<m.sendDue+240 {
+        if !ready && !failed && now<m.sendDue+240 {
             if s.pending.is_none() {s.pending=.Some(m.clone())}
             continue
         }
-        if ok {
+        if before.is_none() {before=.Some(s.mail.clone())}
+        let receipt:Option<DeliveryReceipt>=if ready && !failed {try {
+            delivery_receipt(std.sys.Fs.read_regular_bounded_nofollow("${path}.ready",65536)?.to_str()?)
+        } catch {_=>.None}} else {.None}
+        // An abandoned queue file must not be claimed after the draft is editable again.
+        let cancelled=try {std.sys.Fs.remove("${path}.queued")?;true} catch {_=>false}
+        if ready {receipts.push("${path}.ready")}
+        if failed {receipts.push("${path}.failed")}
+        if receipt is .Some(ack) {
             let separate= !m.draftId.is_empty() && (m.account=="hey" || is_imap(m.account) || is_outlook(m.account))
             if separate {s.mail.messages[i].id="local-sent-${m.sendToken}"}
+            s.mail.messages[i].deliveryUncertain=false
             s.mail.messages[i].draftId=""
+            s.mail.messages[i].draftOriginalFiles=[]
+            s.mail.messages[i].draftRevision=""
             s.mail.messages[i].localEdits=false
             s.mail.messages[i].folder="Sent"
             s.mail.messages[i].date="Sent"
-            receipts.push("${path}.ready")
-            s.notice=if filing_failed("${path}.ready") {"Sent. The server copy could not be saved. Do not resend."} else if separate {"Sent. The online draft may still be in Drafts."} else {"Sent"}
+            s.notice=if ack.warning=="sent-copy-failed" {"Sent. The server copy could not be saved. Do not resend."} else if separate || ack.warning=="older-copy" {"Sent. The online draft may still be in Drafts."} else {"Sent"}
         } else {
-            receipts.push("${path}.failed")
-            s.notice="Delivery unconfirmed. Check Sent before retrying. Draft saved."
+            s.mail.messages[i].deliveryUncertain= !cancelled || m.deliveryUncertain
+            s.notice=if cancelled {"Queued delivery expired. Draft saved."} else {"Delivery unconfirmed. Check Sent before retrying. Draft saved."}
         }
         s.mail.messages[i].sendToken=""
         s.mail.messages[i].sendDue=0
     }
-    if receipts.is_empty() {return}
+    let .Some(old)=before else {return}
+    if !write_box(s.path,s.mail) {
+        s.mail=old.clone()
+        s.notice="Delivery result could not be saved. Retrying the local update."
+        return
+    }
     s.undo=.None
+    let prior=s.rows.clone()
+    let cursor=s.selected
     refresh(mut s)
-    if !write_box(s.path,s.mail) {s.notice="Delivery result could not be saved.";return}
+    s.selected=surviving_cursor(old,prior,cursor,s.mail,s.rows)
     for path in receipts {try {std.sys.Fs.remove(path)?} catch { _ => {} }}
 }
 
@@ -109,4 +142,12 @@ test "outbox limits and cache token checks" {
     assert undo_seconds(-4)==0 && undo_seconds(17)==17 && undo_seconds(90)==60
     assert outbox_token("1798000000000000000")
     assert !outbox_token("../../1234567890000") && !outbox_token("")
+}
+
+test "a missing or malformed delivery result cannot count as a sent message" {
+    assert delivery_receipt("") is .None
+    assert delivery_receipt("{}") is .None
+    assert delivery_receipt("{\"messages\":[],\"warning\":\"unknown\"}") is .None
+    assert delivery_receipt("{\"messages\":[]}") is .Some(_)
+    assert delivery_receipt("{\"messages\":[],\"warning\":\"sent-copy-failed\"}") is .Some(_)
 }

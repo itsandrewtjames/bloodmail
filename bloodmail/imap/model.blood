@@ -8,6 +8,7 @@ struct Mail {
     bcc: str = ""
     draftId: str = ""
     draftUnsafe: bool = false
+    draftNeedsFiles: bool = false
     replyTo: str = ""
     messageId: str = ""
     inReplyTo: str = ""
@@ -340,7 +341,8 @@ fn draft_has_files(raw: [u8], depth: u64) -> bool {
 
 fn mark_draft(mut mail: Mail, raw: [u8]) {
     mail.draftId=mail.id.clone()
-    mail.draftUnsafe=draft_has_files(raw,0)
+    mail.draftNeedsFiles=editable_draft_files(raw)
+    mail.draftUnsafe=draft_has_files(raw,0) && !mail.draftNeedsFiles
     if mime_separator(raw) is .Some(sep) {
         let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
         mail.bcc=decode_words(header_value(headers,"bcc"))

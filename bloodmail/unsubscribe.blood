@@ -2,6 +2,8 @@ namespace bloodmail
 
 struct UnsubscribeMail { recipient: str, subject: str, body: str }
 
+fn unsubscribe_web_host(url: str) -> str { link_host(url) }
+
 fn unsubscribe_https_host(url: str) -> str {
     if !url.starts_with("https://") || url.len() > 8192 { return "" }
     for i in 0..url.len() {
@@ -66,7 +68,7 @@ fn unsubscribe_mailto(url: str) -> Option<UnsubscribeMail> {
             c == 64 || c == 46 || c == 95 || c == 43 || c == 45) { return .None }
     }
     let subject = "Unsubscribe"
-    let body = ""
+    let body = "Unsubscribe"
     let seen = Set.new<str>()
     if parts.len() == 2 {
         for pair in parts[1].split("&") {
@@ -75,12 +77,13 @@ fn unsubscribe_mailto(url: str) -> Option<UnsubscribeMail> {
             let key = lower(fields[0])
             if (key != "subject" && key != "body") || !seen.insert(key.clone()) { return .None }
             let raw = pair[(fields[0].len()+1)..].clone()
-            let .Some(value) = unsubscribe_unescape(raw) else { return .None }
+            let .Some(value) = unsubscribe_unescape(raw.replace("+", " ")) else { return .None }
             for i in 0..value.len() {
                 let c = value.byte(i)
                 if c == 127 || (c < 32 && !(key == "body" && (c == 9 || c == 10 || c == 13))) { return .None }
             }
-            if key == "subject" { subject = value } else { body = value }
+            if key == "subject" && !value.is_empty() { subject = value.clone() }
+            if key == "body" && !value.is_empty() { body = value.clone() }
         }
     }
     .Some(UnsubscribeMail { recipient: address, subject, body })
@@ -89,14 +92,24 @@ fn unsubscribe_mailto(url: str) -> Option<UnsubscribeMail> {
 fn unsubscribe_options(m: Letter) -> Vec<str> {
     let out = Vec.new<str>()
     let raw = m.listUnsubscribe
-    if raw.len() > 8192 { return out }
+    if raw.len() > 2048 { return out }
     let at = 0u64
-    while at < raw.len() && out.len() < 16 {
+    while at < raw.len() && out.len() < 8 {
         let start = try { raw.find_from("<", at)? } catch { _ => break }
         let end = try { raw.find_from(">", start+1)? } catch { _ => break }
-        let url = raw[(start+1)..end].trim().clone()
+        let raw_url = raw[(start+1)..end].clone()
         at = end + 1
-        if (!unsubscribe_https_host(url).is_empty() || unsubscribe_mailto(url).is_some()) && !out.contains(url) {
+        let nested = try { raw_url.find_from("<", 0)? } catch { _ => raw_url.len() }
+        let candidate = if nested < raw_url.len() {raw_url[(nested+1)..].clone()} else {raw_url}
+        let clean = true
+        for i in 0..candidate.len() {
+            if candidate.byte(i) < 32 || candidate.byte(i) == 127 {clean = false}
+        }
+        if !clean {continue}
+        let text = candidate.trim().clone()
+        let web = reviewable_link(text)
+        let url = if !unsubscribe_web_host(web).is_empty() {web} else {text}
+        if (!unsubscribe_web_host(url).is_empty() || unsubscribe_mailto(url).is_some()) && !out.contains(url) {
             out.push(move url)
         }
     }
@@ -104,17 +117,19 @@ fn unsubscribe_options(m: Letter) -> Vec<str> {
 }
 
 fn unsubscribe_one_click(m: Letter, url: str) -> bool {
-    lower(m.listUnsubscribePost.trim()) == "list-unsubscribe=one-click" &&
+    let declaration = lower(m.listUnsubscribePost.trim()).split("=")
+    declaration.len() == 2 && declaration[0].trim() == "list-unsubscribe" && declaration[1].trim() == "one-click" &&
         !unsubscribe_https_host(url).is_empty() && unsubscribe_options(m).contains(url)
 }
 
 test "Unsubscribe destinations require explicit safe schemes and exact one-click declaration" {
     let m = Letter {id:"1", sender:"a", subject:"s", body:"", listUnsubscribe:"<javascript:alert(1)>, <http://example.org>, <https://news.example.org/leave?a=1&b=2>, <mailto:leave@example.org?subject=Leave%20list>, <https://news.example.org/leave?a=1&b=2>", listUnsubscribePost:"List-Unsubscribe=One-Click"}
     let urls = unsubscribe_options(m)
-    assert urls.len() == 2
-    assert unsubscribe_one_click(m, urls[0])
-    assert !unsubscribe_one_click(m, urls[1])
-    assert !unsubscribe_one_click(Letter {listUnsubscribePost:"", ..m.clone()}, urls[0])
+    assert urls.len() == 3
+    assert !unsubscribe_one_click(m, urls[0])
+    assert unsubscribe_one_click(m, urls[1])
+    assert !unsubscribe_one_click(m, urls[2])
+    assert !unsubscribe_one_click(Letter {listUnsubscribePost:"", ..m.clone()}, urls[1])
     assert unsubscribe_https_host("https://127.0.0.1/a").is_empty()
     assert unsubscribe_https_host("https://example.org@evil.org/a").is_empty()
     assert unsubscribe_https_host("https://example.org:443/a").is_empty()
@@ -129,4 +144,19 @@ test "Mailto unsubscribe is composed without injected headers" {
     assert unsubscribe_mailto("mailto:leave@example.org?subject=x%0ABcc%3Aevil@example.org").is_none()
     assert unsubscribe_mailto("mailto:leave@example.org?bcc=evil@example.org").is_none()
     assert unsubscribe_mailto("mailto:leave@example.org?subject=%ZZ").is_none()
+    let .Some(defaults) = unsubscribe_mailto("mailto:leave+list@example.org") else {assert false;return}
+    assert defaults.recipient == "leave+list@example.org" && defaults.body == "Unsubscribe"
+    let .Some(query) = unsubscribe_mailto("mailto:leave@example.org?subject=Stop+these") else {assert false;return}
+    assert query.subject == "Stop these"
+}
+
+test "Unsubscribe offers public HTTP only in the browser and rejects unsafe declarations" {
+    let m = Letter {id:"1",sender:"a",subject:"s",body:"",listUnsubscribe:"<http://lists.example.org/leave>, <HTTPS://lists.example.org/one>, <https://127.0.0.1/x>, <https://lists.example.org/bad\nnext>",listUnsubscribePost:"List-Unsubscribe = One-Click"}
+    let urls = unsubscribe_options(m)
+    assert urls.len() == 2
+    assert urls[0] == "http://lists.example.org/leave"
+    assert urls[1] == "https://lists.example.org/one"
+    assert !unsubscribe_one_click(m, urls[0])
+    assert unsubscribe_one_click(m, urls[1])
+    assert !unsubscribe_one_click(Letter {listUnsubscribePost:"List-Unsubscribe=One-Click, invalid", ..m.clone()}, urls[1])
 }

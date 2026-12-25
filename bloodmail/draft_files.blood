@@ -1,0 +1,106 @@
+namespace bloodmail
+
+enum DraftFilesPhase { Empty, Pending, Loading, Ready, Failed }
+
+struct DraftFiles {
+    originals:Vec<str>=[]
+    revision:str=""
+    phase: DraftFilesPhase = .Empty
+    account: str = ""
+    message: str = ""
+    stamp: str = ""
+    identity: str = ""
+    job: str = ""
+    stage: str = ""
+    started: i64 = 0
+    notice: str = ""
+}
+
+fn draft_files_ready(s: State) -> bool {
+    (s.draft_files.phase is .Empty) || (s.draft_files.phase is .Ready)
+}
+
+fn draft_files_launch(mut s: State) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !s.draft_files.job.is_empty() || s.draft_files.identity.is_empty() {return}
+    s.draft_files.phase=.Failed
+    s.draft_files.notice="Could not restore the original draft attachments. Retry before saving or sending."
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
+    let token="${std.time.wall_ns()}"
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","${root}/imap/parts-worker",token.clone(),s.draft_files.account.clone(),"draft-fetch",
+        s.draft_files.identity.clone(),"",""] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000u64)
+    let started=try {let res=std.sys.Process.run(cmd)?; !res.timed_out && (res.status is .Code {code:0})} catch { _ => false }
+    if !started {return}
+    s.draft_files.job="${dir}/parts-${token}"
+    s.draft_files.stage="${dir}/draftfiles-${token}"
+    s.draft_files.started=std.time.wall_ns()/1000000000
+    s.draft_files.phase=.Loading
+    s.draft_files.notice="Restoring original draft attachments…"
+}
+
+fn draft_files_start(mut s: State, m: Letter) {
+    let gmail=m.account.starts_with("gmail:")
+    let revision=if (gmail || is_graph(m.account)) && !m.localEdits && !m.draftId.is_empty() {m.id.clone()} else {m.draftRevision.clone()}
+    s.draft_files=DraftFiles {originals:m.draftOriginalFiles.clone(),revision:revision.clone()}
+    if !m.draftNeedsFiles || m.localEdits {return}
+    let allowed=m.account.starts_with("gmail:") || is_imap(m.account) || is_graph(m.account) ||
+        is_outlook(m.account) || is_jmap(m.account)
+    s.draft_files=DraftFiles {revision:revision.clone(),phase:.Failed,account:m.account.clone(),message:m.id.clone(),stamp:m.draftId.clone(),
+        identity:if m.account.starts_with("gmail:") {"gmail:${m.id}"} else {m.id.clone()},
+        notice:"This draft's original attachments cannot be restored."}
+    if !allowed || m.id.is_empty() || m.draftId.is_empty() {return}
+    s.draft_files.phase=.Pending
+    s.draft_files.notice="Restoring original draft attachments…"
+}
+
+fn poll_draft_files(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    if !(s.draft_files.phase is .Loading) || s.draft_files.job.is_empty() {return}
+    let job=s.draft_files.job.clone()
+    let ready="${job}.ready"
+    let failed="${job}.failed"
+    let ok=try {std.sys.Fs.exists(ready)?} catch { _ => false }
+    let bad=try {std.sys.Fs.exists(failed)?} catch { _ => false }
+    if !ok && !bad && std.time.wall_ns()/1000000000-s.draft_files.started<360 {return}
+    s.draft_files.job=""
+    if s.draft!=s.draft_files.message || s.source!=s.draft_files.account || s.provider_draft!=s.draft_files.stamp {
+        s.draft_files.phase=.Failed
+        s.draft_files.notice="The draft changed. Close this dialog and reopen the draft."
+        return
+    }
+    s.draft_files.phase=.Failed
+    s.draft_files.notice="Could not restore the original draft attachments. Retry before saving or sending."
+    if ok {
+        let result=try {
+            let data=std.sys.Fs.read_regular_bounded_nofollow(ready,1048576)?
+            std.json.decode<ForwardResult>(data.to_str()?)?
+        } catch { _ => ForwardResult {} }
+        let valid=!result.paths.is_empty() && result.paths.len()<=10 &&
+            result.paths.len()==result.attachments.len() && result.paths.len()==result.sizes.len()
+        let total=0u64
+        let seen=Set.new<str>()
+        let paths=Vec.new<str>()
+        if valid {
+            for i in 0..result.paths.len() {
+                let item=result.attachments[i]
+                if !item.contentId.is_empty() || item.name.is_empty() || item.name.contains("/") || item.name.contains("\\") ||
+                    item.name=="." || item.name==".." || result.paths[i]!="${s.draft_files.stage}/${i}/${item.name}" ||
+                    result.sizes[i]!=item.size || item.size>2097152 || !seen.insert(item.part.clone()) {
+                    paths.clear()
+                    break
+                }
+                total+=item.size
+                if total>2097152 {paths.clear();break}
+                paths.push(result.paths[i].clone())
+            }
+        }
+        if !paths.is_empty() && paths.len()==result.paths.len() && s.picker.files.len()+paths.len()<=10 {
+            if is_graph(s.source) || s.source.starts_with("gmail:") {s.draft_files.originals=paths.clone()}
+            for path in paths {if !s.picker.files.contains(path) {s.picker.files.push(path.clone())}}
+            s.draft_files.phase=.Ready
+            s.draft_files.notice=""
+        }
+    }
+    if ok || bad {try {std.sys.Fs.remove(if ok {ready} else {failed})?} catch { _ => {} }}
+}

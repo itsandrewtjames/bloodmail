@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+
+loader = importlib.machinery.SourceFileLoader("parts_worker", str(Path(__file__).with_name("parts-worker")))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+worker = importlib.util.module_from_spec(spec)
+loader.exec_module(worker)
+
+
+class DraftPartsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name) / "parts-42"
+        self.item = {"part": "1", "name": "notes.txt", "contentType": "text/plain", "size": 2}
+        self.data = b"hi"
+
+        def fake_run(*args, **kwargs):
+            if args[0] == "parts":
+                return {"attachments": [self.item]}
+            if args[0] == "attachment":
+                Path(args[3]).write_bytes(self.data)
+                return {}
+            raise AssertionError(args)
+
+        worker.run = fake_run
+
+    def test_restore(self):
+        result = worker.draft_fetch(self.base, "42", "fake", {})
+        self.assertEqual(Path(result["paths"][0]).read_bytes(), b"hi")
+        self.assertEqual(result["sizes"], [2])
+
+    def test_reject_changed_size_and_clean_stage(self):
+        self.data = b"changed"
+        with self.assertRaises(ValueError):
+            worker.draft_fetch(self.base, "42", "fake", {})
+        self.assertFalse((self.base.parent / "draftfiles-42").exists())
+
+    def test_reject_inline_and_renamed_files(self):
+        for changes in ({"contentId": "image@example.test"}, {"name": "../notes.txt"}):
+            original = self.item.copy()
+            self.item.update(changes)
+            with self.assertRaises(ValueError):
+                worker.draft_fetch(self.base, "42", "fake", {})
+            self.item = original
+
+    def test_forward_selection_accepts_default_empty_cid(self):
+        request = {**self.item, "contentId": ""}
+        Path(str(self.base) + ".request").write_text(__import__("json").dumps({"attachments": [request]}))
+        result = worker.hydrate(self.base, "42", "fake", {})
+        self.assertEqual(Path(result["paths"][0]).read_bytes(), b"hi")
+
+
+if __name__ == "__main__":
+    unittest.main()

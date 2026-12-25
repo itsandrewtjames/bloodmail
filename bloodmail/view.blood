@@ -32,7 +32,16 @@ fn control(mut v: ui.View<Msg>, p: ui.Theme, chosen: bool) -> ui.StyleId {
 fn keys(s: State, mut v: ui.View<Msg>) {
     let plain = ui.Mods {}
     v.key(.Char {ch:122},ui.Mods {opt:true},.UndoSend)
-    v.key(.Escape,plain,.Close)
+    v.key(.Escape,plain,if at_mail_root(s) {Msg.ExitRoot} else {Msg.Close})
+    v.key(.Escape,ui.Mods {opt:true},.Close)
+    if s.panel=="Help" {
+        v.key(.F {n:1},plain,.Close)
+        v.key(.Char {ch:63},ui.Mods {shift:true},.Close)
+    }
+    if !s.detached {
+        if s.panel!="Sender" {v.key(.Char {ch:114},ui.Mods {cmd:true},.Sync(""))}
+        v.key(.F {n:5},plain,.Sync(""))
+    }
     if s.panel=="Message actions" {row_menu_keys(s,mut v)}
     if s.panel=="Confirm" { v.key(.Enter,ui.Mods {cmd:true},.Confirm) }
     if s.panel=="Add a mailbox" {v.key(.Char {ch:44},ui.Mods {cmd:true},.Act("Accounts"))}
@@ -56,6 +65,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Tab,ui.Mods {shift:true},.DraftChoice((s.draft_choice+2)%3))
         v.key(.Enter,plain,match s.draft_choice {1=>Msg.Discard,2=>Msg.Close,_=>Msg.Save})
     }
+    if s.panel=="Restore attachments" && (s.draft_files.phase is .Failed) {v.key(.Enter,ui.Mods {},.RetryDraftFiles)}
     if s.panel == "Compose" {
         v.key(.Char {ch:103},ui.Mods {opt:true},.AskDraft)
         if cloud_drafts(s.source) {v.key(.Char {ch:115},ui.Mods {cmd:true,shift:true},.CloudSave)}
@@ -131,6 +141,12 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="Google Calendar" {v.key(.Enter,ui.Mods {cmd:true},.CalendarAccess(.SignIn))}
     if s.panel=="Disconnect calendar?" || s.panel=="Additional calendars?" {v.key(.Enter,ui.Mods {cmd:true},.CalendarAccess(.Confirm))}
     if s.panel=="Notification settings" {v.key(.Space,plain,.Act("Toggle notifications"))}
+    if s.job.is_empty() && (s.panel=="Connect Microsoft" || s.panel=="Connect Outlook") {
+        v.key(.Enter,ui.Mods {cmd:true},.Login(s.ms_target.clone()))
+        v.key(.Char {ch:100},ui.Mods {opt:true},.MicrosoftMethod)
+    }
+    if s.job.is_empty() && s.panel=="Connect Gmail" {v.key(.Enter,ui.Mods {cmd:true},.Login("gmail"))}
+    if s.job.is_empty() && s.panel=="Connect HEY" {v.key(.Enter,ui.Mods {cmd:true},.Login("hey"))}
     if s.panel=="Connect IMAP" && !s.setup.disconnect {v.key(.Char {ch:115},ui.Mods {opt:true},.ProfileAction("suggest"))}
     if (s.panel=="Connect IMAP" || s.panel=="Connect JMAP") && !s.setup.disconnect {v.key(.Enter,ui.Mods {cmd:true},.ProfileAction("setup"))}
     if s.panel=="Image preview" {
@@ -172,7 +188,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     }
     if s.panel=="New event" || s.panel=="Event" {v.key(.Enter,ui.Mods {cmd:true},.CalendarSave)}
     if s.panel=="Assistant" {
-        if !local_choices(s.assistant.question.value).is_empty() && s.assistant.job.is_empty() {
+        if !assistant_choices(s.assistant).is_empty() && s.assistant.job.is_empty() {
             v.key(.Down,plain,.CommandStep(1))
             v.key(.Up,plain,.CommandStep(-1))
             v.key(.Enter,plain,.CommandStep(0))
@@ -206,8 +222,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Right,plain,.Pick(s.selected))
     v.key(.Char {ch:111},ui.Mods {cmd:true},.Pick(s.selected))
     v.key(.Down,ui.Mods {cmd:true},.Pick(s.selected))
-    v.key(.Left,plain,.Close)
-    v.key(.Up,ui.Mods {cmd:true},.Close)
+    if s.reading {v.key(.Left,plain,.Close);v.key(.Up,ui.Mods {cmd:true},.Close)}
     v.key(.Backspace,ui.Mods {cmd:true},.Act("Trash"))
     v.key(.Char {ch:105},ui.Mods {shift:true},.Act("Read"))
     v.key(.Char {ch:73},ui.Mods {shift:true},.Act("Read"))
@@ -234,8 +249,6 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:48},ui.Mods {cmd:true},.Zoom(0))
     v.key(.Char {ch:44},ui.Mods {cmd:true},.Act("Accounts"))
     v.key(.Char {ch:44},ui.Mods {cmd:true,shift:true},.Act("Preferences"))
-    v.key(.Char {ch:114},ui.Mods {cmd:true},.Sync(""))
-    v.key(.F {n:5},plain,.Sync(""))
     v.key(.Char {ch:63},ui.Mods {shift:true},.Act("Help"))
     v.key(.Char {ch:47},plain,.Search)
     v.key(.Char {ch:106},plain,.Step(1,viewport))
@@ -306,7 +319,7 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
     v.col("listing",ui.Box {w,h:.Fill,pad:ui.Insets.xy(12.0,14.0),gap:9.0}) { mut v =>
         v.row("label",ui.Box {w:.Fill,align:.Center,gap:10.0,pad:ui.Insets.xy(7.0,1.0)}) { mut v =>
             v.text("name",if s.query.value.is_empty() {clipped(folder_title(s,s.folder),22)} else if s.online {"Server results"} else {"Results"},title)
-            v.text("count","${items}",accent)
+            v.text("count",if s.checked.is_empty() {"${items}"} else {"${s.checked.len()} selected"},accent)
         }
         let height=list_viewport(v.height())
         let offset=if s.free_scroll {s.scroll_y} else {reveal_row(s.scroll_y,s.selected,items,height)}
@@ -322,17 +335,19 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                 let m = s.mail.messages[s.rows[pos]]
                 let flags=row_flags(s,m)
                 let chosen = pos == s.selected
-                let style = v.style(ui.Style {bg:.Some(if chosen {blend(p.bg,p.accent,0.17)} else {p.bg}),hover_bg:.Some(p.surface),
+                let checked=s.checked.contains(s.rows[pos])
+                let style = v.style(ui.Style {bg:.Some(if chosen {blend(p.bg,p.accent,0.18)} else if checked {blend(p.bg,p.accent,0.10)} else {p.bg}),hover_bg:.Some(if chosen || checked {blend(p.bg,p.accent,0.21)} else {p.surface}),
                     pad:ui.Insets.xy(11.0,9.0),radius:9.0,clip_children:true})
                 let card = v.open_col("thread-${pos}",ui.Box {w:.Fill,h:.Fixed {pt:82.0},style,gap:4.0})
                 v.on_click(.PreviewRow(pos))
                     v.row("sender",ui.Box {w:.Fill,align:.Center,gap:6.0}) { mut v =>
-                        if s.checked.contains(s.rows[pos]) { v.text("checked","[x]",accent) }
+                        if checked { v.text("checked","✓",accent) }
                         else if flags.unread { v.text("new","●",accent) }
-                        if flags.starred { v.text("star","*",accent) }
-                        let name = if m.folder == "Drafts" || m.folder == "Sent" { "To: ${m.recipient}" } else { m.sender.clone() }
+                        if flags.starred { v.text("star","★",accent) }
+                        let name=list_sender(m)
                         let from_style=message_ink(mut v,name,p.text,14.0,flags.unread,resolve_body_rtl(name,s.direction),if flags.unread {bold} else {normal})
                         v.text_box("name",clipped(name,if wide {19} else {26}),.Fill,.Fixed {pt:19.0},from_style)
+                        if flags.count>1 {v.text("members","${flags.count}",secondary)}
                         v.text("time",clipped(m.date,10),secondary)
                     }
                     draw_subject(mut v,m.subject,s.direction,p,if flags.unread {bold} else {normal},flags.unread,true)
@@ -344,6 +359,7 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                             v.text_box("origin",clipped(mailbox,18),.Hug,.Hug,secondary)
                             v.text("separator","·",secondary)
                         }
+                        if flags.files {v.text("attachment","File",accent)}
                         v.text_box("preview",summary,.Fill,.Fixed {pt:17.0},summary_style)
                     }
                 v.end(move card)
@@ -408,7 +424,12 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                 }
             }
             v.scroll("message-${reader_index(s)}",ui.Box {w:.Fill,h:.Fill,gap:14.0}) { mut v =>
-                draw_subject(mut v,m.subject,s.direction,p,hero,true,false)
+                let short=clipped(m.subject,if reader_width<420.0 {58u64} else {144u64})
+                let expanded=s.expanded_subject==merge_key(m)
+                draw_subject(mut v,if expanded {m.subject.clone()} else {short.clone()},s.direction,p,hero,true,false)
+                if short!=m.subject {
+                    v.button_box("full-subject",if expanded {"Show less"} else {"Show full subject"},.Hug,.Hug,btn,.SubjectExpand(merge_key(m)))
+                }
                 if !s.scans.agent.is_empty() && s.scans.key==merge_key(m) {
                     for i in 0..s.scans.events.len() {
                         let candidate=s.scans.events[i]
@@ -423,7 +444,9 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                         }
                     }
                 }
+                let divider=v.style(ui.Style {bg:.Some(blend(p.bg,p.text,0.16))})
                 for i in reader_sequence(s) {
+                    if i!=reader_index(s) {v.col("divider-${i}",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:divider}) {mut _v =>}}
                     let item = s.mail.messages[i]
                     v.col("message-${i}",ui.Box {w:.Fill,gap:8.0}) { mut v =>
                         message_header(s,mut v,item,label,detail,btn,reader_width)
@@ -465,7 +488,8 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                 v.button_box("reply",if m.folder=="Drafts" {"Edit draft"} else {"Reply"},.Hug,.Hug,selected,.Act("Reply"))
                 if m.folder!="Drafts" {
                     v.button_box("all","Reply all",.Hug,.Hug,btn,.Act("Reply all"))
-                    v.button_box("forward","Forward",.Hug,.Hug,btn,.Act("Forward"))
+                    if reader_width>=326.0 {v.button_box("forward","Forward",.Hug,.Hug,btn,.Act("Forward"))}
+                    if v.width()<=850.0 {v.button_box("more","More…",.Hug,.Hug,btn,.Act("Message actions"))}
                     if v.width()>560.0 { v.button_box("parts","Files",.Hug,.Hug,btn,.Parts(.Open)) }
                     if v.width()>850.0 { v.button_box("ask","Ask…",.Hug,.Hug,btn,.Act("Assistant")) }
                 }
@@ -488,7 +512,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
     let bg = v.style(ui.Style {bg:.Some(p.surface),border:.Some(p.border),border_w:1.0,radius:14.0,pad:ui.Insets.all(inset),blocks_input:true})
     let calendar=s.panel=="Month"
     let width=if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {940.0f32} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
-    let height=if s.panel=="Open link?" {
+    let height=if s.panel=="Restore attachments" {180.0f32} else if s.panel=="Connect Microsoft" {400.0f32} else if s.panel=="Connect HEY" {290.0f32} else if s.panel=="Connect Gmail" {375.0f32} else if s.panel=="Open link?" {
         if s.url.len()>250 {440.0f32} else if s.url.starts_with("mailto:") {338.0f32} else if v.width()<520.0 {320.0f32} else {248.0f32}
     } else if s.panel=="Message actions" {if s.checked.len()>1 {320.0f32} else {480.0f32}} else if s.panel=="Image preview" || s.panel=="Remote images" {760.0f32} else if calendar && s.month.mode=="month" {740.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {155.0f32} else {530.0f32}
     let pad = if s.detached && s.panel=="Compose" {ui.Insets.all(0.0)} else {ui.Insets.xy(panel_margin(v.width(),width),panel_margin(v.height(),height))}
@@ -498,27 +522,33 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
         v.col("center",ui.Box {w:.Fill,h:.Fill,pad}) { mut v =>
             v.col("dialog",ui.Box {w:.Fill,h:.Fill,style:bg,gap:10.0}) { mut v =>
                 v.row("title",ui.Box {w:.Fill,align:.Center}) { mut v =>
-                    v.text_box("panel",if s.panel=="Month" && s.month.mode=="week" {"Week"} else if s.panel=="Month" && s.month.mode=="day" {"Day"} else {s.panel.clone()},.Fill,.Hug,head)
+                    v.text_box("panel",dialog_title(s),.Fill,.Hug,head)
                     if s.panel=="Compose" {v.button_box("ask","Ask…",.Hug,.Hug,btn,.AskDraft)}
                     if s.panel=="Compose" && !s.detached {v.button_box("detach",if compact {"Detach"} else {"New window"},.Hug,.Hug,btn,.DetachWindow)}
                     if s.panel=="Accounts" {v.button_box("prefs","Preferences",.Hug,.Hug,btn,.Act("Preferences"))}
                     v.button_box("close","Esc",.Hug,.Hug,btn,.Close)
                 }
-                if s.panel=="Compose" {
+                if s.panel=="Restore attachments" {
+                    v.text_box("status",s.draft_files.notice,.Fill,.Hug,hint)
+                    if s.draft_files.phase is .Failed {
+                        v.button_box("retry","Retry",.Hug,.Hug,primary,.RetryDraftFiles)
+                    }
+                } else if s.panel=="Compose" {
                     if supports_reply_to(s.source) || (s.accounts.len()>1 && s.provider_draft.is_empty()) {
                         v.row("from",ui.Box {w:.Fill,gap:8.0,align:.Center}) {mut v =>
                             v.text("label","From",hint)
-                            v.text_box("identity",sender_name(s),.Fill,.Fixed {pt:20.0},hint)
+                            v.text_box("identity",if sender_blocked(s) {sender_reason(s)} else {sender_name(s)},.Fill,.Fixed {pt:20.0},hint)
                             v.button_box("account","Edit",.Hug,.Hug,btn,.SenderAction(.Show))
                         }
                     }
                     else { v.text_box("sender",if can_send(s.source) {"From    ${account_title(s,s.source)}"} else {"Offline draft"},.Fill,.Hug,hint) }
+                    if s.delivery_uncertain {v.text_box("delivery-warning","Earlier delivery unconfirmed. Check Sent before sending again.",.Fill,.Hug,hint)}
                     recipient_chips_view(s,mut v,0,field,btn,hint)
                     v.text_field("field-1","Subject",s.fields[1],ui.FieldSpec {style:field},{move change => Msg.Edit(1,move change)})
                     if !s.suggestions.is_empty() {
                         v.scroll("suggestions",ui.Box {w:.Fill,h:.Fixed {pt:66.0},gap:2.0}) {mut v =>
                             for i in 0..s.suggestions.len() {
-                                v.button_box("suggest-${i}",s.suggestions[i],.Fill,.Hug,if i==s.suggestion {primary} else {btn},.Complete(i))
+                                v.button_box("suggest-${i}",s.suggestions[i],.Fill,.Hug,if i==s.suggestion {primary} else {btn},.Recipient(.Choose(s.destination,i)))
                             }
                         }
                     }
@@ -558,7 +588,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     }
                     if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
                     let connected=can_send(s.source) && !s.offline.contains(s.source)
-                    let sendable=connected && !s.receive_only.contains(s.source)
+                    let sendable=connected && !sender_blocked(s) && !s.receive_only.contains(s.source)
                     v.row("save",ui.Box {w:.Fill,gap:6.0}) { mut v =>
                         v.button_box("discard","Discard",.Hug,.Hug,btn,.Discard)
                         v.button_box("save",if compact {"Save"} else {"Save draft"},.Hug,.Hug,if sendable {btn} else {primary},.Save)
@@ -677,6 +707,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     }
                 } else if s.panel=="Confirm" {
                     let body = ink(mut v,p.text,15.0,false)
+                    if s.delivery_uncertain {v.text_box("warning","This draft may already have been delivered. Check Sent to avoid sending twice.",.Fill,.Hug,hint)}
                     v.scroll("review",ui.Box {w:.Fill,h:.Fill,gap:8.0}) { mut v =>
                         v.text_box("from","From    ${sender_name(s)}",.Fill,.Hug,hint)
                         if !s.sender.reply.value.is_empty() {v.text_box("reply","Reply-To    ${s.sender.reply.value}",.Fill,.Hug,hint)}
@@ -782,5 +813,18 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         if !s.panel.is_empty() { dialog(s,mut v) }
+    }
+}
+
+fn dialog_title(s:State) -> str {
+    match s.panel {
+        "Month" => match s.month.mode {"day"=>"Day","week"=>"Week","agenda"=>"Agenda",_=>"Month"}
+        "Help" => "Keyboard shortcuts"
+        "Open link?" => if s.url.starts_with("mailto:") {"Review email link"} else {"Open link?"}
+        "Confirm" => "Review message"
+        "Sender" => "Sending address"
+        "Connect Microsoft" => "Connect Microsoft 365"
+        "Formatting" => "Format and signature"
+        _ => s.panel.clone()
     }
 }

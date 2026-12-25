@@ -1,0 +1,48 @@
+namespace bloodmail_imap
+
+fn draft_safe_filename(name: str) -> bool {
+    if name.is_empty() || name.len()>120 || name.starts_with(".") || name.starts_with("-") ||
+        name.starts_with(" ") || name.ends_with(".") || name.ends_with("-") || name.ends_with(" ") {return false}
+    for i in 0..name.len() {
+        let c=name.byte(i)
+        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==46 || c==95 || c==32 || c==45) {return false}
+    }
+    true
+}
+
+fn editable_draft_files(raw: [u8]) -> bool {
+    let .Some(sep)=mime_separator(raw) else {return false}
+    let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
+    let content=header_value(headers,"content-type")
+    if lower(content.split(";")[0].trim())!="multipart/mixed" ||
+        !header_value(headers,"content-disposition").is_empty() || !header_value(headers,"content-id").is_empty() {return false}
+    let boundary=parameter(content,"boundary")
+    if boundary.is_empty() || boundary.len()>200 || !no_controls(boundary) {return false}
+    let body=raw[sep.1..]
+    if !std.text.from_utf8_lossy(body).trim_end().ends_with("--${boundary}--") {return false}
+    let ranges=multipart_ranges(body,boundary)
+    if ranges.len()<2 || ranges.len()>11 {return false}
+    let total=0u64
+    for i in 0..ranges.len() {
+        let part=body[ranges[i].0..ranges[i].1]
+        let .Some(psep)=mime_separator(part) else {return false}
+        let h=std.text.from_utf8_lossy(part[0..psep.0]).replace("\r\n","\n")
+        let kind=lower(header_value(h,"content-type").split(";")[0].trim())
+        let disposition=header_value(h,"content-disposition")
+        if !header_value(h,"content-id").is_empty() {return false}
+        let encoding=lower(header_value(h,"content-transfer-encoding"))
+        if encoding!="" && encoding!="base64" && encoding!="quoted-printable" && encoding!="7bit" && encoding!="8bit" {return false}
+        let .Some(data)=decode_part(part[psep.1..],encoding) else {return false}
+        if i==0 {
+            if kind!="text/plain" || !disposition.is_empty() || !parameter(header_value(h,"content-type"),"name").is_empty() {return false}
+            continue
+        }
+        let name=parameter(disposition,"filename")
+        if lower(disposition.split(";")[0].trim())!="attachment" || !draft_safe_filename(name) ||
+            !parameter(disposition,"filename*").is_empty() || attachment_name(disposition,header_value(h,"content-type"))!=name ||
+            kind!=file_content_type(name) {return false}
+        total+=data.len()
+        if total>2097152 {return false}
+    }
+    true
+}

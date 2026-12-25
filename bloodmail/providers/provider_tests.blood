@@ -1,5 +1,19 @@
 namespace bloodmail_provider
 
+test "Graph and JMAP retain folded and repeated unsubscribe headers" {
+    let graph=GraphMessage {id:"m1",internetMessageHeaders:.Some([
+        GraphHeader {name:"LiSt-UnSuBsCrIbE",value:"<https://news.example.org/leave>,\r\n <mailto:leave@example.org>"},
+        GraphHeader {name:"List-Unsubscribe",value:"<https://news.example.org/other>"},
+        GraphHeader {name:"List-Unsubscribe-Post",value:"List-Unsubscribe=One-Click"}])}
+    let mapped=graph_message(graph,"Inbox",false)
+    assert mapped.listUnsubscribe=="<https://news.example.org/leave>, <mailto:leave@example.org>, <https://news.example.org/other>"
+    assert mapped.listUnsubscribePost=="List-Unsubscribe=One-Click"
+    let raw="{\"methodResponses\":[[\"Email/get\",{\"list\":[{\"header:List-Unsubscribe:asRaw:all\":[\" <https://news.example.org/leave>\",\" <mailto:leave@example.org>\"],\"header:List-Unsubscribe-Post:asRaw:all\":[\" List-Unsubscribe=One-Click\"]}]},\"0\"]]}"
+    assert jmap_header(raw,0,"header:List-Unsubscribe:asRaw:all")=="<https://news.example.org/leave>, <mailto:leave@example.org>"
+    assert jmap_header(raw,0,"header:List-Unsubscribe-Post:asRaw:all")=="List-Unsubscribe=One-Click"
+    assert jmap_header(raw,1,"header:List-Unsubscribe:asRaw:all").is_empty()
+}
+
 test "Provider credentials require an HTTPS origin and a single header value" {
     assert (origin("https://mail.example:443/api") ?? "") == "https://mail.example:443"
     assert origin("http://mail.example/api").is_none()

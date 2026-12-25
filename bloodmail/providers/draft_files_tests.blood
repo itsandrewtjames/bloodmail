@@ -1,0 +1,12 @@
+namespace bloodmail_provider
+
+test "Graph draft MIME classification rejects incomplete and inline structures" {
+    let raw="Content-Type: multipart/mixed; boundary=\"abc\"\r\n\r\n--abc\r\nContent-Type: text/plain\r\n\r\nHello\r\n--abc\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=notes.pdf\r\n\r\nabc\r\n--abc--\r\n"
+    assert draft_mixed_count(raw)==.Some(1)
+    assert draft_mixed_count(raw.replace("--abc--","--other--")).is_none()
+    assert draft_mixed_count(raw.replace("attachment;","inline;")).is_none()
+    assert draft_mixed_count(raw.replace("text/plain","text/html")).is_none()
+    assert draft_file_type("notes.pdf","application/pdf")
+    assert !draft_file_type("../notes.pdf","application/pdf")
+    assert !draft_file_type("notes.pdf","text/plain")
+}

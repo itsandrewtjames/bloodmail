@@ -39,10 +39,12 @@ fn provider_compose(provider: str, action: str, id: str) -> u8
     let bytes = std.bytes.Bytes.new()
     loop {
         let n = try { std.sys.Stdio.read_in(mut bytes)? } catch { _ => return 2 }
-        if bytes.len() > 4194304 { return 2 }
+        if bytes.len() > 12582912 { return 2 }
         if n == 0 { break }
     }
     let input = try { std.json.decode<SendInput>(bytes.to_str()?)? } catch { _ => return 2 }
+    if input.draftRevision.is_empty()!=input.draftOriginalFiles.is_empty() ||
+        (!input.draftRevision.is_empty() && (provider!="graph" || !valid_message_id(input.draftRevision))) {return 2}
     if inline_parts(input.inlineImages.clone(), input.htmlBody.clone()).is_none() { return 2 }
     if input.calendar.is_some() && (action != "send" || provider != "jmap" || !input.inlineImages.is_empty()) { return 2 }
     if (action != "draft" && input.recipient.trim().is_empty()) ||

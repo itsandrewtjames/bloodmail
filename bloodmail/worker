@@ -3,17 +3,35 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$(readlink -f "$0")")"
-[[ ( $# == 3 || ( $# == 4 && $2 == queue ) ) && $1 =~ ^[0-9]+$ ]] || exit 2
+[[ ( $# == 3 || ( $# == 4 && ( $2 == queue || $4 == consent ) ) ) && $1 =~ ^[0-9]+$ ]] || exit 2
 dir="${XDG_DATA_HOME:-$HOME/.local/share}/bloodmail"
 path="$dir/job-$1"
 exec </dev/null >/dev/null 2>&1 9>&- 8>&-
+unset BLOODMAIL_MS_ATTEMPT
+if [[ $2 != queue && ${4:-} == consent ]]; then
+    [[ $2 =~ ^(graph-)?(browser-)?login$ && ${3%%:*} =~ ^(outlook|graph)$ ]] || exit 2
+    export BLOODMAIL_MS_ATTEMPT="$path.attempt"
+    [[ -f $BLOODMAIL_MS_ATTEMPT && ! -L $BLOODMAIL_MS_ATTEMPT ]] || { rm -f "$path.request"; exit 1; }
+fi
 if [[ $2 == queue ]]; then
     [[ $4 =~ ^([0-9]|[1-5][0-9]|60)$ ]] || exit 2
     for ((i=0; i<$4; i++)); do
         [[ -f $path.queued ]] || exit 0
         sleep 1
     done
-    mv "$path.queued" "$path.request" || exit 0
+    [[ ! -e $path.ready && ! -e $path.failed ]] || exit 0
+    # Claim and cancellation compete for the queued file. Never replace an
+    # existing claim left by a worker that crashed during delivery.
+    python3 -c '
+import ctypes, os, sys
+try:
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    sys.exit(0 if rename(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 1) == 0 else 1)
+except (AttributeError, OSError):
+    sys.exit(1)
+' "$path.queued" "$path.request" || exit 0
     set -- "$1" send "$3"
 fi
 trap 'rm -f "$path.request" "$path.tmp"; printf failed >"$path.failed"' EXIT
@@ -24,6 +42,7 @@ if [[ $account == *:* && $kind != gmail ]]; then
 fi
 case "$account" in
     calendar) [[ $2 == calendar-enable || $2 == calendar-accounts || $2 == calendar-login || $2 == calendar-logout ]] || exit 2 ;;
+    public) [[ $2 == unsubscribe ]] || exit 2 ;;
     application) [[ $2 == check-release ]] || exit 2 ;;
     gmail) [[ $2 == login ]] || exit 2; provider=(./run-linux gmail) ;;
     imap|imap:*|outlook|outlook:*|jmap|jmap:*|graph|graph:*|hey) provider=(./run-linux "$account") ;;
@@ -114,14 +133,14 @@ case "$2" in
         ./account-helper setup "$account" < "$path.request"
         rm -f "$path.request"
         printf '{}' > "$path.tmp" ;;
-    graph-login|graph-logout)
+    graph-login|graph-browser-login|graph-logout)
         profile="$dir/$account.profile"
         [[ $kind == outlook && -f $profile && ! -L $profile ]] || exit 2
         jq -e '.work==true and .disabled!=true and (.client|length)>0 and (.account|length)>0' "$profile" >/dev/null
         cp "$profile" "$path.request"
         selected=false
-        if [[ $2 == graph-login ]]; then
-            "${provider[@]}" graph-login 2>&1 | while IFS= read -r line; do
+        if [[ $2 != graph-logout ]]; then
+            "${provider[@]}" "$2" 2>&1 | while IFS= read -r line; do
                 if [[ $line =~ ^Open\ https://microsoft.com/devicelogin\ and\ enter\ ([A-Za-z0-9-]{4,32})$ ]]; then
                     printf '%s' "${BASH_REMATCH[1]}" >"$path.code"
                 fi
@@ -136,7 +155,8 @@ case "$2" in
         mv "$path.tmp" "$profile"
         rm "$path.request"
         printf '{}' > "$path.tmp" ;;
-    login)
+    login|browser-login)
+        [[ $2 == login || $kind == graph || $kind == outlook ]] || exit 2
         if [[ $account == gmail ]]; then
             client=$(<"$path.request")
             if [[ -n $client ]]; then [[ $client == /* ]] || exit 2; "${provider[@]}" setup "$client"; fi
@@ -161,13 +181,14 @@ case "$2" in
                     jq -e --slurpfile prev "$dir/$account.profile" '
                         (.account|ascii_downcase)==($prev[0].account|ascii_downcase) and
                         (.client|ascii_downcase)==($prev[0].client|ascii_downcase) and
+                        ((.tenant // ""|ascii_downcase)==($prev[0].tenant // ""|ascii_downcase)) and
                         ((.work // false)==($prev[0].work // false))' "$path.request" >/dev/null
                 elif [[ -f $dir/mail.json && $account == *:* ]]; then
                     jq -e --arg name "$account" 'all(.messages[]; .account!=$name)' "$dir/mail.json" >/dev/null
                 fi
                 export BLOODMAIL_LOGIN_PROFILE="$path.request"
             fi
-            "${provider[@]}" login 2>&1 | while IFS= read -r line; do
+            "${provider[@]}" "$2" 2>&1 | while IFS= read -r line; do
                 if [[ $line =~ ^Open\ https://microsoft.com/devicelogin\ and\ enter\ ([A-Za-z0-9-]{4,32})$ ]]; then
                     printf '%s' "${BASH_REMATCH[1]}" >"$path.code"
                 fi
@@ -234,7 +255,7 @@ case "$2" in
                 .folder=="Inbox" and .unread==true)) |
             select(([.messages[].id]|unique|length)==(.messages|length)) |
             del(.completeFolder) |
-            .messages |= map(del(.localFiles,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) |
+            .messages |= map(del(.localFiles,.draftOriginalFiles,.draftRevision,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) |
                 .account=$account | (.date // "") as $date |
                 .receivedAt=(if ($date|type)=="string" and ($date|length)<=160 then $date else "" end) |
                 if ($account|startswith("gmail:")) and ($date|type)=="string" and ($date|test("^-?[0-9]{1,15}$"))
@@ -253,7 +274,7 @@ case "$2" in
             select(length==1) | .[0] |
             select((.messages|type)=="array" and (.nextPageToken|type)=="string" and (.estimate|type)=="number") |
             select(all(.messages[]; (.id|type)=="string" and .id!="")) |
-            .messages |= map(del(.localFiles,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) |
+            .messages |= map(del(.localFiles,.draftOriginalFiles,.draftRevision,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) |
               .account=$account | (.date // "") as $date |
               .receivedAt=(if ($date|type)=="string" and ($date|length)<=160 then $date else "" end) |
               if ($account|startswith("gmail:")) and ($date|type)=="string" and ($date|test("^-?[0-9]{1,15}$"))
@@ -283,7 +304,7 @@ case "$2" in
         "${provider[@]}" "${args[@]}" | jq -sce --arg account "$account" '
            if length!=1 or (.[0].messages|type)!="array" then error("Invalid mail") else .[0] end |
            if any(.messages[]; (.id|type)!="string" or .id=="") then error("Missing message identity") else . end |
-           .messages |= map(del(.localFiles,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) | .account=$account |
+           .messages |= map(del(.localFiles,.draftOriginalFiles,.draftRevision,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) | .account=$account |
              (.date // "") as $date |
              .receivedAt=(if ($date|type)=="string" and ($date|length)<=160 then $date else "" end) |
              if ($account|startswith("gmail:")) and ($date|type)=="string" and ($date|test("^-?[0-9]{1,15}$"))
@@ -354,7 +375,10 @@ case "$2" in
             ' >"$path.tmp"
         else
             [[ $account == gmail:* || $kind == graph || $kind == jmap || $account == hey ]] || exit 2
-            "${provider[@]}" draft <"$path.request" | jq -ce 'if (.id|type)=="string" and (.id|length)>0 then {id} else error("Missing draft id") end' >"$path.tmp"
+            "${provider[@]}" draft <"$path.request" | jq -ce 'if (.id|type)=="string" and (.id|length)>0 then
+                {id} + (if (.draftRevision|type)=="string" then {draftRevision} else {} end)
+                + (if .warning=="older-copy" then {warning} else {} end)
+                else error("Missing draft id") end' >"$path.tmp"
         fi
         rm -f "$path.request" ;;
     send)
@@ -366,7 +390,8 @@ case "$2" in
         draft=$(jq -r '.draftId // ""' "$path.request")
         if [[ -n $draft && $kind != imap && $kind != outlook && $account != hey ]]; then
             [[ $account == gmail:* || $kind == graph || $kind == jmap ]] || exit 2
-            jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" draft-send "$draft" >/dev/null
+            receipt=$(jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" draft-send "$draft")
+            if jq -e '.warning=="older-copy"' <<<"$receipt" >/dev/null 2>&1; then warning=older-copy; fi
         elif [[ $kind == imap || $kind == outlook ]]; then
             receipt=$(jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" send)
             if jq -e '.ok==true and .warning=="sent-copy-failed"' <<<"$receipt" >/dev/null 2>&1; then
@@ -376,7 +401,7 @@ case "$2" in
             jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" send >/dev/null
         fi
         rm -f "$path.request"
-        if [[ -n $warning ]]; then printf '{"messages":[],"warning":"sent-copy-failed"}' >"$path.tmp"
+        if [[ -n $warning ]]; then printf '{"messages":[],"warning":"%s"}\n' "$warning" >"$path.tmp"
         else printf '{"messages":[]}' >"$path.tmp"; fi ;;
     *) exit 2 ;;
 esac

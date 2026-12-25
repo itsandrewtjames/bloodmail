@@ -1,0 +1,137 @@
+--- linux/shell_linux.c	2026-12-25 04:00:03.228231794 -0600
++++ linux/shell_linux.c	2026-12-25 04:00:03.272896076 -0600
+@@ -504,13 +504,14 @@
+         (void)toggle_fullscreen(s);
+     } else if (named != 0) {
+         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
+-    } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
+-        // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
++    } else if ((mods & (MOD_PRIMARY | MOD_SUPER | MOD_ALT)) != 0) {
++        // Alt, Ctrl and Super shortcuts carry a key rather than committed text.
++        // XKB reports Level3/AltGr separately from the Alt modifier.
+         uint32_t ch = xkb_keysym_to_utf32(sym);
+         if (ch >= 'A' && ch <= 'Z') ch += 32u;
+         if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
+     } else {
+-        // Typed text: the character with Shift and Alt applied; a key that types nothing is not text.
++        // Typed text includes Shift and the active XKB layout.
+         uint32_t ch = text_ch;
+         if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
+             push(s, (HostEvent){ .kind = EV_TEXT, .mods = ev_mods, .b = (int32_t)ch, .t_ns = ts });
+--- linux/shell_linux.h	2026-12-25 04:00:03.220155379 -0600
++++ linux/shell_linux.h	2026-12-25 04:00:03.272799326 -0600
+@@ -145,6 +145,9 @@
+ #if UI_LINUX_HAS_TEXT_INPUT
+     struct zwp_text_input_manager_v3 *ti_mgr;
+     struct zwp_text_input_v3         *ti;
++    bool                              ti_entered;
++    bool                              ti_enabled;
++    UiImeCursor                       ti_cursor;
+     bool                              ti_pending_preedit;
+     bool                              ti_pending_commit;
+     char                              ti_preedit_pend[UI_IME_BUF_CAP];
+--- linux/wayland_linux.c	2026-12-25 04:00:03.236447959 -0600
++++ linux/wayland_linux.c	2026-12-25 04:00:03.273160035 -0600
+@@ -624,11 +624,18 @@
+ }
+
+ static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
+-    (void)d; (void)ti; (void)surf;
++    (void)ti;
++    LinuxShell *s = d;
++    if (surf != s->wl_surf) return;
++    s->ti_entered = true;
++    s->ti_enabled = false;
++    if (s->ti_cursor.active != 0u) (void)wayland_sync_ime_cursor(s, s->ti_cursor);
+ }
+ static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
+     (void)ti; (void)surf;
+     LinuxShell *s = d;
++    s->ti_entered = false;
++    s->ti_enabled = false;
+     s->ti_pending_preedit = false;
+     s->ti_preedit_pend_len = 0u;
+     s->ti_pending_commit = false;
+@@ -1035,9 +1042,16 @@
+ #if UI_LINUX_HAS_TEXT_INPUT
+ UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
+     if (!s->ti) return 0u;
++    uint32_t previous_field = s->ti_cursor.pad;
++    s->ti_cursor = next;
++    if (!s->ti_entered) return 1u;
+     if (next.active != 0u) {
+         float ui_sc = ui_scale_of(s);
+-        zwp_text_input_v3_enable(s->ti);
++        // Enable resets the compositor's preedit state. Re-enable only for a new field.
++        if (!s->ti_enabled || previous_field != next.pad) {
++            zwp_text_input_v3_enable(s->ti);
++            s->ti_enabled = true;
++        }
+         float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+         float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+         float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
+@@ -1049,7 +1063,9 @@
+             (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
+         );
+     } else {
++        if (!s->ti_enabled) return 1u;
+         zwp_text_input_v3_disable(s->ti);
++        s->ti_enabled = false;
+     }
+     zwp_text_input_v3_commit(s->ti);
+     if (s->wl_dpy) wl_display_flush(s->wl_dpy);
+--- s_tier_input_tests.blood	2026-12-25 04:09:05.050610359 -0600
++++ s_tier_input_tests.blood	2026-12-25 04:09:05.052785817 -0600
+@@ -3071,3 +3071,20 @@
+     let _ = w.step_with(app, mut sh, text, deferred_occlude_app_draw)
+     assert app.global_end == 1u64
+ }
++
++test "IME preedit defers bound shortcuts until composition ends" {
++    let app = FlowApp { show_shortcut: true }
++    let w = ui.Scene.open<FlowMsg>(64, 240.0, 220.0)
++    w.prefer(.Instant)
++    let sh = ui.Window.headless(.Dark)
++    let _ = w.step_with(app, mut sh, ui.OutlineText {}, flow_app_draw)
++    ui.dispatch_with(mut w, mut app, .Cmd(.FocusMain), flow_app_draw, flow_app_on)
++    let _ = w.step_with(app, mut sh, ui.OutlineText {}, flow_app_draw)
++    w.input_with(mut app, .Preedit { text: "仮", cursor_start: 3u32, cursor_end: 3u32 }, flow_app_draw, flow_app_on)
++    w.input_with(mut app, .Key { key: .Enter }, flow_app_draw, flow_app_on)
++    assert app.shortcuts == 0 && app.main.value.is_empty()
++    w.input_with(mut app, .Commit { text: "仮", composed: true }, flow_app_draw, flow_app_on)
++    assert app.main.value == "仮"
++    w.input_with(mut app, .Key { key: .Enter }, flow_app_draw, flow_app_on)
++    assert app.shortcuts == 1
++}
+--- slab/field.blood	2026-12-25 04:00:03.244540999 -0600
++++ slab/field.blood	2026-12-25 04:07:36.429586211 -0600
+@@ -335,6 +335,8 @@
+             let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), lo.to_u64(), lo.to_u64())
+             let u16_hi = if lo == hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), hi.to_u64(), hi.to_u64()) }
+             shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
++            // Linux uses the spare ABI word to distinguish fields during IME updates.
++            shown.ime_cursor.pad = (std.hash.mix64(f.id.bits) & 4294967295u64).to_u32()
+             continue
+         }
+         let line_w = field_line_width(decl, laid, f, stops)
+@@ -373,6 +375,7 @@
+         let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
+         let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
+         shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
++        shown.ime_cursor.pad = (std.hash.mix64(f.id.bits) & 4294967295u64).to_u32()
+     }
+ }
+
+--- step.blood	2026-12-25 04:00:03.252752164 -0600
++++ step.blood	2026-12-25 04:07:26.681178925 -0600
+@@ -2424,6 +2424,10 @@
+ }
+
+ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, serial: u64, meta: InputMeta) -> (InputDriver, Pump<Msg>) {
++    // The IME owns keys while it has marked text, including Return and shortcuts.
++    if ev is ui.Input.Key { .. } && w.eph.preedit is .Some(mark) && mark.field == w.eph.focus {
++        return (InputDriver {}, .Done)
++    }
+     w.input_stashed = .None
+     w.input_pending_msg.clear()
+     w.input_pending_grip = .None

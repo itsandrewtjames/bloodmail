@@ -23,7 +23,7 @@ struct Address { name: Option<str> = .None, email: str }
 @derive(std.Json)
 struct Part {
     partId: Option<str> = .None, r#type: str = "", name: Option<str> = .None, disposition: Option<str> = .None,
-    cid: Option<str> = .None
+    cid: Option<str> = .None, size: Option<u64> = .None, subParts: Option<Vec<Part>> = .None
 }
 
 @derive(std.Json)
@@ -224,11 +224,41 @@ fn jmap_editable(email: Email, recipients_complete: bool) -> bool {
     if draft_stamp(email.id, email.blobId).is_empty() || !recipients_complete ||
         !email.htmlBody.is_empty() || email.textBody.len() != 1 { return false }
     let .Some(parts) = email.attachments else { return false }
-    if !parts.is_empty() { return false }
     let .Some(part) = email.bodyStructure else { return false }
-    if part.r#type != "text/plain" || !(part.name ?? "").is_empty() ||
-        !(part.disposition ?? "").is_empty() { return false }
-    let .Some(part_id) = part.partId else { return false }
+    let body_part=part.clone()
+    if !parts.is_empty() {
+        if part.r#type!="multipart/mixed" || !(part.name ?? "").is_empty() ||
+            !(part.disposition ?? "").is_empty() || !(part.cid ?? "").is_empty() ||
+            parts.len()>10 {return false}
+        let .Some(children)=part.subParts else {return false}
+        if children.len()!=parts.len()+1 {return false}
+        body_part=children[0].clone()
+        let seen=Set.new<str>()
+        let total=0u64
+        for i in 1..children.len() {
+            let child=children[i]
+            let .Some(id)=child.partId else {return false}
+            let name=child.name ?? ""
+            let .Some(size)=child.size else {return false}
+            if !(child.cid ?? "").is_empty() || (child.disposition ?? "")!="attachment" ||
+                child.subParts.is_some() || !draft_file_type(name,child.r#type) || !seen.insert(id.clone()) ||
+                size>2097152 {return false}
+            total+=size
+            if total>2097152 {return false}
+            let found=false
+            for other in parts {
+                if (other.partId ?? "")==id && (other.name ?? "")==name && other.r#type==child.r#type &&
+                    other.size==child.size && (other.disposition ?? "")=="attachment" && (other.cid ?? "").is_empty() {
+                    found=true
+                }
+            }
+            if !found {return false}
+        }
+    }
+    if body_part.r#type != "text/plain" || !(body_part.name ?? "").is_empty() ||
+        !(body_part.disposition ?? "").is_empty() || !(body_part.cid ?? "").is_empty() ||
+        body_part.subParts.is_some() { return false }
+    let .Some(part_id) = body_part.partId else { return false }
     if (email.textBody[0].partId ?? "") != part_id { return false }
     let .Some(values) = email.bodyValues else { return false }
     let .Some(value) = values.lookup(part_id) else { return false }
@@ -308,6 +338,8 @@ fn jmap_message(email: Email, boxes: Vec<Mailbox>, recipients_complete: bool, un
         draftId: if email.keywords.lookup("$$draft") ?? false { draft_stamp(email.id, email.blobId) } else { "" },
         draftUnsafe: (flagged_draft || in_drafts) &&
             (!flagged_draft || !in_drafts || email.mailboxIds.len() != 1 || !jmap_editable(email, recipients_complete)),
+        draftNeedsFiles: flagged_draft && in_drafts && email.mailboxIds.len()==1 && jmap_editable(email, recipients_complete) &&
+            !((email.attachments ?? []).is_empty()),
         subject: (email.subject ?? "").clone(), body: body, html: html, date: email.receivedAt.clone(),
         hasAttachments: jmap_has_attachments(email, html),
         unread: !(email.keywords.lookup("$$seen") ?? false),

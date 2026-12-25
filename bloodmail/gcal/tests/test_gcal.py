@@ -102,6 +102,11 @@ def fake_curl():
             result = {"items": [instance]}
             if os.environ.get("MOCK_INVITE_DUP_INSTANCE"):
                 result["items"].append(instance)
+        elif method == "POST" and path.path.endswith("/events/event_1/move"):
+            if f'If-Match: {event.get("etag")}' not in headers:
+                status = 412
+            else:
+                result = dict(event, etag='"moved"')
         elif method == "POST" and path.path.endswith("/events/import"):
             payload = json.loads(body)
             result = dict(payload, id="invite_1", etag='"invite1"')
@@ -271,6 +276,30 @@ class CalendarTests(unittest.TestCase):
         self.assertFalse(self.job(request, 4)["ok"])
         self.assertEqual(len([e for e in self.log() if e["method"] == "PATCH"]), 1)
 
+    def test_transfer_requires_same_account_writable_destination_and_owned_master(self):
+        self.enable_discovery()
+        self.event["eventType"] = "default"
+        (self.root / "event").write_text(json.dumps(self.event))
+        request = {"operation":"move", "account":"reader@example.test", "calendarId":"primary",
+                   "destination":"team@example.test", "eventId":"event_1", "etag":'"rev1"',
+                   "uid":"uid@example.test", "organizer":"reader@example.test"}
+        self.assertTrue(self.job(request, 1)["ok"])
+        moves = [e for e in self.log() if e["method"] == "POST" and "/move?" in e["url"]]
+        self.assertEqual(len(moves), 1)
+        self.assertIn("destination=team%40example.test", moves[0]["url"])
+        self.assertIn('If-Match: "rev1"', moves[0]["headers"])
+        self.assertFalse(self.job(dict(request, destination="read@example.test"), 2)["ok"])
+        self.assertFalse(self.job(dict(request, destination="primary"), 3)["ok"])
+        self.assertFalse(self.job(dict(request, etag='"stale"'), 4)["ok"])
+        self.event["recurringEventId"] = "series_1"
+        (self.root / "event").write_text(json.dumps(self.event))
+        self.assertFalse(self.job(request, 5)["ok"])
+        self.event.pop("recurringEventId")
+        self.event["organizer"]["self"] = False
+        (self.root / "event").write_text(json.dumps(self.event))
+        self.assertFalse(self.job(request, 6)["ok"])
+        self.assertEqual(len([e for e in self.log() if e["method"] == "POST" and "/move?" in e["url"]]), 1)
+
     def test_discovery_failure_and_revoked_write_role_do_not_write(self):
         self.enable_discovery()
         self.env["MOCK_FAIL_DISCOVERY"] = "1"
@@ -286,6 +315,25 @@ class CalendarTests(unittest.TestCase):
         self.env["MOCK_CALENDARS"] = json.dumps(calendars)
         self.assertFalse(self.job(request, 3)["ok"])
         self.assertFalse(any(e["method"] in ("POST", "PATCH", "DELETE") and "/events" in e["url"] for e in self.log()))
+
+    def test_secondary_calendar_creation_and_invitation_are_explicitly_targeted(self):
+        self.enable_discovery()
+        create = {"operation": "create", "account": "reader@example.test", "calendarId": "team@example.test",
+                  "eventId": "bm123456789", "notify": False, "guests": [], "details": {
+                      "title": "New", "date": "2026-12-25", "time": "09:00", "endTime": "10:00",
+                      "endDate": "", "location": "", "description": ""}}
+        self.assertTrue(self.job(create, 1)["ok"])
+        invite = {"mailbox": "imap:0123456789abcdef|guest@example.test", "uid": "meeting@example.test",
+                  "organizer": "host@example.test", "sequence": 1, "answer": "yes", "title": "Meeting",
+                  "start": "2026-12-28T14:00:00Z", "end": "2026-12-28T15:00:00Z"}
+        request = {"operation": "import-invite", "account": "reader@example.test", "calendarId": "team@example.test",
+                   "invitation": invite}
+        self.assertTrue(self.job(request, 2)["ok"])
+        writes = [e for e in self.log() if e["method"] in ("POST", "PATCH", "DELETE") and "/events" in e["url"]]
+        self.assertEqual(len(writes), 2)
+        self.assertTrue(all("/calendars/team%40example.test/events" in e["url"] for e in writes))
+        request["calendarId"] = "read@example.test"
+        self.assertFalse(self.job(request, 3)["ok"])
 
     def test_private_invitation_import_update_and_remove(self):
         self.login()
