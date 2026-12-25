@@ -383,6 +383,16 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(json.loads(self.requests()[-1]["body"])["addLabelIds"], ["Label_1"])
         self.cli("label", "m1", "remove", "Label_1")
         self.assertEqual(json.loads(self.requests()[-1]["body"])["removeLabelIds"], ["Label_1"])
+        self.assertEqual(json.loads(self.cli("move", "m1", "Label_2").stdout), {"ok": True, "id": "m1"})
+        self.assertEqual(json.loads(self.requests()[-1]["body"]),
+                         {"addLabelIds": ["Label_2"], "removeLabelIds": ["INBOX"]})
+        self.cli("move", "m1", "Label_2", "Label_1")
+        self.assertEqual(json.loads(self.requests()[-1]["body"]),
+                         {"addLabelIds": ["Label_2"], "removeLabelIds": ["INBOX", "Label_1"]})
+        before = len(self.requests())
+        for args in [("m1", "INBOX"), ("m1", "Label_2", "Label_2"), ("m1", "Label_2", "../x")]:
+            self.cli("move", *args, ok=False)
+        self.assertFalse(any(r["url"].endswith("/modify") for r in self.requests()[before:]))
         self.cli("sync", "Label_1")
         self.assertTrue(any("labelIds=Label_1" in r["url"] for r in self.requests()))
         self.cli("sync", "trash")

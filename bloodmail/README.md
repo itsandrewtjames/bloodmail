@@ -53,7 +53,7 @@ The [optional assistant](assistant/README.md) supports Codex, Claude, OpenCode a
 
 ## Finding mail and changing preferences
 
-Select a Gmail account and press Shift+F5 to refresh its labels. Use the triangle beside a parent label to hide or reveal its children. Selecting the name opens cached mail. F5 refreshes that label from Gmail.
+Select a Gmail account and press Shift+F5 to refresh its labels. Use the triangle beside a parent label to hide or reveal its children. Selecting the name opens cached mail. F5 refreshes that label from Gmail. V opens Gmail labels. Add keeps the current labels, while Move removes Inbox and the current custom label after confirmation. Alt+1 through Alt+9 review the first nine destinations.
 
 Cached search accepts quoted phrases, exclusions and OR. Try `from:alex has:attachment -subject:"old copy"` or `on:2026-12-23`. Attachment matches depend on cached provider metadata. Refresh older mail before relying on that filter.
 
@@ -65,7 +65,7 @@ The composer wraps long paragraphs without inserting line breaks. Paste multiple
 
 Automatic calendar suggestions are off by default. In Preferences, Allow sharing authorizes sending the sender, subject and body of eligible mail to the named agent when you open it. This can spend tokens. The app skips messages over 60 days old, known mailing lists and likely automated mail. Filtering is heuristic. Switch sharing off before changing the selected agent or model and enable it again to authorize the new selection.
 
-In a message assistant chat, Alt+E prepares an event request. Review the request before sharing with Ctrl+Enter. Use Alt+E on a returned suggestion to review the calendar form. Saving the event is a separate step. Stop interrupts a running assistant process. Use `/history` to reopen previous chats.
+In a message assistant chat, Alt+E prepares an event request. Review the request before sharing with Ctrl+Enter. Use Alt+E on a returned suggestion to review the calendar form. Saving the event is a separate step. Stop interrupts a running assistant process. Use `/history` to reopen previous chats. Type /, use the arrows to choose a local command and press Enter. Escape stops a running assistant.
 
 See the [command-line guide](cli/README.md) for previews and confirmation requirements.
 
@@ -82,6 +82,10 @@ Shift+F5 refreshes available folders for supported accounts. Choose a folder and
 Use Accounts → Notification settings to turn off alerts or opt into previews. Accounts → About shows a diagnostic report you can review before copying. Checking for updates contacts the public GitHub releases endpoint. Automatic checks start disabled. Install updates manually.
 
 Use `bloodmail cli --help` for cache commands. For example, `bloodmail cli accounts list --json` lists accounts found in local mail. Close the main app before accessing its locked cache.
+
+After SMTP accepts a message, BloodMail tries to save a copy to the IMAP Sent folder. If that copy fails, the message is still sent. Do not resend it.
+
+In the calendar grid, U can undo an eligible local event edit. A change to a reminder, recurrence or remote event does not offer this undo.
 
 ## Validate
 

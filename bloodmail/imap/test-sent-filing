@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import re
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import unittest
+
+
+BINARY = Path(__file__).resolve().parent / "bloodmail-imap"
+
+
+class Peer:
+    def __init__(self, context, protocol, reject=False):
+        self.context = context
+        self.protocol = protocol
+        self.reject = reject
+        self.commands = []
+        self.data = None
+        self.error = None
+        self.server = socket.socket()
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(1)
+        self.server.settimeout(10)
+        self.port = self.server.getsockname()[1]
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        try:
+            conn, _ = self.server.accept()
+            conn.settimeout(10)
+            with conn:
+                stream = conn.makefile("rb")
+                if self.protocol == "smtp":
+                    conn.sendall(b"220 localhost ready\r\n")
+                    assert self.command(stream).startswith("EHLO ")
+                    conn.sendall(b"250-localhost\r\n250 STARTTLS\r\n")
+                    assert self.command(stream) == "STARTTLS"
+                    conn.sendall(b"220 begin TLS\r\n")
+                else:
+                    conn.sendall(b"* OK ready\r\n")
+                    assert self.command(stream) == "B001 STARTTLS"
+                    conn.sendall(b"B001 OK begin TLS\r\n")
+                stream.close()
+                with self.context.wrap_socket(conn, server_side=True) as tls:
+                    with tls.makefile("rb") as stream:
+                        if self.protocol == "smtp":
+                            self.smtp(tls, stream)
+                        else:
+                            self.imap(tls, stream)
+        except Exception as error:
+            self.error = error
+        finally:
+            self.server.close()
+
+    def command(self, stream):
+        line = stream.readline()
+        assert line, "unexpected EOF"
+        command = line.decode().rstrip("\r\n")
+        self.commands.append(command)
+        return command
+
+    def smtp(self, conn, stream):
+        assert self.command(stream).startswith("EHLO ")
+        conn.sendall(b"250-localhost\r\n250 AUTH PLAIN\r\n")
+        assert self.command(stream).startswith("AUTH PLAIN ")
+        conn.sendall(b"235 authenticated\r\n")
+        assert self.command(stream) == "MAIL FROM:<ada@example.test>"
+        conn.sendall(b"250 accepted\r\n")
+        for address in ("to@example.test", "cc@example.test", "bcc@example.test"):
+            assert self.command(stream) == f"RCPT TO:<{address}>"
+            conn.sendall(b"250 accepted\r\n")
+        assert self.command(stream) == "DATA"
+        conn.sendall(b"354 continue\r\n")
+        if self.reject:
+            conn.sendall(b"550 refused\r\n")
+            return
+        parts = []
+        while (line := stream.readline()) != b".\r\n":
+            assert line, "incomplete DATA"
+            parts.append(line[1:] if line.startswith(b"..") else line)
+        self.data = b"".join(parts)
+        conn.sendall(b"250 queued\r\n")
+
+    def imap(self, conn, stream):
+        assert self.command(stream).startswith("B001 LOGIN ")
+        conn.sendall(b"B001 OK authenticated\r\n")
+        assert self.command(stream) == "B001 CAPABILITY"
+        conn.sendall(b"* CAPABILITY IMAP4rev1 SPECIAL-USE\r\nB001 OK capability\r\n")
+        assert self.command(stream) == 'B001 LIST "" "*" RETURN (SPECIAL-USE)'
+        conn.sendall(b'* LIST (\\Sent) "/" "Mail/Sent Items"\r\nB001 OK list\r\n')
+        command = self.command(stream)
+        match = re.fullmatch(r'B002 APPEND "Mail/Sent Items" \(\\Seen\) \{(\d+)\}', command)
+        assert match, command
+        if self.reject:
+            conn.sendall(b"B002 NO refused\r\n")
+            return
+        conn.sendall(b"+ send literal\r\n")
+        self.data = stream.read(int(match[1]))
+        assert len(self.data) == int(match[1])
+        assert stream.readline() == b"\r\n"
+        conn.sendall(b"B002 OK appended\r\n")
+
+    def finish(self):
+        self.thread.join(12)
+        assert not self.thread.is_alive(), "peer did not finish"
+        if self.error:
+            raise self.error
+
+
+class SentFiling(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        root = Path(cls.temp.name)
+        cls.cert, cls.key = root / "cert.pem", root / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", str(cls.key), "-out", str(cls.cert), "-days", "1",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"],
+                       check=True, capture_output=True)
+        cls.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        cls.context.load_cert_chain(cls.cert, cls.key)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def send(self, smtp, imap=None):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("BLOODMAIL_")}
+        env.update(SSL_CERT_FILE=str(self.cert), BLOODMAIL_SMTP_HOST="localhost",
+                   BLOODMAIL_SMTP_PORT=str(smtp.port), BLOODMAIL_SMTP_USER="ada",
+                   BLOODMAIL_SMTP_PASSWORD="synthetic", BLOODMAIL_SMTP_FROM="ada@example.test")
+        if imap:
+            env.update(BLOODMAIL_IMAP_HOST="localhost", BLOODMAIL_IMAP_PORT=str(imap.port),
+                       BLOODMAIL_IMAP_USER="ada", BLOODMAIL_IMAP_PASSWORD="synthetic")
+        import json
+        result = subprocess.run([BINARY, "send"], input=json.dumps({
+            "recipient": "to@example.test", "cc": "cc@example.test", "bcc": "bcc@example.test",
+            "subject": "Synthetic", "body": ".one\n.two", "htmlBody": "", "attachments": []
+        }), env=env, capture_output=True, text=True, timeout=30)
+        smtp.finish()
+        if imap:
+            imap.finish()
+        return result
+
+    def test_success_files_unstuffed_message_without_bcc(self):
+        smtp, imap = Peer(self.context, "smtp"), Peer(self.context, "imap")
+        result = self.send(smtp, imap)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '{"ok":true}')
+        self.assertEqual(imap.data, smtp.data)
+        self.assertNotIn(b"bcc:", imap.data.lower())
+        self.assertNotIn(b"bcc@example.test", imap.data)
+
+    def test_append_failure_keeps_accepted_send(self):
+        smtp, imap = Peer(self.context, "smtp"), Peer(self.context, "imap", reject=True)
+        result = self.send(smtp, imap)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '{"ok":true,"warning":"sent-copy-failed"}')
+        self.assertIsNotNone(smtp.data)
+
+    def test_no_imap_context_skips_filing(self):
+        smtp = Peer(self.context, "smtp")
+        result = self.send(smtp)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '{"ok":true}')
+
+    def test_smtp_rejection_is_not_accepted(self):
+        smtp = Peer(self.context, "smtp", reject=True)
+        result = self.send(smtp)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('"ok":true', result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -230,6 +230,12 @@ fn compose(outgoing: Outgoing, sender: str, to: Vec<str>, cc: Vec<str>, files: V
     .Some(message)
 }
 
+fn smtp_data(message:str) -> str {
+    let stuffed=message.replace("\r\n.","\r\n..")
+    if stuffed.starts_with(".") {return ".${stuffed}"}
+    stuffed
+}
+
 fn send_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let input = try { std.sys.Stdio.read_all_bytes(20971520)? } catch { _ => return failure("Cannot read outgoing message.") }
     let json = try { input.to_str()? } catch { _ => return failure("Outgoing message must be UTF-8 JSON.") }
@@ -260,9 +266,15 @@ fn send_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio, std.sys.C
         }
     }
     if !smtp_request(handle, "DATA", "354") { return failure("SMTP DATA rejected.") }
-    if !write_wire(handle, "${message}.\r\n") || !smtp_response(handle, "250") {
+    let wire=smtp_data(message)
+    if !write_wire(handle, "${wire}.\r\n") || !smtp_response(handle, "250") {
         return failure("SMTP delivery unconfirmed. Check Sent mail before retrying.")
     }
-    output("{\"ok\":true}\n")
+    if file_sent(message) {output("{\"ok\":true}\n")}
+    else {output("{\"ok\":true,\"warning\":\"sent-copy-failed\"}\n")}
     0
+}
+
+test "SMTP dot stuffing leaves the original MIME available for filing" {
+    assert smtp_data(".first\r\n.second\r\nend\r\n")=="..first\r\n..second\r\nend\r\n"
 }

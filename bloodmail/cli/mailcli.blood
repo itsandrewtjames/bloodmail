@@ -16,12 +16,21 @@ struct Change { account:str, id:str, verb:str, inverse:str="" }
 struct Changes { items:Vec<Change> = [] }
 
 @derive(std.Json)
-struct Applied { indexes:Vec<u64> }
+struct Moved { index:u64,id:str }
+
+@derive(std.Json)
+struct Applied { indexes:Vec<u64>,moves:Vec<Moved> = [],uncertain:Vec<u64> = [] }
+
+@derive(std.Json)
+struct MoveMapping { account:str,id:str,newId:str }
+
+@derive(std.Json)
+struct Reconciled { items:Vec<Change> = [],moves:Vec<MoveMapping> = [],stale:Vec<Change> = [] }
 
 @derive(std.Json)
 struct ActionResult {
     accountId:str, operation:str, plannedIds:Vec<str> = [], skippedIds:Vec<str> = [],
-    succeededIds:Vec<str> = [], failedIds:Vec<str> = [], executed:bool=false, pending:bool=false
+    succeededIds:Vec<str> = [], failedIds:Vec<str> = [], refreshRequiredIds:Vec<str> = [], executed:bool=false, pending:bool=false
 }
 
 @derive(std.Json)
@@ -44,11 +53,11 @@ struct SendFile { name:str, size:u64 }
 struct SendReport {
     accountId:str, from:str, to:Vec<str>, cc:Vec<str>, bcc:Vec<str>, subject:str, body:str,
     attachments:Vec<SendFile>, senderVerificationRequired:bool=false,
-    dryRun:bool=true, executed:bool=false, pending:bool=false, localId:str=""
+    dryRun:bool=true, executed:bool=false, pending:bool=false, localId:str="", warning:str=""
 }
 
 @derive(std.Json)
-struct SendAck { messages:Vec<str> }
+struct SendAck { messages:Vec<str>, warning:str="" }
 
 struct Snapshot { cache:Cache, stamp:str }
 
@@ -408,6 +417,44 @@ fn can_change(account:str) -> bool {
     true
 }
 
+fn imap_move(change:Change) -> bool {
+    let provider=provider_kind(change.account)
+    (provider=="imap" || provider=="outlook") &&
+        (change.verb=="archive" || change.verb=="trash" || change.verb=="restore")
+}
+
+fn valid_moved_id(id:str) -> bool {
+    if id.is_empty() {return true}
+    let halves=id.split(":")
+    if halves.len()<2 || halves[0].is_empty() || id.len()<=halves[0].len()+1 {return false}
+    let numbers=halves[0].split(".")
+    if numbers.len()!=2 {return false}
+    for number in numbers {
+        if number.is_empty() || number.len()>10 {return false}
+        for i in 0..number.len() {if number.byte(i)<48 || number.byte(i)>57 {return false}}
+        let n=try {std.num.parse_u64(number)?} catch {_=>return false}
+        if n==0 || n>4294967295 {return false}
+    }
+    return safe_arg(id,8192)
+}
+
+fn valid_applied(applied:Applied,changes:Changes) -> bool {
+    let indexes=Set.new<u64>()
+    for i in applied.indexes {if i>=changes.items.len() || !indexes.insert(i) {return false}}
+    let moved=Set.new<u64>()
+    for item in applied.moves {
+        if !indexes.contains(item.index) || !moved.insert(item.index) ||
+           !imap_move(changes.items[item.index]) || !valid_moved_id(item.id) ||
+           (!item.id.is_empty() && item.id==changes.items[item.index].id) {return false}
+    }
+    for i in applied.indexes {if imap_move(changes.items[i]) && !moved.contains(i) {return false}}
+    let uncertain=Set.new<u64>()
+    for i in applied.uncertain {
+        if i>=changes.items.len() || indexes.contains(i) || !uncertain.insert(i) || !imap_move(changes.items[i]) {return false}
+    }
+    true
+}
+
 fn planned_change(m:Message,op:str) -> Option<Change> {
     if !can_change(m.account) || m.id.starts_with("local-") || m.folder=="Drafts" {return .None}
     let provider=provider_kind(m.account)
@@ -481,6 +528,7 @@ fn report_action(result:ActionResult,json:bool) -> u8 needs {std.sys.Stdio} {
         for id in result.plannedIds {let _=emit("  ${printable(id)}")}
         if !result.skippedIds.is_empty() {let _=emit("Skipped: ${result.skippedIds.len()}")}
         if result.executed {let _=emit("Succeeded: ${result.succeededIds.len()}, unconfirmed or failed: ${result.failedIds.len()}")}
+        if !result.refreshRequiredIds.is_empty() {let _=emit("Refresh affected folders to reconcile ${result.refreshRequiredIds.len()} messages.")}
         if result.pending {let _=emit("Refresh the mailbox before retrying.")}
         else if !result.executed {let _=emit("Add --confirm to apply these changes.")}
     }
@@ -501,11 +549,15 @@ fn update_cache(path:str,plan_path:str,token:str,started:i64,finish:bool) -> boo
     let filter=if finish {r##"
       $p[0].items as $changes |
       .messages |= map(
-        . as $m | ([$changes[] | select(.account==$m.account and .id==$m.id)][0]) as $c |
-        if $c==null then .
+        . as $m | ([$p[0].stale[] | select(.account==$m.account and .id==$m.id)]|length>0) as $stale |
+        ([$changes[] | select(.account==$m.account and .id==$m.id)][0]) as $c |
+        ([$p[0].moves[] | select(.account==$m.account and .id==$m.id)][0]) as $move |
+        if $stale then empty
+        elif $c==null then .
         elif $c.verb=="star" or $c.verb=="unstar" then .starred=($c.verb=="star") | .localStar=false
         elif $c.verb=="read" or $c.verb=="unread" then .unread=($c.verb=="unread") | .localRead=false
         else .localFolder=false | .due=0 |
+          if $move!=null then .id=$move.newId else . end |
           .folder=(if $c.verb=="archive" then "Archive" elif $c.verb=="spam" then "Spam"
                    elif $c.verb=="trash" then "Trash" else "Inbox" end)
         end
@@ -646,6 +698,8 @@ fn report_send(report:SendReport,json:bool) -> u8 needs {std.sys.Stdio} {
         let _=emit("Add --confirm and provide the body on stdin to send.")
     } else if report.pending {
         let _=emit("Delivery unconfirmed. Check Sent before retrying. Local draft: ${report.localId}")
+    } else if report.warning=="sent-copy-failed" {
+        let _=emit("Sent. The server copy could not be saved. Do not resend. Local message: ${report.localId}")
     } else {let _=emit("Sent. Local message: ${report.localId}")}
     if report.pending {1} else {0}
 }
@@ -712,6 +766,7 @@ fn execute_send(path:str,o:Options,account:str,mut report:SendReport) -> u8 need
     let ack=try {std.json.decode<SendAck>(raw)?} catch { _ => return report_send(report,o.json) }
     if !ack.messages.is_empty() || !send_cache_update(path,plan,token,true) {return report_send(report,o.json)}
     report.pending=false
+    if ack.warning=="sent-copy-failed" {report.warning=ack.warning.clone()}
     for suffix in [".request",".ready",".failed",".tmp",".draft"] {remove_file("${job}${suffix}")}
     report_send(report,o.json)
 }
@@ -794,16 +849,31 @@ fn execute_action(path:str,o:Options,op:str) -> u8 needs {
     std.sys.timeout(mut cmd,3600000000000u64)
     let _ = try {std.sys.Process.run(cmd)?;true} catch { _ => false }
     plan.result.pending=true
-    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(ready,65536)?.to_str()?} catch { _ => return report_action(plan.result,o.json) }
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(ready,4194304)?.to_str()?} catch { _ => return report_action(plan.result,o.json) }
     let applied=try {std.json.decode<Applied>(raw)?} catch { _ => return report_action(plan.result,o.json) }
+    if !valid_applied(applied,plan.changes) {return report_action(plan.result,o.json)}
     let indexes=Set.new<u64>()
-    for index in applied.indexes {
-        if index>=plan.changes.items.len() || !indexes.insert(index) {return report_action(plan.result,o.json)}
-    }
-    let succeeded=Changes {}
+    for index in applied.indexes {indexes.insert(index)}
+    let moved=std.Map.new<u64,str>()
+    for item in applied.moves {moved.insert(item.index,item.id.clone())}
+    let uncertain=Set.new<u64>()
+    for index in applied.uncertain {uncertain.insert(index)}
+    let existing=Set.new<str>()
+    for m in snap.cache.messages {existing.insert("${m.account.len()}:${m.account}${m.id}")}
+    let succeeded=Reconciled {}
     for i in 0..plan.changes.items.len() {
         let change=plan.changes.items[i]
         if indexes.contains(i) {succeeded.items.push(change.clone())}
+        if imap_move(change) {
+            let new_id=moved.get_cloned(i) ?? ""
+            if uncertain.contains(i) || (indexes.contains(i) && (new_id.is_empty() || existing.contains("${change.account.len()}:${change.account}${new_id}"))) {
+                succeeded.stale.push(change.clone())
+                plan.result.refreshRequiredIds.push(change.id.clone())
+            } else if indexes.contains(i) {
+                existing.insert("${change.account.len()}:${change.account}${new_id}")
+                succeeded.moves.push(MoveMapping {account:change.account.clone(),id:change.id.clone(),newId:new_id})
+            }
+        }
     }
     if !write_private(confirmed,std.json.encode(succeeded)) || !update_cache(path,confirmed,token,0,true) {
         return report_action(plan.result,o.json)

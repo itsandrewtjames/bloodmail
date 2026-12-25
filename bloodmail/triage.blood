@@ -7,7 +7,49 @@ struct Change {account:str,id:str,verb:str,inverse:str=""}
 struct Changes {items:Vec<Change> = []}
 
 @derive(std.Json)
-struct Applied {indexes:Vec<u64> = []}
+struct Moved {index:u64,id:str}
+
+@derive(std.Json)
+struct Applied {indexes:Vec<u64>,moves:Vec<Moved> = [],uncertain:Vec<u64> = []}
+
+fn imap_move_change(change:Change) -> bool {
+    (is_imap(change.account) || is_outlook(change.account)) &&
+        (change.verb=="archive" || change.verb=="trash" || change.verb=="restore")
+}
+
+fn valid_moved_id(id:str) -> bool {
+    if id.is_empty() {return true}
+    if id.len()>8192 {return false}
+    let halves=id.split(":")
+    if halves.len()<2 || halves[0].is_empty() || id.len()<=halves[0].len()+1 {return false}
+    let numbers=halves[0].split(".")
+    if numbers.len()!=2 {return false}
+    for number in numbers {
+        if number.is_empty() || number.len()>10 {return false}
+        for i in 0..number.len() {if number.byte(i)<48 || number.byte(i)>57 {return false}}
+        let n=try {std.num.parse_u64(number)?} catch {_=>return false}
+        if n==0 || n>4294967295 {return false}
+    }
+    for i in 0..id.len() {if id.byte(i)<32 || id.byte(i)==127 {return false}}
+    true
+}
+
+fn valid_applied(applied:Applied,changes:Changes) -> bool {
+    let indexes=Set.new<u64>()
+    for i in applied.indexes {if i>=changes.items.len() || !indexes.insert(i) {return false}}
+    let moved=Set.new<u64>()
+    for item in applied.moves {
+        if !indexes.contains(item.index) || !moved.insert(item.index) ||
+           !imap_move_change(changes.items[item.index]) || !valid_moved_id(item.id) ||
+           (!item.id.is_empty() && item.id==changes.items[item.index].id) {return false}
+    }
+    for i in applied.indexes {if imap_move_change(changes.items[i]) && !moved.contains(i) {return false}}
+    let uncertain=Set.new<u64>()
+    for i in applied.uncertain {
+        if i>=changes.items.len() || indexes.contains(i) || !uncertain.insert(i) || !imap_move_change(changes.items[i]) {return false}
+    }
+    true
+}
 
 fn change_for(m:Letter,op:str) -> Option<Change> {
     if !can_send(m.account) || m.id.starts_with("local-") || m.folder=="Drafts" {return .None}
@@ -57,47 +99,86 @@ fn resume_changes(mut s:State) needs {std.sys.Env} {
     s.job_start=s.mail.batchStart
 }
 
-fn finish_changes(mut s:State,ready:str,ok:bool) needs {std.sys.Fs} {
-    let applied=if ok {try {
-        let data=std.sys.Fs.read_regular_bounded_nofollow(ready,65536)?
-        std.json.decode<Applied>(data.to_str()?)?
-    } catch { _ => Applied {} }} else {Applied {}}
-    let before=s.mail.clone()
+struct BatchReconciliation {mail:Mailbox,count:u64,total:u64,stale:bool}
+
+fn reconcile_batch(move incoming:Mailbox,move receipt:Applied) -> BatchReconciliation {
+    let mail=move incoming
+    let applied=move receipt
+    let changes=mail.batch.clone()
+    if !valid_applied(applied,changes) {applied=Applied {indexes:[]}}
     let undo=Changes {}
-    let total=before.batch.items.len()
+    let total=changes.items.len()
     let count=0u64
     let positions=std.Map.new<str,u64>()
-    for i in 0..s.mail.messages.len() {
-        let m=s.mail.messages[i]
+    for i in 0..mail.messages.len() {
+        let m=mail.messages[i]
         positions.insert("${m.account.len()}:${m.account}${m.id}",i)
     }
-    for j in applied.indexes {
-        if j>=total {continue}
-        let change=before.batch.items[j]
+    let confirmed=Set.new<u64>()
+    for j in applied.indexes {confirmed.insert(j)}
+    let moved=std.Map.new<u64,str>()
+    for item in applied.moves {moved.insert(item.index,item.id.clone())}
+    let stale=Set.new<str>()
+    let unknown=Set.new<u64>()
+    for j in applied.uncertain {unknown.insert(j)}
+    for j in 0..total {
+        let change=changes.items[j]
+        if !confirmed.contains(j) {
+            if unknown.contains(j) {stale.insert("${change.account.len()}:${change.account}${change.id}")}
+            continue
+        }
         let .Some(i)=positions.get_cloned("${change.account.len()}:${change.account}${change.id}") else {continue}
         let op=change.verb
         if op=="star" || op=="unstar" {
-            s.mail.messages[i].starred=op=="star"
-            s.mail.messages[i].localStar=false
+            mail.messages[i].starred=op=="star"
+            mail.messages[i].localStar=false
         } else if op=="read" || op=="unread" {
-            s.mail.messages[i].unread=op=="unread"
-            s.mail.messages[i].localRead=false
+            mail.messages[i].unread=op=="unread"
+            mail.messages[i].localRead=false
         } else {
-            s.mail.messages[i].localFolder=false
-            s.mail.messages[i].due=0
-            s.mail.messages[i].folder=if op=="archive" {"Archive"} else if op=="spam" {"Spam"} else if op=="trash" {"Trash"} else {"Inbox"}
+            if imap_move_change(change) {
+                let new_id=moved.get_cloned(j) ?? ""
+                if new_id.is_empty() || positions.get_cloned("${change.account.len()}:${change.account}${new_id}").is_some() {
+                    stale.insert("${change.account.len()}:${change.account}${change.id}")
+                } else {
+                    positions.insert("${change.account.len()}:${change.account}${new_id}",i)
+                    mail.messages[i].id=new_id
+                }
+            }
+            mail.messages[i].localFolder=false
+            mail.messages[i].due=0
+            mail.messages[i].folder=if op=="archive" {"Archive"} else if op=="spam" {"Spam"} else if op=="trash" {"Trash"} else {"Inbox"}
         }
         count=count+1
         if !change.inverse.is_empty() {
             undo.items.push(Change {verb:change.inverse.clone(),inverse:"",..change.clone()})
         }
     }
-    s.mail.batch=Changes {}
-    s.mail.batchToken=""
-    s.mail.reverse=move undo
+    if !stale.is_empty() {
+        let kept=Vec.new<Letter>()
+        for m in mail.messages {
+            if !stale.contains("${m.account.len()}:${m.account}${m.id}") {kept.push(m.clone())}
+        }
+        mail.messages=move kept
+    }
+    mail.batch=Changes {}
+    mail.batchToken=""
+    mail.reverse=move undo
+    BatchReconciliation {mail:move mail, count, total, stale:!stale.is_empty()}
+}
+
+fn finish_changes(mut s:State,ready:str,ok:bool) needs {std.sys.Fs} {
+    let applied=if ok {try {
+        let data=std.sys.Fs.read_regular_bounded_nofollow(ready,4194304)?
+        std.json.decode<Applied>(data.to_str()?)?
+    } catch { _ => Applied {indexes:[]} }} else {Applied {indexes:[]}}
+    let before=s.mail.clone()
+    let result=reconcile_batch(move s.mail,move applied)
+    s.mail=result.mail
     s.undo=.None
     if persist(mut s,before) {
-        s.notice=if count==total {"Updated ${count} on server"} else {"Confirmed ${count} of ${total}. Refresh before retrying."}
+        s.notice=if result.stale {"Confirmed ${result.count} of ${result.total}. Refresh affected folders to reconcile moved messages."}
+            else if result.count==result.total {"Updated ${result.count} on server"} else {"Confirmed ${result.count} of ${result.total}. Refresh before retrying."}
     }
 }
 
@@ -109,4 +190,42 @@ test "provider undo depends on the source folder and identifier lifetime" {
     assert b.inverse==""
     assert change_for(m,"unstar").is_none()
     assert change_for(Letter {account:"Local",..m.clone()},"trash").is_none()
+}
+
+test "IMAP batch receipts require validated destination identities" {
+    let changes=Changes {items:[Change {account:"imap:0123456789abcdef",id:"42.7:Inbox",verb:"archive"}]}
+    assert valid_applied(Applied {indexes:[0],moves:[Moved {index:0,id:"55.99:Archive"}]},changes)
+    assert valid_applied(Applied {indexes:[0],moves:[Moved {index:0,id:""}]},changes)
+    assert !valid_applied(Applied {indexes:[0]},changes)
+    assert !valid_applied(Applied {indexes:[0],moves:[Moved {index:0,id:"42.7:Inbox"}]},changes)
+    assert !valid_applied(Applied {indexes:[0],moves:[Moved {index:0,id:"55.0:Archive"}]},changes)
+    assert !valid_applied(Applied {indexes:[0],moves:[Moved {index:1,id:"55.99:Archive"}]},changes)
+    assert valid_applied(Applied {indexes:[],uncertain:[0]},changes)
+    assert !valid_applied(Applied {indexes:[0],moves:[Moved {index:0,id:"55.99:Archive"}],uncertain:[0]},changes)
+    assert !valid_applied(Applied {indexes:[],uncertain:[1]},changes)
+}
+
+test "IMAP reconciliation preserves refusals and removes uncertain or unmapped moves" {
+    let a=Letter {account:"imap",id:"42.7:Inbox",sender:"Ada",subject:"Test",body:"Test"}
+    let b=Letter {account:"imap",id:"42.8:Inbox",..a.clone()}
+    let c=Letter {account:"imap",id:"42.9:Inbox",..a.clone()}
+    let other=Letter {account:"outlook",..a.clone()}
+    let changes=Changes {items:[
+        Change {account:"imap",id:a.id.clone(),verb:"archive"},
+        Change {account:"imap",id:b.id.clone(),verb:"trash"},
+        Change {account:"imap",id:c.id.clone(),verb:"archive"}
+    ]}
+    let mail=Mailbox {messages:[a,b,c,other],batch:changes}
+    let result=reconcile_batch(move mail.clone(),move Applied {indexes:[0],moves:[Moved {index:0,id:"55.99:Archive"}],uncertain:[2]})
+    assert result.count==1 && result.stale
+    assert result.mail.messages.len()==3
+    assert result.mail.messages[0].id=="55.99:Archive"
+    assert result.mail.messages[0].folder=="Archive"
+    assert result.mail.messages[1].id=="42.8:Inbox"
+    assert result.mail.messages[2].account=="outlook"
+    assert result.mail.reverse.items.is_empty()
+    let unmapped=reconcile_batch(move mail.clone(),move Applied {indexes:[0],moves:[Moved {index:0,id:""}]})
+    assert unmapped.stale && unmapped.mail.messages.len()==3
+    let invalid=reconcile_batch(move mail,move Applied {indexes:[99]})
+    assert !invalid.stale && invalid.mail.messages.len()==4
 }

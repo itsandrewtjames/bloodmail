@@ -186,6 +186,20 @@ fn safe_id(s: str) -> bool {
     true
 }
 
+fn custom_label_id(id: str) -> bool {
+    id.starts_with("Label_") && id.len() > 6 && safe_id(id)
+}
+
+fn move_label(store: Store, id: str, target: str, source: str) -> bool needs { std.sys.Process } {
+    if !safe_id(id) || !custom_label_id(target) || (!source.is_empty() && !custom_label_id(source)) || target == source {
+        return false
+    }
+    let labels = LabelChange { addLabelIds: [target.clone()], removeLabelIds: ["INBOX"] }
+    if !source.is_empty() { labels.removeLabelIds.push(source.clone()) }
+    let url = "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}/modify"
+    http("POST", url, store.access_token, std.json.encode(labels), false).is_some()
+}
+
 fn header(p: Part, name: str) -> str {
     for h in p.headers { if lower(h.name) == name { return h.value.clone() } }
     ""
@@ -1350,7 +1364,7 @@ fn accounts(dir: str) -> Accounts needs { std.sys.Fs } {
 
 fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     if args.is_empty() {
-        std.sys.Stdio.eprintln("Usage: bloodmail-gmail setup CLIENT.json | login | sync [inbox|sent|drafts|trash|spam|starred|archive|all] | get ID | draft | draft-get DRAFT_ID | draft-send DRAFT_ID | send | labels | label ID add|remove LABEL | archive ID | unarchive ID | spam ID | unspam ID | trash ID | restore ID | read ID | unread ID | star ID | unstar ID")
+        std.sys.Stdio.eprintln("Usage: bloodmail-gmail setup CLIENT.json | login | sync [inbox|sent|drafts|trash|spam|starred|archive|all] | get ID | draft | draft-get DRAFT_ID | draft-send DRAFT_ID | send | labels | label ID add|remove LABEL | move ID LABEL [SOURCE_LABEL] | archive ID | unarchive ID | spam ID | unspam ID | trash ID | restore ID | read ID | unread ID | star ID | unstar ID")
         return 2
     }
     let action = args[0]
@@ -1362,6 +1376,8 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
          (action == "disconnect" && args.len() == 2 && args[1] == "CONFIRM" && safe_email(email)) ||
          ((action=="contacts-login" || action=="contacts-list") && args.len()==2 && safe_id(args[1]) && safe_email(email)) ||
          (action == "label" && args.len() == 4 && safe_id(args[1]) && (args[2] == "add" || args[2] == "remove") && safe_id(args[3])) ||
+         (action == "move" && (args.len() == 3 || args.len() == 4) && safe_id(args[1]) && custom_label_id(args[2]) &&
+            (args.len() == 3 || args[3].is_empty() || custom_label_id(args[3]))) ||
          ((action == "get" || action == "archive" || action == "unarchive" || action=="spam" || action=="unspam" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && args.len() == 2)) {
         std.sys.Stdio.eprintln("Invalid Gmail command or arguments.")
         return 2
@@ -1478,6 +1494,12 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         let url = "https://gmail.googleapis.com/gmail/v1/users/me/messages/${args[1]}/modify"
         if http("POST", url, store.access_token, std.json.encode(labels), false).is_some() {
             if print_json("{\"ok\":true}") { return 0 }
+        }
+    } else if action == "move" {
+        let source = if args.len() == 4 { args[3].clone() } else { "" }
+        if move_label(store, args[1], args[2], source) {
+            let receipt = std.text.join(["{\"ok\":true,\"id\":", std.json.encode(args[1]), "}"], "")
+            if print_json(receipt) { return 0 }
         }
     } else if action == "get" {
         let .Some(message) = get_message(store, args[1]) else { std.sys.Stdio.eprintln("Gmail message could not be fetched."); return 1 }

@@ -38,6 +38,7 @@ struct AssistantRecord {
 struct AssistantIdentity { account: str, message_id: str }
 
 struct AssistantState {
+    command_index:u64=0
     agent: str = "opencode"
     model: str = ""
     model_field: ui.TextField = ui.TextField {}
@@ -457,7 +458,14 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
         v.text_field("model-field","Model ID (optional)",s.assistant.model_field,ui.FieldSpec {style:field},{move c => Msg.AssistantModelEdit(move c)})
         v.button_box("model-save","Save model",.Hug,.Hug,btn,.AssistantModelSave)
     }
-    v.text_box("commands","Local commands: /history, /clear, /diagnose",.Fill,.Hug,hint)
+    let options=local_choices(s.assistant.question.value)
+    if !options.is_empty() && s.assistant.job.is_empty() {
+        v.row("commands",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+            for i in 0..options.len() {
+                v.button_box(options[i],options[i],.Fill,.Hug,if s.assistant.command_index==i {selected} else {btn},.LocalCommand(i))
+            }
+        }
+    } else {v.text_box("commands","Type / for local commands    Ctrl+Enter to share",.Fill,.Hug,hint)}
     v.scroll("transcript",ui.Box {w:.Fill,h:.Fill,gap:8.0}) { mut v =>
         if s.assistant.page == "diagnose" {
             v.text_box("diagnose",s.assistant.diagnostic,.Fill,.Hug,text)
@@ -771,4 +779,35 @@ fn start_assistant_job(mut s:State,request:AssistantRequest) -> Option<str> need
         return .None
     }
     .Some(path)
+}
+
+fn local_choices(input:str) -> Vec<str> {
+    let options=Vec.new<str>()
+    let query=input.trim()
+    if query.starts_with("/") {
+        for name in ["/history","/diagnose","/clear"] {
+            if name.starts_with(query) {options.push(name.clone())}
+        }
+    }
+    options
+}
+
+fn select_command(mut s:State,step:i64) needs {std.sys.Env,std.sys.Fs} {
+    if s.panel!="Assistant" || !s.assistant.job.is_empty() {return}
+    let choices=local_choices(s.assistant.question.value)
+    if choices.is_empty() {return}
+    let count=choices.len().to_i64()
+    let index=(s.assistant.command_index.to_i64()+count+step)%count
+    s.assistant.command_index=index.to_u64()
+    if step==0 {
+        let _=assistant_command(mut s,choices[s.assistant.command_index])
+        s.assistant.command_index=0
+    }
+}
+
+test "slash picker only offers known local commands" {
+    assert local_choices("/").len()==3
+    assert local_choices("/di")[0]=="/diagnose"
+    assert local_choices("hello /clear").is_empty()
+    assert local_choices("/unknown").is_empty()
 }

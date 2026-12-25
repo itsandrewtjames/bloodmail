@@ -92,6 +92,9 @@ class TLSFixture:
         self.capabilities = capabilities
         self.validity = validity
         self.copyuid = ""
+        self.reject_move = False
+        self.drop_move = False
+        self.reject_delete = False
         self.folders = [("\\HasNoChildren", "/", "Inbox"), ("\\Archive", "/", "Archive"), ("\\Trash", "/", "Trash")]
         self.hide_created = False
         self.commands = []
@@ -179,6 +182,15 @@ class TLSFixture:
                 connection.sendall(b"* 1 FETCH (UID 7 FLAGS ())\r\nB001 OK fetch\r\n")
             elif command.startswith(("B001 UID STORE 7 ", "B001 UID MOVE 7 ",
                                      "B001 UID COPY 7 ", "B001 UID EXPUNGE 7")):
+                if command.startswith(("B001 UID MOVE 7 ", "B001 UID COPY 7 ")):
+                    if self.drop_move:
+                        return
+                    if self.reject_move:
+                        connection.sendall(b"B001 NO refused\r\n")
+                        continue
+                if self.reject_delete and command.startswith("B001 UID STORE 7 "):
+                    connection.sendall(b"B001 NO refused\r\n")
+                    continue
                 response = self.copyuid if command.startswith(("B001 UID MOVE 7 ", "B001 UID COPY 7 ")) else ""
                 connection.sendall(f"B001 OK {response} changed\r\n".encode())
             elif command in ("B001 UID SEARCH ALL", 'B001 UID SEARCH CHARSET UTF-8 SUBJECT "team review"'):
@@ -338,6 +350,50 @@ class NetworkTests(unittest.TestCase):
             server.finish()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('B001 UID MOVE 7 "Archive"', server.commands)
+
+    def test_move_receipts_and_gmail_archive_fallback(self):
+        for action, copyuid, expected in (("archive", "[COPYUID 55 7 99]", "55.99:Archive"),
+                                          ("trash", "[COPYUID 55 7:7 99:99]", "55.99:Trash"),
+                                          ("archive", "", ""),
+                                          ("archive", "[COPYUID 55 8 99]", "")):
+            with self.subTest(action=action, copyuid=copyuid), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap")
+                server.copyuid = copyuid
+                result = subprocess.run([BINARY, action, "42.7:Inbox"], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"ok": True, "id": expected})
+        for source, capability, expected in (("42.7:Inbox", "IMAP4rev1 MOVE X-GM-EXT-1", True),
+                                               ("42.7:Archive", "IMAP4rev1 MOVE X-GM-EXT-1", False),
+                                               ("42.7:Inbox", "IMAP4rev1 MOVE", False)):
+            with self.subTest(source=source, capability=capability), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap", capability)
+                server.folders = [("\\HasNoChildren", "/", "Inbox"), ("\\All", "/", "All Mail")]
+                server.copyuid = "[COPYUID 55 7 99]"
+                result = subprocess.run([BINARY, "archive", source], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
+                self.assertEqual('B001 UID MOVE 7 "All Mail"' in server.commands, expected)
+                if expected:
+                    self.assertEqual(json.loads(result.stdout)["id"], "55.99:All Mail")
+
+    def test_move_refusal_and_transport_uncertainty_are_distinct(self):
+        for mode, capability, uncertain in (("reject_move", "IMAP4rev1 MOVE", False),
+                                             ("drop_move", "IMAP4rev1 MOVE", True),
+                                             ("reject_delete", "IMAP4rev1 UIDPLUS", True)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap", capability)
+                setattr(server, mode, True)
+                result = subprocess.run([BINARY, "archive", "42.7:Inbox"], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertNotEqual(result.returncode, 0)
+                if uncertain:
+                    self.assertEqual(json.loads(result.stdout), {"ok": False, "uncertain": True})
+                else:
+                    self.assertEqual(result.stdout, "")
 
     def test_folder_browse_and_scoped_move(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -29,18 +29,57 @@ fn select_remote(handle: i64, id: RemoteId) -> bool needs { Transport } {
     false
 }
 
-fn move_remote(handle: i64, id: RemoteId, target: str, capabilities: Vec<str>) -> bool needs { Transport } {
+struct MoveOutcome { status:str, id:str="" }
+struct CopyResponse { status:str, lines:Vec<str>=[] }
+
+fn move_remote(handle: i64, id: RemoteId, target: str, capabilities: Vec<str>) -> MoveOutcome needs { Transport } {
     if target.is_empty() || target == id.folder || (lower(target) == "inbox" && lower(id.folder) == "inbox") {
-        return false
+        return MoveOutcome {status:"rejected"}
     }
-    let .Some(folder) = quoted_imap(target) else { return false }
+    let .Some(folder) = quoted_imap(target) else { return MoveOutcome {status:"rejected"} }
     if has_capability(capabilities, "move") || has_capability(capabilities, "imap4rev2") {
-        return imap_request(handle, "UID MOVE ${id.uid} ${folder}").is_some()
+        let response=copy_request(handle,"UID MOVE ${id.uid} ${folder}")
+        if response.status!="accepted" {return MoveOutcome {status:response.status}}
+        return MoveOutcome {status:"moved",id:copied_id(response.lines,id,target)}
     }
-    if !has_capability(capabilities, "uidplus") { return false }
-    if imap_request(handle, "UID COPY ${id.uid} ${folder}").is_none() { return false }
-    if imap_request(handle, "UID STORE ${id.uid} +FLAGS.SILENT (\\Deleted)").is_none() { return false }
-    imap_request(handle, "UID EXPUNGE ${id.uid}").is_some()
+    if !has_capability(capabilities, "uidplus") { return MoveOutcome {status:"rejected"} }
+    let response=copy_request(handle,"UID COPY ${id.uid} ${folder}")
+    if response.status!="accepted" {return MoveOutcome {status:response.status}}
+    if imap_request(handle, "UID STORE ${id.uid} +FLAGS.SILENT (\\Deleted)").is_none() { return MoveOutcome {status:"unknown"} }
+    if imap_request(handle, "UID EXPUNGE ${id.uid}").is_none() {return MoveOutcome {status:"unknown"}}
+    MoveOutcome {status:"moved",id:copied_id(response.lines,id,target)}
+}
+
+fn move_failed(status:str) -> u8 needs {std.sys.Stdio} {
+    if status=="unknown" {
+        output("{\"ok\":false,\"uncertain\":true}\n")
+        return failure("IMAP move unconfirmed. Refresh both folders before retrying.")
+    }
+    failure("IMAP move refused.")
+}
+
+fn role_target(boxes:Vec<Mailbox>,role:str) -> Option<str> {
+    let found:Option<str> = .None
+    for box in boxes {
+        if box.role!=role {continue}
+        if found.is_some() {return .None}
+        found=.Some(box.name.clone())
+    }
+    if found.is_some() {return found}
+    for box in boxes {
+        let name=lower(box.name)
+        if !box.delimiter.is_empty() {
+            let parts=box.name.split(box.delimiter)
+            if !parts.is_empty() {name=lower(parts[parts.len()-1])}
+        }
+        let matches=if role=="archive" {name=="archive" || name=="archives"}
+            else if role=="trash" {name=="trash" || name=="deleted items" || name=="deleted messages"}
+            else {false}
+        if !matches {continue}
+        if found.is_some() {return .None}
+        found=.Some(box.name.clone())
+    }
+    found
 }
 
 fn mutation_command(action: str, raw_id: str, destination: str) -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
@@ -53,9 +92,12 @@ fn mutation_command(action: str, raw_id: str, destination: str) -> u8 needs { Tr
         else if action == "unread" { "-FLAGS.SILENT (\\Seen)" }
         else if action == "star" { "+FLAGS.SILENT (\\Flagged)" }
         else if action == "unstar" { "-FLAGS.SILENT (\\Flagged)" } else { "" }
-    let ok = false
     if !flag.is_empty() {
-        ok = imap_request(handle, "UID STORE ${id.uid} ${flag}").is_some()
+        if imap_request(handle, "UID STORE ${id.uid} ${flag}").is_none() {
+            return failure("IMAP change unconfirmed. Sync before retrying.")
+        }
+        output("{\"ok\":true}\n")
+        return 0
     } else {
         let .Some(capabilities) = imap_capabilities(handle) else { return failure("IMAP capabilities unavailable.") }
         let target = destination.clone()
@@ -65,10 +107,13 @@ fn mutation_command(action: str, raw_id: str, destination: str) -> u8 needs { Tr
             if !configured.is_empty() { target = configured }
             else {
                 let .Some(boxes) = mailbox_list(handle, capabilities) else { return failure("IMAP mailbox listing failed.") }
-                for box in boxes {
-                    if box.role == action {
-                        if !target.is_empty() { return failure("Multiple matching IMAP mailboxes.") }
-                        target = box.name.clone()
+                if target.is_empty() {
+                    target=role_target(boxes,action) ?? ""
+                    if target.is_empty() && action=="archive" && lower(id.folder)=="inbox" &&
+                        has_capability(capabilities,"x-gm-ext-1") {
+                        let all=Vec.new<str>()
+                        for box in boxes {if box.role=="all" {all.push(box.name.clone())}}
+                        if all.len()==1 {target=all[0].clone()}
                     }
                 }
             }
@@ -80,31 +125,41 @@ fn mutation_command(action: str, raw_id: str, destination: str) -> u8 needs { Tr
            !has_capability(capabilities, "uidplus") {
             return failure("The server cannot safely move this message.")
         }
-        ok = move_remote(handle, id, target, capabilities)
+        let outcome=move_remote(handle,id,target,capabilities)
+        if outcome.status!="moved" {return move_failed(outcome.status)}
+        output("${std.json.encode(MoveResult {ok:true,id:outcome.id})}\n")
+        return 0
     }
-    if !ok { return failure("IMAP change unconfirmed. Sync before retrying.") }
-    output("{\"ok\":true}\n")
-    0
 }
 
-fn copy_request(handle: i64, command: str) -> Option<Vec<str>> needs { Transport } {
-    if !write_wire(handle, "B001 ${command}\r\n") { return .None }
+fn copy_request(handle: i64, command: str) -> CopyResponse needs { Transport } {
+    if !write_wire(handle, "B001 ${command}\r\n") { return CopyResponse {status:"unknown"} }
     let lines = Vec.new<str>()
     for _ in 0..10000 {
-        let .Some(line) = read_line(handle) else { return .None }
+        let .Some(line) = read_line(handle) else { return CopyResponse {status:"unknown"} }
         if line.starts_with("B001 ") {
-            if !line.starts_with("B001 OK") { return .None }
+            if line.starts_with("B001 NO") || line.starts_with("B001 BAD") {return CopyResponse {status:"rejected"}}
+            if !line.starts_with("B001 OK") {return CopyResponse {status:"unknown"}}
             lines.push(line)
-            return .Some(lines)
+            return CopyResponse {status:"accepted",lines:move lines}
         }
-        if literal_size(line).is_some() { return .None }
+        if literal_size(line).is_some() { return CopyResponse {status:"unknown"} }
         lines.push(line)
     }
-    .None
+    CopyResponse {status:"unknown"}
+}
+fn single_uid_set(raw:str) -> Option<u64> {
+    let parts=raw.split(":")
+    if parts.len()==0 || parts.len()>2 {return .None}
+    let .Some(uid)=decimal(parts[0]) else {return .None}
+    if parts.len()==2 && (decimal(parts[1]) ?? 0)!=uid {return .None}
+    .Some(uid)
 }
 
 fn copied_id(lines: Vec<str>, source: RemoteId, destination: str) -> str {
+    let result=""
     for line in lines {
+        if !line.starts_with("B001 OK ") && !lower(line).starts_with("* ok ") {continue}
         let start = position(lower(line), "[copyuid ")
         if start == line.len() { continue }
         let end = from_position(line, "]", start + 9)
@@ -113,12 +168,14 @@ fn copied_id(lines: Vec<str>, source: RemoteId, destination: str) -> str {
         let fields = content.split(" ")
         if fields.len() != 3 { return "" }
         let .Some(validity) = decimal(fields[0]) else { return "" }
-        let .Some(from) = decimal(fields[1]) else { return "" }
-        let .Some(uid) = decimal(fields[2]) else { return "" }
+        let .Some(from) = single_uid_set(fields[1]) else { return "" }
+        let .Some(uid) = single_uid_set(fields[2]) else { return "" }
         if validity == 0 || validity > 4294967295 || uid == 0 || uid > 4294967295 || from != source.uid { return "" }
-        return "${validity}.${uid}:${destination}"
+        let candidate="${validity}.${uid}:${destination}"
+        if !result.is_empty() && result!=candidate {return ""}
+        result=candidate
     }
-    ""
+    result
 }
 
 fn move_command(raw_id: str, destination: str) -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
@@ -135,22 +192,9 @@ fn move_command(raw_id: str, destination: str) -> u8 needs { Transport, std.sys.
         output("${std.json.encode(MoveResult { ok: true, id: raw_id.clone() })}\n")
         return 0
     }
-    let .Some(target) = quoted_imap(destination) else { return failure("Invalid destination mailbox.") }
-    let result: Option<Vec<str>> = .None
-    if has_capability(capabilities, "move") || has_capability(capabilities, "imap4rev2") {
-        result = copy_request(handle, "UID MOVE ${id.uid} ${target}")
-    } else if has_capability(capabilities, "uidplus") {
-        result = copy_request(handle, "UID COPY ${id.uid} ${target}")
-        if result.is_some() {
-            if imap_request(handle, "UID STORE ${id.uid} +FLAGS.SILENT (\\Deleted)").is_none() ||
-               imap_request(handle, "UID EXPUNGE ${id.uid}").is_none() {
-                return failure("IMAP copy accepted but source removal is unconfirmed. Refresh both folders before retrying.")
-            }
-        }
-    } else { return failure("The server cannot safely move this message.") }
-    let .Some(lines) = result else { return failure("IMAP move unconfirmed. Refresh both folders before retrying.") }
-    let new_id = copied_id(lines, id, destination)
-    output("${std.json.encode(MoveResult { ok: true, id: new_id })}\n")
+    let outcome=move_remote(handle,id,destination,capabilities)
+    if outcome.status!="moved" {return move_failed(outcome.status)}
+    output("${std.json.encode(MoveResult {ok:true,id:outcome.id})}\n")
     0
 }
 

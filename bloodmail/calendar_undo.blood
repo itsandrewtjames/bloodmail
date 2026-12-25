@@ -1,0 +1,119 @@
+namespace bloodmail
+
+struct CalendarUndo {
+    before: MonthEvent
+    after: MonthEvent
+}
+
+fn calendar_same_row(a: MonthEvent, b: MonthEvent) -> bool {
+    std.json.encode(a)==std.json.encode(b)
+}
+
+fn calendar_undo_value(value: str) -> bool {
+    !value.starts_with("--") && !value.contains("\0")
+}
+
+fn calendar_undo_args(change: CalendarUndo) -> Option<Vec<str>> {
+    let before=change.before
+    let after=change.after
+    if !local_event(before) || !local_event(after) || before.eventId!=after.eventId ||
+        before.sourceId!=after.sourceId || before.calendar!=after.calendar ||
+        before.recurring || after.recurring || before.allDay!=after.allDay {return .None}
+    if before.allDay && (before.time!=after.time || before.endTime!=after.endTime) {return .None}
+    let args=Vec.new<str>()
+    args.push("events")
+    args.push("update")
+    args.push("${before.eventId}")
+    let fields=[["--title",before.title.clone(),after.title.clone()],
+        ["--date",before.date.clone(),after.date.clone()],
+        ["--start",before.time.clone(),after.time.clone()],
+        ["--end",before.endTime.clone(),after.endTime.clone()],
+        ["--location",before.location.clone(),after.location.clone()],
+        ["--description",before.description.clone(),after.description.clone()],
+        ["--end-date",before.endDate.clone(),after.endDate.clone()]]
+    for field in fields {
+        let date_shift=field[0]=="--end-date" && before.date!=after.date
+        if field[1]==field[2] && !date_shift {continue}
+        if !calendar_undo_value(field[1]) || (field[0]=="--title" && field[1].trim().is_empty()) ||
+            ((field[0]=="--start" || field[0]=="--end") && field[1].is_empty()) {return .None}
+        args.push(field[0].clone())
+        args.push(field[1].clone())
+    }
+    if args.len()==3 {return .None}
+    .Some(args)
+}
+
+fn calendar_offer_undo(before: MonthEvent, after: MonthEvent) -> Option<CalendarUndo> {
+    let change=CalendarUndo {before:before.clone(),after:after.clone()}
+    if calendar_undo_args(change.clone()).is_none() {return .None}
+    .Some(change)
+}
+
+fn calendar_undo_current(change: CalendarUndo, current: MonthEvent) -> bool {
+    calendar_undo_args(change.clone()).is_some() && calendar_same_row(change.after,current)
+}
+
+fn calendar_undo(mut s: State) needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Env} {
+    let .Some(change)=s.month.undo.clone() else {return}
+    s.month.undo=.None
+    let .Some(args)=calendar_undo_args(change.clone()) else {
+        s.month.error="This change cannot be undone here."
+        return
+    }
+    let data=calendar_call(["events","show","${change.after.eventId}"])
+    let .Some(raw)=data else {s.month.error="Cannot verify the event. Reload before editing.";return}
+    let current=try {std.json.decode<MonthEvent>(raw)?} catch { _ => {
+        s.month.error="Cannot verify the event. Reload before editing.";return
+    } }
+    if !calendar_undo_current(change.clone(),current) {
+        s.month.error="The event changed. Undo was cancelled."
+        return
+    }
+    let result=calendar_call(args)
+    let restored=false
+    if result is .Some(raw) {
+        let row=try {std.json.decode<MonthEvent>(raw)?} catch { _ => change.after.clone() }
+        restored=calendar_same_row(change.before,row)
+    }
+    let day=s.month.day
+    let mode=s.month.mode.clone()
+    calendar_open(mut s,day,mode)
+    if !restored {s.month.error="Undo unconfirmed. Check BloodCal before trying again."}
+}
+
+test "Calendar undo restores only reversible local field changes" {
+    let before=MonthEvent {eventId:9,sourceId:"",title:"Review",date:"2026-12-25",time:"09:00",endTime:"10:00",
+        endDate:"",allDay:false,location:"Room A",description:"Notes",calendar:"Local",recurring:false,startMs:.None}
+    let after=MonthEvent {title:"Planning",date:"2026-12-26",location:"Room B",..before.clone()}
+    let .Some(change)=calendar_offer_undo(before.clone(),after.clone()) else {assert false;return}
+    let .Some(args)=calendar_undo_args(change.clone()) else {assert false;return}
+    assert args.len()==11
+    assert args[0]=="events" && args[1]=="update" && args[2]=="9"
+    assert args[3]=="--title" && args[4]=="Review"
+    assert args[5]=="--date" && args[6]=="2026-12-25"
+    assert args[7]=="--location" && args[8]=="Room A"
+    assert args[9]=="--end-date" && args[10]==""
+    assert calendar_undo_current(change.clone(),after.clone())
+    assert !calendar_undo_current(change,MonthEvent {description:"Changed elsewhere",..after.clone()})
+    assert calendar_offer_undo(before.clone(),before.clone()).is_none()
+    assert calendar_offer_undo(MonthEvent {recurring:true,..before.clone()},after.clone()).is_none()
+    assert calendar_offer_undo(before.clone(),MonthEvent {eventId:10,..after.clone()}).is_none()
+    assert calendar_offer_undo(MonthEvent {calendar:"Work",sourceId:"google:account:cal:id:etag",eventId:0,..before.clone()},after.clone()).is_none()
+    assert calendar_offer_undo(MonthEvent {title:"--hidden",..before.clone()},after.clone()).is_none()
+}
+
+test "Calendar undo preserves timed and all-day boundaries" {
+    let before=MonthEvent {eventId:2,sourceId:"",title:"Trip",date:"2026-12-25",time:"00:00",endTime:"",
+        endDate:"2026-12-27",allDay:true,location:"",description:"",calendar:"Local",recurring:false,startMs:.None}
+    let after=MonthEvent {date:"2026-12-26",endDate:"2026-12-28",..before.clone()}
+    let .Some(change)=calendar_offer_undo(before.clone(),after.clone()) else {assert false;return}
+    let .Some(args)=calendar_undo_args(change) else {assert false;return}
+    assert args.len()==7 && args[3]=="--date" && args[4]=="2026-12-25" && args[5]=="--end-date" && args[6]=="2026-12-27"
+    assert calendar_offer_undo(before.clone(),MonthEvent {allDay:false,..after.clone()}).is_none()
+    let timed=MonthEvent {allDay:false,time:"09:00",endTime:"10:00",endDate:"",..before.clone()}
+    let moved=MonthEvent {time:"11:00",endTime:"12:00",..timed.clone()}
+    let .Some(timed_change)=calendar_offer_undo(timed,moved) else {assert false;return}
+    let .Some(timed_args)=calendar_undo_args(timed_change) else {assert false;return}
+    assert timed_args.len()==7 && timed_args[3]=="--start" && timed_args[4]=="09:00" &&
+        timed_args[5]=="--end" && timed_args[6]=="10:00"
+}

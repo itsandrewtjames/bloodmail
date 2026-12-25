@@ -22,7 +22,17 @@ fn outlook_mail(auth:GraphAuth,access:str,args:Vec<str>,input:str) -> Option<str
     std.sys.timeout(mut cmd,180000000000)
     if input.is_empty() {
         let result=try {std.sys.run_bytes(cmd,67108864)?} catch { _ => return .None }
-        if result.truncated || result.timed_out || !(result.status is .Code {code:0}) {return .None}
+        if result.truncated || result.timed_out {return .None}
+        if !(result.status is .Code {code:0}) {
+            if (args.len()==2 && (args[0]=="archive" || args[0]=="trash" || args[0]=="restore")) ||
+               (args.len()==3 && args[0]=="move") {
+                let raw=try {std.bytes.to_str(result.stdout)?.trim()} catch { _ => return .None }
+                if raw=="{\"ok\":false,\"uncertain\":true}" {
+                    return .Some("{\"ok\":false,\"uncertain\":true}\n")
+                }
+            }
+            return .None
+        }
         return try {.Some(std.bytes.to_str(result.stdout)?.clone())} catch { _ => .None }
     }
     let child=try {std.sys.spawn_stdin(cmd)?} catch { _ => return .None }
@@ -50,5 +60,9 @@ fn outlook_cli(args:Vec<str>) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.S
     let command=Vec.new<str>()
     for i in 1..args.len() {command.push(args[i].clone())}
     let .Some(result)=outlook_mail(auth,access,command,input) else {return failed()}
+    if result.trim()=="{\"ok\":false,\"uncertain\":true}" {
+        let _=emit(result)
+        return 1
+    }
     emit(result)
 }

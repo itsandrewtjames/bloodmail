@@ -33,8 +33,11 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(request)))?} catch {_=>return false}
     }
     if op=="move" {
-        let request=MoveRequest {id:s.moving.id.clone(),target:s.moving.target.clone()}
-        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(request)))?} catch {_=>return false}
+        let plan=s.moving
+        let data=if account.starts_with("gmail:") {
+            std.json.encode(GmailFiling {id:plan.id.clone(),target:plan.target.clone(),source:gmail_source_id(account,plan.source)})
+        } else {std.json.encode(MoveRequest {id:plan.id.clone(),target:plan.target.clone()})}
+        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(data))?} catch {_=>return false}
     }
     if op=="sync-box" {
         let id=provider_folder(s,account,s.folder)
@@ -138,6 +141,7 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     if s.job_op=="labels" || s.job_op=="label" {finish_labels(mut s,ready,ok)}
     else if s.job_op=="check-release" {release_result(mut s,ok,ready)}
     else if s.job_op=="create-folder" {finish_new_folder(mut s,ok,ready)}
+    else if s.job_op=="move" && s.job_account.starts_with("gmail:") {finish_gmail_move(mut s,ok,ready)}
     else if s.job_op=="move" {finish_move(mut s,ok,ready)}
     else if s.job_op=="folders" {update_folders(mut s,ok,ready)}
     else if s.job_op=="create-label" {finish_create_label(mut s,ok,ready)}

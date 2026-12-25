@@ -1,5 +1,15 @@
 namespace bloodmail
 
+@derive(std.Json)
+struct DeliveryReceipt {warning:str=""}
+
+fn filing_failed(path:str) -> bool needs {std.sys.Fs} {
+    let ack=try {
+        std.json.decode<DeliveryReceipt>(std.sys.Fs.read_regular_bounded_nofollow(path,65536)?.to_str()?)?
+    } catch {_=>return false}
+    ack.warning=="sent-copy-failed"
+}
+
 fn undo_seconds(value:i64) -> i64 { std.num.clamp(value,0i64,60i64) }
 
 fn outbox_token(value:str) -> bool {
@@ -78,7 +88,7 @@ fn poll_outbox(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env} {
             s.mail.messages[i].folder="Sent"
             s.mail.messages[i].date="Sent"
             receipts.push("${path}.ready")
-            s.notice="Sent"
+            s.notice=if filing_failed("${path}.ready") {"Sent. The server copy could not be saved. Do not resend."} else {"Sent"}
         } else {
             receipts.push("${path}.failed")
             s.notice="Delivery unconfirmed. Check Sent before retrying. Draft saved."

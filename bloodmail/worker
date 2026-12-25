@@ -128,10 +128,21 @@ case "$2" in
         "${provider[@]}" create-folder "$parent" "$leaf" | jq -ce 'select(.ok==true and (.id|type)=="string")' > "$path.tmp"
         rm -f "$path.request" ;;
     move)
-        [[ $kind == imap || $kind == outlook ]] || exit 2
         source=$(jq -er .id "$path.request")
         target=$(jq -er .target "$path.request")
-        "${provider[@]}" move "$source" "$target" | jq -ce 'select(.ok==true and (.id|type)=="string")' > "$path.tmp"
+        if [[ $account == gmail:* ]]; then
+            label_source=$(jq -r '.source // ""' "$path.request")
+            "${provider[@]}" move "$source" "$target" "$label_source" | jq -ce 'select(.ok==true and (.id|type)=="string")' > "$path.tmp"
+        else
+            [[ $kind == imap || $kind == outlook ]] || exit 2
+        status=0
+        result=$("${provider[@]}" move "$source" "$target") || status=$?
+        if ((status==0)); then
+            jq -ce 'select(.ok==true and (.id|type)=="string") | {ok,id}' <<<"$result" >"$path.tmp"
+        else
+            jq -ce 'select(.ok==false and .uncertain==true) | {ok:false,uncertain:true}' <<<"$result" >"$path.tmp"
+        fi
+        fi
         rm -f "$path.request" ;;
     folders)
         [[ $account == hey || $kind == graph || $kind == jmap || $kind == imap || $kind == outlook ]] || exit 2
@@ -163,6 +174,8 @@ case "$2" in
     batch)
         jq -e '(.items|length) > 0 and (.items|length) <= 500' "$path.request" >/dev/null
         done_ids=()
+        moves=()
+        uncertain=()
         while IFS= read -r row; do
             index=$(jq -r .key <<<"$row")
             source=$(jq -er .value.account <<<"$row")
@@ -179,24 +192,45 @@ case "$2" in
                 graph|graph:*|jmap|jmap:*|hey) action=("$source" action) ;;
                 *) continue ;;
             esac
-            if ./run-linux "${action[@]}" "$verb" "$id" </dev/null >/dev/null; then done_ids+=("$index"); fi
+            if [[ ${source%%:*} =~ ^(imap|outlook)$ && $verb =~ ^(archive|restore|trash)$ ]]; then
+                status=0
+                result=$(./run-linux "${action[@]}" "$verb" "$id" </dev/null) || status=$?
+                if ((status==0)) &&
+                   receipt=$(jq -ce --argjson index "$index" 'select(.ok==true and (.id|type)=="string") | {index:$index,id}' <<<"$result"); then
+                    done_ids+=("$index")
+                    moves+=("$receipt")
+                elif jq -e 'select(.ok==false and .uncertain==true)' <<<"$result" >/dev/null; then
+                    uncertain+=("$index")
+                fi
+            elif ./run-linux "${action[@]}" "$verb" "$id" </dev/null >/dev/null; then
+                done_ids+=("$index")
+            fi
         done < <(jq -c '.items | to_entries[]' "$path.request")
-        printf '%s\n' "${done_ids[@]}" | jq -s '{indexes:.}' >"$path.tmp"
+        printf '%s\n' "${done_ids[@]}" | jq -s --slurpfile moves <(printf '%s\n' "${moves[@]}") \
+            --argjson uncertain "$(printf '%s\n' "${uncertain[@]}" | jq -s 'map(tonumber)')" \
+            '{indexes:.,moves:$moves,uncertain:$uncertain}' >"$path.tmp"
         rm -f "$path.request" ;;
     draft)
         [[ $account == gmail:* || $kind == graph || $kind == jmap ]] || exit 2
         "${provider[@]}" draft <"$path.request" | jq -ce 'if (.id|type)=="string" and (.id|length)>0 then {id} else error("Missing draft id") end' >"$path.tmp"
         rm -f "$path.request" ;;
     send)
+        warning=""
         draft=$(jq -r '.draftId // ""' "$path.request")
         if [[ -n $draft ]]; then
             [[ $account == gmail:* || $kind == graph || $kind == jmap ]] || exit 2
             jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" draft-send "$draft" >/dev/null
+        elif [[ $kind == imap || $kind == outlook ]]; then
+            receipt=$(jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" send)
+            if jq -e '.ok==true and .warning=="sent-copy-failed"' <<<"$receipt" >/dev/null 2>&1; then
+                warning=sent-copy-failed
+            fi
         else
             jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" send >/dev/null
         fi
         rm -f "$path.request"
-        printf '{"messages":[]}' >"$path.tmp" ;;
+        if [[ -n $warning ]]; then printf '{"messages":[],"warning":"sent-copy-failed"}' >"$path.tmp"
+        else printf '{"messages":[]}' >"$path.tmp"; fi ;;
     *) exit 2 ;;
 esac
 mv "$path.tmp" "$path.ready"

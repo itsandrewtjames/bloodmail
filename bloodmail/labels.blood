@@ -119,10 +119,78 @@ fn labels_view(s: State,mut v: ui.View<Msg>,hint:ui.StyleId,btn:ui.StyleId) {
             let label=s.labels[i]
             let verb=if m.labelIds.contains(label.id) {"Remove"} else {"Add"}
             v.button_box("label-${i}","${label_indent(label.name)}${verb}    ${label.name}",.Fill,.Hug,btn,.Label(i))
+            v.button_box("move-${i}","Move to ${label.name}…",.Fill,.Hug,btn,.GmailMove(i))
             v.button_box("child-${i}","New sublabel under ${label.name}…",.Fill,.Hug,btn,.LabelNew(label.name.clone()))
         }
     }
     v.text_box("status",s.notice,.Fill,.Hug,hint)
+}
+
+fn gmail_label_id(id:str) -> bool {
+    if !id.starts_with("Label_") || id.len() <= 6 || id.len() > 256 {return false}
+    for i in 0..id.len() {
+        let c=id.byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45 || c==95) {return false}
+    }
+    true
+}
+
+fn gmail_source_id(account:str,folder:str) -> str {
+    let prefix="Gmail label ${account.len()}:${account}:"
+    if !folder.starts_with(prefix) {return ""}
+    let id=folder[prefix.len()..folder.len()].clone()
+    if gmail_label_id(id) {id} else {""}
+}
+
+fn gmail_filed_labels(ids:Vec<str>,target:str,source:str) -> Vec<str> {
+    let labels=Vec.new<str>()
+    for id in ids {
+        if id!="INBOX" && (source.is_empty() || id!=source || source==target) {labels.push(id.clone())}
+    }
+    if !labels.contains(target) {labels.push(target.clone())}
+    labels
+}
+
+test "Gmail moves remove Inbox and only the selected source label" {
+    let account="gmail:reader@example.test"
+    let folder=gmail_box(account,"Label_1")
+    assert gmail_source_id(account,folder)=="Label_1"
+    assert gmail_source_id("gmail:other@example.test",folder)==""
+    assert gmail_source_id(account,"Inbox")==""
+    assert !gmail_label_id("Label_") && !gmail_label_id("Label_1/other")
+    let moved=gmail_filed_labels(["INBOX","Label_1","Label_3","STARRED"],"Label_2","Label_1")
+    assert moved.len()==3 && moved.contains("Label_2") && moved.contains("Label_3") && moved.contains("STARRED")
+    assert !moved.contains("INBOX") && !moved.contains("Label_1")
+    let from_inbox=gmail_filed_labels(["INBOX","Label_2"],"Label_2","")
+    assert from_inbox.len()==1 && from_inbox[0]=="Label_2"
+}
+
+@derive(std.Json)
+struct GmailMoveReceipt {ok:bool,id:str}
+
+fn finish_gmail_move(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
+    s.notice="Move unconfirmed. Refresh the source and destination before retrying."
+    if !ok {return}
+    let receipt=try {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16384)?
+        std.json.decode<GmailMoveReceipt>(raw.to_str()?)?
+    } catch {_=>return}
+    let plan=s.moving.clone()
+    if !receipt.ok || receipt.id!=plan.id || s.job_account!=plan.account || !plan.account.starts_with("gmail:") ||
+        !gmail_label_id(plan.target) || plan.id.is_empty() {return}
+    let source=gmail_source_id(plan.account,plan.source)
+    if source==plan.target {return}
+    let old=s.mail.clone()
+    for i in 0..s.mail.messages.len() {
+        let m=s.mail.messages[i].clone()
+        if m.account!=plan.account || m.id!=plan.id {continue}
+        s.mail.messages[i].labelIds=gmail_filed_labels(m.labelIds,plan.target,source)
+        if m.folder=="Inbox" {s.mail.messages[i].folder="Archive"}
+        s.mail.reverse=Changes {}
+        s.undo=.None
+        if persist(mut s,old) {s.notice="Moved to ${plan.name}."}
+        return
+    }
 }
 
 fn finish_create_label(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {

@@ -29,6 +29,7 @@ struct MonthState {
     deleting: bool = false
     answer: str = ""
     error: str = ""
+    undo: Option<CalendarUndo> = .None
 }
 
 fn local_day() -> std.time.Date needs { std.sys.Clock } {
@@ -56,9 +57,10 @@ fn calendar_call(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
 
 fn calendar_open(mut s: State, day: std.time.Date, mode: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     s.panel="Month"
+    let undo=s.month.undo.clone()
     let stamp=std.time.Timestamp {ns:std.time.wall_ns()}
     let dt=try {std.time.local(stamp)?} catch { _ => std.time.utc(stamp) }
-    s.month=MonthState {day, mode:mode.clone(), now:dt.date, minute:dt.time.hour.to_i64()*60+dt.time.minute.to_i64(), prefs:calendar_preferences_read()}
+    s.month=MonthState {day, mode:mode.clone(), now:dt.date, minute:dt.time.hour.to_i64()*60+dt.time.minute.to_i64(), prefs:calendar_preferences_read(), undo}
     let start=if mode=="day" {day} else if mode=="week" {calendar_week_start(day)} else {monday_grid(day)}
     let span=if mode=="day" {0i64} else if mode=="week" {6i64} else {41i64}
     let data=calendar_call(["events","list","--from",std.time.format_date(start),"--to",std.time.format_date(std.time.add_days(start,span))])
@@ -119,6 +121,7 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process } {
 }
 
 fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if option=="undo" {calendar_undo(mut s);return}
     if calendar_settings_option(mut s,option) {return}
     if calendar_grid_option(mut s,option) {return}
     let editing=s.month.selected<s.month.rows.len()
@@ -261,6 +264,13 @@ fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.F
             if editing && !changed {s.month.error="No changes to save.";return}
         }
     }
+    let previous=Option<MonthEvent>.None
+    if s.panel=="Event" && s.month.selected<s.month.rows.len() && !s.month.deleting &&
+        !s.month.clearReminder && s.month.fields.len()==12 && s.month.fields[11].value.trim().is_empty() && s.month.repeat.is_empty() {
+        let e=s.month.rows[s.month.selected]
+        if local_event(e) && !e.recurring {previous=.Some(e.clone())}
+    }
+    s.month.undo=.None
     let result=calendar_call(args)
     if result is .Some(raw) {
         if s.panel=="Confirm RSVP" && raw.trim()!="\"synced\"" {
@@ -269,6 +279,12 @@ fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.F
         }
         let day=s.month.day
         let mode=s.month.mode.clone()
+        let undo=Option<CalendarUndo>.None
+        if previous is .Some(before) {
+            let after=try {std.json.decode<MonthEvent>(raw)?} catch { _ => {calendar_open(mut s,day,mode);return} }
+            undo=calendar_offer_undo(before,after)
+        }
+        s.month.undo=move undo
         calendar_open(mut s,day,mode)
     } else {s.month.error="Change unconfirmed. Check BloodCal before trying again."}
 }
@@ -287,6 +303,13 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
     let date=std.time.format_date(day)
     let text=ink(mut v,s.theme.text,14.0,false)
     if s.panel=="Month" {
+        if s.month.undo is .Some(change) {
+            v.row("calendar-undo",ui.Box {w:.Fill,gap:5.0,align:.Center}) {mut v =>
+                v.text_box("changed","Changed ${change.before.title}",.Fill,.Hug,hint)
+                v.button_box("undo","Undo",.Hug,.Hug,btn,.CalendarOption("undo"))
+            }
+        }
+        if !s.month.error.is_empty() {v.text_box("calendar-error",s.month.error,.Fill,.Hug,hint)}
         if s.month.mode!="month" {calendar_grid_view(s,mut v,btn,active,field,hint);return}
         calendar_modes(s,mut v,btn,active)
         let names=["January","February","March","April","May","June","July","August","September","October","November","December"]
@@ -436,7 +459,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
         v.text_box("details","${e.date}    ${e.time}    ${e.calendar}\n${e.location}",.Fill,.Hug,text)
         v.button_box("open","Open BloodCal",.Hug,.Hug,btn,.OpenCalendar)
     }
-    if !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}
+    if s.panel!="Month" && !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}
 }
 
 test "calendar grid starts Monday across year boundaries" {

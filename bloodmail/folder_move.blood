@@ -4,7 +4,10 @@ namespace bloodmail
 struct MoveRequest {id:str,target:str}
 
 @derive(std.Json)
-struct MoveReceipt {ok:bool,id:str=""}
+struct GmailFiling {id:str,target:str,source:str}
+
+@derive(std.Json)
+struct MoveReceipt {ok:bool,id:str="",uncertain:bool=false}
 
 struct FolderMove {account:str="",id:str="",source:str="",target:str="",folder:str="",name:str=""}
 
@@ -26,10 +29,25 @@ fn destinations(s:State,m:Letter) -> Vec<ProviderMailbox> {
     out
 }
 
+fn review_gmail_move(mut s:State,i:u64) {
+    if s.panel!="Gmail labels" || i>=s.labels.len() || !s.job.is_empty() || s.pending.is_some() {return}
+    let .Some(m)=s.remote else {return}
+    if !m.account.starts_with("gmail:") || m.id.starts_with("local-") || m.folder=="Drafts" || !m.sendToken.is_empty() {return}
+    let label=s.labels[i]
+    let folder=gmail_box(m.account,label.id)
+    if folder==s.folder {s.notice="Already viewing this label.";return}
+    if provider_folder(s,m.account,folder)!=label.id {s.notice="Refresh labels before moving.";return}
+    s.moving=FolderMove {account:m.account.clone(),id:m.id.clone(),source:s.folder.clone(),target:label.id.clone(),folder,name:label.name.clone()}
+    s.notice=""
+    s.panel="Confirm move"
+}
+
 fn folder_action(mut s:State,action:FolderAction) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
     let .Some(m)=s.remote else {return}
-    if !movable(m) || !s.job.is_empty() || s.pending.is_some() {s.notice="Finish the current task first.";return}
+    let gmail=m.account.starts_with("gmail:")
+    if (!gmail && !movable(m)) || !s.job.is_empty() || s.pending.is_some() {s.notice="Finish the current task first.";return}
     if s.offline.contains(m.account) {s.notice="Reconnect this mailbox first.";return}
+    if gmail && !(action is .Apply) {return}
     if action is .Browse && s.panel=="Server actions" {
         s.panel="Move message"
         s.notice=""
@@ -48,13 +66,27 @@ fn folder_action(mut s:State,action:FolderAction) needs {std.sys.Env,std.sys.Fs,
         let plan=s.moving.clone()
         if m.id!=plan.id || m.account!=plan.account || provider_folder(s,m.account,plan.folder)!=plan.target {return}
         for row in s.mail.messages {
-            if row.account!=plan.account || row.id!=plan.id || row.folder!=plan.source || !movable(row) {continue}
+            if row.account!=plan.account || row.id!=plan.id {continue}
+            if gmail {
+                if s.folder!=plan.source || row.folder!=m.folder || row.folder=="Drafts" || !row.sendToken.is_empty() || row.labelIds!=m.labelIds {continue}
+            } else if row.folder!=plan.source || !movable(row) {continue}
             if launch(mut s,"move",plan.account) {s.panel="";s.notice="Moving message…"}
             else {s.notice="Unable to start move."}
             return
         }
         s.notice="This message changed. Select it again."
     }
+}
+
+fn folder_move_disposition(receipt:MoveReceipt,plan:FolderMove,mail:Mailbox) -> str {
+    if receipt.uncertain && !receipt.ok {return "evict"}
+    if !receipt.ok || receipt.uncertain {return "ignore"}
+    if receipt.id.is_empty() || !valid_moved_id(receipt.id) || receipt.id==plan.id ||
+       !receipt.id.ends_with(":${plan.target}") {return "evict"}
+    for m in mail.messages {
+        if m.account==plan.account && m.id==receipt.id {return "evict"}
+    }
+    "update"
 }
 
 fn finish_move(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
@@ -65,16 +97,17 @@ fn finish_move(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
         std.json.decode<MoveReceipt>(raw.to_str()?)?
     } catch {_=>return}
     let plan=s.moving.clone()
-    if !receipt.ok || s.job_account!=plan.account || plan.id.is_empty() {return}
+    if s.job_account!=plan.account || plan.id.is_empty() {return}
+    let disposition=folder_move_disposition(receipt,plan,s.mail)
+    if disposition=="ignore" {return}
     let old=s.mail.clone()
     for i in 0..old.messages.len() {
         let m=old.messages[i]
         if m.account!=plan.account || m.id!=plan.id {continue}
-        if receipt.id.is_empty() {
-            // A confirmed move invalidates the source UID. Do not invent a new one.
+        if disposition=="evict" {
+            // The source UID may have changed. Refresh before using it again.
             try {let _=s.mail.messages.remove(i)?} catch {_=>return}
         } else {
-            if !receipt.id.ends_with(":${plan.target}") {return}
             s.mail.messages[i].id=receipt.id.clone()
             s.mail.messages[i].folder=plan.folder.clone()
             s.mail.messages[i].localFolder=false
@@ -83,10 +116,27 @@ fn finish_move(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
         s.mail.reverse=Changes {}
         s.undo=.None
         if persist(mut s,old) {
-            s.notice=if receipt.id.is_empty() {"Moved. Refresh ${plan.name} to load the new copy."} else {"Moved to ${plan.name}."}
+            s.notice=if receipt.uncertain {"Move unconfirmed. Refresh both folders before retrying."}
+                else if disposition=="evict" {"Moved. Refresh ${plan.name} to load the new copy."} else {"Moved to ${plan.name}."}
         }
         return
     }
+}
+
+test "IMAP direct move reconciliation validates IDs and account collisions" {
+    let plan=FolderMove {account:"imap",id:"42.7:Inbox",target:"Team:North"}
+    let other=Letter {account:"outlook",id:"55.99:Team:North",sender:"Ada",subject:"Test",body:"Test"}
+    let mail=Mailbox {messages:[other.clone()]}
+    let valid=MoveReceipt {ok:true,id:"55.99:Team:North"}
+    assert folder_move_disposition(valid,plan,mail)=="update"
+    assert folder_move_disposition(MoveReceipt {ok:true,id:"bad:Team:North"},plan,mail)=="evict"
+    assert folder_move_disposition(MoveReceipt {ok:true,id:"55.0:Team:North"},plan,mail)=="evict"
+    assert folder_move_disposition(MoveReceipt {ok:true,id:"55.99:Other"},plan,mail)=="evict"
+    assert folder_move_disposition(MoveReceipt {ok:true},plan,mail)=="evict"
+    assert folder_move_disposition(MoveReceipt {ok:false,uncertain:true},plan,mail)=="evict"
+    assert folder_move_disposition(MoveReceipt {ok:false},plan,mail)=="ignore"
+    let collision=Mailbox {messages:[Letter {account:"imap",..other}]}
+    assert folder_move_disposition(valid,plan,collision)=="evict"
 }
 
 fn move_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
@@ -94,6 +144,10 @@ fn move_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint
     v.text_box("subject",clipped(m.subject,64),.Fill,.Hug,hint)
     if s.panel=="Confirm move" {
         v.text_box("account","Move this message in ${account_title(s,m.account)} to ${s.moving.name}? This changes the server copy.",.Fill,.Hug,hint)
+        if m.account.starts_with("gmail:") {
+            let label=gmail_source_id(m.account,s.moving.source)
+            v.text_box("filing",if label.is_empty() {"Gmail removes Inbox and keeps other labels."} else {"Gmail removes Inbox and the current label. Other labels stay."},.Fill,.Hug,hint)
+        }
         v.button_box("cancel","Cancel",.Fill,.Hug,field,.Close)
         v.button_box("apply","Move message",.Fill,.Hug,primary,.Folder(.Apply))
     } else {

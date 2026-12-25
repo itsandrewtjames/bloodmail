@@ -1,0 +1,71 @@
+namespace bloodmail_imap
+
+fn sent_leaf(name:str) -> bool {
+    let value=lower(name)
+    value=="sent" || value=="sent items" || value=="sent messages"
+}
+
+fn sent_mailbox(boxes:Vec<Mailbox>) -> Option<str> {
+    let selected=Option.None<str>
+    for box in boxes {
+        if box.role!="sent" {continue}
+        if selected.is_some() {return .None}
+        selected=.Some(box.name.clone())
+    }
+    if selected.is_some() {return selected}
+    for nested in [false,true] {
+        for box in boxes {
+            let is_nested=!box.delimiter.is_empty() && box.name.contains(box.delimiter)
+            let leaf=box.name.clone()
+            if is_nested {
+                let parts=box.name.split(box.delimiter)
+                leaf=parts[parts.len()-1].clone()
+            }
+            if is_nested!=nested || !sent_leaf(leaf) {continue}
+            if selected.is_some() {return .None}
+            selected=.Some(box.name.clone())
+        }
+        if selected.is_some() {return selected}
+    }
+    .None
+}
+
+fn append_message(handle:i64,folder:str,message:str,flag:str) -> bool needs {Transport} {
+    if flag!="\\Seen" && flag!="\\Draft" {return false}
+    let .Some(quoted)=quoted_imap(folder) else {return false}
+    if !write_wire(handle,"B002 APPEND ${quoted} (${flag}) {${message.len()}}\r\n") {return false}
+    let .Some(prompt)=read_line(handle) else {return false}
+    if !prompt.starts_with("+") {return false}
+    if !write_wire(handle,message) || !write_wire(handle,"\r\n") {return false}
+    for _ in 0..1000 {
+        let .Some(line)=read_line(handle) else {return false}
+        if line.starts_with("B002 ") {return line.starts_with("B002 OK")}
+        if lower(line).starts_with("* bye") {return false}
+    }
+    false
+}
+
+fn file_sent(message:str) -> bool needs {Transport,std.sys.Env} {
+    if setting("BLOODMAIL_IMAP_HOST","").is_empty() {return true}
+    let handle=imap_from_settings()
+    if handle==0 {return false}
+    defer Transport.close(handle)
+    let .Some(capabilities)=imap_capabilities(handle) else {return false}
+    let .Some(boxes)=mailbox_list(handle,capabilities) else {return false}
+    let .Some(folder)=sent_mailbox(boxes) else {return false}
+    append_message(handle,folder,message,"\\Seen")
+}
+
+test "Sent folder uses advertised role or an unambiguous existing name" {
+    let boxes=Vec.new<Mailbox>()
+    boxes.push(Mailbox {name:"Sent Items",role:"",delimiter:"/"})
+    boxes.push(Mailbox {name:"Archive/Sent",role:"sent",delimiter:"/"})
+    assert sent_mailbox(boxes)==.Some("Archive/Sent")
+    let fallback=Vec.new<Mailbox>()
+    fallback.push(Mailbox {name:"INBOX/Sent",role:"",delimiter:"/"})
+    assert sent_mailbox(fallback)==.Some("INBOX/Sent")
+    let ambiguous=Vec.new<Mailbox>()
+    ambiguous.push(Mailbox {name:"Sent",role:"",delimiter:"/"})
+    ambiguous.push(Mailbox {name:"Sent Items",role:"",delimiter:"/"})
+    assert sent_mailbox(ambiguous).is_none()
+}

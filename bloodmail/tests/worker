@@ -21,12 +21,14 @@ cat >"$tmp/run-linux" <<'MOCK'
 set -euo pipefail
 case "$*" in
     "gmail setup /tmp/test client.json") echo configured >"$XDG_DATA_HOME/client" ;;
+    "imap send") jq -e '.body=="Reviewed"' >/dev/null && echo '{"ok":true,"warning":"sent-copy-failed"}' ;;
     "gmail login") test -e "$XDG_DATA_HOME/client" ;;
     "graph login") echo 'Open https://microsoft.com/devicelogin and enter ABC-1234' >&2 ;;
     "gmail --account reader@example.test draft-send draft-7") jq -e '(.draftId|not) and .body=="Reviewed"' >"$XDG_DATA_HOME/accepted" ;;
     "gmail --account reader@example.test sync Label_4") echo '{"messages":[{"id":"abc","date":"2026-12-23","labelIds":["Label_4"]}]}' ;;
     "gmail --account reader@example.test labels") echo '{"labels":[{"id":"Label_4","name":"Studio"}]}' ;;
     "gmail --account reader@example.test label msg-7 add Label_4") echo '{"ok":true}' ;;
+    "gmail --account reader@example.test move msg-7 Label_4 Label_3") echo '{"ok":true,"id":"msg-7"}' ;;
     "gmail --account reader@example.test search subject:Project review") [[ $# == 5 ]] && echo '{"messages":[{"id":"msg-7","date":""}]}' ;;
     "gmail --account reader@example.test sync drafts") echo '{"messages":[{"id":"id","date":"","localFiles":["/never"],"draftId":"draft-7"}]}' ;;
     *) exit 2 ;;
@@ -37,6 +39,9 @@ printf '/tmp/test client.json' >"$dir/job-4.request"
 [[ -e $dir/job-4.ready && ! -e $dir/job-4.request ]]
 "$tmp/worker" 5 login graph
 [[ $(<"$dir/job-5.code") == ABC-1234 ]]
+echo '{"body":"Reviewed"}' >"$dir/job-805.request"
+"$tmp/worker" 805 send imap
+jq -e '.warning=="sent-copy-failed" and .messages==[]' "$dir/job-805.ready"
 echo '{"draftId":"draft-7","body":"Reviewed"}' >"$dir/job-6.request"
 "$tmp/worker" 6 send gmail:reader@example.test
 [[ -e $dir/job-6.ready && -s $XDG_DATA_HOME/accepted ]]
@@ -50,6 +55,9 @@ jq -e '.labels[0].name=="Studio"' "$dir/job-8.ready"
 echo '{"id":"msg-7","action":"add","label":"Label_4"}' >"$dir/job-9.request"
 "$tmp/worker" 9 label gmail:reader@example.test
 jq -e '.ok' "$dir/job-9.ready"
+echo '{"id":"msg-7","target":"Label_4","source":"Label_3"}' >"$dir/job-91.request"
+"$tmp/worker" 91 move gmail:reader@example.test
+jq -e '.ok and .id=="msg-7"' "$dir/job-91.ready"
 printf 'subject:Project review' >"$dir/job-10.request"
 "$tmp/worker" 10 search gmail:reader@example.test
 jq -e '.messages[0].id=="msg-7"' "$dir/job-10.ready"

@@ -141,10 +141,12 @@ The Linux regression ran in an isolated checkout using headless Sway, the native
 
 | Area | Evidence from the integrated run | Limits |
 | --- | --- | --- |
-| Native UI and state | 82 app tests passed. The desktop run produced 64 screenshots, including narrow and 2× layouts. | Some flows only capture a screenshot. The count is not an assertion count. |
-| Profiles and mail | 10 account, 22 IMAP integration, 21 Gmail, 17 other provider and 24 CLI tests passed. Profile switching kept duplicate message IDs separate. | Synthetic peers cannot verify a production OAuth grant, actual delivery or server-specific behavior. |
+| Native UI and state | 89 app tests passed. The desktop run produced 68 screenshots, including narrow and 2× layouts. | Some flows only capture a screenshot. The count is not an assertion count. |
+| Profiles and mail | 10 account, 24 IMAP integration, 21 Gmail, 17 other provider and 27 CLI tests passed. Two worker receipt tests and four TLS Sent-filing tests passed. Profile switching kept duplicate message IDs separate. | Synthetic peers cannot verify a production OAuth grant, actual delivery or server-specific behavior. |
 | Editor | The screen harness compared saved text after a soft wrap, a Unicode paste with an empty line, undo and draft recovery. | Cross-line selection and inline formatting remain open. |
 | Assistant and calendar | 7 fake-agent and 4 supervisor tests passed. Automatic checking made zero requests when disabled and one on opening the same eligible message twice when enabled. Manual review opened a populated event form. | The assistant fixtures never shared real messages or saved an appointment. |
-| Invitations | 12 IMAP model tests passed, including folded ICS text, guest metadata and recurrence. | Live RSVP and remote guest editing remain open. |
+| Invitations | 14 IMAP model tests passed, including folded ICS text, guest metadata and recurrence. | Live RSVP and remote guest editing remain open. |
+
+The next integration verified the Gmail Move confirmation and cancellation, IMAP UID replacement, a clean move refusal versus an uncertain outcome, and a local slash command. Opening Preferences while composing and pressing Escape preserved both paragraphs. A separate local BloodCal stub verified undo on a nonrecurring field edit and rejected changes to a stale event. BloodCal does not expose atomic compare-and-swap for local updates, so changes between final read and update remain possible.
 
 Further integrations require fresh runs. Desktop accessibility, real mail accounts and other operating systems remain unverified.

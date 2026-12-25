@@ -21,7 +21,16 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:122},ui.Mods {opt:true},.UndoSend)
     v.key(.Escape,plain,.Close)
     if s.panel=="Confirm" { v.key(.Enter,ui.Mods {cmd:true},.Confirm) }
-    if s.panel=="Calendar" {v.key(.Char {ch:99},ui.Mods {opt:true},.Close)}
+    if !s.panel.is_empty() && s.panel!="Preferences" {
+        v.key(.Char {ch:44},ui.Mods {cmd:true},.Act("Preferences"))
+    }
+    if s.panel=="Month" || s.panel=="Calendar" {
+        v.key(.Char {ch:99},ui.Mods {opt:true},.Close)
+        v.key(.Char {ch:109},ui.Mods {cmd:true,shift:true},.Close)
+        v.key(.Char {ch:77},ui.Mods {cmd:true,shift:true},.Close)
+        v.key(.Char {ch:91},plain,.Sidebar)
+        for i in 0..10u64 {v.key(.Char {ch:48+i.to_u32()},ui.Mods {opt:true},.Switch(i))}
+    }
     if s.panel=="Attach files" { v.key(.Enter,plain,.Visit(s.picker.path.value.clone())) }
     if s.panel=="Save draft?" { v.key(.Enter,plain,.Save) }
     if s.panel == "Compose" {
@@ -46,7 +55,11 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Enter,ui.Mods { cmd:true },.Send)
         v.key(.Char {ch:115},ui.Mods {cmd:true},.Save)
     }
-    if s.panel=="Gmail labels" {v.key(.Char {ch:110},plain,.LabelNew(""))}
+    if s.panel=="Gmail labels" {
+        v.key(.Char {ch:110},plain,.LabelNew(""))
+        let order=label_order(s)
+        for i in 0..std.num.min(9u64,order.len()) {v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.GmailMove(order[i]))}
+    }
     if s.panel=="New Gmail label" {v.key(.Enter,plain,.LabelSave)}
     if s.panel=="Sender" {
         v.key(.Enter,ui.Mods {cmd:true},.SenderAction(.Done))
@@ -100,6 +113,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:111},plain,.CalendarMove(0))
     }
     if s.panel=="Month" {
+        v.key(.Char {ch:43},ui.Mods {cmd:true,shift:true},.HourHeight(8))
         v.key(.Char {ch:61},ui.Mods {cmd:true},.HourHeight(8))
         v.key(.Char {ch:45},ui.Mods {cmd:true},.HourHeight(-8))
         v.key(.Char {ch:48},ui.Mods {cmd:true},.HourHeight(0))
@@ -111,13 +125,19 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:104},plain,.CalendarOption("prev"))
         v.key(.Char {ch:108},plain,.CalendarOption("next"))
         v.key(.Char {ch:116},plain,.CalendarOption("today"))
+        v.key(.Char {ch:117},plain,.CalendarOption("undo"))
         v.key(.Char {ch:99},plain,.Event(s.month.rows.len()))
         v.key(.Char {ch:97},plain,.Calendar)
     }
     if s.panel=="Calendar" {v.key(.Char {ch:109},plain,.Month(0))}
     if s.panel=="New event" || s.panel=="Event" {v.key(.Enter,ui.Mods {cmd:true},.CalendarSave)}
     if s.panel=="Assistant" {
-        v.key(.Enter,ui.Mods {cmd:true},.AssistantAsk)
+        if !local_choices(s.assistant.question.value).is_empty() && s.assistant.job.is_empty() {
+            v.key(.Down,plain,.CommandStep(1))
+            v.key(.Up,plain,.CommandStep(-1))
+            v.key(.Enter,plain,.CommandStep(0))
+            v.key(.Enter,ui.Mods {cmd:true},.CommandStep(0))
+        } else {v.key(.Enter,ui.Mods {cmd:true},.AssistantAsk)}
         if s.editor_context.is_none() {v.key(.Char {ch:101},ui.Mods {opt:true},.SuggestEvent(s.assistant.event.is_some()))}
     }
     if !s.panel.is_empty() { return }
@@ -156,8 +176,11 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:97},ui.Mods {cmd:true},.Mark(true))
     v.key(.Char {ch:97},ui.Mods {opt:true},.Account)
     v.key(.Char {ch:99},ui.Mods {opt:true},.Calendar)
+    v.key(.Char {ch:99},ui.Mods {cmd:true,shift:true},.Calendar)
+    v.key(.Char {ch:67},ui.Mods {cmd:true,shift:true},.Calendar)
     v.key(.Char {ch:109},ui.Mods {opt:true},.Month(0))
     v.key(.Char {ch:91},plain,.Sidebar)
+    v.key(.Char {ch:43},ui.Mods {cmd:true,shift:true},.Zoom(1))
     v.key(.Char {ch:61},ui.Mods {cmd:true},.Zoom(1))
     v.key(.Char {ch:45},ui.Mods {cmd:true},.Zoom(-1))
     v.key(.Char {ch:48},ui.Mods {cmd:true},.Zoom(0))

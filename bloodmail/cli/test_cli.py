@@ -177,7 +177,24 @@ if mode == "partial":
     indexes = indexes[:1]
 if mode == "invalid":
     indexes = [999]
-receipt = {} if mode == "empty" else {"indexes": indexes}
+if mode in ("refused", "uncertain"):
+    indexes = indexes[1:]
+receipt = {"indexes": indexes}
+moves = []
+for index in indexes:
+    if index >= len(request["items"]):
+        continue
+    item = request["items"][index]
+    if item["account"].split(":")[0] in ("imap", "outlook") and item["verb"] in ("archive", "trash", "restore"):
+        folder = {"archive": "Archive", "trash": "Trash", "restore": "Inbox"}[item["verb"]]
+        new_id = "55." + str(99 + index) + ":" + folder
+        moves.append({"index": index, "id": "" if mode == "noid" else "bad" if mode == "badid" else new_id})
+if mode != "missingmove":
+    receipt["moves"] = moves
+if mode == "uncertain":
+    receipt["uncertain"] = [0]
+if mode == "empty":
+    receipt = {}
 Path(str(job) + ".ready").write_text(json.dumps(receipt))
 """)
         worker.chmod(0o755)
@@ -240,6 +257,56 @@ Path(str(job) + ".ready").write_text(json.dumps(receipt))
         self.assertEqual(json.loads(self.cache.read_text())["messages"][1]["folder"], "Spam")
         self.data("mark", "unstar", "m1", "--account", "me@example.org", "--confirm")
         self.assertFalse(json.loads(self.cache.read_text())["messages"][0]["starred"])
+
+    def test_imap_moves_reconcile_uid_and_isolate_other_accounts(self):
+        self.messages.extend([
+            {"id": "42.7:Inbox", "account": "imap:0123456789abcdef", "folder": "Inbox", "body": "move", "sender": "Ada", "subject": "Test"},
+            {"id": "42.7:Inbox", "account": "outlook:0123456789abcdef", "folder": "Inbox", "body": "other", "sender": "Ada", "subject": "Test"},
+        ])
+        self.write_cache()
+        self.fake_worker()
+        result = self.data("archive", "42.7:Inbox", "--account", "imap:0123456789abcdef", "--confirm")
+        self.assertEqual(result["succeededIds"], ["42.7:Inbox"])
+        self.assertEqual(result["refreshRequiredIds"], [])
+        messages = json.loads(self.cache.read_text())["messages"]
+        self.assertEqual((messages[-2]["id"], messages[-2]["folder"]), ("55.99:Archive", "Archive"))
+        self.assertEqual((messages[-1]["id"], messages[-1]["folder"]), ("42.7:Inbox", "Inbox"))
+        self.assertEqual(json.loads(self.cache.read_text())["reverse"]["items"], [])
+        self.data("read", "55.99:Archive", "--account", "imap:0123456789abcdef")
+        self.cli("read", "42.7:Inbox", "--account", "imap:0123456789abcdef", "--json", ok=False)
+
+    def test_imap_move_without_uid_evicts_and_invalid_receipts_stay_pending(self):
+        self.messages.append({"id": "42.7:Inbox", "account": "imap", "folder": "Inbox", "sender": "Ada", "subject": "Test", "body": "Test"})
+        self.write_cache()
+        self.fake_worker("noid")
+        result = self.data("trash", "42.7:Inbox", "--account", "imap", "--confirm")
+        self.assertEqual(result["refreshRequiredIds"], ["42.7:Inbox"])
+        self.assertFalse(any(m["id"] == "42.7:Inbox" for m in json.loads(self.cache.read_text())["messages"]))
+        for mode in ("badid", "missingmove"):
+            with self.subTest(mode=mode):
+                self.write_cache()
+                self.extra_env["FAKE_MODE"] = mode
+                result = json.loads(self.cli("archive", "42.7:Inbox", "--account", "imap", "--confirm", "--json", ok=False).stdout)
+                self.assertTrue(result["pending"])
+                cache = json.loads(self.cache.read_text())
+                self.assertTrue(cache["batchToken"])
+                self.assertEqual(cache["messages"][-1]["folder"], "Inbox")
+
+    def test_imap_refusal_preserves_cache_but_uncertain_move_evicts(self):
+        self.messages.append({"id": "42.7:Inbox", "account": "imap", "folder": "Inbox",
+                              "sender": "Ada", "subject": "Test", "body": "Test"})
+        self.write_cache()
+        self.fake_worker("refused")
+        result = json.loads(self.cli("archive", "42.7:Inbox", "--account", "imap",
+                                     "--confirm", "--json", ok=False).stdout)
+        self.assertEqual(result["failedIds"], ["42.7:Inbox"])
+        self.assertEqual(result["refreshRequiredIds"], [])
+        self.assertEqual(json.loads(self.cache.read_text())["messages"][-1]["id"], "42.7:Inbox")
+        self.extra_env["FAKE_MODE"] = "uncertain"
+        result = json.loads(self.cli("archive", "42.7:Inbox", "--account", "imap",
+                                     "--confirm", "--json", ok=False).stdout)
+        self.assertEqual(result["refreshRequiredIds"], ["42.7:Inbox"])
+        self.assertFalse(any(m["id"] == "42.7:Inbox" for m in json.loads(self.cache.read_text())["messages"]))
 
     def test_unconfirmed_and_invalid_receipts_leave_recoverable_batch(self):
         self.fake_worker("lost")
