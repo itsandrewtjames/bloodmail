@@ -696,24 +696,30 @@ fn recipient_list(values:Vec<str>,mut seen:Set<str>) -> Option<Vec<str>> {
     .Some(out)
 }
 
+fn send_path_valid(path:str) -> bool needs {std.sys.Fs} {
+    if !path.starts_with("/") || path.len()>4096 || !safe_arg(path,4096) {return false}
+    let parts=path.split("/")
+    if parts.len()<2 || parts[parts.len()-1].is_empty() || parts[parts.len()-1].len()>255 {return false}
+    let prefix=""
+    for i in 1..parts.len() {
+        let part=parts[i]
+        if part.is_empty() || part=="." || part==".." {return false}
+        prefix.push("/${part}")
+        if i+1<parts.len() {
+            let directory=try {let st=std.sys.Fs.lstat(prefix)?;st.mode/4096==4} catch { _ => false }
+            if !directory {return false}
+        }
+    }
+    true
+}
+
 fn attachment_info(paths:Vec<str>) -> Option<Vec<SendFile>> needs {std.sys.Fs} {
     if paths.len()>32 {return .None}
     let files=Vec.new<SendFile>()
     let remaining=20971520u64
     for path in paths {
-        if !path.starts_with("/") || path.len()>4096 || !safe_arg(path,4096) {return .None}
+        if !send_path_valid(path) {return .None}
         let parts=path.split("/")
-        if parts.len()<2 || parts[parts.len()-1].is_empty() || parts[parts.len()-1].len()>255 {return .None}
-        let prefix=""
-        for i in 1..parts.len() {
-            let part=parts[i]
-            if part.is_empty() || part=="." || part==".." {return .None}
-            prefix.push("/${part}")
-            if i+1<parts.len() {
-                let directory=try {let st=std.sys.Fs.lstat(prefix)?;st.mode/4096==4} catch { _ => false }
-                if !directory {return .None}
-            }
-        }
         let bytes=try {std.sys.Fs.read_regular_bounded_nofollow(path,remaining)?} catch { _ => return .None }
         if bytes.len()>remaining {return .None}
         remaining-=bytes.len()

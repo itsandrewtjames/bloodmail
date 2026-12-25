@@ -1,0 +1,111 @@
+namespace bloodmail
+
+enum RailKey { EnterRail, Before, After, Up, Down, Home, End, Left, Right }
+
+fn rail_keys(mut v:ui.View<Msg>,branch:bool,index:u64) {
+    let plain=ui.Mods {}
+    v.on_key(.Up,plain,.RailKey(branch,index,.Up,v.height()))
+    v.on_key(.Down,plain,.RailKey(branch,index,.Down,v.height()))
+    v.on_key(.Home,plain,.RailKey(branch,index,.Home,v.height()))
+    v.on_key(.End,plain,.RailKey(branch,index,.End,v.height()))
+    v.on_key(.Left,plain,.RailKey(branch,index,.Left,v.height()))
+    v.on_key(.Right,plain,.RailKey(branch,index,.Right,v.height()))
+    v.on_key(.Tab,plain,.RailKey(branch,index,.After,v.height()))
+    v.on_key(.Tab,ui.Mods {shift:true},.RailKey(branch,index,.Before,v.height()))
+}
+
+fn rail_destination(tree:Vec<MailboxRailRow>,roots:u64,at:u64,key:RailKey) -> u64 {
+    let n=roots+tree.len()
+    if n==0 || at>=n {return at}
+    if key is .Home {return 0}
+    if key is .End {return n-1}
+    if key is .Up && at>0 {return at-1}
+    if key is .Down && at+1<n {return at+1}
+    if at<roots {return at}
+    let i=at-roots
+    let row=tree[i]
+    if key is .Right && row.expanded && row.hasChildren && i+1<tree.len() && tree[i+1].depth>row.depth {return at+1}
+    if key is .Left && row.depth>0 {
+        let j=i
+        while j>0 {
+            j-=1
+            if tree[j].depth<row.depth {return roots+j}
+        }
+    }
+    at
+}
+
+fn open_rail_folder(mut s:State,box:str) {
+    s.row_swipe_return=.None
+    s.kept_read=Set.new<str>()
+    s.panel = ""
+    s.folder = box.clone()
+    clear_query(mut s)
+    s.reading = false
+    reload_rows(mut s)
+}
+
+fn rail_navigate(mut s:State,branch:bool,index:u64,key:RailKey,height:f32,mut cmds:ui.Cmds<Msg>) needs {std.sys.Fs} {
+    if !s.panel.is_empty() || s.searching {return}
+    let rail=ui.key("window").child("base").child("content").child("rail")
+    let boxes=rail.child("boxes")
+    let source=search_source(s)
+    let gmail=source.starts_with("gmail:")
+    let refresh=supports_folders(source) || gmail
+    let create=can_create_folder(source)
+    if key is .After {cmds.focus(rail.child("calendar"));return}
+    if key is .Before {
+        cmds.animate(boxes,.Scroll,-1000000.0,ui.motion.SWIFT)
+        if create {cmds.focus(boxes.child("new-folder"))}
+        else if refresh {cmds.focus(boxes.child("refresh-folders"))}
+        else {cmds.focus(rail.child("compose"))}
+        return
+    }
+    let roots=mailbox_rail_roots(s)
+    let tree=if gmail {gmail_branches(s)} else {mailbox_rail_tree(s)}
+    let count=roots.len()
+    if count+tree.len()==0 {return}
+    let at=if branch {count+index} else {index}
+    if key is .EnterRail {
+        at=0
+        for i in 0..count {if roots[i]==s.folder {at=i;break}}
+        for i in 0..tree.len() {if tree[i].selectable && tree[i].folder==s.folder {at=count+i;break}}
+    } else if branch {
+        if index>=tree.len() {return}
+        let row=tree[index]
+        if row.hasChildren && ((key is .Left && row.expanded) || (key is .Right && !row.expanded)) {
+            toggle_branch(mut s,row.key.clone());save_preferences(mut s)
+            return
+        }
+    } else if at>=count {return}
+    let dest=rail_destination(tree,count,at,key)
+    if dest==at && !(key is .EnterRail) {return}
+    let folder=""
+    if dest<count {
+        folder=roots[dest].clone()
+        cmds.focus(boxes.child(folder))
+    } else {
+        let i=dest-count
+        if tree[i].selectable {folder=tree[i].folder.clone()}
+        cmds.focus(boxes.child("folder-${i}").child("folder"))
+    }
+    let y=if dest<count {dest.to_f32()*39.0} else {count.to_f32()*39.0+20.0+(dest-count).to_f32()*35.0}
+    let offset=y+(if refresh {40.0} else {0.0})+(if create {40.0} else {0.0})-std.num.max(20.0f32,(height-310.0)*0.5)
+    cmds.animate(boxes,.Scroll,-1000000.0,ui.motion.SWIFT)
+    if offset>0.0 {cmds.animate(boxes,.Scroll,offset,ui.motion.SWIFT)}
+    if !(key is .EnterRail) && !folder.is_empty() {open_rail_folder(mut s,folder)}
+}
+
+test "Rail keys cross mailbox and folder boundaries and preserve tree depth" {
+    let tree:Vec<MailboxRailRow>=[MailboxRailRow {key:"a",folder:"",name:"A",depth:0,hasChildren:true,expanded:true,selectable:false},
+        MailboxRailRow {key:"b",folder:"B",name:"B",depth:1,hasChildren:false,expanded:false,selectable:true},
+        MailboxRailRow {key:"c",folder:"C",name:"C",depth:1,hasChildren:false,expanded:false,selectable:true}]
+    assert rail_destination(tree,2,0,.Up)==0
+    assert rail_destination(tree,2,1,.Down)==2
+    assert rail_destination(tree,2,2,.Up)==1
+    assert rail_destination(tree,2,2,.Right)==3
+    assert rail_destination(tree,2,4,.Left)==2
+    assert rail_destination(tree,2,0,.End)==4
+    assert rail_destination(tree,2,4,.Down)==4
+    assert rail_destination(tree,2,4,.Home)==0
+}

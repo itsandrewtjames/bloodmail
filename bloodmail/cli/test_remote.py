@@ -18,6 +18,11 @@ args = sys.argv[1:]
 data = sys.stdin.read()
 with (root / "calls").open("a") as log:
     log.write(json.dumps({"args":args,"input":json.loads(data) if data else None}) + "\\n")
+if (root / "rich-message").exists() and ("get" in args or "get-message" in args):
+    message = json.loads((root / "rich-message").read_text())
+    message["id"] = args[-1]
+    print(json.dumps(message))
+    sys.exit(0)
 if args[0].split(":",1)[0] in ("graph", "jmap", "hey"):
     p = subprocess.run([str(root / "provider"), args[0].split(":",1)[0], *args[1:]], input=data, text=True)
     sys.exit(p.returncode)
@@ -65,6 +70,13 @@ if parts.netloc == "graph.microsoft.com":
     elif parts.path.endswith("/messages/g1"):
         result = {"id":"g1","subject":"Graph","parentFolderId":"in", "hasAttachments":True,
                   "body":{"content":"Graph body","contentType":"text"}}
+        if (root / "rich-provider").exists():
+            result["body"] = {"content":'<p><a href="https://news.example.org/?a=1&amp;b=2">Read <b>more</b></a>'
+                              '<script>privateScript</script><img src="https://tracker.example/p"></p>',
+                              "contentType":"html"}
+            result["internetMessageHeaders"] = [
+                {"name":"List-Unsubscribe","value":"<https://news.example.org/leave>"},
+                {"name":"List-Unsubscribe-Post","value":"List-Unsubscribe=One-Click"}]
     else: sys.exit(3)
 elif parts.netloc == "mail.example.test":
     if parts.path == "/session":
@@ -225,6 +237,105 @@ class RemoteCliTest(unittest.TestCase):
         self.assertTrue(any(c["input"] and c["input"]["query"] == "in:trash" for c in calls))
         http = [json.loads(line) for line in (self.root / "http-calls").read_text().splitlines()]
         self.assertTrue(all(c["method"] == "GET" or c["url"].endswith("/api") for c in http))
+
+    def test_safe_rich_read_and_unsubscribe_metadata(self):
+        fixture = {
+            "sender": "Ada <ada@example.org>", "subject": "Rich", "body": "שלום",
+            "html": ('<p>Leave <a href="https://news.example.org/leave?a=1&amp;b=2" '
+                     'onclick="evil-handler">the <strong>list</strong></a>'
+                     '<a href="javascript:evil">bad</a>'
+                     '<a href="http://127.0.0.1/private">private</a>'
+                     '<a href="mailto:leave@example.org">mail</a>'
+                     '<script>forbiddenScript</script><img src="https://tracker.example/pixel"></p>'),
+            "listUnsubscribe": ("<https://news.example.org/unsub?a=1&b=2>, "
+                                "<mailto:leave@example.org>, <http://127.0.0.1/private>, "
+                                "<mailto:leave@example.org>, <javascript:evil>"),
+            "listUnsubscribePost": "List-Unsubscribe=One-Click"
+        }
+        (self.root / "rich-message").write_text(json.dumps(fixture))
+        for kind in ("gmail", "imap", "outlook", "graph", "jmap", "hey"):
+            with self.subTest(kind=kind):
+                identity = {"imap": "42.7:Inbox", "outlook": "42.7:Inbox", "hey": "12:34"}.get(kind, "m1")
+                result = self.cli("read", identity, "--account", self.accounts[kind])
+                message = result["message"]
+                self.assertEqual(message["links"], [
+                    {"text": "the list", "url": "https://news.example.org/leave?a=1&b=2"},
+                    {"text": "mail", "url": "mailto:leave@example.org"}])
+                self.assertEqual(message["unsubscribe"], {
+                    "urls": ["https://news.example.org/unsub?a=1&b=2", "mailto:leave@example.org"],
+                    "oneClick": True})
+                self.assertEqual(message["nativeContent"]["body"]["bodyDirection"], "rtl")
+                self.assertEqual(message["nativeContent"]["body"]["source"], "html" if kind == "graph" else "")
+                serialized = json.dumps(result)
+                for secret in ("evil-handler", "forbiddenScript", "tracker.example", "javascript:evil",
+                               "127.0.0.1", "onclick"):
+                    self.assertNotIn(secret, serialized)
+                doc = message["nativeRender"]["document"]
+                def check(node):
+                    if node["type"] == "element":
+                        self.assertEqual(node["attrs"], [])
+                    for child in node.get("children", []):
+                        check(child)
+                check(doc)
+                self.assertEqual(result["conversation"], [])
+        calls = [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(all("get" in c["args"] or "get-message" in c["args"] for c in calls))
+
+    def test_unsubscribe_requires_header_declaration_and_https(self):
+        fixture = {"body": "Plain", "listUnsubscribe": "<mailto:leave@example.org>, <http://example.org/leave>",
+                   "listUnsubscribePost": "List-Unsubscribe=One-Click"}
+        path = self.root / "rich-message"
+        path.write_text(json.dumps(fixture))
+        message = self.cli("read", "m1", "--account", self.accounts["gmail"])["message"]
+        self.assertEqual(message["links"], [])
+        self.assertFalse(message["unsubscribe"]["oneClick"])
+        self.assertEqual(message["nativeContent"]["body"]["source"], "plain")
+        fixture["listUnsubscribe"] = "<https://example.org/leave>"
+        fixture["listUnsubscribePost"] = "List-Unsubscribe=One-Click; unexpected"
+        path.write_text(json.dumps(fixture))
+        message = self.cli("read", "m1", "--account", self.accounts["gmail"])["message"]
+        self.assertFalse(message["unsubscribe"]["oneClick"])
+        for declaration in ("List-Unsubscribe=One-Click, invalid", "\nList-Unsubscribe=One-Click"):
+            fixture["listUnsubscribePost"] = declaration
+            path.write_text(json.dumps(fixture))
+            message = self.cli("read", "m1", "--account", self.accounts["gmail"])["message"]
+            self.assertFalse(message["unsubscribe"]["oneClick"])
+
+    def test_graph_reader_uses_provider_html_and_headers_without_fetching_links(self):
+        (self.root / "rich-provider").touch()
+        result = self.cli("read", "g1", "--account", self.accounts["graph"])
+        message = result["message"]
+        self.assertEqual(message["nativeContent"]["body"]["source"], "html")
+        self.assertEqual(message["links"], [{"text":"Read more", "url":"https://news.example.org/?a=1&b=2"}])
+        self.assertEqual(message["unsubscribe"], {"urls":["https://news.example.org/leave"], "oneClick":True})
+        self.assertNotIn("privateScript", json.dumps(result))
+        self.assertNotIn("tracker.example", json.dumps(result))
+        calls = [json.loads(line) for line in (self.root / "http-calls").read_text().splitlines()]
+        self.assertTrue(all(c["url"].startswith("https://graph.microsoft.com/") for c in calls))
+        self.assertTrue(all(c["method"] == "GET" for c in calls))
+
+    def test_public_ip_destinations_and_private_forms(self):
+        fixture = {"body":"links", "html":('<a href="http://8.8.8.8:8080/">public</a>'
+                   '<a href="http://127.0.0.1/">private</a><a href="http://2130706433/">numeric</a>'
+                   '<a href="http://192.0.2.1/">documentation</a>'
+                   '<a href="https://[2606:4700:4700::1111]:443/">IPv6</a>'
+                   '<a href="https://[::1]/">loopback</a><a href="https://[2001:db8::1]/">reserved</a>'
+                   '<a href="https://[::ffff:127.0.0.1]/">mapped</a>'),
+                   "listUnsubscribe":"<http://8.8.8.8:8080/>, <http://127.0.0.1/>"}
+        (self.root / "rich-message").write_text(json.dumps(fixture))
+        message = self.cli("read", "m1", "--account", self.accounts["gmail"])["message"]
+        self.assertEqual(message["links"], [{"text":"public", "url":"http://8.8.8.8:8080/"},
+                                            {"text":"IPv6", "url":"https://[2606:4700:4700::1111]:443/"}])
+        self.assertEqual(message["unsubscribe"], {"urls":["http://8.8.8.8:8080/"], "oneClick":False})
+
+    def test_html_only_fallback_uses_inert_content(self):
+        fixture = {"html":"<p>Visible</p><script>privateUnclosedScript"}
+        (self.root / "rich-message").write_text(json.dumps(fixture))
+        message = self.cli("read", "m1", "--account", self.accounts["gmail"])["message"]
+        self.assertEqual(message["nativeContent"]["body"]["source"], "html")
+        self.assertEqual(message["nativeContent"]["body"]["text"], "Visible")
+        self.assertNotIn("privateUnclosedScript", json.dumps(message))
 
     def test_worker_rejects_bad_request_and_identity(self):
         worker = self.root / "cli" / "remote-worker"

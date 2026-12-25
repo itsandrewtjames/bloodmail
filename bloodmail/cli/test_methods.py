@@ -103,6 +103,23 @@ class Methods(unittest.TestCase):
         self.assertEqual(self.call("contacts.google", {"accountId": "me@example.org"}),
                          {"granted": False, "contacts": []})
 
+    def test_send_attachment_preflight(self):
+        file = self.root / "upload"
+        file.write_bytes(b"sample")
+        request = dict(to=["reader@example.test"], body="Review")
+        def refuse(error, **overrides):
+            entry = dict(path=str(file), name="notes.txt", size=6)
+            entry.update(overrides)
+            self.assertEqual(self.call("mail.send", dict(request, attachments=[entry]), False), error)
+        refuse("mail_send_attachment_changed", size=7)
+        refuse("mail_send_attachment_name", name="../notes.txt")
+        refuse("invalid_params", name=None)
+        refuse("invalid_params", other=True)
+        link = self.root / "link"
+        link.symlink_to(file)
+        refuse("mail_send_attachment_not_regular", path=str(link))
+        self.assertEqual(file.read_bytes(), b"sample")
+
     def test_guarded_calls(self):
         self.assertIn("gmail", [provider["id"] for provider in self.call("providers.list", {})])
         before = self.mail.read_bytes()

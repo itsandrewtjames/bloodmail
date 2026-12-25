@@ -24,7 +24,7 @@ struct LabelMutation {id:str,old:str,name:str,parent:str,leaf:str,remove:bool}
 @derive(std.Json)
 struct LabelReceipt {ok:bool=false,id:str="",oldId:str="",uncertain:bool=false}
 
-enum LabelManageAction {Current, Open(str,str), Rename, Move, Delete, Child, Parent(str), Edit(ui.FieldChange), Apply, Cancel}
+enum LabelManageAction {Current, Open(str,str), Branch(str,str), Rename, Move, Delete, Child, Parent(str), Edit(ui.FieldChange), Apply, Cancel}
 
 fn managed_eligible(account:str,box:ProviderMailbox) -> bool {
     (account.starts_with("gmail:") && box.kind=="label" && gmail_label_id(box.id)) ||
@@ -128,7 +128,17 @@ fn manage_label_action(mut s:State,move action:LabelManageAction) needs {std.sys
         return
     }
     if action is .Open(account,id) {open_managed_label(mut s,account,id);return}
+    if action is .Branch(account,key) {
+        let path=gmail_branch_path(s,key)
+        if account!=search_source(s) || s.offline.contains(account) || path.is_empty() ||
+            !gmail_branch_exists(s,account,path) {return}
+        s.label_manage=LabelManage {account:account.clone(),name:path,mode:"branch",previous:s.panel.clone()}
+        s.panel="Manage label"
+        s.notice=""
+        return
+    }
     if !s.panel.starts_with("Manage label") {return}
+    if s.label_manage.mode=="branch" && !(action is .Cancel) {return}
     match move action {
         .Child => {if s.label_manage.mode=="menu" {begin_managed_sublabel(mut s)}}
         .Rename => {
@@ -144,7 +154,7 @@ fn manage_label_action(mut s:State,move action:LabelManageAction) needs {std.sys
         .Parent(id) => {if s.label_manage.mode=="move" {s.label_manage.parent=id.clone()}}
         .Edit(c) => {if s.label_manage.mode=="rename" {let _=s.label_manage.field.apply_change(c)}}
         .Cancel => {
-            if s.label_manage.mode=="menu" {s.panel=s.label_manage.previous.clone();s.label_manage=LabelManage {}}
+            if s.label_manage.mode=="menu" || s.label_manage.mode=="branch" {s.panel=s.label_manage.previous.clone();s.label_manage=LabelManage {}}
             else {s.label_manage.mode="menu";s.panel="Manage label";s.label_manage.status=""}
         }
         .Apply => {
@@ -260,6 +270,7 @@ fn finish_managed_folders(mut s:State,ok:bool) needs {std.sys.Fs,std.sys.Env,std
 fn managed_dialog_height(s:State) -> f32 {
     let form=s.label_manage
     let size=match form.mode {
+        "branch" => 270.0f32
         "delete" => 272.0f32
         "rename" => 296.0f32
         "move" => 424.0f32
@@ -289,9 +300,15 @@ fn manage_label_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.Styl
     let name=ink(mut v,p.text,15.0,true)
     v.text_box("name",form.name,.Fill,.Hug,name)
     v.text_box("account",account_title(s,form.account),.Fill,.Hug,hint)
-    if form.mode=="menu" {
+    if form.mode=="branch" {
+        managed_option(mut v,"child","New sublabel…","S",field,hint,.GmailBranchCreate(form.account.clone(),form.name.clone()))
+        managed_option(mut v,"beside","New label beside…","B",field,hint,.GmailBranchCreate(form.account.clone(),managed_parent(form.name,"/")))
+    } else if form.mode=="menu" {
         managed_option(mut v,"rename","Rename…","R",field,hint,.ManageLabel(.Rename))
-        if gmail {managed_option(mut v,"child","New sublabel…","S",field,hint,.ManageLabel(.Child))}
+        if gmail {
+            managed_option(mut v,"child","New sublabel…","S",field,hint,.ManageLabel(.Child))
+            managed_option(mut v,"beside","New label beside…","B",field,hint,.GmailBranchCreate(form.account.clone(),managed_parent(form.name,"/")))
+        }
         managed_option(mut v,"move","Move to…","M",field,hint,.ManageLabel(.Move))
         if label_monitor_supported(form.account) {
             managed_option(mut v,"monitor",if label_monitored(s,form.account,form.id) {"Stop monitoring"} else {"Monitor for new mail"},"T",field,hint,
@@ -331,10 +348,19 @@ fn manage_label_keys(s:State,mut v:ui.View<Msg>) {
     let plain=ui.Mods {}
     if !s.job.is_empty() {return}
     if s.panel=="Manage label" {
+        let form=s.label_manage
+        if form.mode=="branch" {
+            v.key(.Char {ch:115},plain,.GmailBranchCreate(form.account.clone(),form.name.clone()))
+            v.key(.Char {ch:98},plain,.GmailBranchCreate(form.account.clone(),managed_parent(form.name,"/")))
+            return
+        }
         v.key(.Char {ch:114},plain,.ManageLabel(.Rename))
         v.key(.Char {ch:109},plain,.ManageLabel(.Move))
         v.key(.Char {ch:100},plain,.ManageLabel(.Delete))
-        if s.label_manage.account.starts_with("gmail:") {v.key(.Char {ch:115},plain,.ManageLabel(.Child))}
+        if s.label_manage.account.starts_with("gmail:") {
+            v.key(.Char {ch:115},plain,.ManageLabel(.Child))
+            v.key(.Char {ch:98},plain,.GmailBranchCreate(form.account.clone(),managed_parent(form.name,"/")))
+        }
         if label_monitor_supported(s.label_manage.account) {
             let form=s.label_manage
             v.key(.Char {ch:116},plain,.LabelMonitor(form.account.clone(),form.id.clone(),form.name.clone()))

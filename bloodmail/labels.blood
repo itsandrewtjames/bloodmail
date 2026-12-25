@@ -47,7 +47,7 @@ fn label_problem(s:State) -> str {
     let found=s.label_parent.is_empty()
     if s.label_create_account.is_empty() {
         for label in s.labels {
-            if label.name==s.label_parent {found=true}
+            if label.name==s.label_parent || label.name.starts_with("${s.label_parent}/") {found=true}
             if lower(label.name)==lower(path) {return "A label with this name already exists."}
         }
     } else {
@@ -55,7 +55,7 @@ fn label_problem(s:State) -> str {
             if index.account!=s.label_create_account {continue}
             for box in index.boxes {
                 if box.kind!="label" {continue}
-                if box.name==s.label_parent {found=true}
+                if box.name==s.label_parent || box.name.starts_with("${s.label_parent}/") {found=true}
                 if lower(box.name)==lower(path) {return "A label with this name already exists."}
             }
         }
@@ -387,25 +387,112 @@ fn toggle_branch(mut s:State,key:str) {
     s.folded=move next
 }
 
+// Gmail permits a label such as Work/Travel without a label named Work.
+// Give each missing ancestor its own account-scoped fold key. These rows
+// have no server ID and cannot be opened or mutated.
+fn gmail_branch_key(account:str,path:str) -> str {
+    "Gmail branch ${account.len()}:${account}:${path}"
+}
+
+fn gmail_branch_name_valid(name:str) -> bool {
+    if name.is_empty() || name.len()>225 {return false}
+    let parts=name.split("/")
+    if parts.len()>32 {return false}
+    for part in parts {
+        if part.is_empty() {return false}
+        for i in 0..part.len() {if part.byte(i)<32 || part.byte(i)==127 {return false}}
+    }
+    true
+}
+
+fn gmail_branch_exists(s:State,account:str,path:str) -> bool {
+    if !account.starts_with("gmail:") || (!path.is_empty() && !gmail_branch_name_valid(path)) {return false}
+    for index in s.mail.indexes {
+        if index.account!=account {continue}
+        if path.is_empty() {return true}
+        for box in index.boxes {
+            if box.kind=="label" && gmail_branch_name_valid(box.name) &&
+                (box.name==path || box.name.starts_with("${path}/")) {return true}
+        }
+    }
+    false
+}
+
+fn gmail_branch_path(s:State,key:str) -> str {
+    let account=search_source(s)
+    if !account.starts_with("gmail:") {return ""}
+    let prefix="Gmail branch ${account.len()}:${account}:"
+    if key.starts_with(prefix) {
+        let path=key[prefix.len()..key.len()].clone()
+        return if gmail_branch_exists(s,account,path) {path} else {""}
+    }
+    for index in s.mail.indexes {
+        if index.account!=account {continue}
+        for box in index.boxes {
+            if box.kind=="label" && box.folder==key && gmail_branch_name_valid(box.name) {return box.name.clone()}
+        }
+    }
+    ""
+}
+
+fn gmail_branch_parent(s:State,key:str) -> str {
+    let path=gmail_branch_path(s,key)
+    if path.is_empty() {return ""}
+    managed_parent(path,"/")
+}
+
+fn begin_gmail_branch_label(mut s:State,account:str,parent:str) {
+    if !s.job.is_empty() || s.pending.is_some() {return}
+    if s.offline.contains(account) || !gmail_branch_exists(s,account,parent) {
+        s.notice="The parent label is no longer available.";return
+    }
+    let back=if s.panel=="Manage label" {s.label_manage.previous.clone()} else {s.panel.clone()}
+    s.label_parent=parent.clone()
+    s.label_create_account=account.clone()
+    s.label_create_return=back
+    s.label_name=ui.TextField {}
+    s.notice=""
+    s.panel="New Gmail label"
+}
+
 fn gmail_branches(s:State) -> Vec<MailboxRailRow> {
     let result=Vec.new<MailboxRailRow>()
     let account=search_source(s)
     if !account.starts_with("gmail:") {return result}
+    let paths=Vec.new<str>()
+    let seen=Set.new<str>()
+    let parents=Set.new<str>()
+    let folders=std.Map.new<str,str>()
     for index in s.mail.indexes {
         if index.account!=account {continue}
-        let hidden=""
-        for i in 0..index.boxes.len() {
-            let item=index.boxes[i]
-            if !hidden.is_empty() && item.name.starts_with(hidden) {continue}
-            let prefix="${item.name}/"
-            let parent=i+1<index.boxes.len() && index.boxes[i+1].name.starts_with(prefix)
-            let open= !s.folded.contains(item.folder)
-            hidden=if parent && !open {prefix.clone()} else {""}
+        for item in index.boxes {
+            if item.kind!="label" || !gmail_branch_name_valid(item.name) {continue}
+            folders.insert(item.name.clone(),item.folder.clone())
+            let path=""
             let parts=item.name.split("/")
-            let depth=parts.len()-1
-            result.push(MailboxRailRow {key:item.folder.clone(),folder:item.folder.clone(),name:parts[depth].clone(),
-                depth,hasChildren:parent,expanded:open,selectable:true})
+            for part in parts {
+                if !path.is_empty() {let _=parents.insert(path.clone())}
+                path=if path.is_empty() {part.clone()} else {"${path}/${part}"}
+                if seen.insert(path.clone()) {paths.push(path.clone())}
+            }
         }
+    }
+    paths.sort_by(|a,b| std.text.cmp(label_sort_key(a),label_sort_key(b)))
+    for path in paths {
+        let parts=path.split("/")
+        let prefix=""
+        let hidden=false
+        for i in 0..parts.len()-1 {
+            prefix=if prefix.is_empty() {parts[i].clone()} else {"${prefix}/${parts[i]}"}
+            let ancestor=folders.lookup(prefix) ?? gmail_branch_key(account,prefix)
+            if s.folded.contains(ancestor) {hidden=true;break}
+        }
+        if hidden {continue}
+        let folder=folders.lookup(path) ?? ""
+        let key=if folder.is_empty() {gmail_branch_key(account,path)} else {folder.clone()}
+        let children=parents.contains(path)
+        result.push(MailboxRailRow {key,folder:folder.clone(),name:parts[parts.len()-1].clone(),
+            depth:parts.len()-1,hasChildren:children,expanded: !children || !s.folded.contains(key),selectable: !folder.is_empty()})
     }
     result
 }
@@ -427,4 +514,75 @@ test "collapsing Gmail labels leaves siblings, selection and other accounts inta
     let letter=Letter {account:account.clone(),sender:"",id:"m",subject:"",body:"",labelIds:["Work"]}
     assert folder_match(letter,key)
     assert !folder_match(letter,gmail_box("gmail:two@example.test","Work"))
+}
+
+test "Gmail implicit ancestors fold and create labels without acquiring a server identity" {
+    let account="gmail:one@example.test"
+    let other="gmail:two@example.test"
+    let boxes:Vec<ProviderMailbox>=[
+        ProviderMailbox {id:"Label_1",name:"Work/Travel",folder:gmail_box(account,"Label_1"),kind:"label"},
+        ProviderMailbox {id:"Label_2",name:"Work/Plans/June",folder:gmail_box(account,"Label_2"),kind:"label"},
+        ProviderMailbox {id:"Label_3",name:"Personal",folder:gmail_box(account,"Label_3"),kind:"label"}]
+    let foreign:Vec<ProviderMailbox>=[
+        ProviderMailbox {id:"Label_4",name:"Other/Child",folder:gmail_box(other,"Label_4"),kind:"label"}]
+    let s=State {theme:dark_palette(),path:"",account:account.clone(),mail:Mailbox {indexes:[
+        FolderIndex {account:account.clone(),boxes:boxes.clone()},FolderIndex {account:other.clone(),boxes:foreign}]}}
+    let rows=gmail_branches(s)
+    let work=gmail_branch_key(account,"Work")
+    let plans=gmail_branch_key(account,"Work/Plans")
+    assert rows.len()==5 && rows[0].name=="Personal" && rows[0].selectable
+    assert rows[1].key==work && rows[1].folder.is_empty() && !rows[1].selectable && rows[1].hasChildren
+    assert rows[2].key==plans && rows[2].depth==1 && !rows[2].selectable
+    assert rows[3].name=="June" && rows[3].depth==2 && rows[3].selectable
+    assert gmail_branch_path(s,work)=="Work" && gmail_branch_parent(s,plans)=="Work"
+    assert gmail_branch_path(s,gmail_branch_key(other,"Other")).is_empty()
+    assert !gmail_branch_exists(s,account,"Other")
+    toggle_branch(mut s,work)
+    assert gmail_branches(s).len()==2 && !gmail_branches(s)[1].expanded
+    toggle_branch(mut s,work)
+    toggle_branch(mut s,plans)
+    assert gmail_branches(s).len()==4 && !gmail_branches(s)[2].expanded
+    s.panel="Manage label"
+    s.label_manage=LabelManage {account:account.clone(),name:"Work/Plans",mode:"branch",previous:""}
+    begin_gmail_branch_label(mut s,account,"Work/Plans")
+    assert s.panel=="New Gmail label" && s.label_create_return=="" && s.label_parent=="Work/Plans"
+    s.label_name.set("July")
+    assert label_problem(s).is_empty() && label_path(s)=="Work/Plans/July"
+    s.label_name.set("June")
+    assert !label_problem(s).is_empty()
+    s.mail.indexes[0].boxes=[]
+    s.label_name.set("July")
+    assert label_problem(s).contains("no longer available")
+    s.mail.indexes[0].boxes=boxes
+    cancel_label(mut s)
+    begin_gmail_branch_label(mut s,account,"Other")
+    assert s.panel=="" && s.notice.contains("no longer available")
+    assert managed_box(s,account,"").is_none()
+}
+
+test "Gmail virtual label menus offer creation only and restore the previous surface" {
+    provide {std.sys.Host} {
+    let account="gmail:one@example.test"
+    let boxes:Vec<ProviderMailbox>=[
+        ProviderMailbox {id:"Label_1",name:"Work/Plans/June",folder:gmail_box(account,"Label_1"),kind:"label"},
+        ProviderMailbox {id:"Label_2",name:"Work/Travel",folder:gmail_box(account,"Label_2"),kind:"label"}]
+    let s=State {theme:dark_palette(),path:"",account:account.clone(),mail:Mailbox {indexes:[FolderIndex {account:account.clone(),boxes}]}}
+    let key=gmail_branch_key(account,"Work/Plans")
+    manage_label_action(mut s,.Branch("gmail:other@example.test",key.clone()))
+    assert s.panel==""
+    manage_label_action(mut s,.Branch(account.clone(),key.clone()))
+    assert s.panel=="Manage label" && s.label_manage.mode=="branch" && s.label_manage.name=="Work/Plans"
+    manage_label_action(mut s,.Rename)
+    assert s.panel=="Manage label" && s.label_manage.mode=="branch"
+    let sibling=gmail_branch_parent(s,key)
+    begin_gmail_branch_label(mut s,account,sibling)
+    assert s.panel=="New Gmail label" && s.label_parent=="Work" && s.label_create_account==account
+    s.label_name.set("Research")
+    assert label_problem(s).is_empty() && label_path(s)=="Work/Research"
+    cancel_label(mut s)
+    assert s.panel==""
+    manage_label_action(mut s,.Branch(account,key))
+    manage_label_action(mut s,.Cancel)
+    assert s.panel==""
+    }
 }

@@ -130,6 +130,30 @@ fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs
     if method.starts_with("credentials.") {return credentials_rpc(method,params)}
     if method=="providers.resolve" {return domain_resolve(params)}
     if !rpc_params_valid(method,params) {return RpcResult {error:"invalid_params"}}
+    if method=="mail.send" {
+        let request=q_parse(params)
+        if q_has(request,"account") && q_get(request,"account").as_str().is_none() {return RpcResult {error:"invalid_params"}}
+        let .Some(path)=default_cache() else {return RpcResult {error:"cache_path_unavailable"}}
+        let .Some(registry)=cli_accounts(Cache {messages:[]},path) else {return RpcResult {error:"accounts_unavailable"}}
+        if registry.source=="registry" {
+            let requested=q_str(q_get(request,"account"))
+            let .Some(id)=resolve_registered_account(registry,requested) else {return RpcResult {error:"mail_account_unknown"}}
+            for row in registry.accounts {
+                if row.id!=id || row.pending {continue}
+                let result=rpc_prepared_send(q_put(request,"account",q_s(account_public_id(row))))
+                if session.serving && result.error.is_empty() && q_true_field(request,"execute") {
+                    let snapshot=q_get(q_parse(result.result),"outbox")
+                    if snapshot.is_object() {outbox_observe(mut session.changes,snapshot,true)}
+                }
+                return move result
+            }
+            return RpcResult {error:"mail_account_unknown"}
+        }
+        // A standalone cache has no authenticated sender or outbox owner.
+        if q_true_field(request,"execute") || q_has(request,"sendId") {return RpcResult {error:"mail_account_unknown"}}
+        let checked=rpc_send_files(request)
+        if !checked.error.is_empty() {return move checked}
+    }
     if method=="auth.builtinClient" {return RpcResult {result:"{\"clientId\":\"\",\"clientSecret\":\"\"}"}}
     if method=="providers.snapshot" {return RpcResult {result:domain_snapshot()}}
     if method.starts_with("upload.") {return upload_command(mut session,method,params)}
@@ -209,7 +233,7 @@ fn rpc_params_valid(method:str,params:str) -> bool {
         "mail.list" => ["account","mailbox","query","limit","pageToken"]
         "mail.read" | "reader.readRaw" => ["account","id"]
         "mail.act" => ["account","operation","ids","execute"]
-        "mail.send" => ["account","to","cc","bcc","from","subject","body","attachments","execute"]
+        "mail.send" => ["account","to","cc","bcc","from","subject","body","attachments","execute","sendId"]
         "attachment.storeUpload" => ["upload","filename","open"]
         "cache.bodyPutUpload" => ["upload","accountId","id"]
         "message.parse" => ["raw"]

@@ -1,0 +1,138 @@
+namespace mailcli
+
+struct PreparedSender {email:str,name:str,provider:str}
+
+fn ps_header(s:str) -> bool {
+    s.len()<=8192 && ps_controls_absent(s) && !s.contains("=?")
+}
+
+fn ps_controls_absent(s:str) -> bool {
+    let at=0u64
+    while at<s.len() {
+        let (code,next)=direction_code(s,at)
+        if code<32 || (code>=127 && code<=159) {return false}
+        at=next
+    }
+    true
+}
+
+fn ps_id_valid(s:str) -> bool {
+    if s.is_empty() || s.len()>1024 || !ps_controls_absent(s) {return false}
+    let at=0u64
+    while at<s.len() {
+        let (code,next)=direction_code(s,at)
+        if code==0x061c || code==0x200e || code==0x200f || (code>=0x202a && code<=0x202e) ||
+            (code>=0x2066 && code<=0x2069) {return false}
+        at=next
+    }
+    true
+}
+
+fn ps_email_valid(s:str) -> bool {
+    if s.len()>254 {return false}
+    let parts=s.split("@")
+    if parts.len()!=2 || parts[0].is_empty() || parts[0].len()>64 || !email_valid("a@${parts[1]}") {return false}
+    for atom in parts[0].split(".") {
+        if atom.is_empty() {return false}
+        for i in 0..atom.len() {
+            let b=atom.byte(i)
+            if !((b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122) ||
+                b==96 || (b<128 && "!#$%&'*+-/=?^_{|}~".contains(atom[i..i+1]))) {return false}
+        }
+    }
+    true
+}
+
+fn ps_display(email:str,name:str) -> str {
+    if name.is_empty() {return email.clone()}
+    let simple=true
+    for i in 0..name.len() {
+        let b=name.byte(i)
+        if !((b>=65 && b<=90) || (b>=97 && b<=122) || (b>=48 && b<=57) || b==32 || b>=128) {
+            simple=false
+        }
+    }
+    let phrase=if simple {name.clone()} else {mc_out_quote(name)}
+    "${phrase} <${email}>"
+}
+
+fn ps_addresses(values:std.json.Value,mut seen:Set<str>) -> Option<Vec<str>> {
+    if !values.is_array() || values.len()>1000 {return .None}
+    let result:Vec<str>=[]
+    for value in q_rows(values) {
+        let .Some(raw)=value.as_str() else {return .None}
+        if !ps_header(raw) || raw.trim().is_empty() {return .None}
+        let parsed=rpc_parse(mc_addresses(raw)) ?? .Null
+        if !parsed.is_array() || parsed.len()==0 {return .None}
+        for row in q_rows(parsed) {
+            let email=q_str(q_get(row,"email"))
+            let name=q_str(q_get(row,"name"))
+            if !ps_email_valid(email) || !ps_header(name) {return .None}
+            if !seen.insert(lower(email)) {continue}
+            if seen.len()>1000 {return .None}
+            let display=if name==email.split("@")[0] {email.clone()} else {ps_display(email,name)}
+            result.push(display)
+        }
+    }
+    if std.text.join(result,", ").len()>8192 {return .None}
+    .Some(result)
+}
+
+fn ps_sender(profile:Account,requested:str) -> Option<PreparedSender> needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
+    if profile.pending || !email_valid(profile.email) || !ps_header(requested) {return .None}
+    let account=account_public_id(profile)
+    let params=q_object(["accountId"],[q_s(account)]).encode()
+    let aliases:std.json.Value=.Null
+    let provider=profile.provider.clone()
+    if provider=="gmail" {
+        let result=gmail_rpc(mut RpcSession {},"gmail.sendAs",params)
+        if !result.error.is_empty() {return .None}
+        aliases=rpc_parse(result.result) ?? .Null
+    } else if provider=="jmap" {
+        let result=rpc_jmap("jmap.sendAs",params)
+        if !result.error.is_empty() {return .None}
+        aliases=q_get(rpc_parse(result.result) ?? .Null,"data")
+    } else if provider=="hey" {
+        let result=rpc_hey("hey.sendAs","{}")
+        if !result.error.is_empty() {return .None}
+        aliases=rpc_parse(result.result) ?? .Null
+    } else if provider=="graph" {
+        let result=rpc_m365("m365.sendAs",params)
+        if !result.error.is_empty() {return .None}
+        aliases=rpc_parse(result.result) ?? .Null
+    } else if provider=="imap" || provider=="outlook" {
+        let .Some(path)=default_cache() else {return .None}
+        let dir=try {std.path.parent(path)?} catch {_=>return .None}
+        let .Some(raw)=private_metadata(std.path.join(dir,"${profile.id}.profile"),16384) else {return .None}
+        let config=q_parse(raw)
+        let name=q_str(q_get(config,"senderName"))
+        if name.is_empty() {name=q_str(q_get(config,"displayName"))}
+        aliases=q_array([q_object(["email","displayName","isPrimary","isDefault"],
+            [q_s(profile.email),q_s(name),q_b(true),q_b(true)])])
+    } else {return .None}
+    if !aliases.is_array() || aliases.len()==0 || aliases.len()>1024 {return .None}
+    let wanted=""
+    if !requested.is_empty() {
+        let parsed=rpc_parse(mc_addresses(requested)) ?? .Null
+        if !parsed.is_array() || parsed.len()!=1 {return .None}
+        wanted=q_str(q_get(q_rows(parsed)[0],"email"))
+        if !ps_email_valid(wanted) {return .None}
+    }
+    let chosen:std.json.Value=.Null
+    if wanted.is_empty() {
+        for row in q_rows(aliases) {if q_true_field(row,"isDefault") {chosen=row.clone();break}}
+        if chosen is .Null {
+            for row in q_rows(aliases) {if q_true_field(row,"isPrimary") {chosen=row.clone();break}}
+        }
+        if chosen is .Null {chosen=q_rows(aliases)[0].clone()}
+    } else {
+        for row in q_rows(aliases) {
+            if lower(q_str(q_get(row,"email")))==lower(wanted) {chosen=row.clone();break}
+        }
+    }
+    let email=q_str(q_get(chosen,"email"))
+    let name=q_str(q_get(chosen,"displayName"))
+    if !ps_email_valid(email) || !ps_header(email) || !ps_header(name) {return .None}
+    if provider=="hey" && lower(email)!=lower(profile.email) {return .None}
+    .Some(PreparedSender {email,name,provider:if provider=="graph" {"m365"} else {provider}})
+}

@@ -3,7 +3,8 @@ namespace mailcli
 @derive(std.Json)
 struct RemoteMessage {
     id:str, sender:str="", subject:str="", body:str="", date:str="", thread:str="", folder:str="",
-    unread:bool=false, starred:bool=false, hasAttachments:bool=false, html:str="", attachments:Vec<RemoteAttachment>=[]
+    unread:bool=false, starred:bool=false, hasAttachments:bool=false, html:str="", attachments:Vec<RemoteAttachment>=[],
+    listUnsubscribe:str="",listUnsubscribePost:str=""
 }
 
 @derive(std.Json)
@@ -31,7 +32,7 @@ struct RemoteReadMessage {
 }
 
 @derive(std.Json)
-struct RemoteReadResult { accountId:str, message:RemoteReadMessage, source:str="provider" }
+struct RemoteReadResult { accountId:str, message:RemoteReadMessage, source:str="provider", conversation:Vec<str>=[] }
 
 @derive(std.Json)
 struct RemoteRawReadResult { accountId:str, message:RemoteReadMessage, html:str }
@@ -97,19 +98,31 @@ fn remote_mail_read(o:Options,registry:Accounts,reading:bool) -> u8 needs {
     if reading {
         let m=try {std.json.decode<RemoteMessage>(raw)?} catch {_=>return cli_error(o.json,"mail_provider_unavailable")}
         if m.id!=o.positional[0] {return cli_error(o.json,"message_missing_or_ambiguous")}
-        let source=if m.body.is_empty() {""} else if m.html.is_empty() {"plain"} else {"html"}
-        let body=RemoteBody {text:m.body.clone(),source}
+        let .Some(projection)=remote_reader_projection(m.clone()) else {return cli_error(o.json,"mail_read_invalid_reader")}
+        let projection=rpc_parse(projection) ?? .Null
+        // The provider's flattened message can contain both alternatives
+        // without recording which supplied the body. Graph has a single body.
+        let source=if !m.html.is_empty() {
+            if m.body.is_empty() || provider_kind(account)=="graph" {"html"} else {""}
+        } else if !m.body.is_empty() {"plain"} else {""}
+        let body=mc_text(projection,"plain")
+        let body=RemoteBody {text:body.clone(),source,bodyDirection:direction_resolve(direction_body_text(body),"Auto")}
         let content=RemoteContent {body,attachments:m.attachments.clone()}
         let nodes=Vec.new<RemoteTextNode>()
         if !m.body.is_empty() {nodes.push(RemoteTextNode {text:m.body.clone()})}
         let render=RemoteRender {document:RemoteDocument {children:nodes}}
         let result=RemoteReadResult {accountId:public_id,message:RemoteReadMessage {id:m.id.clone(),
             summary:remote_summary(m),nativeContent:content,nativeRender:render,attachments:m.attachments.clone()}}
+        let message=rpc_parse(std.json.encode(result.message)) ?? .Null
+        let message=rpc_parse(rpc_cache_set(message,"nativeRender",mc_field(projection,"nativeRender").encode())) ?? .Null
+        let message=rpc_parse(rpc_cache_set(message,"links",mc_field(projection,"links").encode())) ?? .Null
+        let message=rpc_cache_set(message,"unsubscribe",mc_field(projection,"unsubscribe").encode())
+        let result_raw=rpc_cache_set(rpc_parse(std.json.encode(result)) ?? .Null,"message",message)
         if o.readerRaw {
-            let private=RemoteRawReadResult {accountId:result.accountId.clone(),message:result.message.clone(),html:m.html.clone()}
-            return if emit_task(std.json.encode(private),true) {0} else {1}
+            let private=rpc_cache_set(rpc_parse(result_raw) ?? .Null,"html",std.json.encode(m.html.clone()))
+            return if emit_task(private,true) {0} else {1}
         }
-        if o.json {return if emit_task(std.json.encode(result),true) {0} else {1}}
+        if o.json {return if emit_task(result_raw,true) {0} else {1}}
         let _=emit("From: ${printable(result.message.summary.from.display)}")
         let _=emit("Subject: ${printable(result.message.summary.subject)}")
         let _=emit("Date: ${printable(result.message.summary.date)}")

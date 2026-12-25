@@ -319,6 +319,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if managed_box(s,search_source(s),provider_folder(s,search_source(s),s.folder)).is_some() {
         for ch in [108u32,76u32] {v.key(.Char {ch},ui.Mods {cmd:true,shift:true},.ManageLabel(.Current))}
     }
+    if !s.phone && v.width()>=670.0 && s.sidebar {v.key(.F {n:6},plain,.RailKey(false,0,.EnterRail,v.height()))}
     let viewport=mail_viewport(s,v.height())
     let page=(viewport/86.0).to_i64()
     v.key(.PageDown,plain,.Step(std.num.max(1i64,page),viewport))
@@ -421,28 +422,37 @@ fn folders() -> Vec<str> { ["Inbox","Unread","Starred","Snoozed","Drafts","Sent"
 fn rail(s: State, mut v: ui.View<Msg>) {
     let p = s.theme
     let hints=rail_hint_slots(s)
+    let interactive=s.panel.is_empty() && !s.searching
+    let refresh=supports_folders(search_source(s)) || search_source(s).starts_with("gmail:")
+    let create=can_create_folder(search_source(s))
     let surface = v.style(ui.Style {bg:.Some(blend(p.bg,p.surface,0.55)),pad:ui.Insets.xy(12.0,16.0)})
     let btn = control(mut v,p,true)
     let small = ink(mut v,blend(p.text,p.bg,0.26),12.0,false)
     v.col("rail",ui.Box {w:.Fixed {pt:174.0},h:.Fill,style:surface,gap:12.0}) { mut v =>
         v.button_box("compose","+   Compose",.Fill,.Fixed {pt:38.0},btn,.Act("Compose"))
+        if interactive && !refresh && !create {v.on_key(.Tab,ui.Mods {},.RailKey(false,0,.EnterRail,v.height()))}
         v.spacer("space",.Fill,.Fixed {pt:4.0})
         v.text("mailboxes","  MAILBOXES",small)
         v.scroll("boxes",ui.Box {w:.Fill,h:.Fill,gap:3.0}) { mut v =>
             if supports_folders(search_source(s)) || search_source(s).starts_with("gmail:") {v.button_box("refresh-folders",if search_source(s)=="hey" || search_source(s).starts_with("gmail:") {"Refresh labels"} else {"Refresh folders"},.Fill,.Hug,control(mut v,p,false),.RefreshFolders)}
             if can_create_folder(search_source(s)) {v.button_box("new-folder","New folder…",.Fill,.Hug,control(mut v,p,false),.NewFolder(.Open))}
-            for box in mailbox_rail_roots(s) {
+            if interactive && (refresh || create) {v.on_key(.Tab,ui.Mods {},.RailKey(false,0,.EnterRail,v.height()))}
+            let roots=mailbox_rail_roots(s)
+            for i in 0..roots.len() {
+                let box=roots[i]
                 if box.starts_with("Gmail label ") {continue}
                 let selected = s.folder == box
                 let style = v.style(ui.Style {bg:.Some(if selected {blend(p.bg,p.accent,0.18)} else {blend(p.bg,p.surface,0.55)}),
                     color:.Some(if selected {p.accent} else {p.text}),font:ui.Font {size_pt:14.0},pad:ui.Insets.xy(12.0,8.0),
                     text_align:.Some(.Left),radius:6.0,hover_bg:.Some(p.surface)})
                 v.button_box(box,rail_hint_label(hints,box,folder_title(s,box),18),.Fill,.Fixed {pt:36.0},style,.Box(box.clone()))
+                if interactive {rail_keys(mut v,false,i)}
             }
             folder_branches(s,mut v,false)
 
         }
         v.button_box("calendar","BloodCal",.Fill,.Hug,control(mut v,p,false),.Calendar)
+        if interactive {v.on_key(.Tab,ui.Mods {shift:true},.RailKey(false,0,.EnterRail,v.height()))}
         v.button_box("accounts",if s.account.is_empty() {"All accounts"} else {clipped(account_title(s,s.account),17)},.Fill,.Hug,control(mut v,p,false),.AccountPicker(.Open))
     }
 }

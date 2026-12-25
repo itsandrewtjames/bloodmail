@@ -1,0 +1,36 @@
+namespace mailcli
+
+// RPC callers supply the reviewed name and byte count independently of the
+// backing path. The outbox must own the data before it accepts the request.
+fn rpc_send_files(p:std.json.Value) -> RpcResult needs {std.sys.Fs} {
+    if !q_has(p,"attachments") {return RpcResult {result:"[]"}}
+    let files=q_get(p,"attachments")
+    let invalid=RpcResult {error:"invalid_params"}
+    if !files.is_array() {return invalid.clone()}
+    if files.len()>32 {return RpcResult {error:"mail_send_attachment_limit"}}
+    let remaining=20971520u64
+    let encoded=Vec.new<str>()
+    for f in q_rows(files) {
+        if !rpc_only(f,["path","name","size"]) {return invalid.clone()}
+        let .Some(path)=q_get(f,"path").as_str() else {return invalid.clone()}
+        let .Some(name)=q_get(f,"name").as_str() else {return invalid.clone()}
+        let .Some(size)=q_get(f,"size").as_u64() else {return invalid.clone()}
+        if name.is_empty() || !safe_arg(name,240) || name=="." || name==".." || name.contains("/") {
+            return RpcResult {error:"mail_send_attachment_name"}
+        }
+        let unreadable=RpcResult {error:"mail_send_attachment_unreadable"}
+        if !send_path_valid(path) {return unreadable.clone()}
+        let before=try {std.sys.Fs.lstat(path)?} catch {_=>return unreadable.clone()}
+        if before.kind!=.File {return RpcResult {error:"mail_send_attachment_not_regular"}}
+        if before.len>remaining {return RpcResult {error:"mail_send_attachment_too_large"}}
+        let changed=RpcResult {error:"mail_send_attachment_changed"}
+        if before.len!=size {return changed.clone()}
+        let bytes=try {std.sys.Fs.read_regular_bounded_nofollow(path,remaining)?} catch {_=>return unreadable.clone()}
+        let after=try {std.sys.Fs.lstat(path)?} catch {_=>return changed.clone()}
+        if after.kind!=.File || after.len!=size || bytes.len()!=size || before.modified.ns!=after.modified.ns {return changed.clone()}
+        remaining-=size
+        let data=std.enc.base64_str(bytes.view_of(),.Standard)
+        encoded.push(q_object(["filename","size","mimeType","data"],[q_s(name),q_n(size),q_s("application/octet-stream"),q_s(data)]).encode())
+    }
+    RpcResult {result:"[${std.text.join(encoded,",")}]"}
+}

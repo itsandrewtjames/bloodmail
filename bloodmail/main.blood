@@ -1,9 +1,10 @@
 namespace bloodmail
 
 enum Msg {
+    RailKey(bool,u64,RailKey,f32),
     ComposeTransfer,
     LabelMonitor(str,str,str), LabelMonitorRefresh(str),
-    ManageLabel(LabelManageAction), LabelCursor(i64),
+    ManageLabel(LabelManageAction), LabelCursor(i64), GmailBranchCreate(str,str),
     EdgeBack(ui.DragEvent,f32),
     ComposeFocus(u64), FocusHeader(u64), ComposeBody, ComposeTraverse(u64,bool), ComposeControl(str),
     PlacedFocus(str,u64), PlacedChange(str,u64,u64,ui.FieldChange), PlacedLine(i64),
@@ -818,6 +819,10 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if s.panel=="Manage label rename" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("managed-name"))}
             if s.panel=="New Gmail label" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("label-name"))}
         }
+        .GmailBranchCreate(account,parent) => {
+            begin_gmail_branch_label(mut s,account,parent)
+            if s.panel=="New Gmail label" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("label-name"))}
+        }
         .LabelCursor(delta) => {
             label_cursor_move(mut s,delta)
             let order=label_order(s)
@@ -1194,15 +1199,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 else { let keep=Vec.new<u64>(); for i in s.checked { if i!=index {keep.push(i)} }; s.checked=move keep }
             }
         }
-        .Box(box) => {
-            s.row_swipe_return=.None
-            s.kept_read=Set.new<str>()
-            s.panel = ""
-            s.folder = box.clone()
-            clear_query(mut s)
-            s.reading = false
-            reload_rows(mut s)
-        }
+        .RailKey(branch,index,key,height) => rail_navigate(mut s,branch,index,key,height,mut cmds)
+        .Box(box) => open_rail_folder(mut s,box)
         .ReaderInline(source,start,end,c) => reader_inline_change(mut s,source,start,end,c)
         .ReaderSelection(action) => {cmds=reader_selection_handle(mut s,move action,move cmds)}
         .AccountPicker(action) => {cmds=account_picker_handle(mut s,move action,move cmds)}

@@ -11,8 +11,8 @@ The reference is `core/src/cli/{mod,mail,output,call}.rs` and the mail contracts
 | Pagination | Cached tokens bind the snapshot, account, mailbox, and query. Provider tokens use each adapter’s paging rules. |
 | Message parse | Uses the local MIME parser with a 16 MiB input bound. It does not open the cache or a provider connection. |
 | Account selection | Omamail mode uses the active registered account when available. Explicit caches and standalone fixtures retain cache-based selection. |
-| Reads and search | Omamail mode queries registered providers through a read-only bridge. Native mode and explicit caches retain local reads. Provider reads project plain text and attachment metadata into the reader envelope. Rich HTML formatting and link extraction remain limited. |
-| Send | The native worker enforces its provider-specific limits and sender checks. Preview and execution read their inputs separately. |
+| Reads and search | Omamail mode queries registered providers through a read-only bridge. Native mode and explicit caches retain local reads. Provider reads project body text, attachment metadata, a sanitized document, validated links and unsubscribe information. The reader strips document attributes. Some adapters cannot distinguish a plain alternative from text derived from HTML. |
+| Send | Registered RPC sends validate the sender and attachment names and sizes, then queue MIME with embedded file bytes. Reusing a send ID with a different payload fails. Preview and execution read their inputs separately. |
 | Backend calls | Use `serve` for newline-delimited JSON-RPC or `call METHOD` with parameters on stdin. Read `system.info` for the registered API v11 methods. Unknown methods fail explicitly. A matching API version alone does not imply complete coverage. |
 
 The CLI builds as a separate Blood package. `test_timestamp_parser_matches_ui` and `test_direction_matches_ui` check its copies of the timestamp and text direction code against the UI. Timezone-free values are interpreted as UTC for ordering.

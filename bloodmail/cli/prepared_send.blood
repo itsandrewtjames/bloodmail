@@ -1,0 +1,121 @@
+namespace mailcli
+
+struct PreparedMail {
+    account:str,provider:str,fields:std.json.Value,preview:std.json.Value
+}
+
+fn ps_prepare(p:std.json.Value,profile:Account,sender:PreparedSender,attachments:std.json.Value) -> Option<PreparedMail> {
+    let subject=q_str(q_get(p,"subject"))
+    let body=q_str(q_get(p,"body"))
+    if !ps_header(subject) || body.len()>16777216 || body.contains("\0") {return .None}
+    let seen=Set.new<str>()
+    let .Some(to)=ps_addresses(q_get(p,"to"),mut seen) else {return .None}
+    let .Some(cc)=ps_addresses(q_get(p,"cc"),mut seen) else {return .None}
+    let .Some(bcc)=ps_addresses(q_get(p,"bcc"),mut seen) else {return .None}
+    if seen.len()==0 {return .None}
+    if !attachments.is_array() {return .None}
+    let descriptions:Vec<std.json.Value>=[]
+    for file in q_rows(attachments) {
+        descriptions.push(q_object(["name","size"],[q_get(file,"filename"),q_get(file,"size")]))
+    }
+    let fields=q_object(["from","fromName","to","cc","bcc","subject","body","attachments"],
+        [q_s(sender.email),q_s(sender.name),q_s(std.text.join(to,", ")),q_s(std.text.join(cc,", ")),
+         q_s(std.text.join(bcc,", ")),q_s(subject),q_s(body),attachments.clone()])
+    let preview=q_object(["dryRun","executed","accountId","from","to","cc","bcc","subject","body","attachments"],
+        [q_b(true),q_b(false),q_s(account_public_id(profile)),q_s(ps_display(sender.email,sender.name)),
+         q_parse(std.json.encode(to)),q_parse(std.json.encode(cc)),q_parse(std.json.encode(bcc)),q_s(subject),q_s(body),q_array(descriptions)])
+    .Some(PreparedMail {account:account_public_id(profile),provider:sender.provider.clone(),fields,preview})
+}
+
+fn ps_payload(prepared:PreparedMail,stamp:u64,id:str) -> RpcResult needs {std.sys.Clock,std.sys.Random} {
+    if stamp>9223372036854 {return RpcResult {error:"invalid_params"}}
+    let fields=prepared.fields.clone()
+    let hash=digest(std.bytes.of_str(q_array([fields.clone(),q_n(stamp),q_s(id)]).encode()))
+    let date=std.time.format_civil(std.time.utc(std.time.Timestamp {ns:(stamp*1000000).to_i64()}),"%a, %d %b %Y %H:%M:%S +0000")
+    fields=q_put(fields,"date",q_s(date))
+    fields=q_put(fields,"boundary",q_s("=_Omamail_${hash[0..40]}"))
+    fields=q_put(fields,"messageId",q_s("<${hash}@omamail.invalid>"))
+    let made=mc_compose(q_object(["fields"],[fields]))
+    if !made.error.is_empty() {return made}
+    let payload=rpc_parse(made.result) ?? .Null
+    let raw=q_str(q_get(payload,"raw"))
+    let .Some(bytes)=url_bytes(raw) else {return RpcResult {error:"invalid_message"}}
+    if (prepared.provider=="hey" && raw.len()>22369621) ||
+        (prepared.provider=="jmap" && raw.len()>25165824) ||
+        ((prepared.provider=="imap" || prepared.provider=="outlook" || prepared.provider=="m365") && bytes.len()>16777216) {
+        return RpcResult {error:"message_too_large"}
+    }
+    RpcResult {result:q_object(["raw","draftId"],[q_s(raw),q_s("")]).encode()}
+}
+
+fn ps_enqueue(prepared:PreparedMail,id:str,stamp:u64) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let payload=ps_payload(prepared,stamp,id)
+    if !payload.error.is_empty() {return payload}
+    let request=q_object(["accountId","provider","sendId","order","payload"],
+        [q_s(prepared.account),q_s(prepared.provider),q_s(id),q_n(stamp),rpc_parse(payload.result) ?? .Null])
+    let result=ob_locked("outbox.enqueue",request,"",RpcResult {})
+    if !result.error.is_empty() {return result}
+    let answer=rpc_parse(result.result) ?? .Null
+    RpcResult {result:q_object(["dryRun","executed","accountId","sendId","outbox"],
+        [q_b(false),q_b(true),q_s(prepared.account),q_get(answer,"id"),q_get(answer,"snapshot")]).encode()}
+}
+
+fn ps_execute(prepared:PreparedMail,requested:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let .Some(root)=ob_dir() else {return RpcResult {error:"outbox_storage_unavailable"}}
+    let lock="${root}/prepared-send.lock"
+    if rpc_cache_kind(lock)>1 {return RpcResult {error:"outbox_storage_unavailable"}}
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock),.ReadWriteCreateNoFollow,384u32)?}
+        catch {_=>return RpcResult {error:"outbox_storage_unavailable"}}
+    defer std.sys.Fs.close_quiet(move fd)
+    try {std.sys.Fs.lock(fd,.Exclusive)?} catch {_=>return RpcResult {error:"outbox_storage_unavailable"}}
+    let stamp=q_now()
+    let id=requested.clone()
+    if id.is_empty() {
+        let .Some(token)=q_agent_new_id() else {return RpcResult {error:"outbox_storage_unavailable"}}
+        id="send-${stamp}-${token}"
+    } else {
+        let snap=ob_locked("outbox.snapshot",q_object(["accountId","sendId"],[q_s(prepared.account),q_s(id)]),"",RpcResult {})
+        if !snap.error.is_empty() {return snap}
+        let entries=q_rows(q_get(rpc_parse(snap.result) ?? .Null,"entries"))
+        if !entries.is_empty() {
+            let .Some(order)=q_get(entries[0],"order").as_u64() else {return RpcResult {error:"outbox_storage_invalid"}}
+            stamp=order
+        }
+    }
+    ps_enqueue(prepared,id,stamp)
+}
+
+fn rpc_prepared_send(p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
+    let invalid=RpcResult {error:"invalid_params"}
+    if !rpc_only(p,["account","from","to","cc","bcc","subject","body","attachments","execute","sendId"]) {return invalid.clone()}
+    for key in ["account","from","subject","body","sendId"] {
+        if q_has(p,key) && q_get(p,key).as_str().is_none() {return invalid.clone()}
+    }
+    for key in ["to","cc","bcc","attachments"] {
+        if q_has(p,key) && !q_get(p,key).is_array() {return invalid.clone()}
+    }
+    if q_has(p,"execute") && q_get(p,"execute").as_bool().is_none() {return invalid.clone()}
+    let id=q_str(q_get(p,"sendId"))
+    if q_has(p,"sendId") && !ps_id_valid(id) {return invalid.clone()}
+    let profile=rpc_profile(q_str(q_get(p,"account")))
+    let .Some(profile)=profile else {return RpcResult {error:"mail_account_unknown"}}
+    let from=q_str(q_get(p,"from"))
+    let subject=q_str(q_get(p,"subject"))
+    let body=q_str(q_get(p,"body"))
+    if !ps_header(from) || !ps_header(subject) {return RpcResult {error:"mail_send_invalid_header"}}
+    if body.len()>16777216 || body.contains("\0") {return RpcResult {error:"mail_send_invalid_body"}}
+    let .Some(sender)=ps_sender(profile,from) else {return RpcResult {error:"mail_send_sender_unavailable"}}
+    // Missing recipient arrays have the same empty default as the public RPC.
+    let value=p.clone()
+    for key in ["to","cc","bcc"] {if !q_has(value,key) {value=q_put(value,key,q_array([]))}}
+    let files=rpc_send_files(value)
+    if !files.error.is_empty() {return files}
+    let attachments=rpc_parse(files.result) ?? .Null
+    let .Some(prepared)=ps_prepare(value,profile,sender,attachments) else {return RpcResult {error:"mail_send_invalid_request"}}
+    if !q_true_field(p,"execute") {
+        let payload=ps_payload(prepared,0,"preview")
+        if !payload.error.is_empty() {return payload}
+        return RpcResult {result:prepared.preview.encode()}
+    }
+    ps_execute(prepared,id)
+}

@@ -600,6 +600,39 @@ kill -0 "$pid"
 export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
+        rail-keys)
+            [[ $DATA == mock && $SWAYSOCK == "$tmp"/sway-ipc* ]]
+            rail_title() { grim -g "180,56 135x42" "$tmp/title.png"; }
+            wait_rail_change() {
+                for _ in {1..30}; do
+                    rail_title
+                    if ! cmp -s "$1" "$tmp/title.png"; then return 0; fi
+                    sleep .12
+                done
+                return 1
+            }
+            wtype -s 900 -k F6 -s 1100
+            rail_title
+            cp "$tmp/title.png" "$tmp/inbox.png"
+            wtype -s 250 -k Down -s 900
+            wait_rail_change "$tmp/inbox.png"
+            cp "$tmp/title.png" "$tmp/unread.png"
+            grim "${1%.png}-unread.png"
+            wtype -s 250 -k End -s 900
+            wait_rail_change "$tmp/unread.png"
+            wtype -s 250 -k Home -s 900
+            for _ in {1..30}; do
+                rail_title
+                cmp -s "$tmp/inbox.png" "$tmp/title.png" && break
+                sleep .12
+            done
+            cmp "$tmp/inbox.png" "$tmp/title.png"
+            grim -g "182,110 215x135" "$tmp/first.png"
+            wtype -s 250 -k Tab -s 650 -k Down -s 1100
+            rail_title
+            cmp "$tmp/inbox.png" "$tmp/title.png"
+            grim -g "182,110 215x135" "$tmp/second.png"
+            ! cmp -s "$tmp/first.png" "$tmp/second.png" || exit 1 ;;
         mailbox-hints)
             [[ $DATA == mock && $SWAYSOCK == "$tmp"/sway-ipc* ]]
             grim -g "12,120 145x220" "$tmp/before.png"
