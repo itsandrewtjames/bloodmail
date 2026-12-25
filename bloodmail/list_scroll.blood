@@ -1,0 +1,28 @@
+namespace bloodmail
+
+fn list_viewport(height:f32) -> f32 {std.num.max(82.0f32,height-162.0)}
+
+fn list_limit(items:u64,height:f32) -> f32 {
+    std.num.max(0.0f32,items.to_f32()*86.0-4.0-height)
+}
+
+fn reveal_row(offset:f32,selected:u64,items:u64,height:f32) -> f32 {
+    let y=selected.to_f32()*86.0
+    let start=std.num.clamp(offset,y+82.0-height,y)
+    std.num.clamp(start,0.0f32,list_limit(items,height))
+}
+
+fn list_window(offset:f32,items:u64,height:f32) -> ui.ListAt {
+    let y=std.num.clamp(offset,0.0f32,list_limit(items,height))
+    let first=(y/86.0).to_u64()
+    ui.ListAt {first,anchor:first,top:first.to_f32()*86.0-y,end:std.num.min(items,first+(height/86.0).to_u64()+3),count:items,sticky:.None}
+}
+
+test "list scroll keeps keyboard selection visible without jumping whole pages" {
+    assert reveal_row(0.0,2,50,254.0)==0.0
+    assert reveal_row(0.0,3,50,254.0)==86.0
+    assert reveal_row(86.0,0,50,254.0)==0.0
+    let window=list_window(90.0,5000,254.0)
+    assert window.first==1 && window.top== -4.0 && window.end<10
+    assert list_window(5000.0,0,254.0).end==0
+}

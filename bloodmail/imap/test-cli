@@ -80,6 +80,7 @@ class TLSFixture:
         self.protocol = protocol
         self.capabilities = capabilities
         self.validity = validity
+        self.copyuid = ""
         self.commands = []
         self.errors = []
         self.cert = str(Path(directory) / "cert.pem")
@@ -146,7 +147,7 @@ class TLSFixture:
                 connection.sendall(b"B001 OK logged in\r\n")
             elif command.startswith("B001 LOGIN "):
                 connection.sendall(b"B001 OK logged in\r\n")
-            elif command in ('B001 EXAMINE "Inbox"', 'B001 SELECT "Inbox"', 'B001 SELECT "Archive"'):
+            elif command in ('B001 EXAMINE "Inbox"', 'B001 EXAMINE "Archive"', 'B001 SELECT "Inbox"', 'B001 SELECT "Archive"'):
                 connection.sendall(f"* OK [UIDVALIDITY {self.validity}] stable\r\nB001 OK selected\r\n".encode())
             elif command == "B001 CAPABILITY":
                 connection.sendall(f"* CAPABILITY {self.capabilities}\r\nB001 OK capability\r\n".encode())
@@ -158,7 +159,8 @@ class TLSFixture:
                 connection.sendall(b"* 1 FETCH (UID 7 FLAGS ())\r\nB001 OK fetch\r\n")
             elif command.startswith(("B001 UID STORE 7 ", "B001 UID MOVE 7 ",
                                      "B001 UID COPY 7 ", "B001 UID EXPUNGE 7")):
-                connection.sendall(b"B001 OK changed\r\n")
+                response = self.copyuid if command.startswith(("B001 UID MOVE 7 ", "B001 UID COPY 7 ")) else ""
+                connection.sendall(f"B001 OK {response} changed\r\n".encode())
             elif command in ("B001 UID SEARCH ALL", 'B001 UID SEARCH CHARSET UTF-8 SUBJECT "team review"'):
                 connection.sendall(b"* SEARCH 7\r\nB001 OK search\r\n")
             elif command == "B001 UID FETCH 7 (UID FLAGS BODY.PEEK[])":
@@ -316,6 +318,34 @@ class NetworkTests(unittest.TestCase):
             server.finish()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('B001 UID MOVE 7 "Archive"', server.commands)
+
+    def test_folder_browse_and_scoped_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "imap")
+            result = subprocess.run([BINARY, "sync-box", "Archive"], env=self.imap_env(server),
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            row = json.loads(result.stdout)["messages"][0]
+            self.assertEqual((row["id"], row["folder"]), ("42.7:Archive", "Archive"))
+        for capabilities, command in (("IMAP4rev1 MOVE", 'B001 UID MOVE 7 "Archive"'),
+                                      ("IMAP4rev1 UIDPLUS", 'B001 UID COPY 7 "Archive"')):
+            with self.subTest(capabilities=capabilities), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap", capabilities)
+                server.copyuid = "[COPYUID 55 7 99]"
+                result = subprocess.run([BINARY, "move", "42.7:Inbox", "Archive"], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"ok":True, "id":"55.99:Archive"})
+                self.assertIn(command, server.commands)
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "imap")
+            result = subprocess.run([BINARY, "move", "42.7:Inbox", "Unknown"], env=self.imap_env(server),
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(any("UID MOVE" in command or "UID COPY" in command for command in server.commands))
 
     def test_stale_id_and_unsafe_move_do_not_mutate(self):
         for validity, capabilities in ((43, "IMAP4rev1 MOVE"), (42, "IMAP4rev1 SPECIAL-USE")):

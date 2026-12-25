@@ -51,6 +51,7 @@ fn finish_disconnect(mut s:State,ok:bool,path:str) needs {std.sys.Fs,std.sys.Env
     } catch { _ => return }
     if !receipt.disconnected {return}
     let _=s.offline.insert(s.job_account.clone())
+    if receipt.keyringCleared {let _=s.cleanup.remove(s.job_account)} else {let _=s.cleanup.insert(s.job_account.clone())}
     s.notice=if !receipt.contactsCleared {"Disconnected. Remove the saved address book in Contacts."}
         else if !receipt.revoked && receipt.keyringCleared {"Disconnected locally. Revoke the grant with the provider."}
         else if !receipt.keyringCleared {"Disconnected locally. Retry keyring cleanup in mailbox settings."}
@@ -75,7 +76,7 @@ fn account_settings(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.Style
         if !s.offline.contains(s.managed) {
             v.button_box("sync","Refresh this mailbox",.Fill,.Hug,field,.Sync(s.managed.clone()))
             v.button_box("disconnect","Disconnect…",.Fill,.Hug,field,.AccountAction(.Disconnect))
-        } else if s.managed.starts_with("gmail:") {
+        } else if s.cleanup.contains(s.managed) {
             v.button_box("retry","Retry credential cleanup…",.Fill,.Hug,field,.AccountAction(.Disconnect))
         }
     }

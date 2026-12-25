@@ -92,36 +92,54 @@ fn hey_thread(topic: str) -> Option<str> needs { std.sys.Env, std.sys.Process } 
     .None
 }
 
-fn hey_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+fn hey_postings(box: str, folder: str) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
     let messages = Vec.new<Message>()
     let seen = Vec.new<str>()
-    for box in ["imbox", "feedbox", "asidebox", "laterbox", "trailbox", "bubblebox"] {
         let cursor = ""
         let completed = false
         for _ in 0..1000 {
             let args = Vec.new<str>()
-            args.push("box")
-            args.push(box.clone())
+            if box.starts_with("label:") {
+                args.push("label")
+                args.push(box[6..box.len()].clone())
+            } else {
+                args.push("box")
+                args.push(box.clone())
+            }
             args.push("--json")
             if !cursor.is_empty() { args.push("--page"); args.push(cursor.clone()) }
             let .Some(raw) = hey_read(args) else { return .None }
             let bytes = std.bytes.of_str(raw)
             let root = std.json.Cursor.new(bytes)
             let data = try { root.field("data")? } catch { _ => return .None }
-            let postings = try { data.field("postings")? } catch { _ => return .None }
+            let data_kind = try { data.kind()? } catch { _ => return .None }
+            let listing = data_kind == .Array
+            let postings = if listing { data } else { try { data.field("postings")? } catch { _ => return .None } }
             let kind = try { postings.kind()? } catch { _ => return .None }
             if kind != .Array { return .None }
             let finished_page = false
             for i in 0..10000 {
                 let row = try { postings.index(i)? } catch { _ => { finished_page = true; break } }
                 let posting = hey_field(row, "id")
-                let .Some(topic) = hey_topic(hey_field(row, "app_url")) else { return .None }
+                let topic = if listing { hey_field(row, "topic_id") } else {
+                    let .Some(value) = hey_topic(hey_field(row, "app_url")) else { return .None }
+                    value
+                }
                 if !hey_number(posting) || !hey_number(topic) { return .None }
                 let id = std.text.join([posting, ":", topic.clone()], "")
                 if seen.contains(id) { continue }
                 seen.push(id.clone())
                 let sender = ""
                 let creator = try { row.field("creator")? } catch { _ => row }
+                if listing {
+                    let entries = try { row.field("messages")? } catch { _ => return .None }
+                    for n in 0..10000 {
+                        let entry = try { entries.index(n)? } catch { _ => break }
+                        creator = entry
+                    }
+                    let author = try { creator.field("creator")? } catch { _ => creator }
+                    creator = author
+                }
                 let address = hey_field(creator, "email_address")
                 if address.is_empty() {
                     let contacts = try { row.field("contacts")? } catch { _ => row }
@@ -142,7 +160,7 @@ fn hey_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
                 let .Some(body) = hey_thread(topic) else { return .None }
                 messages.push(Message {
                     id: id, sender: sender, subject: subject, body: body, date: date,
-                    unread: !(read ?? false), starred: false, folder: hey_folder(box), thread: topic
+                    unread: !(read ?? false), starred: false, folder: folder.clone(), thread: topic
                 })
             }
             if !finished_page { return .None }
@@ -152,6 +170,17 @@ fn hey_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
             cursor = next
         }
         if !completed { return .None }
+    .Some(Messages { messages: messages })
+}
+
+fn hey_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    let messages = Vec.new<Message>()
+    let seen = Set.new<str>()
+    for box in ["imbox", "feedbox", "asidebox", "laterbox", "trailbox", "bubblebox"] {
+        let .Some(result) = hey_postings(box, hey_folder(box)) else { return .None }
+        for message in result.messages {
+            if seen.insert(message.id.clone()) { messages.push(message.clone()) }
+        }
     }
     .Some(Messages { messages: messages })
 }
@@ -190,14 +219,18 @@ fn hey_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     6
 }
 
-fn hey_search(query: str) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+fn hey_find(query: str, trash: bool) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
     if query.starts_with("-") { return .None }
     let messages = Vec.new<Message>()
     let size = 0u64
     let seen = Set.new<str>()
     for page in 1..1001 {
         let args = Vec.new<str>()
-        for arg in ["search", query.clone(), "--json"] { args.push(arg.clone()) }
+        if trash {
+            for arg in ["search", "--in", "trash", "--json"] { args.push(arg.clone()) }
+        } else {
+            for arg in ["search", query.clone(), "--json"] { args.push(arg.clone()) }
+        }
         if page > 1 { args.push("--page"); args.push(std.text.show(page)) }
         let .Some(raw) = hey_read(args) else { return .None }
         let root = std.json.Cursor.new(std.bytes.of_str(raw))
@@ -235,7 +268,7 @@ fn hey_search(query: str) -> Option<Messages> needs { std.sys.Env, std.sys.Proce
             let subject = if hey_field(row, "subject").is_empty() { hey_field(row, "name") } else { hey_field(row, "subject") }
             let date = hey_field(newest, "created_at")
             let .Some(body) = hey_thread(topic) else { return .None }
-            let message = Message { id, thread: topic, sender, subject, body, date, unread: false, starred: false, folder: "Mail" }
+            let message = Message { id, thread: topic, sender, subject, body, date, unread: false, starred: false, folder: if trash { "Trash" } else { "Mail" } }
             size += search_row_size(message)
             if size > 50331648 || messages.len() >= 10000 { return .None }
             messages.push(message)
@@ -245,6 +278,113 @@ fn hey_search(query: str) -> Option<Messages> needs { std.sys.Env, std.sys.Proce
             if count_rows != 0 { return .None }
             return .Some(Messages { messages: messages })
         }
+    }
+    .None
+}
+
+fn hey_search(query: str) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    hey_find(query, false)
+}
+
+@derive(std.Json)
+struct HeyMailbox { id: str, name: str, folder: str, kind: str }
+
+@derive(std.Json)
+struct HeyMailboxes { mailboxes: Vec<HeyMailbox> }
+
+fn hey_mailboxes() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let boxes = Vec.new<HeyMailbox>()
+    for id in ["imbox", "feedbox", "asidebox", "laterbox", "trailbox", "bubblebox"] {
+        let folder = hey_folder(id)
+        boxes.push(HeyMailbox { id: id.clone(), name: folder.clone(), folder: folder, kind: "box" })
+    }
+    boxes.push(HeyMailbox { id: "trash", name: "Trash", folder: "Trash", kind: "trash" })
+    boxes.push(HeyMailbox { id: "drafts", name: "Drafts", folder: "Drafts", kind: "drafts" })
+    let .Some(raw) = hey_read(["labels", "--json", "--all"]) else { return .None }
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let labels = try { root.field("data")? } catch { _ => return .None }
+    let kind = try { labels.kind()? } catch { _ => return .None }
+    if kind != .Array { return .None }
+    let seen = Set.new<str>()
+    for i in 0..10000 {
+        let row = try { labels.index(i)? } catch { _ => return .Some(std.json.encode(HeyMailboxes { mailboxes: boxes })) }
+        let id = hey_field(row, "id")
+        let name = hey_field(row, "name")
+        if !hey_number(id) || name.is_empty() || name.len() > 1024 { return .None }
+        if !seen.insert(id.clone()) { return .None }
+        boxes.push(HeyMailbox {
+            id: std.text.join(["label:", id.clone()], ""), name: name,
+            folder: std.text.join(["HEY label ", id], ""), kind: "label"
+        })
+    }
+    .None
+}
+
+fn hey_addresses(row: std.json.Cursor, key: str) -> str {
+    let value = try { row.field(key)? } catch { _ => return "" }
+    let simple = try { value.as_str()? } catch { _ => "" }
+    if !simple.is_empty() { return simple }
+    let parts = Vec.new<str>()
+    for i in 0..1000 {
+        let item = try { value.index(i)? } catch { _ => break }
+        let address = try { item.as_str()? } catch { _ => hey_field(item, "email_address") }
+        if !address.is_empty() { parts.push(address) }
+    }
+    std.text.join(parts, ", ")
+}
+
+fn hey_drafts() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    let messages = Vec.new<Message>()
+    let seen = Set.new<str>()
+    let cursor = ""
+    for _ in 0..1000 {
+        let args = Vec.new<str>()
+        for arg in ["draft", "list", "--json"] { args.push(arg.clone()) }
+        if !cursor.is_empty() { args.push("--page"); args.push(cursor.clone()) }
+        let .Some(raw) = hey_read(args) else { return .None }
+        let root = std.json.Cursor.new(std.bytes.of_str(raw))
+        let data = try { root.field("data")? } catch { _ => return .None }
+        let kind = try { data.kind()? } catch { _ => return .None }
+        if kind != .Array { return .None }
+        let completed = false
+        for i in 0..10000 {
+            let row = try { data.index(i)? } catch { _ => { completed = true; break } }
+            let id = hey_field(row, "id")
+            if !hey_number(id) || !seen.insert(id.clone()) { return .None }
+            let .Some(detail) = hey_read(["draft", "show", id.clone(), "--json"]) else { return .None }
+            let detail_root = std.json.Cursor.new(std.bytes.of_str(detail))
+            let draft = try { detail_root.field("data")? } catch { _ => return .None }
+            let draft_kind = try { draft.kind()? } catch { _ => return .None }
+            if draft_kind != .Object { return .None }
+            let subject = hey_field(draft, "subject")
+            let date = hey_field(draft, "updated_at")
+            messages.push(Message {
+                id: std.text.join(["draft:", id], ""), sender: "Draft", subject: subject,
+                body: hey_field(draft, "body"), date: date, unread: false, starred: false,
+                folder: "Drafts", thread: "", recipient: hey_addresses(draft, "to"),
+                cc: hey_addresses(draft, "cc"), bcc: hey_addresses(draft, "bcc"), draftUnsafe: true
+            })
+        }
+        if !completed { return .None }
+        let meta = try { root.field("meta")? } catch { _ => root }
+        let next = hey_field(meta, "next_page")
+        if next.is_empty() { return .Some(Messages { messages: messages }) }
+        if next == cursor || next.starts_with("-") || next.len() > 1024 { return .None }
+        cursor = next
+    }
+    .None
+}
+
+fn hey_sync_box(id: str) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    for box in ["imbox", "feedbox", "asidebox", "laterbox", "trailbox", "bubblebox"] {
+        if id == box { return hey_postings(box, hey_folder(box)) }
+    }
+    if id == "trash" { return hey_find("", true) }
+    if id == "drafts" { return hey_drafts() }
+    if id.starts_with("label:") && id.len() > 6 {
+        let number = id[6..id.len()].clone()
+        if !hey_number(number) { return .None }
+        return hey_postings(id, std.text.join(["HEY label ", number], ""))
     }
     .None
 }

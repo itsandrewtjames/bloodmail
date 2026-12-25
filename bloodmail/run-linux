@@ -4,8 +4,12 @@ umask 077
 root=$(dirname "$(readlink -f "$0")")
 export BLOODMAIL_ROOT="$root"
 dir="${XDG_DATA_HOME:-$HOME/.local/share}/bloodmail"
-mkdir -p "$dir"
 export BLOODMAIL_DIR="$dir"
+if [[ ${1:-} == cli ]]; then
+    shift
+    exec "$root/cli/bloodmail-cli" "$@"
+fi
+mkdir -p "$dir"
 file="$dir/mail.json"
 case ${1:-} in
   --demo) [[ $# == 1 ]] || exit 2; file="$dir/demo.json"; [[ -e $file ]] || install -m600 "$root/tests/demo.json" "$file"; shift ;;
@@ -54,7 +58,7 @@ case ${1:-} in
       exec "$root/providers/bloodmail-provider" "$@" ;;
   hey) if [[ -f $dir/hey.profile ]] && jq -e '.disabled==true' "$dir/hey.profile" >/dev/null; then exit 2; fi
        exec "$root/providers/bloodmail-provider" "$@" ;;
-  --help) echo "bloodmail [--demo | --compose | mailto:URL | default status|enable|undo | import PATH | sync gmail|imap|outlook|graph|jmap|hey | gmail setup CLIENT.json | gmail login]"; exit ;;
+  --help) echo "bloodmail [cli --help | --demo | --compose | mailto:URL | default status|enable|undo | import PATH | sync gmail|imap|outlook|graph|jmap|hey | gmail setup CLIENT.json | gmail login]"; exit ;;
 esac
 exec 9>"$file.lock"
 if ! flock -n 9; then

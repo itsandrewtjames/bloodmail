@@ -18,6 +18,23 @@ if args[0] == "box":
                               "name":"Hello","created_at":"2026-01-01"}], "next_page":2}
     else:
         data = {"postings":postings, "next_page":None}
+elif args[0] == "labels":
+    data = [{"id": 71, "name": "Projects"}, {"id": 72, "name": "Inbox"}]
+elif args[0] == "label":
+    data = {"postings": [{"id": 12, "app_url": "https://app.hey.com/topics/34",
+                          "creator": {"name": "Ada", "email_address": "ada@example.org"},
+                          "name": "Hello", "seen": True}], "next_page": None}
+elif args[:2] == ["draft", "list"]:
+    data = [{"id": 81, "subject": "Draft subject"}]
+    print(json.dumps({"ok": True, "data": data, "meta": {"next_page": None}}))
+    sys.exit()
+elif args[:3] == ["draft", "show", "81"]:
+    data = {"id": 81, "subject": "Draft subject", "body": "Draft body",
+            "to": ["to@example.org"], "cc": ["cc@example.org"], "bcc": ["bcc@example.org"],
+            "updated_at": "2026-01-03"}
+elif args[:3] == ["search", "--in", "trash"]:
+    data = [] if "--page" in args else [{"id": 13, "topic_id": 35, "subject": "Second",
+        "messages": [{"creator": {"name": "Bea", "email_address": "bea@example.org"}, "created_at": "2026-01-02"}]}]
 elif args[0] == "search":
     if "--page" not in args:
         data = [{"id":12,"topic_id":34,"subject":"Invoice","messages":[

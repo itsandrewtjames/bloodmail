@@ -55,7 +55,7 @@ fn graph_folder_name(id: str, name: str, roles: GraphRoles) -> str {
     if id.is_empty() { return name.clone() }
     if id == roles.inbox { "Inbox" } else if id == roles.sent { "Sent" }
     else if id == roles.drafts { "Drafts" } else if id == roles.archive { "Archive" }
-    else if id == roles.trash { "Trash" } else if id == roles.spam { "Spam" } else { name.clone() }
+    else if id == roles.trash { "Trash" } else if id == roles.spam { "Spam" } else { custom_folder("Graph", id) }
 }
 
 fn graph_escape(value: str) -> str {
@@ -152,43 +152,95 @@ fn graph_folders(base: str, token: str, folders: Vec<GraphFolder>) -> Option<Vec
     .None
 }
 
-fn graph_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
-    let .Some(token) = graph_token() else { return .None }
-    let .Some(roles) = graph_roles(token) else { return .None }
+fn graph_all_folders(token: str) -> Option<Vec<GraphFolder>> needs { std.sys.Env, std.sys.Process } {
     let root = "https://graph.microsoft.com/v1.0/me/mailFolders"
     let .Some(folders) = graph_folders(root, token, []) else { return .None }
-    let messages = Vec.new<Message>()
     for i in 0..2048 {
-        if i == folders.len() { return .Some(Messages { messages: messages }) }
+        if i == folders.len() { return .Some(folders) }
         if i > folders.len() { return .None }
         let folder = folders[i].clone()
-        let name = graph_folder_name(folder.id, folder.displayName, roles)
-        let path = std.text.join([root.clone(), "/", graph_escape(folder.id)], "")
+        if !valid_message_id(folder.id) { return .None }
         if folder.childFolderCount > 0 {
+            let path = std.text.join([root.clone(), "/", graph_escape(folder.id)], "")
             let children = std.text.join([path.clone(), "/childFolders"], "")
             let .Some(updated) = graph_folders(children, token, folders) else { return .None }
             folders = updated
         }
+    }
+    .None
+}
+
+fn graph_folder_messages(token: str, folder: GraphFolder, roles: GraphRoles) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    let name = graph_folder_name(folder.id, folder.displayName, roles)
+    let path = std.text.join(["https://graph.microsoft.com/v1.0/me/mailFolders/", graph_escape(folder.id)], "")
+    let messages = Vec.new<Message>()
+    let seen = Set.new<str>()
+    let visited = Set.new<str>()
+    let size = 0u64
         let base = std.text.join([path.clone(), "/messages"], "")
         let url = std.text.join([base.clone(), "?$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients,internetMessageHeaders"], "")
         let completed = false
         for _ in 0..1000 {
+            if !visited.insert(url.clone()) { return .None }
             let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\", outlook.body-content-type=\"html\"") else { return .None }
             let page = try { std.json.decode<GraphPage>(raw)? } catch { _ => return .None }
+            if page.value.len() > 50 { return .None }
             for row in page.value {
+                if !valid_message_id(row.id) || !seen.insert(row.id.clone()) { return .None }
                 if row.isDraft ?? false {
                     if graph_plain_draft(row, token) is .Some(plain) {
-                        messages.push(graph_message(plain, name.clone(), true))
+                        let message = graph_message(plain, name.clone(), true)
+                        size += search_row_size(message)
+                        if size > 50331648 || messages.len() >= 10000 { return .None }
+                        messages.push(message)
                         continue
                     }
                 }
-                messages.push(graph_message(row, name.clone(), false))
+                let message = graph_message(row, name.clone(), false)
+                size += search_row_size(message)
+                if size > 50331648 || messages.len() >= 10000 { return .None }
+                messages.push(message)
             }
             let .Some(next) = graph_next(raw, base) else { completed = true; break }
             if next == "invalid" { return .None }
             url = next
         }
         if !completed { return .None }
+    .Some(Messages { messages: messages })
+}
+
+fn graph_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    let .Some(token) = graph_token() else { return .None }
+    let .Some(roles) = graph_roles(token) else { return .None }
+    let .Some(folders) = graph_all_folders(token) else { return .None }
+    let messages = Vec.new<Message>()
+    for folder in folders {
+        let .Some(result) = graph_folder_messages(token, folder.clone(), roles) else { return .None }
+        for message in result.messages { messages.push(message.clone()) }
+    }
+    .Some(Messages { messages: messages })
+}
+
+fn graph_boxes() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let .Some(token) = graph_token() else { return .None }
+    let .Some(roles) = graph_roles(token) else { return .None }
+    let .Some(folders) = graph_all_folders(token) else { return .None }
+    let boxes = Vec.new<ProviderBox>()
+    for folder in folders {
+        let key = graph_folder_name(folder.id, folder.displayName, roles)
+        let kind = if key.starts_with("Graph folder ") { "folder" } else { "role" }
+        boxes.push(ProviderBox { id: folder.id.clone(), name: folder.displayName.clone(), folder: key, kind: kind })
+    }
+    .Some(std.json.encode(ProviderBoxes { mailboxes: boxes }))
+}
+
+fn graph_sync_box(id: str) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    if !valid_message_id(id) { return .None }
+    let .Some(token) = graph_token() else { return .None }
+    let .Some(roles) = graph_roles(token) else { return .None }
+    let .Some(folders) = graph_all_folders(token) else { return .None }
+    for folder in folders {
+        if folder.id == id { return graph_folder_messages(token, folder.clone(), roles) }
     }
     .None
 }

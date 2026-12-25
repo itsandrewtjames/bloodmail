@@ -17,7 +17,7 @@ fn can_send(source: str) -> bool {
 
 fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     if s.offline.contains(account) && op!="setup" && op!="login" && op!="logout" {return false}
-    if !s.job.is_empty() || (!can_send(account) && !(op=="login" && account=="gmail")) { return false }
+    if !s.job.is_empty() || (!can_send(account) && !(op=="check-release" && account=="application") && !(op=="login" && account=="gmail")) { return false }
     let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
     let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
     let token = "${std.time.wall_ns()}"
@@ -27,6 +27,18 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
     }
     if op=="search" {
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(s.search_query))?} catch { _ => return false }
+    }
+    if op=="move" {
+        let request=MoveRequest {id:s.moving.id.clone(),target:s.moving.target.clone()}
+        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(request)))?} catch {_=>return false}
+    }
+    if op=="sync-box" {
+        let id=provider_folder(s,account,s.folder)
+        if id.is_empty() {return false}
+        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(id))?} catch {_=>return false}
+    }
+    if op=="create-label" {
+        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(label_path(s)))?} catch { _ => return false }
     }
     if op=="label" {
         let .Some(m)=s.remote else {return false}
@@ -72,7 +84,7 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
 }
 
 fn merge_mail(old: Mailbox, fresh: Mailbox) -> Mailbox {
-    let result = Mailbox {reverse:old.reverse.clone()}
+    let result = Mailbox {indexes:old.indexes.clone(),heyLabels:old.heyLabels.clone(),reverse:old.reverse.clone()}
     let seen = Set.new<str>()
     let prior_index=std.Map.new<str,u64>()
     for i in 0..old.messages.len() {prior_index.insert(merge_key(old.messages[i]),i)}
@@ -80,8 +92,10 @@ fn merge_mail(old: Mailbox, fresh: Mailbox) -> Mailbox {
         let key = merge_key(item)
         if !seen.insert(key.clone()) { continue }
         let row = item.clone()
+        if row.account=="hey" && !hey_label_box_id(row.folder).is_empty() {row.labelIds=[hey_label_box_id(row.folder)]}
         if prior_index.get_cloned(key) is .Some(idx) {
             let prior=old.messages[idx]
+            merge_hey_labels(mut row,prior)
             if row.account=="hey" && row.folder=="Mail" {
                 row.folder=prior.folder.clone()
                 row.unread=prior.unread
@@ -118,6 +132,10 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     if s.job_op=="login" {try {std.sys.Fs.remove("${s.job}.code")?} catch { _ => {} }}
     s.job = ""
     if s.job_op=="labels" || s.job_op=="label" {finish_labels(mut s,ready,ok)}
+    else if s.job_op=="check-release" {release_result(mut s,ok,ready)}
+    else if s.job_op=="move" {finish_move(mut s,ok,ready)}
+    else if s.job_op=="folders" {update_folders(mut s,ok,ready)}
+    else if s.job_op=="create-label" {finish_create_label(mut s,ok,ready)}
     else if s.job_op=="send-as" {finish_senders(mut s,ready,ok)}
     else if s.job_op=="logout" {finish_disconnect(mut s,ok,ready)}
     else if s.job_op=="unsubscribe" {
@@ -213,6 +231,12 @@ fn merge_key(m: Letter) -> str {
 }
 
 fn sync_operation(account: str, folder: str) -> str {
+    if account=="hey" {
+        let id=hey_box_id(folder)
+        if !id.is_empty() {return "hey-box-${id}"}
+        let label=hey_label_box_id(folder)
+        if !label.is_empty() {return "hey-box-${label}"}
+    }
     if !account.starts_with("gmail:") {return "sync"}
     match folder {
         "Drafts" | "Sent" | "Spam" | "Trash" | "Starred" | "Archive" => "sync-${lower(folder)}"

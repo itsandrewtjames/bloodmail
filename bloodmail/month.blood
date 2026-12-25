@@ -15,6 +15,8 @@ struct MonthState {
     prefs: CalendarPreferences = CalendarPreferences {}
     sources: Vec<CalendarSource> = []
     receipts: Vec<CalendarReminder> = []
+    destinations: Vec<CalendarChoice> = []
+    destination: u64 = 0
     rows: Vec<MonthEvent> = []
     cursor:Option<u64> = .None
     selected: u64 = 0
@@ -23,6 +25,7 @@ struct MonthState {
     allDay: bool = false
     repeat: str = ""
     scope: str = "this"
+    clearReminder: bool = false
     deleting: bool = false
     answer: str = ""
     error: str = ""
@@ -72,18 +75,18 @@ fn month_open(mut s: State, day: std.time.Date) needs { std.sys.Process, std.sys
 }
 
 fn local_event(e: MonthEvent) -> bool {
-    e.calendar=="Local" && e.eventId!=0 && e.sourceId.is_empty()
+    e.calendar=="Local" && e.eventId!=0
 }
 
 fn connected_event(e: MonthEvent) -> bool {
-    e.sourceId.starts_with("google:") || e.sourceId.starts_with("dav:")
+    e.eventId==0 && (e.sourceId.starts_with("google:") || e.sourceId.starts_with("dav:"))
 }
 
 fn month_field(mut s: State, index: u64, value: str) {
     s.month.fields[index].set(value.clone())
 }
 
-fn event_form(mut s: State, index: u64) {
+fn event_form(mut s: State, index: u64) needs { std.sys.Process } {
     s.month.fields=[]
     s.month.baseline=[]
     s.month.selected=index
@@ -92,15 +95,21 @@ fn event_form(mut s: State, index: u64) {
     s.month.repeat=""
     s.month.scope="this"
     s.month.deleting=false
-    let values=["",std.time.format_date(s.month.day),"09:00","10:00","","","","","","",""]
+    s.month.clearReminder=false
+    s.month.destination=0
+    s.month.destinations=[]
+    let values=["",std.time.format_date(s.month.day),"09:00","10:00","","","","","","","",""]
     if index<s.month.rows.len() {
         let e=s.month.rows[index]
         s.panel="Event"
         if !local_event(e) && !connected_event(e) {return}
         s.month.allDay=e.allDay
         s.month.repeat=if e.recurring {"keep"} else {""}
-        values=[e.title.clone(),e.date.clone(),e.time.clone(),e.endTime.clone(),e.location.clone(),e.description.clone(),e.endDate.clone(),"","","",""]
-    } else {s.panel="New event"}
+        values=[e.title.clone(),e.date.clone(),e.time.clone(),e.endTime.clone(),e.location.clone(),e.description.clone(),e.endDate.clone(),"","","","",""]
+    } else {
+        s.panel="New event"
+        s.month.destinations=calendar_destinations()
+    }
     for value in values {
         let f=ui.TextField {}
         f.set(value.clone())
@@ -113,7 +122,13 @@ fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Cloc
     if calendar_settings_option(mut s,option) {return}
     if calendar_grid_option(mut s,option) {return}
     let editing=s.month.selected<s.month.rows.len()
-    if option=="all-day" {
+    if option.starts_with("destination|") {
+        if s.panel!="New event" {return}
+        let i=try {std.num.parse_u64(option[12..option.len()])?} catch { _ => return }
+        if i<s.month.destinations.len() {s.month.destination=i}
+    } else if option=="clear-reminder" {
+        if editing && local_event(s.month.rows[s.month.selected]) {s.month.clearReminder= !s.month.clearReminder}
+    } else if option=="all-day" {
         if !editing {s.month.allDay= !s.month.allDay}
     } else if option=="delete" {
         if editing {s.month.deleting=true;s.month.error=""}
@@ -158,13 +173,17 @@ fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.F
     if s.panel=="Confirm RSVP" {
         if s.month.selected>=s.month.rows.len() {return}
         let e=s.month.rows[s.month.selected]
-        if !e.sourceId.starts_with("google:") {return}
+        if s.month.answer!="yes" && s.month.answer!="maybe" && s.month.answer!="no" {return}
+        if !calendar_rsvp_current(e) {
+            s.month.error="This invitation changed or is unavailable. Reload before responding."
+            return
+        }
         args.push("respond")
         args.push(e.sourceId.clone())
         args.push(s.month.answer.clone())
     } else {
         let editing=s.month.selected<s.month.rows.len()
-        if s.month.fields.len()!=11 {return}
+        if s.month.fields.len()!=12 {return}
         if editing {
             let e=s.month.rows[s.month.selected]
             if !local_event(e) && !connected_event(e) {return}
@@ -179,7 +198,15 @@ fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.F
                     args.push("${ms}")
                 }
             }
-        } else {args.push("create")}
+        } else {
+            args.push("create")
+            if s.month.destination>=s.month.destinations.len() {s.month.error="Choose a calendar.";return}
+            let dest=s.month.destinations[s.month.destination]
+            if dest.id!="local" {
+                args.push("--calendar")
+                args.push(dest.id.clone())
+            }
+        }
         if !s.month.deleting {
             let changed=false
             let options=["--title","--date","--start","--end","--location","--description","--end-date"]
@@ -194,6 +221,21 @@ fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.F
                 changed=true
                 args.push(options[i].clone())
                 args.push(value.clone())
+            }
+            let local= !editing || local_event(s.month.rows[s.month.selected])
+            if local {
+                let reminder=s.month.fields[11].value.trim()
+                if s.month.clearReminder {
+                    args.push("--reminder")
+                    args.push("")
+                    changed=true
+                } else if !reminder.is_empty() {
+                    let minutes=try {std.num.parse_u64(reminder)?} catch { _ => {s.month.error="Enter a reminder between 0 and 10080 minutes.";return} }
+                    if minutes>10080 || "${minutes}"!=reminder {s.month.error="Enter a reminder between 0 and 10080 minutes.";return}
+                    args.push("--reminder")
+                    args.push(reminder.clone())
+                    changed=true
+                }
             }
             if !editing && s.month.allDay {args.push("--all-day")}
             let can_repeat= !editing || (local_event(s.month.rows[s.month.selected]) && (!s.month.rows[s.month.selected].recurring || s.month.scope!="this"))
@@ -219,8 +261,16 @@ fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.F
             if editing && !changed {s.month.error="No changes to save.";return}
         }
     }
-    if calendar_call(args).is_some() {let day=s.month.day;let mode=s.month.mode.clone();calendar_open(mut s,day,mode)}
-    else {s.month.error="Change unconfirmed. Check BloodCal before trying again."}
+    let result=calendar_call(args)
+    if result is .Some(raw) {
+        if s.panel=="Confirm RSVP" && raw.trim()!="\"synced\"" {
+            s.month.error="Response unconfirmed. Check BloodCal before trying again."
+            return
+        }
+        let day=s.month.day
+        let mode=s.month.mode.clone()
+        calendar_open(mut s,day,mode)
+    } else {s.month.error="Change unconfirmed. Check BloodCal before trying again."}
 }
 
 fn month_contains_day(e: MonthEvent, day: std.time.Date) -> bool {
@@ -281,17 +331,36 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
             if !found && s.month.error.is_empty() {v.text("empty","No events scheduled",text)}
         }
     } else if s.panel=="Confirm RSVP" {
+        if s.month.selected>=s.month.rows.len() {return}
         let e=s.month.rows[s.month.selected]
+        let account=calendar_google_account(e.sourceId) ?? ""
         v.text_box("title-detail",e.title,.Fill,.Hug,hint)
         v.text_box("details","${e.date}    ${e.time}    ${e.calendar}\n${e.location}",.Fill,.Hug,text)
-        v.button_box("confirm","Send RSVP    ${s.month.answer}",.Hug,.Hug,active,.CalendarSave)
+        v.text_box("account","Google Calendar account: ${account}",.Fill,.Hug,text)
+        v.text_box("explain","This sends your response to the organizer and requests guest updates.",.Fill,.Hug,text)
+        if !account.is_empty() {
+            v.button_box("confirm","Send RSVP    ${s.month.answer}",.Hug,.Hug,active,.CalendarSave)
+        }
     } else if !s.month.fields.is_empty() {
         let editing=s.month.selected<s.month.rows.len()
         let recurring=editing && s.month.rows[s.month.selected].recurring
         let local= !editing || local_event(s.month.rows[s.month.selected])
         v.scroll("event-form",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+            if !editing {
+                v.text_box("destination-label","Save to calendar",.Fill,.Hug,hint)
+                for i in 0..s.month.destinations.len() {
+                    let choice=s.month.destinations[i]
+                    v.button_box("destination-${i}",calendar_destination_label(choice),.Fill,.Hug,if i==s.month.destination {active} else {btn},.CalendarOption("destination|${i}"))
+                }
+                if s.month.destination<s.month.destinations.len() && s.month.destinations[s.month.destination].id!="local" {
+                    v.text_box("guests-help","Add or edit guests in BloodCal after saving.",.Fill,.Hug,hint)
+                }
+            }
             if editing {
                 let e=s.month.rows[s.month.selected]
+                if connected_event(e) {
+                    v.text_box("connected-help",if e.recurring {"Changes apply to this occurrence. Guest editing is available in BloodCal."} else {"Guest editing is available in BloodCal."},.Fill,.Hug,hint)
+                }
                 v.text_box("event-kind",if e.allDay {"All-day event"} else {"Timed event"},.Fill,.Hug,hint)
             } else {
                 v.button_box("all-day",if s.month.allDay {"All-day event"} else {"Timed event"},.Hug,.Hug,btn,.CalendarOption("all-day"))
@@ -309,6 +378,15 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
             for i in 0..7u64 {
                 if s.month.allDay && (i==2 || i==3) {continue}
                 v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
+            }
+            if local {
+                v.text_box("reminder-label","Reminder (minutes before event)",.Fill,.Hug,hint)
+                if !s.month.clearReminder {
+                    v.text_field("reminder",if editing {"Leave blank to keep current reminder"} else {"Optional, 0 to 10080 minutes"},s.month.fields[11],ui.FieldSpec {style:field},{move c => Msg.EventEdit(11,move c)})
+                }
+                if editing {
+                    v.button_box("clear-reminder",if s.month.clearReminder {"Keep current reminder"} else {"Remove reminder"},.Hug,.Hug,btn,.CalendarOption("clear-reminder"))
+                }
             }
             if local && (!recurring || s.month.scope!="this") {
                 v.text_box("repeat-label","Repeat",.Fill,.Hug,hint)
@@ -342,7 +420,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 if editing {
                     v.button_box("delete","Delete event...",.Hug,.Hug,btn,.CalendarOption("delete"))
                     let e=s.month.rows[s.month.selected]
-                    if e.sourceId.starts_with("google:") {
+                    if e.eventId==0 && calendar_google_account(e.sourceId).is_some() {
                         v.text_box("rsvp-hint","RSVP for supported Google invitations",.Fill,.Hug,hint)
                         v.row("answers",ui.Box {w:.Fill,gap:6.0}) {mut v =>
                             for answer in ["yes","maybe","no"] {v.button_box(answer,answer,.Hug,.Hug,btn,.Answer(answer.clone()))}

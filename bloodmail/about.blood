@@ -1,0 +1,93 @@
+namespace bloodmail
+
+enum AboutAction { Open, Check, Toggle, Releases, Diagnose, Copy }
+
+struct AppInfo {
+    check_on_launch:bool=false
+    startup:bool=false
+    status:str=""
+    report:str=""
+}
+
+fn app_version() -> str {"0.1.0"}
+
+fn diagnosis(s:State) -> str {
+    let environment="BloodMail ${app_version()} · Linux Wayland · Blood 0.0.19"
+    let messages=s.mail.messages.len()
+    let accounts=s.accounts.len()
+    let display=if s.plain {"plain text"} else {"formatted"}
+    let background=if s.auto_sync {"enabled"} else {"disabled"}
+    let delivery=if s.pending.is_some() {"pending"} else {"idle"}
+    "${environment}\nMailboxes: ${accounts}\nCached messages: ${messages}\nReader: ${display}, ${s.zoom} pt\nBackground sync: ${background}\nDelivery: ${delivery}"
+}
+
+fn check_release(mut s:State,quiet:bool) needs {std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Fs} {
+    if s.accounts.contains("Demo") || s.detached {return}
+    if s.pending.is_some() || !launch(mut s,"check-release","application") {
+        if !quiet {s.info.status="Finish the current task first."}
+        return
+    }
+    s.info.startup=quiet
+    s.info.status="Checking GitHub releases…"
+    s.notice=""
+}
+
+fn release_result(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
+    let result=if ok {try {std.sys.Fs.read_regular_bounded_nofollow(path,120)?.to_str()?} catch {_=>""}} else {""}
+    s.info.status=if result=="current" {"BloodMail is up to date."} else if result=="newer" {"An update is available. Review it on GitHub."}
+        else if result=="none" {"No public release is available."} else {"Could not check for updates."}
+    if s.info.startup && result=="newer" {s.notice="BloodMail update available. See Accounts → About."}
+    s.info.startup=false
+}
+
+fn about_action(mut s:State,action:AboutAction) needs {std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Fs} {
+    if action is .Open {s.panel="About BloodMail";s.notice="";return}
+    if s.panel!="About BloodMail" {return}
+    match action {
+        .Check => check_release(mut s,false)
+        .Toggle => {
+            s.info.check_on_launch= !s.info.check_on_launch
+            save_preferences(mut s)
+        }
+        .Releases => {let _=open_suite("https://github.com/itsandrewtjames/bloodmail/releases")}
+        .Diagnose => {s.info.report=diagnosis(s);s.notice=""}
+        .Copy => {
+            if s.info.report.is_empty() {return}
+            let cmd=std.sys.command("wl-copy")
+            std.sys.arg(mut cmd,s.info.report.clone())
+            std.sys.timeout(mut cmd,2000000000u64)
+            let ok=try {let r=std.sys.Process.run(cmd)?; !r.timed_out && r.status is .Code {code:0}} catch {_=>false}
+            s.notice=if ok {"Copied diagnostic report."} else {"Could not copy. Check wl-clipboard."}
+        }
+        _ => {}
+    }
+}
+
+fn about_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    v.scroll("about",ui.Box {w:.Fill,h:.Fill,gap:10.0}) {mut v =>
+        v.text_box("version","Version ${app_version()}    ·    Linux / Wayland",.Fill,.Hug,hint)
+        if !s.accounts.contains("Demo") {
+            v.text_box("source","Checks contact GitHub for public BloodMail releases. Installation is manual.",.Fill,.Hug,hint)
+            v.row("update",ui.Box {w:.Fill,gap:7.0}) {mut v =>
+                v.button_box("check","Check for updates",.Fill,.Hug,primary,.About(.Check))
+                v.button_box("releases","View releases ↗",.Fill,.Hug,btn,.About(.Releases))
+            }
+            v.button_box("startup",if s.info.check_on_launch {"Check at launch    On"} else {"Check at launch    Off"},.Fill,.Hug,btn,.About(.Toggle))
+            if !s.info.status.is_empty() {v.text_box("status",s.info.status,.Fill,.Hug,hint)}
+        }
+        v.text_box("privacy","Diagnostics include counts and settings only. Nothing is sent.",.Fill,.Hug,hint)
+        v.button_box("diagnose","Review diagnostic report",.Fill,.Hug,btn,.About(.Diagnose))
+        if !s.info.report.is_empty() {
+            v.text_box("report",s.info.report,.Fill,.Hug,hint)
+            v.button_box("copy","Copy report",.Fill,.Hug,btn,.About(.Copy))
+        }
+        v.text_box("notice",s.notice,.Fill,.Hug,hint)
+    }
+}
+
+test "diagnostics exclude user and message data" {
+    let state=State {theme:dark_palette(),path:"/private/data",accounts:["private@example.test"],
+        mail:Mailbox {messages:[Letter {id:"private",sender:"private",subject:"private",body:"private"}]}}
+    assert !diagnosis(state).contains("private")
+    assert diagnosis(state).contains("Cached messages: 1")
+}

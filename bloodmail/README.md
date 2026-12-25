@@ -51,6 +51,14 @@ Ctrl+O opens the attachment picker. Drafts store paths, so the file content at s
 
 The [optional assistant](assistant/README.md) supports Codex, Claude, OpenCode and a compatible Omarchy default. It shares selected message content and conversation with an external CLI only when you submit a question. Review any suggested reply yourself. Chat records are private plaintext files in the data directory. /history displays prior chats and /clear starts a new one while retaining old conversations.
 
+## Reading and replying
+
+Use L to review links before opening them and B to view a supported Gmail or HEY message on the web. Remote images stay unloaded until you approve loading in the gallery. Loading can reveal your IP address and that you opened the email. Unsubscribe options depend on the message headers. Email requests open a draft for review. A confirmed one-click request contacts the list directly.
+
+In Compose, Alt+S opens the sender and Reply-To fields. For Gmail, Ctrl+R there fetches available aliases. Alt+Q toggles quoted history. Alt+G opens the draft assistant. Sharing sends the subject, typed body and chat to the chosen CLI. Review suggested edits before replacing the subject and body.
+
+In Accounts, choose the mailbox name for settings. Disconnect keeps the local cache. Google grant revocation may affect apps using the same OAuth project. HEY signs out the shared CLI. Google contacts require separate consent.
+
 ## Validate
 
 Run `./tests/regression /tmp/bloodmail-screens`. Tests require a working headless Sway EGL backend, grim, wtype, OpenSSL and Python. The suite uses synthetic messages, mock programs and loopback peers. It runs native tests in the staged renderer build. Running the root package tests directly skips the required native compiler flags.

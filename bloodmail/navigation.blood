@@ -95,7 +95,7 @@ fn complete_recipient(mut s: State, index: u64) {
 }
 
 @derive(std.Json)
-struct Preferences {hourHeight:i64=56,delay:i64=10,signatures:Vec<Signature> = [], zoom:i64=15, sidebar:bool=true, plain:bool=false, autoSync:bool=false}
+struct Preferences {checkUpdates:bool=false,hourHeight:i64=56,delay:i64=10,signatures:Vec<Signature> = [], zoom:i64=15, sidebar:bool=true, plain:bool=false, autoSync:bool=false}
 
 fn prefs_file(s:State) -> str {
     if s.detached && s.path.ends_with(".window") {
@@ -106,7 +106,7 @@ fn prefs_file(s:State) -> str {
 }
 
 fn save_preferences(mut s: State) needs { std.sys.Fs } {
-    let data=std.json.encode(Preferences {hourHeight:s.hour_height,delay:s.delay,signatures:s.signatures.clone(),zoom:s.zoom,sidebar:s.sidebar,plain:s.plain,autoSync:s.auto_sync})
+    let data=std.json.encode(Preferences {checkUpdates:s.info.check_on_launch,hourHeight:s.hour_height,delay:s.delay,signatures:s.signatures.clone(),zoom:s.zoom,sidebar:s.sidebar,plain:s.plain,autoSync:s.auto_sync})
     try {std.sys.Fs.write_atomic(prefs_file(s),std.bytes.of_str(data))?} catch { _ => {s.notice="Settings could not be saved."} }
 }
 
@@ -122,6 +122,7 @@ fn load_preferences(mut s: State) needs { std.sys.Fs } {
     s.sidebar=prefs.sidebar
     s.plain=prefs.plain
     s.auto_sync=prefs.autoSync
+    s.info.check_on_launch=prefs.checkUpdates
 }
 
 test "recipient completion stays in one account and excludes spam" {

@@ -46,6 +46,8 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Enter,ui.Mods { cmd:true },.Send)
         v.key(.Char {ch:115},ui.Mods {cmd:true},.Save)
     }
+    if s.panel=="Gmail labels" {v.key(.Char {ch:110},plain,.LabelNew(""))}
+    if s.panel=="New Gmail label" {v.key(.Enter,plain,.LabelSave)}
     if s.panel=="Sender" {
         v.key(.Enter,ui.Mods {cmd:true},.SenderAction(.Done))
         if s.source.starts_with("gmail:") {
@@ -58,6 +60,11 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="Links" && s.links.len()==1 {v.key(.Enter,plain,.ReviewLink(0))}
     if s.panel=="Mailbox settings" && !s.offline.contains(s.managed) {v.key(.Char {ch:100},plain,.AccountAction(.Disconnect))}
     if s.panel=="Disconnect mailbox?" {v.key(.Enter,ui.Mods {cmd:true},.AccountAction(.Confirm))}
+    if s.panel=="Server actions" {v.key(.Char {ch:109},plain,.Folder(.Browse))}
+    if s.panel=="Move message" {for i in 0..9u64 {v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.Folder(.Choose(i)))}}
+    if s.panel=="Confirm move" {v.key(.Enter,ui.Mods {cmd:true},.Folder(.Apply))}
+    if s.panel=="Accounts" {v.key(.Char {ch:98},plain,.About(.Open))}
+    if s.panel=="About BloodMail" {v.key(.Char {ch:100},plain,.About(.Diagnose))}
     if s.panel=="Accounts" && !s.accounts.contains("Demo") {
         for i in 0..std.num.min(s.accounts.len(),9u64) {
             v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.AccountAction(.Select(s.accounts[i].clone())))
@@ -103,8 +110,12 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="New event" || s.panel=="Event" {v.key(.Enter,ui.Mods {cmd:true},.CalendarSave)}
     if s.panel=="Assistant" {v.key(.Enter,ui.Mods {cmd:true},.AssistantAsk)}
     if !s.panel.is_empty() { return }
-    v.key(.Up,plain,.Step(-1))
-    v.key(.Down,plain,.Step(1))
+    let viewport=list_viewport(v.height())
+    let page=(viewport/86.0).to_i64()
+    v.key(.PageDown,plain,.Step(std.num.max(1i64,page),viewport))
+    v.key(.PageUp,plain,.Step(-std.num.max(1i64,page),viewport))
+    v.key(.Up,plain,.Step(-1,viewport))
+    v.key(.Down,plain,.Step(1,viewport))
     v.key(.Enter,plain,.Pick(s.selected))
     if s.searching {v.key(.Enter,ui.Mods {cmd:true},.OnlineSearch); return}
     v.key(.Char {ch:98},plain,.WebMessage)
@@ -122,14 +133,14 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:105},ui.Mods {shift:true},.Act("Read"))
     v.key(.Char {ch:73},ui.Mods {shift:true},.Act("Read"))
     v.key(.Char {ch:103},ui.Mods {opt:true},.Act("Assistant"))
-    v.key(.Down,ui.Mods {shift:true},.Extend(1))
-    v.key(.Up,ui.Mods {shift:true},.Extend(-1))
+    v.key(.Down,ui.Mods {shift:true},.Extend(1,viewport))
+    v.key(.Up,ui.Mods {shift:true},.Extend(-1,viewport))
     v.key(.Char {ch:110},plain,.Member(1))
     v.key(.Char {ch:112},plain,.Member(-1))
-    v.key(.Home,plain,.Step(-1000000))
-    v.key(.End,plain,.Step(1000000))
-    v.key(.Up,ui.Mods {opt:true},.Step(-1000000))
-    v.key(.Down,ui.Mods {opt:true},.Step(1000000))
+    v.key(.Home,plain,.Step(-1000000,viewport))
+    v.key(.End,plain,.Step(1000000,viewport))
+    v.key(.Up,ui.Mods {opt:true},.Step(-1000000,viewport))
+    v.key(.Down,ui.Mods {opt:true},.Step(1000000,viewport))
     v.key(.Char {ch:120},plain,.Mark(false))
     v.key(.Char {ch:97},ui.Mods {cmd:true},.Mark(true))
     v.key(.Char {ch:97},ui.Mods {opt:true},.Account)
@@ -144,8 +155,8 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.F {n:5},plain,.Sync(""))
     v.key(.Char {ch:63},ui.Mods {shift:true},.Act("Help"))
     v.key(.Char {ch:47},plain,.Search)
-    v.key(.Char {ch:106},plain,.Step(1))
-    v.key(.Char {ch:107},plain,.Step(-1))
+    v.key(.Char {ch:106},plain,.Step(1,viewport))
+    v.key(.Char {ch:107},plain,.Step(-1,viewport))
     v.key(.Char {ch:99},plain,.Act("Compose"))
     v.key(.Char {ch:114},plain,.Act("Reply"))
     v.key(.Char {ch:97},plain,.Act("Reply all"))
@@ -161,8 +172,10 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:105},plain,.Parts(.Open))
     v.key(.Char {ch:109},plain,.Act("Server actions"))
     v.key(.F {n:1},plain,.Act("Help"))
-    for i in 0..9u64 {
-        v.key(.Char {ch:49+i.to_u32()},ui.Mods {cmd:true},.Box(folders()[i].clone()))
+    let available=mailbox_folders(s)
+    if supports_folders(search_source(s)) {v.key(.F {n:5},ui.Mods {shift:true},.RefreshFolders)}
+    for i in 0..std.num.min(9u64,available.len()) {
+        v.key(.Char {ch:49+i.to_u32()},ui.Mods {cmd:true},.Box(available[i].clone()))
     }
 }
 
@@ -178,12 +191,13 @@ fn rail(s: State, mut v: ui.View<Msg>) {
         v.spacer("space",.Fill,.Fixed {pt:4.0})
         v.text("mailboxes","  MAILBOXES",small)
         v.scroll("boxes",ui.Box {w:.Fill,h:.Fill,gap:3.0}) { mut v =>
-            for box in folders() {
+            if supports_folders(search_source(s)) {v.button_box("refresh-folders",if search_source(s)=="hey" {"Refresh labels"} else {"Refresh folders"},.Fill,.Hug,control(mut v,p,false),.RefreshFolders)}
+            for box in mailbox_folders(s) {
                 let selected = s.folder == box
                 let style = v.style(ui.Style {bg:.Some(if selected {blend(p.bg,p.accent,0.18)} else {blend(p.bg,p.surface,0.55)}),
                     color:.Some(if selected {p.accent} else {p.text}),font:ui.Font {size_pt:14.0},pad:ui.Insets.xy(12.0,8.0),
                     text_align:.Some(.Left),radius:6.0,hover_bg:.Some(p.surface)})
-                v.button_box(box,box,.Fill,.Fixed {pt:36.0},style,.Box(box.clone()))
+                v.button_box(box,clipped(folder_title(s,box),18),.Fill,.Fixed {pt:36.0},style,.Box(box.clone()))
             }
         }
         v.button_box("calendar","BloodCal",.Fill,.Hug,control(mut v,p,false),.Calendar)
@@ -202,19 +216,20 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
     let w = if wide { ui.Sizing.Fixed {pt:334.0} } else { ui.Sizing.Fill }
     v.col("listing",ui.Box {w,h:.Fill,pad:ui.Insets.xy(12.0,14.0),gap:9.0}) { mut v =>
         v.row("label",ui.Box {w:.Fill,align:.Center,gap:10.0,pad:ui.Insets.xy(7.0,1.0)}) { mut v =>
-            v.text("name",if s.query.value.is_empty() {s.folder.clone()} else if s.online {"Server results"} else {"Results"},title)
+            v.text("name",if s.query.value.is_empty() {clipped(folder_title(s,s.folder),22)} else if s.online {"Server results"} else {"Results"},title)
             v.text("count","${items}",accent)
         }
-        let per = if v.height() < 410.0 {2u64} else { ((v.height()-188.0)/87.0).to_u64() }
-        let start = s.selected / per * per
-        v.scroll("threads-${start}",ui.Box {w:.Fill,h:.Fill,gap:4.0}) { mut v =>
+        let height=list_viewport(v.height())
+        let offset=if s.free_scroll {s.scroll_y} else {reveal_row(s.scroll_y,s.selected,items,height)}
+        let at=list_window(offset,items,height)
+        v.list("threads",ui.Box {w:.Fill,h:.Fill,gap:4.0},at) { mut v =>
             if s.mail.messages.is_empty() {
                 v.text_box("welcome","Set up your inbox",.Fill,.Hug,bold)
                 v.text_box("setup","Connect a mailbox or import mail from a local file.",.Fill,.Hug,normal)
                 let add = control(mut v,p,true)
                 v.button_box("connect","Mailbox setup",.Hug,.Hug,add,.Act("Accounts"))
             } else if items == 0 { v.text_box("empty",if s.searching {"No matches"} else {"No messages here"},.Fill,.Hug,secondary) }
-            for pos in start..std.num.min(items,start+per) {
+            for pos in at.first..at.end {
                 let m = s.mail.messages[s.rows[pos]]
                 let chosen = pos == s.selected
                 let style = v.style(ui.Style {bg:.Some(if chosen {blend(p.bg,p.accent,0.17)} else {p.bg}),hover_bg:.Some(p.surface),
@@ -233,6 +248,7 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                     v.text_box("preview",clipped(m.body.replace("\n"," ").replace("\r"," "),40),.Fill,.Fixed {pt:17.0},secondary)
                 v.end(move card)
                 v.on_input {move e =>
+                    if e.kind is .Wheel {dy,..} {return .Send(.ScrollRows(dy,height))}
                     if e.kind is .Down {button:.Right,..} {return .Send(.RowAction(pos,"menu"))}
                     if e.kind is .Down {button:.Left,..} {
                         if e.mods.shift {return .Send(.RowAction(pos,"range"))}
@@ -242,13 +258,9 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                 }
             }
         }
-        if items > per {
-            let button = control(mut v,p,false)
-            v.row("pages",ui.Box {w:.Fill,align:.Center,gap:8.0}) { mut v =>
-                v.button_box("prev","Previous",.Hug,.Hug,button,.Step(-per.to_i64()))
-                v.text_box("page","${s.selected+1} / ${items}",.Fill,.Hug,secondary)
-                v.button_box("next","Next",.Hug,.Hug,button,.Step(per.to_i64()))
-            }
+        v.on_input {move e =>
+            if e.kind is .Wheel {dy,..} {return .Send(.ScrollRows(dy,height))}
+            .Pass
         }
     }
 }
@@ -411,13 +423,16 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                 } else if s.panel=="Formatting" {format_view(s,mut v,field,btn,primary,hint)
                 } else if s.panel=="Attach files" {
                     picker_view(s,mut v,btn,field,hint)
+                } else if s.panel=="New Gmail label" {new_label_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Gmail labels" {labels_view(s,mut v,hint,field)
+                } else if s.panel=="Move message" || s.panel=="Confirm move" {move_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Server actions" {
                     if s.remote is .Some(m) {
                         v.text_box("source",m.account,.Fill,.Hug,hint)
                         v.text_box("selected",clipped(m.subject,70),.Fill,.Hug,head)
                         v.text_box("warn","Apply a change on the server. Undo is available for reversible actions.",.Fill,.Hug,hint)
                         v.scroll("actions",ui.Box {w:.Fill,h:.Fill,gap:6.0}) { mut v =>
+                            if movable(m) {v.button_box("move","Move to folder…",.Fill,.Hug,field,.Folder(.Browse))}
                             for op in ["read","unread","star","unstar","archive","restore","trash","spam"] {
                                 if change_for(m,op).is_none() {continue}
                                 v.button_box(op,"Apply    ${op}",.Fill,.Hug,field,.Remote(op.clone()))
@@ -443,9 +458,11 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         v.button_box("settings","Accounts",.Fill,.Hug,field,.Act("Accounts"))
                         v.button_box("commands","Commands",.Fill,.Hug,field,.Act("Commands"))
                         v.button_box("calendar","BloodCal",.Fill,.Hug,field,.Calendar)
-                        for box in folders() { v.button_box(box,box,.Fill,.Hug,field,.Box(box.clone())) }
+                        if supports_folders(search_source(s)) {v.button_box("refresh-folders","Refresh folders",.Fill,.Hug,field,.RefreshFolders)}
+                        for box in mailbox_folders(s) { v.button_box(box,clipped(folder_title(s,box),18),.Fill,.Hug,field,.Box(box.clone())) }
                     }
                 } else if s.panel.starts_with("Connect ") {connect_view(s,mut v,field,primary,hint)
+                } else if s.panel=="About BloodMail" {about_view(s,mut v,btn,primary,hint)
                 } else if s.panel=="Mail defaults" {
                     let text=ink(mut v,p.text,14.0,false)
                     v.text_box("about","Use BloodMail for mailto links, Super Shift E for the inbox and Super Shift Alt E for a new message. This changes your MIME defaults and Omarchy bindings.",.Fill,.Hug,text)
@@ -487,6 +504,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         }
                         v.row("more",ui.Box {w:.Fill,gap:6.0}) {mut v =>
                             v.button_box("books","Contacts",.Fill,.Hug,btn,.Contacts(.OpenBooks))
+                            v.button_box("about","About",.Fill,.Hug,btn,.About(.Open))
                             v.button_box("defaults","Mail defaults",.Fill,.Hug,btn,.DefaultMail("status"))
                         }
                         v.text_box("account-status",s.notice,.Fill,.Hug,hint)

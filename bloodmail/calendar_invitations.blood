@@ -1,0 +1,70 @@
+namespace bloodmail
+
+fn calendar_google_account(source: str) -> Option<str> {
+    let parts=source.split(":")
+    if parts.len()!=5 || parts[0]!="google" || parts[1].is_empty() || parts[2].is_empty() || parts[3].is_empty() || parts[4].is_empty() {
+        return .None
+    }
+    let account=unsubscribe_unescape(parts[1])
+    let .Some(address)=account else {return .None}
+    if address.len()>254 || address.split("@").len()!=2 || address.starts_with("@") || address.ends_with("@") {return .None}
+    for i in 0..address.len() {if address.byte(i)<33 || address.byte(i)==127 {return .None}}
+    .Some(address.clone())
+}
+
+fn calendar_rsvp_current(event: MonthEvent) -> bool needs { std.sys.Process } {
+    if event.eventId!=0 || calendar_google_account(event.sourceId).is_none() {return false}
+    let result=calendar_call(["events","show",event.sourceId.clone()])
+    let .Some(raw)=result else {return false}
+    let current=try {std.json.decode<MonthEvent>(raw)?} catch { _ => return false }
+    std.json.encode(current)==std.json.encode(event)
+}
+
+fn calendar_destinations() -> Vec<CalendarChoice> needs { std.sys.Process } {
+    let out=Vec.new<CalendarChoice>()
+    out.push(CalendarChoice {id:"local",name:"Local",supports_events:true})
+    let result=calendar_call(["calendars"])
+    let .Some(raw)=result else {return out}
+    let choices=try {std.json.decode<Vec<CalendarChoice>>(raw)?} catch { _ => return out }
+    for choice in choices {
+        if choice.supports_events && (choice.id.starts_with("google:") || choice.id.starts_with("dav:calendar:")) {
+            let duplicate=false
+            for old in out {if old.id==choice.id {duplicate=true}}
+            if !duplicate {out.push(choice.clone())}
+        }
+    }
+    out
+}
+
+fn calendar_hex_text(raw: str) -> Option<str> {
+    if raw.len()%2!=0 || raw.len()>4096 {return .None}
+    let bytes=std.bytes.Bytes.new()
+    for i in 0..raw.len()/2 {
+        let .Some(a)=hex_digit(raw.byte(i*2)) else {return .None}
+        let .Some(b)=hex_digit(raw.byte(i*2+1)) else {return .None}
+        let c=a*16+b
+        if c<32 || c==127 {return .None}
+        bytes.push_byte(c)
+    }
+    try { .Some(bytes.to_str()?.clone()) } catch { _ => .None }
+}
+
+fn calendar_destination_label(choice: CalendarChoice) -> str {
+    let parts=choice.id.split(":")
+    if parts.len()==5 && parts[0]=="dav" && parts[1]=="calendar" {
+        if calendar_hex_text(parts[3]) is .Some(user) {return "${choice.name} · ${user}"}
+    }
+    choice.name.clone()
+}
+
+test "Google RSVP identifies the account and revision" {
+    assert calendar_google_account("google:reader%40example.test:primary:event:etag")==.Some("reader@example.test")
+    assert calendar_google_account("google:reader%0A%40example.test:primary:event:etag").is_none()
+    assert calendar_google_account("google:reader%40example.test:primary:event:").is_none()
+    assert calendar_google_account("dav:one:two:three:four").is_none()
+}
+
+test "CalDAV destination labels distinguish accounts" {
+    let choice=CalendarChoice {id:"dav:calendar:6162:616461:63616c",name:"Work",supports_events:true}
+    assert calendar_destination_label(choice)=="Work · ada"
+}

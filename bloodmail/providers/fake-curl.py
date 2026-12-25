@@ -154,6 +154,14 @@ elif "/in/messages?" in url:
             {"name":"List-Unsubscribe-Post", "value":"List-Unsubscribe=One-Click"}]
 elif "/child/messages?" in url:
     result = {"value":[]}
+    if (root / "folder-mode").exists():
+        result = {"value":[{"id":"project1","conversationId":"project-thread","subject":"Project",
+                            "body":{"contentType":"text","content":"Project body"},"isRead":True}]}
+        if (root / "folder-pages").exists():
+            if "$skiptoken=next" in url:
+                result["value"][0]["id"] = "project2"
+            else:
+                result["@odata.nextLink"] = url + "&$skiptoken=next"
     if (root / "sync-draft").exists():
         result["value"] = [json.loads((root / "graph-draft.json").read_text())]
 elif url.endswith("/me/sendMail") and method == "POST":

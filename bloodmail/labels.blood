@@ -22,18 +22,124 @@ fn start_labels(mut s: State) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.
     if !launch(mut s,"labels",m.account) {s.notice="Could not load labels."}
 }
 
+fn label_path(s:State) -> str {
+    let leaf=s.label_name.value.trim()
+    if leaf.is_empty() {return ""}
+    if s.label_parent.is_empty() {leaf.clone()} else {"${s.label_parent}/${leaf}"}
+}
+
+fn label_problem(s:State) -> str {
+    let leaf=s.label_name.value.trim()
+    if leaf.is_empty() {return "A label needs a name."}
+    if leaf.contains("/") {return "A name cannot contain /. Use New sublabel to nest."}
+    for i in 0..leaf.len() {
+        if leaf.byte(i)<32 || leaf.byte(i)==127 {return "Label names cannot contain control characters."}
+    }
+    let path=label_path(s)
+    if path.len()>225 || path.split("/").len()>32 {return "The full label name is too long."}
+    if s.label_parent.is_empty() {
+        for reserved in ["inbox","sent","draft","spam","trash","unread","starred","important","chat",
+            "category_personal","category_social","category_promotions","category_updates","category_forums"] {
+            if lower(leaf)==reserved {return "This name is reserved by Gmail."}
+        }
+    }
+    if !s.label_parent.is_empty() {
+        let found=false
+        for label in s.labels {if label.name==s.label_parent {found=true;break}}
+        if !found {return "The parent label is no longer available."}
+    }
+    for label in s.labels {if lower(label.name)==lower(path) {return "A label with this name already exists."}}
+    ""
+}
+
+fn label_sort_key(name:str) -> str {
+    let out=std.bytes.Bytes.new()
+    let text=lower(name)
+    for i in 0..text.len() {out.push_byte(if text.byte(i)==47 {1u8} else {text.byte(i)})}
+    try {out.to_str()?} catch { _ => text }
+}
+
+fn label_order(s:State) -> Vec<u64> {
+    let order=Vec.new<u64>()
+    for i in 0..s.labels.len() {order.push(i)}
+    order.sort_by(|a,b| std.text.cmp(label_sort_key(s.labels[a].name),label_sort_key(s.labels[b].name)))
+    order
+}
+
+fn label_indent(name:str) -> str {
+    let indent=""
+    for i in 0..name.len() {if name.byte(i)==47 {indent.push("  ")}}
+    indent
+}
+
+fn begin_label(mut s:State,parent:str) {
+    if !s.job.is_empty() || s.remote is .None {return}
+    if !parent.is_empty() {
+        let found=false
+        for label in s.labels {if label.name==parent {found=true;break}}
+        if !found {s.notice="The parent label is no longer available.";return}
+    }
+    s.label_parent=parent.clone()
+    s.label_name=ui.TextField {}
+    s.notice=""
+    s.panel="New Gmail label"
+}
+
+fn save_label(mut s:State) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    if !s.job.is_empty() {return}
+    let .Some(m)=s.remote else {return}
+    let problem=label_problem(s)
+    if !problem.is_empty() {s.notice=problem;return}
+    if !launch(mut s,"create-label",m.account) {s.notice="Could not start label creation."}
+}
+
+fn new_label_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    v.text_box("parent",if s.label_parent.is_empty() {"Top-level Gmail label"} else {"Under    ${s.label_parent}"},.Fill,.Hug,hint)
+    v.text_field("label-name","Label name",s.label_name,ui.FieldSpec {style:field},{move c => Msg.LabelEdit(move c)})
+    let problem=label_problem(s)
+    if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
+    else if !problem.is_empty() && !s.label_name.value.trim().is_empty() {v.text_box("problem",problem,.Fill,.Hug,hint)}
+    if !problem.is_empty() || !s.job.is_empty() {
+        v.text_box("path",if label_path(s).is_empty() {"Enter a name to create this label."} else {label_path(s)},.Fill,.Hug,hint)
+    } else {v.text_box("path","Create ${label_path(s)}",.Fill,.Hug,hint)}
+    if s.job.is_empty() {
+        v.button_box("save","Create label",.Fill,.Hug,primary,.LabelSave)
+        v.button_box("cancel","Cancel",.Fill,.Hug,field,.LabelCancel)
+    } else {v.text_box("busy","Creating label…",.Fill,.Hug,hint)}
+}
+
 fn labels_view(s: State,mut v: ui.View<Msg>,hint:ui.StyleId,btn:ui.StyleId) {
     let .Some(m)=s.remote else {return}
     v.text_box("message",clipped(m.subject,64),.Fill,.Hug,hint)
-    v.text_box("info","Apply a change to this message in Gmail.",.Fill,.Hug,hint)
+    v.text_box("info","Apply a label or create one in Gmail.",.Fill,.Hug,hint)
+    v.button_box("new","New label…",.Fill,.Hug,btn,.LabelNew(""))
+    let order=label_order(s)
     v.scroll("labels",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
-        for i in 0..s.labels.len() {
+        for i in order {
             let label=s.labels[i]
             let verb=if m.labelIds.contains(label.id) {"Remove"} else {"Add"}
-            v.button_box("label-${i}","${verb}    ${label.name}",.Fill,.Hug,btn,.Label(i))
+            v.button_box("label-${i}","${label_indent(label.name)}${verb}    ${label.name}",.Fill,.Hug,btn,.Label(i))
+            v.button_box("child-${i}","New sublabel under ${label.name}…",.Fill,.Hug,btn,.LabelNew(label.name.clone()))
         }
     }
     v.text_box("status",s.notice,.Fill,.Hug,hint)
+}
+
+fn finish_create_label(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
+    s.notice="Label creation was not confirmed. Refresh labels before retrying."
+    if !ok {return}
+    let label=try {
+        let data=std.sys.Fs.read_regular_bounded_nofollow(path,262144)?
+        std.json.decode<GmailLabel>(data.to_str()?)?
+    } catch { _ => return }
+    if !label.id.starts_with("Label_") || label.name!=label_path(s) {return}
+    if s.remote is .Some(m) && m.account==s.job_account {
+        let found=false
+        for current in s.labels {if current.id==label.id {found=true;break}}
+        if !found {s.labels.push(label.clone())}
+        if s.panel=="New Gmail label" {s.panel="Gmail labels"}
+        s.notice="Created ${label.name}"
+    }
 }
 
 fn finish_labels(mut s: State, ready:str, ok:bool) needs {std.sys.Fs} {
@@ -69,4 +175,26 @@ fn search_source(s:State) -> str {
     if can_send(s.account) {return s.account.clone()}
     if s.account.is_empty() && s.accounts.len()==1 && can_send(s.accounts[0]) {return s.accounts[0].clone()}
     ""
+}
+
+test "Gmail label browser orders nested labels and validates names" {
+    let state=State {theme:dark_palette(),path:"",mail:Mailbox {},label_parent:"Work",
+        label_name:ui.TextField {value:"客户"},labels:[
+            GmailLabel {id:"Label_3",name:"Work/2026"},
+            GmailLabel {id:"Label_2",name:"Work"},
+            GmailLabel {id:"Label_1",name:"Archive"},
+            GmailLabel {id:"Label_4",name:"Work/2026/Q1"}]}
+    assert label_path(state)=="Work/客户"
+    assert label_problem(state)==""
+    let order=label_order(state)
+    assert order.len()==4 && order[0]==2 && order[1]==1 && order[2]==0 && order[3]==3
+    state.label_name.set("2026")
+    assert !label_problem(state).is_empty()
+    state.label_name.set("A/B")
+    assert !label_problem(state).is_empty()
+    state.label_name=ui.TextField {value:"A\nB"}
+    assert !label_problem(state).is_empty()
+    state.label_parent=""
+    state.label_name.set("INBOX")
+    assert !label_problem(state).is_empty()
 }

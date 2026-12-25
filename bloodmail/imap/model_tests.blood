@@ -37,6 +37,21 @@ test "Message identities retain colons in folder names" {
     assert remote_id("0.7:Inbox").is_none()
 }
 
+test "Duplicate IMAP roles retain distinct folder keys and copy IDs require matching source" {
+    let boxes = Vec.new<Mailbox>()
+    boxes.push(Mailbox {name:"Archive A",role:"archive",delimiter:"/"})
+    boxes.push(Mailbox {name:"Archive B",role:"archive",delimiter:"/"})
+    assert mailbox_folder(boxes[0],boxes)=="IMAP folder Archive A"
+    assert mailbox_folder(boxes[1],boxes)=="IMAP folder Archive B"
+    let .Some(source)=remote_id("42.7:Inbox") else {assert false;return}
+    let lines = Vec.new<str>()
+    lines.push("B001 OK [COPYUID 55 7 99] moved")
+    assert copied_id(lines,source,"Archive")=="55.99:Archive"
+    let wrong = Vec.new<str>()
+    wrong.push("B001 OK [COPYUID 55 8 99] moved")
+    assert copied_id(wrong,source,"Archive")==""
+}
+
 test "Calendar invitations unfold descriptions and ignore alarms" {
     let events = Vec.new<Invitation>()
     let data = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:abc\r\nSUMMARY:Lunch\r\nDTSTART;TZID=Europe/London:20261225T120000\r\nDESCRIPTION:First\\nSecond\r\n continued\r\nBEGIN:VALARM\r\nDESCRIPTION:Alarm\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"

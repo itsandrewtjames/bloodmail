@@ -1,0 +1,125 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct FolderIndex {account:str, boxes:Vec<ProviderMailbox>}
+
+fn supports_folders(account:str) -> bool {
+    account=="graph" || account=="jmap" || account=="hey" || account=="imap" || account=="outlook"
+}
+
+fn provider_folder(s:State,account:str,folder:str) -> str {
+    for index in s.mail.indexes {
+        if index.account!=account {continue}
+        for box in index.boxes {if box.folder==folder {return box.id.clone()}}
+    }
+    ""
+}
+
+fn request_folders(mut s:State) needs {std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Fs} {
+    let source=search_source(s)
+    if !supports_folders(source) {return}
+    if !launch(mut s,"folders",source) {s.notice="Check the connection or wait for the current task."}
+}
+
+fn update_folders(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
+    if s.job_account=="hey" {update_hey_labels(mut s,ok,path);return}
+    s.notice="Could not refresh folders."
+    if !ok || !supports_folders(s.job_account) {return}
+    let decoded=try {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,4194304)?
+        std.json.decode<ProviderMailboxes>(raw.to_str()?)?
+    } catch {_ => return}
+    if decoded.mailboxes.is_empty() {return}
+    let seen=Set.new<str>()
+    for box in decoded.mailboxes {
+        if box.id.is_empty() || box.id.len()>4096 || box.folder.is_empty() || !seen.insert(box.folder.clone()) || box.name.trim().is_empty() {return}
+    }
+    let before=s.mail.clone()
+    let indexes=Vec.new<FolderIndex>()
+    for index in before.indexes {if index.account!=s.job_account {indexes.push(index.clone())}}
+    indexes.push(FolderIndex {account:s.job_account.clone(),boxes:decoded.mailboxes.clone()})
+    s.mail.indexes=move indexes
+    if !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
+    if persist(mut s,before) {s.notice="Updated folders.";s.undo=.None}
+}
+
+fn mailbox_folders(s:State) -> Vec<str> {
+    let source=search_source(s)
+    if source!="hey" {
+        for index in s.mail.indexes {
+            if index.account!=source {continue}
+            let names:Vec<str> = ["Inbox","Unread","Starred","Snoozed","Drafts"]
+            for box in index.boxes {if !names.contains(box.folder) {names.push(box.folder.clone())}}
+            names.push("All mail")
+            return names
+        }
+        return folders()
+    }
+    let boxes=["Inbox","Bubble","Later","Aside","Feed","Trail","Drafts","Trash","Unread","Snoozed","All mail"]
+    for label in s.mail.heyLabels {boxes.push(label.folder.clone())}
+    boxes
+}
+
+fn folder_title(s:State,box:str) -> str {
+    let source=search_source(s)
+    if source!="hey" {
+        for index in s.mail.indexes {
+            if index.account!=source {continue}
+            for item in index.boxes {if item.folder==box {return item.name.clone()}}
+        }
+        return box.clone()
+    }
+    match box {
+        "Inbox" => "Imbox"
+        "Bubble" => "New for you"
+        "Later" => "Reply Later"
+        "Aside" => "Set Aside"
+        "Trail" => "Paper Trail"
+        _ => {
+            for label in s.mail.heyLabels {if label.folder==box {return label.name.clone()}}
+            box.clone()
+        }
+    }
+}
+
+fn update_hey_labels(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
+    s.notice="Could not refresh HEY labels."
+    if !ok {return}
+    let decoded=try {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,2097152)?
+        std.json.decode<ProviderMailboxes>(raw.to_str()?)?
+    } catch {_ => return}
+    let labels=Vec.new<ProviderMailbox>()
+    let seen=Set.new<str>()
+    for box in decoded.mailboxes {
+        if box.kind!="label" {continue}
+        if box.id.is_empty() || hey_label_box_id(box.folder)!=box.id || !seen.insert(box.id.clone()) || box.name.trim().is_empty() {return}
+        labels.push(box.clone())
+    }
+    let before=s.mail.clone()
+    s.mail.heyLabels=move labels
+    if !hey_label_box_id(s.folder).is_empty() && !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
+    if persist(mut s,before) {s.notice="Updated HEY labels.";s.undo=.None}
+}
+
+fn merge_hey_labels(mut row:Letter,prior:Letter) {
+    if row.account!="hey" {return}
+    row.labelIds=prior.labelIds.clone()
+    let label=hey_label_box_id(row.folder)
+    if !label.is_empty() {
+        if !row.labelIds.contains(label) {row.labelIds.push(label.clone())}
+        row.folder=prior.folder.clone()
+        row.unread=prior.unread
+    }
+}
+
+test "HEY labels preserve mailbox identity and coexist with a refreshed Imbox" {
+    let a=Letter {id:"12:34",account:"hey",sender:"Sam",subject:"A",body:"hello"}
+    let b=Letter {folder:"HEY label 12",..a.clone()}
+    let first=merge_mail(Mailbox {messages:[a.clone()]},Mailbox {messages:[b]})
+    let second=merge_mail(first,Mailbox {messages:[a]})
+    assert second.messages.len()==1
+    assert folder_match(second.messages[0],"Inbox")
+    assert folder_match(second.messages[0],"HEY label 12")
+    assert !folder_match(second.messages[0],"HEY label 13")
+}

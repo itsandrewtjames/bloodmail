@@ -1,0 +1,385 @@
+namespace mailcli
+
+@derive(std.Json)
+struct Message {
+    id:str, sender:str, subject:str, body:str, account:str="Local", folder:str="Inbox",
+    thread:str="", date:str="", unread:bool=true, starred:bool=false, recipient:str="", cc:str=""
+}
+
+@derive(std.Json)
+struct Cache { messages:Vec<Message> }
+
+struct Snapshot { cache:Cache, stamp:str }
+
+@derive(std.Json)
+struct Address { name:str, email:str, display:str }
+
+@derive(std.Json)
+struct Summary {
+    id:str, threadId:str, subject:str, snippet:str, from:Address, date:str, time:str, fullTime:str,
+    unread:bool, starred:bool
+}
+
+@derive(std.Json)
+struct Page {
+    accountId:str, mailbox:str, messages:Vec<Summary>, nextPageToken:str, estimate:u64, source:str="cache"
+}
+
+@derive(std.Json)
+struct TextBody { text:str }
+
+@derive(std.Json)
+struct Content { body:TextBody, attachments:Vec<str> = [], attachmentsAvailable:bool=false }
+
+@derive(std.Json)
+struct ReadMessage { id:str, summary:Summary, nativeContent:Content }
+
+@derive(std.Json)
+struct ReadResult { accountId:str, message:ReadMessage, source:str="cache" }
+
+@derive(std.Json)
+struct Account { id:str, email:str, provider:str, label:str="", pending:bool=false }
+
+@derive(std.Json)
+struct Accounts { accounts:Vec<Account>, activeId:Option<str> = .None, source:str="cache" }
+
+@derive(std.Json)
+struct Mailbox { id:str, title:str }
+
+@derive(std.Json)
+struct Info { name:str="bloodmail-cli", version:str="0.1.0", mode:str="cache", readOnly:bool=true }
+
+@derive(std.Json)
+struct Version { version:str="0.1.0" }
+
+@derive(std.Json)
+struct Provider { id:str, name:str }
+
+struct Options {
+    command:str="", positional:Vec<str> = [], account:str="", mailbox:str="inbox", query:str="",
+    limit:u64=25, token:str="", cache:str="", json:bool=false, help:bool=false, version:bool=false
+}
+
+fn lower(s:str) -> str {
+    let out=std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        out.push_byte(if c>=65 && c<=90 {c+32} else {c})
+    }
+    try {out.to_str()?} catch { _ => "" }
+}
+
+fn safe_arg(s:str,limit:u64) -> bool {
+    if s.len()>limit {return false}
+    for i in 0..s.len() {if s.byte(i)<32 || s.byte(i)==127 {return false}}
+    true
+}
+
+fn parse(args:Vec<str>) -> Option<Options> {
+    let o=Options {}
+    let i=0u64
+    while i<args.len() {
+        let arg=args[i]
+        if arg=="--json" {o.json=true}
+        else if arg=="--help" || arg=="-h" {o.help=true}
+        else if arg=="--version" || arg=="-V" {o.version=true}
+        else if arg=="--account" || arg=="--mailbox" || arg=="--query" || arg=="--limit" || arg=="--page-token" || arg=="--cache" {
+            i+=1
+            if i>=args.len() || args[i].starts_with("--") {return .None}
+            let value=args[i]
+            if arg=="--account" {if !safe_arg(value,8192) {return .None};o.account=value.clone()}
+            else if arg=="--mailbox" {o.mailbox=value.clone()}
+            else if arg=="--query" {if !safe_arg(value,32768) {return .None};o.query=value.clone()}
+            else if arg=="--limit" {
+                let n=try {std.num.parse_u64(value)?} catch { _ => return .None }
+                if n<1 || n>100 {return .None}
+                o.limit=n
+            }
+            else if arg=="--page-token" {if !safe_arg(value,128) {return .None};o.token=value.clone()}
+            else {if !value.starts_with("/") || !safe_arg(value,4096) {return .None};o.cache=value.clone()}
+        }
+        else if arg.starts_with("-") {return .None}
+        else if o.command.is_empty() {o.command=arg.clone()}
+        else {if !safe_arg(arg,32768) {return .None};o.positional.push(arg.clone())}
+        i+=1
+    }
+    .Some(o)
+}
+
+fn default_cache() -> Option<str> needs {std.sys.Env} {
+    if std.sys.Env.var("BLOODMAIL_DIR") is .Some(dir) {
+        if dir.starts_with("/") {return .Some(std.path.join(dir,"mail.json"))}
+        return .None
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(dir) {
+        if dir.starts_with("/") {return .Some(std.path.join(dir,"bloodmail/mail.json"))}
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home.starts_with("/") {return .Some(std.path.join(home,".local/share/bloodmail/mail.json"))}
+    }
+    .None
+}
+
+fn digest(bytes:[u8]) -> str {
+    let hash=std.crypto.sha256(bytes)
+    let digits="0123456789abcdef"
+    let out=""
+    for i in 0..hash.len() {
+        let n=hash[i].to_u64()
+        out.push(digits[n/16..n/16+1])
+        out.push(digits[n%16..n%16+1])
+    }
+    out
+}
+
+fn snapshot(path:str) -> Option<Snapshot> needs {std.sys.Fs} {
+    let lock_path="${path}.lock"
+    let exists=try {std.sys.Fs.exists(path)?} catch { _ => return .None }
+    let lock_exists=try {std.sys.Fs.exists(lock_path)?} catch { _ => return .None }
+    if !exists && !lock_exists {return .Some(Snapshot {cache:Cache {messages:[]},stamp:"empty"})}
+    let fd=try {std.sys.Fs.open(lock_path,.ReadNonBlockNoFollow)?} catch { _ => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked=try {std.sys.Fs.lock(fd,.SharedNonBlocking)?;true} catch { _ => false }
+    if !locked {return .None}
+    let present=try {std.sys.Fs.exists(path)?} catch { _ => return .None }
+    if !present {return .Some(Snapshot {cache:Cache {messages:[]},stamp:"empty"})}
+    let data=try {std.sys.Fs.read_regular_bounded_nofollow(path,67108864)?} catch { _ => return .None }
+    let cache=try {std.json.decode<Cache>(data.to_str()?)?} catch { _ => return .None }
+    .Some(Snapshot {cache,stamp:digest(data.view_of())})
+}
+
+fn mailbox_valid(name:str) -> bool {
+    for item in ["inbox","unread","starred","sent","drafts","archive","spam","trash"] {
+        if name==item {return true}
+    }
+    false
+}
+
+fn folder_matches(m:Message,box:str) -> bool {
+    if box=="unread" {return m.unread && m.folder=="Inbox"}
+    if box=="starred" {return m.starred && m.folder!="Trash"}
+    lower(m.folder)==box
+}
+
+fn matches(m:Message,query:str) -> bool {
+    if query.is_empty() {return true}
+    for word in lower(query).split(" ") {
+        if word.is_empty() {continue}
+        if word=="is:starred" {if !m.starred {return false}}
+        else if word=="is:unread" {if !m.unread {return false}}
+        else if word=="is:read" {if m.unread {return false}}
+        else if word.starts_with("subject:") {if !lower(m.subject).contains(word[8..]) {return false}}
+        else if word.starts_with("from:") {if !lower(m.sender).contains(word[5..]) {return false}}
+        else if word.starts_with("to:") {
+            if !lower(m.recipient).contains(word[3..]) && !lower(m.cc).contains(word[3..]) {return false}
+        }
+        else if word.starts_with("in:") {if lower(m.folder)!=word[3..] {return false}}
+        else if !lower(m.subject).contains(word) && !lower(m.sender).contains(word) &&
+            !lower(m.body).contains(word) && !lower(m.recipient).contains(word) {return false}
+    }
+    true
+}
+
+fn account_rows(cache:Cache) -> Vec<Account> {
+    let rows=Vec.new<Account>()
+    let seen=Set.new<str>()
+    for m in cache.messages {
+        if m.account.is_empty() || !safe_arg(m.account,8192) || !seen.insert(m.account.clone()) {continue}
+        let id=m.account.clone()
+        let provider=if id.starts_with("gmail:") {"gmail"} else if id=="imap" || id=="jmap" || id=="outlook" ||
+            id=="graph" || id=="hey" {"${id}"} else {"local"}
+        let email=if id.starts_with("gmail:") {id[6..].clone()} else {""}
+        rows.push(Account {id,email,provider})
+    }
+    rows.sort_by(|a,b| std.text.cmp(a.id,b.id))
+    rows
+}
+
+fn resolve_account(cache:Cache,requested:str) -> Option<str> {
+    let accounts=account_rows(cache)
+    if requested.is_empty() {
+        if accounts.len()==1 {return .Some(accounts[0].id.clone())}
+        return .None
+    }
+    for account in accounts {
+        if account.id==requested || (!account.email.is_empty() && lower(account.email)==lower(requested)) {
+            return .Some(account.id.clone())
+        }
+    }
+    .None
+}
+
+fn address(raw:str) -> Address {
+    let parts=raw.split("<")
+    let name=if parts.len()==2 {parts[0].trim().clone()} else {""}
+    let email=if parts.len()==2 && parts[1].ends_with(">") {
+        parts[1][0..parts[1].len()-1].trim().clone()
+    } else if parts.len()==1 && raw.contains("@") {raw.trim().clone()} else {""}
+    Address {name,email,display:raw.clone()}
+}
+
+fn summary(m:Message) -> Summary {
+    let text=m.body.trim()
+    let snippet=if text.len()>160 {text[0..text.floor_char_boundary(160)].clone()} else {text.clone()}
+    Summary {id:m.id.clone(),threadId:m.thread.clone(),subject:m.subject.clone(),snippet,
+        from:address(m.sender),date:m.date.clone(),time:m.date.clone(),fullTime:m.date.clone(),
+        unread:m.unread,starred:m.starred}
+}
+
+fn page_token(stamp:str,account:str,box:str,query:str,offset:u64) -> str {
+    let key="${stamp.len()}:${stamp}${account.len()}:${account}${box.len()}:${box}${query.len()}:${query}${offset}"
+    "${offset}.${digest(std.bytes.of_str(key))}"
+}
+
+fn list_page(snap:Snapshot,account:str,o:Options) -> Option<Page> {
+    let indices=Vec.new<u64>()
+    for i in 0..snap.cache.messages.len() {
+        let m=snap.cache.messages[i]
+        if m.account!=account {continue}
+        if o.query.is_empty() {
+            if !folder_matches(m,o.mailbox) {continue}
+        } else {
+            if (m.folder=="Spam" || m.folder=="Trash") && !lower(o.query).contains("in:") &&
+                lower(m.folder)!=o.mailbox {continue}
+            if !matches(m,o.query) {continue}
+        }
+        indices.push(i)
+    }
+    indices.sort_by(|a,b| std.text.cmp(snap.cache.messages[b].date,snap.cache.messages[a].date))
+    let offset=0u64
+    if !o.token.is_empty() {
+        let parts=o.token.split(".")
+        if parts.len()!=2 {return .None}
+        offset=try {std.num.parse_u64(parts[0])?} catch { _ => return .None }
+        if offset>indices.len() || page_token(snap.stamp,account,o.mailbox,o.query,offset)!=o.token {return .None}
+    }
+    let messages=Vec.new<Summary>()
+    let end=if offset+o.limit<indices.len() {offset+o.limit} else {indices.len()}
+    for i in offset..end {messages.push(summary(snap.cache.messages[indices[i]]))}
+    let next=if end<indices.len() {page_token(snap.stamp,account,o.mailbox,o.query,end)} else {""}
+    .Some(Page {accountId:account.clone(),mailbox:o.mailbox.clone(),messages,nextPageToken:next,estimate:indices.len()})
+}
+
+fn read_message(snap:Snapshot,account:str,id:str) -> Option<ReadResult> {
+    let found:Option<Message> = .None
+    for m in snap.cache.messages {
+        if m.account==account && m.id==id {
+            if found.is_some() {return .None}
+            found=.Some(m.clone())
+        }
+    }
+    let .Some(m)=found else {return .None}
+    .Some(ReadResult {accountId:account.clone(),message:ReadMessage {id:m.id.clone(),summary:summary(m),
+        nativeContent:Content {body:TextBody {text:m.body.clone()}}}})
+}
+
+fn mailboxes() -> Vec<Mailbox> {
+    [Mailbox {id:"inbox",title:"Inbox"},Mailbox {id:"unread",title:"Unread"},
+     Mailbox {id:"starred",title:"Starred"},Mailbox {id:"sent",title:"Sent"},
+     Mailbox {id:"drafts",title:"Drafts"},Mailbox {id:"archive",title:"Archive"},
+     Mailbox {id:"spam",title:"Spam"},Mailbox {id:"trash",title:"Trash"}]
+}
+
+fn providers() -> Vec<Provider> {
+    [Provider {id:"gmail",name:"Gmail"},Provider {id:"outlook",name:"Outlook"},
+     Provider {id:"m365",name:"Microsoft 365"},Provider {id:"hey",name:"HEY"},
+     Provider {id:"jmap",name:"JMAP"},Provider {id:"imap",name:"IMAP"}]
+}
+
+fn printable(s:str) -> str {
+    let out=std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        out.push_byte(if c<32 || c==127 {32u8} else {c})
+    }
+    try {out.to_str()?} catch { _ => "" }
+}
+
+fn printable_body(s:str) -> str {
+    let out=std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        out.push_byte(if (c<32 && c!=10 && c!=9) || c==127 {32u8} else {c})
+    }
+    try {out.to_str()?} catch { _ => "" }
+}
+
+fn emit(s:str) -> bool needs {std.sys.Stdio} {
+    try {std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))?;true} catch { _ => false }
+}
+
+fn cli_error(json:bool,code:str) -> u8 needs {std.sys.Stdio} {
+    if json {let _=emit("{\"ok\":false,\"error\":{\"code\":\"${code}\"}}")}
+    else {std.sys.Stdio.eprintln("bloodmail cli: ${code}")}
+    1
+}
+
+fn help_text() -> str {
+    "BloodMail cached mail CLI\n\nCommands\n  info | version                 Show CLI information\n  providers list                 List supported mail providers\n  accounts list                  List accounts found in the cache\n  mailboxes list                 List system mailboxes\n  list [--query TEXT]            List cached messages\n  search TEXT                    Search cached messages\n  read ID | show ID              Read a cached message without changing it\n\nOptions\n  --account ID                   Select a cached account\n  --mailbox NAME                 inbox, unread, starred, sent, drafts, archive, spam, trash\n  --limit N                      Page size, 1 to 100 (default 25)\n  --page-token TOKEN             Continue a previous page\n  --cache PATH                   Absolute path to a mailbox cache\n  --json                         Print JSON\n  --help                         Show help\n  --version                      Show version\n\nReads use the local cache only. Close BloodMail if the cache is busy."
+}
+
+fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio} {
+    if o.version || (o.command=="version" && o.positional.is_empty()) {
+        return if emit(if o.json {std.json.encode(Version {})} else {"bloodmail-cli 0.1.0"}) {0} else {1}
+    }
+    if o.help || o.command.is_empty() {return if emit(help_text()) {0} else {1}}
+    if o.command=="info" && o.positional.is_empty() {
+        return if emit(if o.json {std.json.encode(Info {})} else {"BloodMail CLI 0.1.0 (read-only local cache)"}) {0} else {1}
+    }
+    if o.command=="providers" && o.positional.len()==1 && o.positional[0]=="list" {
+        if o.json {return if emit(std.json.encode(providers())) {0} else {1}}
+        for provider in providers() {let _=emit("${provider.id}\t${provider.name}")}
+        return 0
+    }
+    if o.command=="mailboxes" && o.positional.len()==1 && o.positional[0]=="list" {
+        if o.json {return if emit(std.json.encode(mailboxes())) {0} else {1}}
+        for box in mailboxes() {let _=emit("${box.id}\t${box.title}")}
+        return 0
+    }
+    let account_list=o.command=="accounts" && o.positional.len()==1 && o.positional[0]=="list"
+    let listing=o.command=="list" && o.positional.is_empty()
+    let searching=o.command=="search" && !o.positional.is_empty()
+    let reading=(o.command=="read" || o.command=="show") && o.positional.len()==1
+    if !account_list && !listing && !searching && !reading {return cli_error(o.json,"unknown_or_read_only_command")}
+    if !mailbox_valid(o.mailbox) {return cli_error(o.json,"mail_mailbox_unknown")}
+    if searching {
+        o.query=std.text.join(o.positional," ")
+        if o.query.trim().is_empty() {return cli_error(o.json,"mail_query_invalid")}
+    }
+    if o.query.len()>32768 {return cli_error(o.json,"mail_query_invalid")}
+    let path:Option<str>=if o.cache.is_empty() {default_cache()} else {.Some(o.cache.clone())}
+    let .Some(path)=path else {return cli_error(o.json,"cache_path_unavailable")}
+    let .Some(snap)=snapshot(path) else {return cli_error(o.json,"cache_busy_or_unavailable")}
+    if account_list {
+        let rows=account_rows(snap.cache)
+        if o.json {return if emit(std.json.encode(Accounts {accounts:rows})) {0} else {1}}
+        for row in rows {let _=emit("${printable(row.id)}\t${printable(row.provider)}")}
+        return 0
+    }
+    let .Some(account)=resolve_account(snap.cache,o.account) else {return cli_error(o.json,"account_missing_or_ambiguous")}
+    if reading {
+        let .Some(result)=read_message(snap,account,o.positional[0]) else {return cli_error(o.json,"message_missing_or_ambiguous")}
+        if o.json {return if emit(std.json.encode(result)) {0} else {1}}
+        let m=result.message
+        let _=emit("From: ${printable(m.summary.from.display)}")
+        let _=emit("Subject: ${printable(m.summary.subject)}")
+        let _=emit("Date: ${printable(m.summary.date)}")
+        let _=emit("")
+        return if emit(printable_body(m.nativeContent.body.text)) {0} else {1}
+    }
+    let .Some(page)=list_page(snap,account,o) else {return cli_error(o.json,"page_token_invalid_or_stale")}
+    if o.json {return if emit(std.json.encode(page)) {0} else {1}}
+    for m in page.messages {let _=emit("${printable(m.id)}\t${printable(m.from.display)}\t${printable(m.subject)}")}
+    if !page.nextPageToken.is_empty() {let _=emit("Next page: ${page.nextPageToken}")}
+    0
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        let json=false
+        for arg in args {if arg=="--json" {json=true}}
+        let .Some(options)=parse(args) else {return cli_error(json,"invalid_arguments")}
+        run(mut options)
+    }
+}

@@ -67,8 +67,12 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
                              {"id": "junk", "name": "Junk", "role": "junk"},
                              {"id": "dr", "name": "Drafts", "role": "drafts"},
                              {"id": "se", "name": "Sent", "role": "sent"}]}
+            if getattr(self.server, "folder_mode", False):
+                data["list"].append({"id":"project", "name":"Projects"})
         elif method == "Email/query":
-            if getattr(self.server, "search_pages", False) and "filter" in args:
+            if getattr(self.server, "folder_mode", False) and args.get("filter", {}).get("inMailbox") == "project":
+                data = {"ids":["m1"] if args["position"] == 0 else [], "queryState":"folder-state"}
+            elif getattr(self.server, "search_pages", False) and "filter" in args:
                 pos = args["position"]
                 data = {"ids":["m1"] if pos == 0 else ["m2"] if pos == 1 else [],
                         "queryState":"state2" if getattr(self.server, "search_change", False) and pos else "state1"}
@@ -126,6 +130,10 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
                  "subject": None, "receivedAt": "2026-01-02T12:00:00Z",
                  "textBody": [], "bodyValues": {}},
             ], "notFound": []}
+            if getattr(self.server, "folder_mode", False):
+                data["list"] = [row for row in data["list"] if row["id"] in args["ids"]]
+                for row in data["list"]:
+                    if row["id"] == "m1": row["mailboxIds"]["project"] = True
             if getattr(self.server, "unsubscribe", False):
                 data["list"][0].update({"header:List-Unsubscribe:asRaw":" <https://news.example.org/leave>",
                                         "header:List-Unsubscribe-Post:asRaw":" List-Unsubscribe=One-Click"})
@@ -372,6 +380,23 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 ]})
                 self.assertTrue(all(call[1] == "Bearer synthetic-token" for call in server.calls))
                 self.assertTrue(any(call[0] == "/api" for call in server.calls))
+                server.folder_mode = True
+                result = self.run_cli(["jmap", "mailboxes"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["mailboxes"][-1],
+                                 {"id":"project", "name":"Projects", "folder":"JMAP folder project", "kind":"folder"})
+                server.calls.clear()
+                result = self.run_cli(["jmap", "sync-box", "project"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([(m["id"],m["folder"]) for m in json.loads(result.stdout)["messages"]],
+                                 [("m1", "JMAP folder project")])
+                queries = [c[2]["methodCalls"][0][1] for c in server.calls if len(c) == 3 and c[2]["methodCalls"][0][0] == "Email/query"]
+                self.assertEqual([q["position"] for q in queries], [0, 1])
+                self.assertTrue(all(q["filter"] == {"inMailbox":"project"} for q in queries))
+                server.calls.clear()
+                self.assertNotEqual(self.run_cli(["jmap", "sync-box", "missing"], env).returncode, 0)
+                self.assertFalse(any(len(c) == 3 and c[2]["methodCalls"][0][0] == "Email/query" for c in server.calls))
+                server.folder_mode = False
                 server.localized = True
                 result = self.run_cli(["jmap", "sync"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -725,6 +750,43 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertEqual(result.returncode, 6)
             self.assertEqual(len(calls_path.read_text().splitlines()), 1)
 
+    def test_hey_mailboxes_and_folder_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            hey = root / "hey"
+            hey.write_text(FAKE_HEY)
+            hey.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+            result = self.run_cli(["hey", "mailboxes"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            boxes = json.loads(result.stdout)["mailboxes"]
+            self.assertEqual([b["folder"] for b in boxes[:8]],
+                             ["Inbox", "Feed", "Aside", "Later", "Trail", "Bubble", "Trash", "Drafts"])
+            self.assertEqual(boxes[-1], {"id":"label:72", "name":"Inbox", "folder":"HEY label 72", "kind":"label"})
+            for box, folder, message_id in [("imbox", "Inbox", "12:34"),
+                                             ("label:71", "HEY label 71", "12:34"),
+                                             ("trash", "Trash", "13:35"),
+                                             ("drafts", "Drafts", "draft:81")]:
+                result = self.run_cli(["hey", "sync-box", box], env)
+                self.assertEqual(result.returncode, 0, (box, result.stderr))
+                message = json.loads(result.stdout)["messages"][0]
+                self.assertEqual((message["folder"], message["id"]), (folder, message_id))
+                if box == "drafts":
+                    self.assertEqual((message["body"], message["recipient"], message["cc"], message["bcc"]),
+                                     ("Draft body", "to@example.org", "cc@example.org", "bcc@example.org"))
+                    self.assertTrue(message["draftUnsafe"])
+                    self.assertNotIn("draftId", message)
+            calls_path = root / "hey-calls.jsonl"
+            calls = [json.loads(line)["args"] for line in calls_path.read_text().splitlines()]
+            self.assertIn(["labels", "--json", "--all"], calls)
+            self.assertIn(["label", "71", "--json"], calls)
+            self.assertIn(["search", "--in", "trash", "--json", "--page", "2"], calls)
+            self.assertIn(["draft", "show", "81", "--json"], calls)
+            calls_path.unlink()
+            for invalid in ["--help", "label:--help", "label:71;echo", "archive", "label:"]:
+                self.assertNotEqual(self.run_cli(["hey", "sync-box", invalid], env).returncode, 0)
+            self.assertFalse(calls_path.exists())
+
     def test_graph_drafts_preserve_revision_and_send_reviewed_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -781,6 +843,33 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertEqual(result.returncode, 2)
             self.assertFalse(calls.exists())
 
+    def test_graph_mailboxes_and_folder_scoped_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            curl = root / "curl"
+            curl.write_text(FAKE_CURL)
+            curl.chmod(0o755)
+            (root / "folder-mode").touch()
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_GRAPH_TOKEN="synthetic-token")
+            result = self.run_cli(["graph", "mailboxes"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["mailboxes"][-1],
+                             {"id":"child", "name":"Projects", "folder":"Graph folder child", "kind":"folder"})
+            (root / "folder-pages").touch()
+            calls = root / "calls.jsonl"
+            calls.unlink()
+            result = self.run_cli(["graph", "sync-box", "child"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([(m["id"],m["folder"]) for m in json.loads(result.stdout)["messages"]],
+                             [("project1", "Graph folder child"), ("project2", "Graph folder child")])
+            urls = [json.loads(line)["url"] for line in calls.read_text().splitlines()]
+            self.assertTrue(any("/child/messages?" in url for url in urls))
+            self.assertFalse(any("/in/messages?" in url for url in urls))
+            calls.unlink()
+            self.assertNotEqual(self.run_cli(["graph", "sync-box", "missing"], env).returncode, 0)
+            urls = [json.loads(line)["url"] for line in calls.read_text().splitlines()]
+            self.assertFalse(any("/messages?" in url for url in urls))
+
     def test_graph_search_follows_safe_pages_and_excludes_trash_and_junk(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -791,7 +880,7 @@ print("302" if (root / "redirect").exists() else "204", end="")
             result = self.run_cli(["graph", "search", 'invoice" OR from:evil*'], env)
             self.assertEqual(result.returncode, 0, result.stderr)
             rows = json.loads(result.stdout)["messages"]
-            self.assertEqual([(row["id"], row["folder"]) for row in rows], [("hit1","Inbox"),("hit2","Projects")])
+            self.assertEqual([(row["id"], row["folder"]) for row in rows], [("hit1","Inbox"),("hit2","Graph folder child")])
             from urllib.parse import parse_qs, urlsplit
             calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
             queries = [parse_qs(urlsplit(c["url"]).query) for c in calls if "$search=" in c["url"]]
@@ -907,11 +996,15 @@ assert os.environ["BLOODMAIL_MAIL_AUTH"]=="xoauth2"
 assert os.environ["BLOODMAIL_IMAP_USER"]=="me@example.org"
 assert os.environ["BLOODMAIL_SMTP_HOST"]=="smtp-mail.outlook.com"
 assert "BLOODMAIL_GRAPH_TOKEN" not in os.environ
-assert os.environ["BLOODMAIL_IMAP_PASSWORD"]==("access-login" if sys.argv[1]=="mailboxes" else "access-rotated")
+assert os.environ["BLOODMAIL_IMAP_PASSWORD"] in (("access-login", "access-rotated") if sys.argv[1]=="mailboxes" else ("access-rotated",))
 if sys.argv[1]=="send":
     assert json.load(sys.stdin)["body"]=="synthetic"
 if sys.argv[1]=="search":
     assert sys.argv[2:]==["synthetic query"]
+if sys.argv[1]=="sync-box":
+    assert sys.argv[2:]==["Projects"]
+if sys.argv[1]=="move":
+    assert sys.argv[2:]==["42.7:Inbox", "Projects"]
 print('{"messages":[]}')
 """)
             imap.chmod(0o755)
@@ -929,6 +1022,9 @@ print('{"messages":[]}')
             result = self.run_cli(["outlook", "search", "synthetic query"], env)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {"messages":[]})
+            for op in [["mailboxes"], ["sync-box", "Projects"], ["move", "42.7:Inbox", "Projects"]]:
+                result = self.run_cli(["outlook", *op], env)
+                self.assertEqual(result.returncode, 0, (op, result.stderr))
             result = self.run_cli(["outlook", "logout"], env)
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = (root / "calls.jsonl").read_text()

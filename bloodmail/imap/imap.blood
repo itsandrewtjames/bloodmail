@@ -123,10 +123,25 @@ fn sync_command(query:str) -> u8 needs { Transport, std.sys.Env, std.sys.Stdio }
     let user = setting("BLOODMAIL_IMAP_USER", "")
     let password = setting("BLOODMAIL_IMAP_PASSWORD", "")
     let folder = setting("BLOODMAIL_IMAP_FOLDER", "Inbox")
-    let .Some(mailbox) = quoted_imap(folder) else { return failure("Invalid IMAP folder.") }
     let handle = imap_connect(host, port, user, password)
     if handle == 0 { return failure("IMAP connection or authentication failed.") }
     defer Transport.close(handle)
+    sync_folder(handle, criteria, folder, folder)
+}
+
+fn sync_box_command(folder: str) -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
+    if folder.is_empty() || !no_controls(folder) { return failure("Invalid IMAP folder.") }
+    let handle = imap_from_settings()
+    if handle == 0 { return failure("IMAP connection or authentication failed.") }
+    defer Transport.close(handle)
+    let .Some(capabilities) = imap_capabilities(handle) else { return failure("IMAP capabilities unavailable.") }
+    let .Some(boxes) = mailbox_list(handle, capabilities) else { return failure("IMAP mailbox listing failed.") }
+    let .Some(key) = listed_folder(folder, boxes) else { return failure("IMAP folder is unavailable.") }
+    sync_folder(handle, "ALL", folder, key)
+}
+
+fn sync_folder(handle: i64, criteria: str, folder: str, key: str) -> u8 needs { Transport, std.sys.Stdio } {
+    let .Some(mailbox) = quoted_imap(folder) else { return failure("Invalid IMAP folder.") }
     let .Some(selection) = imap_request(handle, "EXAMINE ${mailbox}") else { return failure("IMAP folder selection failed.") }
     let .Some(validity) = uid_validity(selection) else { return failure("IMAP folder has no unambiguous UIDVALIDITY.") }
     let .Some(search) = imap_request(handle, "UID SEARCH ${criteria}") else { return failure("IMAP search failed.") }
@@ -134,6 +149,7 @@ fn sync_command(query:str) -> u8 needs { Transport, std.sys.Env, std.sys.Stdio }
     let messages = Vec.new<Mail>()
     for uid in uids {
         let .Some(message) = imap_fetch(handle, uid, validity, folder) else { return failure("IMAP message retrieval failed.") }
+        message.folder = key.clone()
         messages.push(message)
     }
     output("${std.json.encode(MailList { messages })}\n")

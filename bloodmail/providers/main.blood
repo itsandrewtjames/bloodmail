@@ -34,6 +34,25 @@ pub fn main() -> u8 {
         if args.len() == 3 && (args[0] == "graph" || args[0] == "jmap" || args[0] == "hey") && args[1] == "search" {
             return provider_search(args[0], args[2])
         }
+        if args.len() == 3 && args[0] == "hey" && args[1] == "sync-box" {
+            let .Some(messages) = hey_sync_box(args[2]) else { return failed() }
+            return emit(encode_messages(messages))
+        }
+        if args.len() == 3 && (args[0] == "graph" || args[0] == "jmap") && args[1] == "sync-box" {
+            if !valid_message_id(args[2]) { return 2 }
+            let result = if args[0] == "graph" { graph_sync_box(args[2]) } else { jmap_messages_in("", args[2]) }
+            let .Some(messages) = result else { return failed() }
+            return emit(encode_messages(messages))
+        }
+        if args.len() == 2 && (args[0] == "graph" || args[0] == "jmap") && args[1] == "mailboxes" {
+            let result = if args[0] == "graph" { graph_boxes() } else { jmap_boxes() }
+            let .Some(raw) = result else { return failed() }
+            return emit(raw)
+        }
+        if args.len() == 2 && args[0] == "hey" && args[1] == "mailboxes" {
+            let .Some(raw) = hey_mailboxes() else { return failed() }
+            return emit(raw)
+        }
         if args.len() == 3 && (args[0] == "graph" || args[0] == "jmap") && args[1] == "draft-send" {
             return provider_compose(args[0], "draft-send", args[2])
         }

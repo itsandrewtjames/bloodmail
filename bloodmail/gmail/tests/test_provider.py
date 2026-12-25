@@ -117,7 +117,22 @@ def fake_curl():
             {"sendAsEmail": "SUPPORT@example.org", "verificationStatus": "accepted"},
         ]}
     elif url.endswith("/labels"):
-        result = {"labels": [{"id": "Label_1", "name": "Work"}]}
+        labels_path = Path(os.environ["MOCK_LABELS"])
+        labels = json.loads(labels_path.read_text()) if labels_path.exists() else [
+            {"id": "Label_1", "name": "Work"}, {"id": "INBOX", "name": "INBOX"}]
+        if method == "POST":
+            label = json.loads(body)
+            if label["labelListVisibility"] != "labelShow" or label["messageListVisibility"] != "show":
+                sys.stdout.write("{}\n400")
+                return
+            result = {"id": f"Label_{len(labels)}", "name": label["name"]}
+            labels.append(result)
+            labels_path.write_text(json.dumps(labels))
+            if os.environ.get("MOCK_LABEL_LOST_ACK"):
+                sys.stdout.write("{}\n503")
+                return
+        else:
+            result = {"labels": labels}
     elif url.endswith("/drafts?maxResults=100") or "/drafts?maxResults=100&pageToken=" in url:
         drafts = list(draft_store().values())
         if len(drafts) > 1 and "pageToken=" not in url:
@@ -248,7 +263,8 @@ class ProviderTest(unittest.TestCase):
             script.chmod(0o755)
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         BLOODMAIL_GMAIL_DIR=str(self.root / "state"), MOCK_LOG=str(self.root / "requests"),
-                        MOCK_CHALLENGE=str(self.root / "challenge"), MOCK_DRAFTS=str(self.root / "drafts"))
+                        MOCK_CHALLENGE=str(self.root / "challenge"), MOCK_DRAFTS=str(self.root / "drafts"),
+                        MOCK_LABELS=str(self.root / "labels"))
         self.env.pop("DBUS_SESSION_BUS_ADDRESS", None)
         self.client = self.root / "client.json"
         self.client.write_text(json.dumps({"installed": {"client_id": "synthetic-client", "client_secret": "synthetic-secret"}}))
@@ -379,6 +395,30 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(message["Bcc"], "b@example.com")
         self.assertEqual(message.get_content(), "Hello\nWorld")
 
+    def test_label_creation_checks_hierarchy_and_reconciles_lost_receipts(self):
+        self.connect()
+        before = len(self.requests())
+        for invalid in ("", "Work//Child", " Work", "Work/ Child", "Work/Child\r\nX", "x" * 226):
+            self.cli("create-label", invalid, ok=False)
+        self.assertEqual(len(self.requests()), before)
+        child = json.loads(self.cli("--account", "me@example.com", "create-label", "Work/客户").stdout)
+        self.assertEqual(child["name"], "Work/客户")
+        nested = json.loads(self.cli("create-label", "Work/客户/项目").stdout)
+        self.assertEqual(nested["name"], "Work/客户/项目")
+        before = len(self.requests())
+        for invalid in ("Work/客户", "work/客户", "Missing/Child", "INBOX/Child", "INBOX"):
+            self.cli("create-label", invalid, ok=False)
+        self.assertFalse(any(r["method"] == "POST" for r in self.requests()[before:]))
+        self.env["MOCK_LABEL_LOST_ACK"] = "1"
+        result = self.cli("create-label", "Work/Unconfirmed", ok=False)
+        self.assertIn("Refresh labels", result.stderr)
+        self.env.pop("MOCK_LABEL_LOST_ACK")
+        before = len(self.requests())
+        self.cli("create-label", "Work/Unconfirmed", ok=False)
+        self.assertFalse(any(r["method"] == "POST" for r in self.requests()[before:]))
+        names = [row["name"] for row in json.loads(self.cli("labels").stdout)["labels"]]
+        self.assertEqual(names.count("Work/Unconfirmed"), 1)
+
     def test_send_as_is_verified_and_reply_to_is_preserved(self):
         self.connect()
         aliases = json.loads(self.cli("--account", "me@example.com", "send-as").stdout)
@@ -460,7 +500,9 @@ class ProviderTest(unittest.TestCase):
         disabled = json.loads(account.read_text())
         self.assertTrue(disabled["disabled"])
         self.assertFalse(disabled["access_token"] or disabled["refresh_token"] or disabled["client_secret"])
-        self.assertEqual(json.loads(self.cli("accounts").stdout)["accounts"], [])
+        listing = json.loads(self.cli("accounts").stdout)
+        self.assertEqual(listing["accounts"], [])
+        self.assertEqual(listing["cleanup"], ["me@example.com"])
         self.cli("--account", "me@example.com", "sync", ok=False)
         self.env.pop("MOCK_KEYRING_CLEAR_FAIL")
         result = json.loads(self.cli("--account", "me@example.com", "disconnect", "CONFIRM").stdout)

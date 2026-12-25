@@ -29,6 +29,7 @@ case ${DATA:-demo} in
         export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_DIR"
         cp tests/demo.json "$tmp/mail.json" ;;
+    many) jq ' .messages=[range(0;80) as $i | .messages[0] | .id=($i|tostring) | .thread=.id | .subject=("Conversation "+.id)]' tests/demo.json >"$tmp/mail.json" ;;
     demo) cp tests/demo.json "$tmp/mail.json" ;;
     empty) echo '{"messages":[]}' >"$tmp/mail.json" ;;
     extreme) jq '.messages[0] |= (.sender="Aleksandra Wiśniewska-Kowalczyk <alexandra@northwind-industries-holdings.example.com>" | .subject=("日曜日 • "+("W"*128)) | .body=("https://example.test/"+("a"*320)+"\nMixed text — Καλημέρα 🌅") | .date="2026-12-23T22:57:24Z") | .messages[1].subject="" | .messages[2].sender=""' tests/demo.json >"$tmp/mail.json" ;;
@@ -68,10 +69,18 @@ MOCK
 set -eu
 case "$*" in
   'gmail --account reader@example.test draft'|'graph draft'|'jmap draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted"; echo '{"id":"draft-7"}' ;;
+  'gmail --account reader@example.test labels') echo '{"labels":[{"id":"Label_7","name":"Receipts"}]}' ;;
+  'gmail --account reader@example.test create-label Work plans') [[ $# == 5 ]] && touch "$HOME/created"; echo '{"id":"Label_8","name":"Work plans"}' ;;
   'gmail --account reader@example.test disconnect CONFIRM') touch "$HOME/signed-out"; echo '{"disconnected":true}' ;;
   'gmail --account reader@example.test send-as') echo '[{"email":"writer@example.test","displayName":"Studio","replyToAddress":"replies@example.test"}]' ;;
   'gmail --account reader@example.test archive b'|'gmail --account reader@example.test unarchive b') echo "$*" >> "$HOME/actions" ;;
   'gmail --account reader@example.test archive c') exit 6 ;;
+  'graph mailboxes'|'jmap mailboxes') echo '{"mailboxes":[{"id":"plan=7","kind":"custom","name":"Planning","folder":"Graph folder plan=7"}]}' ;;
+  'graph sync-box plan=7') echo '{"messages":[{"id":"aa","sender":"Maya","subject":"Checkpoint","body":"Read comments","folder":"Graph folder plan=7","date":"2026-12-24"}]}' ;;
+  'hey mailboxes') echo '{"mailboxes":[{"id":"label:12","kind":"label","name":"Travel","folder":"HEY label 12"}]}' ;;
+  'hey sync-box feedbox') echo '{"messages":[{"id":"78:90","sender":"Maya","subject":"Preview","body":"Hello","folder":"Feed","date":"2026-12-24"}]}' ;;
+  'imap mailboxes') echo '{"mailboxes":[{"id":"INBOX","kind":"inbox","name":"Inbox","folder":"Inbox"},{"id":"Projects/Plans","kind":"custom","name":"Plans","folder":"IMAP folder Projects/Plans"}]}' ;;
+  'imap move a1 Projects/Plans') touch "$HOME/moved"; echo '{"ok":true,"id":"33.44:Projects/Plans"}' ;;
   'imap sync') jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
   'imap send') jq -e '.recipient=="mail@example.test" and .subject=="News" and .body=="Hello"' >> "$HOME/submitted" ;;
   *) exit 2 ;;
@@ -129,6 +138,18 @@ for k in "${@:2}"; do
             wtype -s 180 -k l -s 200 -k Return -s 300
             test ! -e "$tmp/opened-url" ;;
         accounts) wtype -s 200 -M ctrl -k comma -m ctrl -s 250 ;;
+        move-dialog)
+            wtype -s 200 -k m -s 300 -k m -s 2200 -M alt -k 1 -m alt -s 350
+            test ! -e "$HOME/moved" ;;
+        move-confirm)
+            wtype -s 180 -M ctrl -k Return -m ctrl -s 2400
+            test -e "$HOME/moved" ;;
+        folders) wtype -s 200 -M shift -k F5 -m shift -s 2300 ;;
+        planning) wtype -s 200 -M ctrl -k 6 -m ctrl -s 400 ;;
+        feed) wtype -s 200 -M ctrl -k 5 -m ctrl -s 400 ;;
+        new-label)
+            wtype -s 200 -k v -s 1500 -k n -s 250 -d 60 "Work plans" -k Return -s 1400
+            test -e "$HOME/created" || { grim "$1"; exit 1; } ;;
         disconnect)
             cp "$tmp/mail.json" "$tmp/before-disconnect.json"
             wtype -M alt -k 1 -m alt -s 240 -k d -s 240 -M ctrl -k Return -m ctrl -s 1500

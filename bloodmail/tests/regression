@@ -5,6 +5,7 @@ out=${1:-$(mktemp -d)}
 mkdir -p "$out"
 export BLOODMAIL_NOTIFICATIONS=0
 ./build-all
+python3 cli/test_cli.py
 ./gmail/test-provider
 ./assistant/test-assistant
 ./providers/test
@@ -18,12 +19,19 @@ VERIFY='.messages[0].folder=="Archive" and .messages[1].folder=="Archive" and .m
 VERIFY='.messages[1].folder=="Archive"' ./tests/screen "$out/archive.png" j e
 VERIFY='.messages[1].folder=="Inbox"' ./tests/screen "$out/undo.png" j e z
 VERIFY='.messages[0].recipient=="mail@example.test" and .messages[0].subject=="News" and .messages[0].body=="Hello"' ./tests/screen "$out/draft.png" draft
+DATA=many VERIFY='.messages[79].folder=="Archive"' ./tests/screen "$out/last-row.png" End e
 MODE=420x660 ./tests/screen "$out/help.png" F1
 DATA=empty ./tests/screen "$out/accounts.png" accounts
 DATA=empty ./tests/screen "$out/imap.png" accounts i
 DATA=setup ./tests/screen "$out/jmap.png" accounts j verify-account
 DATA=mock VERIFY='.messages[0].body=="First\nSecond"' ./tests/screen "$out/ask-draft.png" paragraphs assistant Escape save
 DATA=cloud VERIFY='.messages[0].account=="gmail:reader@example.test"' ./tests/screen "$out/disconnected.png" accounts disconnect
+DATA=mock VERIFY='.messages[0].id=="a1"' ./tests/screen "$out/move-cancel.png" move-dialog Escape
+DATA=mock VERIFY='.messages[0].id=="33.44:Projects/Plans" and .messages[0].folder=="IMAP folder Projects/Plans"' ./tests/screen "$out/move.png" move-dialog move-confirm
+DATA=cloud ./tests/screen "$out/about.png" accounts b d
+DATA=cloud CLOUD_ACCOUNT=graph VERIFY='.messages[0].folder=="Graph folder plan=7" and .indexes[0].boxes[0].name=="Planning"' ./tests/screen "$out/folders.png" folders planning sync
+DATA=cloud ./tests/screen "$out/create-label.png" new-label
+DATA=cloud CLOUD_ACCOUNT=hey VERIFY='.heyLabels[0].name=="Travel" and .messages[0].folder=="Feed" and .messages[0].account=="hey"' ./tests/screen "$out/hey.png" folders feed sync
 DATA=rich ./tests/screen "$out/assistant.png" assistant
 VERIFY='.messages[0].includeQuote and (.messages[0].body|contains("> Hi Alex"))' ./tests/screen "$out/reply.png" r save
 VERIFY='(.messages[0].includeQuote|not) and .messages[0].body==""' ./tests/screen "$out/no-quote.png" r quote-off save

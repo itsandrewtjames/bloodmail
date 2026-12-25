@@ -9,7 +9,7 @@ struct Appointment {
 @derive(std.Json)
 struct Agenda { events: Vec<Appointment> = [], tasks: Vec<Appointment> = [] }
 
-fn load_agenda() -> Option<Agenda> needs { std.sys.Process } {
+fn load_widget_agenda() -> Option<Agenda> needs { std.sys.Process } {
     let cmd = std.sys.command("bloodcal")
     std.sys.arg(mut cmd,"widget")
     std.sys.arg(mut cmd,"upcoming")
@@ -19,6 +19,51 @@ fn load_agenda() -> Option<Agenda> needs { std.sys.Process } {
         if result.timed_out || !(result.status is .Code {code:0}) {return .None}
         .Some(std.json.decode<Agenda>(result.stdout)?)
     } catch { _ => .None }
+}
+
+fn load_agenda() -> Option<Agenda> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let today=local_day()
+    let raw=calendar_call(["events","list","--from",std.time.format_date(today),"--to",std.time.format_date(std.time.add_days(today,6))])
+    let .Some(data)=raw else {return .None}
+    let events=try {std.json.decode<Vec<MonthEvent>>(data)?} catch { _ => return .None }
+    let widget=load_widget_agenda()
+    let prefs=calendar_preferences_read()
+    let now=std.time.days_from_civil(today)*1440+calendar_now_minute()
+    let appointments=Vec.new<Appointment>()
+    for e in events {
+        if calendar_source_hidden(prefs,calendar_source_id(e)) {continue}
+        let date=try {std.time.parse_date(e.date)?} catch { _ => continue }
+        let start=std.time.days_from_civil(date)*1440+(if e.allDay {0i64} else {calendar_minute(e.time)})
+        let last=if e.endDate.is_empty() {date} else {try {std.time.parse_date(e.endDate)?} catch { _ => date }}
+        let end=if e.allDay {(std.time.days_from_civil(last)+1)*1440} else {
+            let n=calendar_minute(e.endTime)
+            let finish=std.time.days_from_civil(last)*1440+n
+            if n>=0 && finish>start {finish} else {start+60}
+        }
+        let meeting=""
+        if widget is .Some(feed) {
+            let matches=0u64
+            for other in events {
+                if other.title==e.title && other.date==e.date && other.time==e.time && other.calendar==e.calendar {matches+=1}
+            }
+            if matches==1 {
+                let found=0u64
+                for item in feed.events {
+                    if item.title==e.title && item.date==e.date && item.time==e.time && item.calendar==e.calendar {
+                        found+=1
+                        meeting=item.meeting.clone()
+                    }
+                }
+                if found!=1 {meeting=""}
+            }
+        }
+        appointments.push(Appointment {title:e.title.clone(),date:e.date.clone(),time:e.time.clone(),allDay:e.allDay,
+            calendar:e.calendar.clone(),sourceId:e.sourceId.clone(),eventId:e.eventId,endTime:e.endTime.clone(),
+            location:e.location.clone(),recurring:e.recurring,inProgress: !e.allDay && start<=now && now<end,
+            finished:end<=now,meeting})
+    }
+    let tasks=if widget is .Some(feed) {feed.tasks.clone()} else {[]}
+    .Some(Agenda {events:appointments,tasks})
 }
 
 fn draw_agenda(s: State, mut v: ui.View<Msg>, label: ui.StyleId, btn: ui.StyleId) {
@@ -65,9 +110,9 @@ fn open_suite(target: str) -> bool needs { std.sys.Process } {
 }
 
 @derive(std.Json)
-struct Addresses { accounts: Vec<str> }
+struct Addresses { accounts: Vec<str>, cleanup:Vec<str> = [] }
 
-fn known_mailboxes() -> Option<Vec<str>> needs { std.sys.Process, std.sys.Env } {
+fn known_mailboxes() -> Option<Addresses> needs { std.sys.Process, std.sys.Env } {
     let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
     let cmd = std.sys.command("${root}/gmail/bloodmail-gmail")
     std.sys.arg(mut cmd,"accounts")
@@ -76,7 +121,9 @@ fn known_mailboxes() -> Option<Vec<str>> needs { std.sys.Process, std.sys.Env } 
     let parsed = try {std.json.decode<Addresses>(result.stdout)?} catch { _ => return .None }
     let out = Vec.new<str>()
     for id in parsed.accounts {out.push("gmail:${id}")}
-    .Some(out)
+    let pending=Vec.new<str>()
+    for id in parsed.cleanup {pending.push("gmail:${id}")}
+    .Some(Addresses {accounts:move out,cleanup:move pending})
 }
 
 fn check_compose(mut s: State) needs { std.sys.Fs, std.sys.Env } {

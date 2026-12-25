@@ -1,0 +1,39 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct ProviderMailbox { id:str, name:str, folder:str, kind:str }
+
+@derive(std.Json)
+struct ProviderMailboxes { mailboxes:Vec<ProviderMailbox> = [] }
+
+// Folder names are the values stored in Letter.folder. Label IDs stay stable
+// across renames, and cannot collide with built-in boxes.
+fn hey_box_id(folder:str) -> str {
+    match folder {
+        "Inbox" => "imbox"
+        "Feed" => "feedbox"
+        "Aside" => "asidebox"
+        "Later" => "laterbox"
+        "Trail" => "trailbox"
+        "Bubble" => "bubblebox"
+        "Trash" => "trash"
+        "Drafts" => "drafts"
+        _ => ""
+    }
+}
+
+fn hey_label_box_id(folder:str) -> str {
+    if !folder.starts_with("HEY label ") || folder.len()<=10 {return ""}
+    let id=folder[10..folder.len()].clone()
+    if id.len()>32 {return ""}
+    for i in 0..id.len() {if id.byte(i)<48 || id.byte(i)>57 {return ""}}
+    "label:${id}"
+}
+
+test "HEY folders retain stable label IDs" {
+    assert hey_box_id("Inbox")=="imbox"
+    assert hey_box_id("Drafts")=="drafts"
+    assert hey_label_box_id("HEY label 123")=="label:123"
+    assert hey_label_box_id("HEY label 1;2")==""
+    assert hey_label_box_id("Inbox")==""
+}

@@ -110,3 +110,25 @@ echo '[{"email":"writer@example.test","displayName":"Studio"}]'
 MOCK
 "$tmp/worker" 17 send-as gmail:reader@example.test
 jq -e '.[0].email=="writer@example.test"' "$dir/job-17.ready"
+mkdir -p "$tmp/tools"
+cat > "$tmp/tools/curl" <<'MOCK'
+#!/bin/bash
+[[ $1 == -q && ${!#} == https://api.github.com/repos/itsandrewtjames/bloodmail/releases* ]] || exit 2
+printf '%s' "$RELEASE_FIXTURE"
+MOCK
+chmod +x "$tmp/tools/curl"
+for expected in newer current none failed; do
+    case $expected in
+        newer) RELEASE_FIXTURE='[{"prerelease":false,"draft":false,"tag_name":"v0.10.0"}]' ;;
+        current) RELEASE_FIXTURE='[{"prerelease":false,"draft":false,"tag_name":"0.1.0"},{"draft":true,"prerelease":false,"tag_name":"v1.0.0"}]' ;;
+        none) RELEASE_FIXTURE='[]' ;;
+        failed) RELEASE_FIXTURE='{"error":true}' ;;
+    esac
+    rm -f "$dir/job-4343."{ready,failed}
+    if PATH="$tmp/tools:$PATH" RELEASE_FIXTURE="$RELEASE_FIXTURE" "$tmp/worker" 4343 check-release application; then
+        [[ $expected != failed && $(cat "$dir/job-4343.ready") == "$expected" ]]
+    else
+        [[ $expected == failed && -f $dir/job-4343.failed ]]
+    fi
+done
+echo "Release checks passed with fake GitHub responses."

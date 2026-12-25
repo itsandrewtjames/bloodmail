@@ -82,16 +82,53 @@ fn folder_for(email: Email, boxes: Vec<Mailbox>) -> str {
     for role in ["inbox", "sent", "drafts", "archive", "trash", "junk"] {
         for box in boxes {
             if (box.role ?? "") == role && (email.mailboxIds.lookup(box.id) ?? false) {
-                return if role == "inbox" { "Inbox" } else if role == "sent" { "Sent" }
-                    else if role == "drafts" { "Drafts" } else if role == "archive" { "Archive" }
-                    else if role == "trash" { "Trash" } else { "Spam" }
+                return jmap_folder_name(box, boxes)
             }
         }
     }
     for box in boxes {
-        if email.mailboxIds.lookup(box.id) ?? false { return box.name.clone() }
+        if email.mailboxIds.lookup(box.id) ?? false { return custom_folder("JMAP", box.id) }
     }
     ""
+}
+
+fn jmap_folder_name(box: Mailbox, boxes: Vec<Mailbox>) -> str {
+    let role = box.role ?? ""
+    let count = 0u64
+    if !role.is_empty() { for other in boxes { if (other.role ?? "") == role { count += 1 } } }
+    let name = if count == 1 { role_folder(role) } else { "" }
+    if name.is_empty() { custom_folder("JMAP", box.id) } else { name }
+}
+
+struct JmapContext { api: str, token: str, account: str, boxes: Vec<Mailbox> }
+
+fn jmap_context() -> Option<JmapContext> needs { std.sys.Env, std.sys.Process } {
+    let url = std.sys.Env.var("BLOODMAIL_JMAP_URL") ?? ""
+    let token = std.sys.Env.var("BLOODMAIL_JMAP_TOKEN") ?? ""
+    let .Some(base) = origin(url) else { return .None }
+    let .Some(session_raw) = request("GET", url, token, "", "") else { return .None }
+    let session = try { std.json.decode<Session>(session_raw)? } catch { _ => return .None }
+    if (origin(session.apiUrl) ?? "") != base { return .None }
+    let .Some(account) = session.primaryAccounts.lookup("urn:ietf:params:jmap:mail") else { return .None }
+    let .Some(raw_boxes) = jmap_call(session.apiUrl, token, "Mailbox/get", std.json.encode(AccountArgs { accountId: account.clone() })) else { return .None }
+    let .Some(response) = jmap_response<Mailboxes>(raw_boxes, "Mailbox/get") else { return .None }
+    let seen = Set.new<str>()
+    if response.list.len() > 2048 { return .None }
+    for box in response.list {
+        if !valid_message_id(box.id) || !seen.insert(box.id.clone()) { return .None }
+    }
+    .Some(JmapContext { api: session.apiUrl, token: token, account: account, boxes: response.list })
+}
+
+fn jmap_boxes() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let .Some(ctx) = jmap_context() else { return .None }
+    let boxes = Vec.new<ProviderBox>()
+    for box in ctx.boxes {
+        let folder = jmap_folder_name(box, ctx.boxes)
+        let kind = if folder.starts_with("JMAP folder ") { "folder" } else { "role" }
+        boxes.push(ProviderBox { id: box.id.clone(), name: box.name.clone(), folder: folder, kind: kind })
+    }
+    .Some(std.json.encode(ProviderBoxes { mailboxes: boxes }))
 }
 
 fn jmap_address_list(addresses: Option<Vec<Address>>) -> str {
@@ -191,16 +228,21 @@ fn jmap_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } { jmap
 fn jmap_search(query: str) -> Option<Messages> needs { std.sys.Env, std.sys.Process } { jmap_messages(query) }
 
 fn jmap_messages(search: str) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
-    let url = std.sys.Env.var("BLOODMAIL_JMAP_URL") ?? ""
-    let token = std.sys.Env.var("BLOODMAIL_JMAP_TOKEN") ?? ""
-    let .Some(base) = origin(url) else { return .None }
-    let .Some(session_raw) = request("GET", url, token, "", "") else { return .None }
-    let session = try { std.json.decode<Session>(session_raw)? } catch { _ => return .None }
-    if (origin(session.apiUrl) ?? "") != base { return .None }
-    let .Some(account) = session.primaryAccounts.lookup("urn:ietf:params:jmap:mail") else { return .None }
-    let .Some(raw_boxes) = jmap_call(session.apiUrl, token, "Mailbox/get", std.json.encode(AccountArgs { accountId: account.clone() })) else { return .None }
-    let .Some(boxes_response) = jmap_response<Mailboxes>(raw_boxes, "Mailbox/get") else { return .None }
-    let boxes = boxes_response.list
+    jmap_messages_in(search, "")
+}
+
+fn jmap_messages_in(search: str, target: str) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    if !target.is_empty() && !valid_message_id(target) { return .None }
+    let .Some(ctx) = jmap_context() else { return .None }
+    let account = ctx.account.clone()
+    let token = ctx.token.clone()
+    let api = ctx.api.clone()
+    let boxes = ctx.boxes
+    let target_folder = ""
+    if !target.is_empty() {
+        for box in boxes { if box.id == target { target_folder = jmap_folder_name(box, boxes); break } }
+        if target_folder.is_empty() { return .None }
+    }
     let excluded = Vec.new<str>()
     if !search.is_empty() {
         for box in boxes {
@@ -218,7 +260,10 @@ fn jmap_messages(search: str) -> Option<Messages> needs { std.sys.Env, std.sys.P
     let state = ""
     for page in 0..1000 {
         let args = QueryArgs { accountId: account.clone(), position: position, limit: 50 }
-        let encoded = if search.is_empty() { std.json.encode(args) } else {
+        let encoded = if !target.is_empty() {
+            std.text.join(["{\"accountId\":", std.json.encode(account), ",\"position\":", std.text.show(position),
+                ",\"limit\":50,\"sort\":[{\"property\":\"receivedAt\",\"isAscending\":false}],\"filter\":{\"inMailbox\":", std.json.encode(target), "}}"], "")
+        } else if search.is_empty() { std.json.encode(args) } else {
             let filter = if excluded.is_empty() {
                 std.text.join(["{\"text\":", std.json.encode(search), "}"], "")
             } else {
@@ -228,7 +273,7 @@ fn jmap_messages(search: str) -> Option<Messages> needs { std.sys.Env, std.sys.P
             std.text.join(["{\"accountId\":", std.json.encode(account), ",\"position\":", std.text.show(position),
                 ",\"limit\":50,\"sort\":[{\"property\":\"receivedAt\",\"isAscending\":false}],\"filter\":", filter, "}"], "")
         }
-        let .Some(raw_query) = jmap_call(session.apiUrl, token, "Email/query", encoded) else { return .None }
+        let .Some(raw_query) = jmap_call(api, token, "Email/query", encoded) else { return .None }
         let .Some(query) = jmap_response<Query>(raw_query, "Email/query") else { return .None }
         if page > 0 && state != query.queryState { return .None }
         state = query.queryState.clone()
@@ -239,13 +284,14 @@ fn jmap_messages(search: str) -> Option<Messages> needs { std.sys.Env, std.sys.P
             accountId: account.clone(), ids: query.ids.clone(),
             properties: ["id", "threadId", "mailboxIds", "keywords", "from", "subject", "receivedAt", "textBody", "htmlBody", "bodyValues", "blobId", "bodyStructure", "attachments", "to", "cc", "bcc", "header:List-Unsubscribe:asRaw", "header:List-Unsubscribe-Post:asRaw"]
         }
-        let .Some(raw_emails) = jmap_call(session.apiUrl, token, "Email/get", std.json.encode(args)) else { return .None }
+        let .Some(raw_emails) = jmap_call(api, token, "Email/get", std.json.encode(args)) else { return .None }
         let .Some(emails) = jmap_response<Emails>(raw_emails, "Email/get") else { return .None }
         if !emails.notFound.is_empty() || emails.list.len() != query.ids.len() { return .None }
         for i in 0..emails.list.len() {
             let email = emails.list[i]
             if !query.ids.contains(email.id) { return .None }
-            if !search.is_empty() && !seen.insert(email.id.clone()) { return .None }
+            if !seen.insert(email.id.clone()) { return .None }
+            if !target.is_empty() && !(email.mailboxIds.lookup(target) ?? false) { return .None }
             let skip = false
             for id in excluded { if email.mailboxIds.lookup(id) ?? false { skip = true } }
             if skip { continue }
@@ -253,7 +299,14 @@ fn jmap_messages(search: str) -> Option<Messages> needs { std.sys.Env, std.sys.P
             let unsubscribe = jmap_header(raw_emails, i, "header:List-Unsubscribe:asRaw")
             let post = jmap_header(raw_emails, i, "header:List-Unsubscribe-Post:asRaw")
             let .Some(message) = jmap_message(email, boxes, complete, unsubscribe, post) else { return .None }
-            if !search.is_empty() {
+            if !target.is_empty() {
+                message.folder = target_folder.clone()
+                if target_folder != "Drafts" && (!message.draftId.is_empty() || message.draftUnsafe) {
+                    message.draftId = ""
+                    message.draftUnsafe = true
+                }
+            }
+            if !search.is_empty() || !target.is_empty() {
                 size += search_row_size(message)
                 if size > 50331648 || messages.len() >= 10000 { return .None }
             }

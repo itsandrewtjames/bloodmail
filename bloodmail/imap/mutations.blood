@@ -86,3 +86,73 @@ fn mutation_command(action: str, raw_id: str, destination: str) -> u8 needs { Tr
     output("{\"ok\":true}\n")
     0
 }
+
+fn copy_request(handle: i64, command: str) -> Option<Vec<str>> needs { Transport } {
+    if !write_wire(handle, "B001 ${command}\r\n") { return .None }
+    let lines = Vec.new<str>()
+    for _ in 0..10000 {
+        let .Some(line) = read_line(handle) else { return .None }
+        if line.starts_with("B001 ") {
+            if !line.starts_with("B001 OK") { return .None }
+            lines.push(line)
+            return .Some(lines)
+        }
+        if literal_size(line).is_some() { return .None }
+        lines.push(line)
+    }
+    .None
+}
+
+fn copied_id(lines: Vec<str>, source: RemoteId, destination: str) -> str {
+    for line in lines {
+        let start = position(lower(line), "[copyuid ")
+        if start == line.len() { continue }
+        let end = from_position(line, "]", start + 9)
+        if end == line.len() { return "" }
+        let content = line[(start + 9)..end].clone()
+        let fields = content.split(" ")
+        if fields.len() != 3 { return "" }
+        let .Some(validity) = decimal(fields[0]) else { return "" }
+        let .Some(from) = decimal(fields[1]) else { return "" }
+        let .Some(uid) = decimal(fields[2]) else { return "" }
+        if validity == 0 || validity > 4294967295 || uid == 0 || uid > 4294967295 || from != source.uid { return "" }
+        return "${validity}.${uid}:${destination}"
+    }
+    ""
+}
+
+fn move_command(raw_id: str, destination: str) -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
+    let .Some(id) = remote_id(raw_id) else { return failure("Invalid IMAP message ID.") }
+    if destination.is_empty() || !no_controls(destination) { return failure("Invalid destination mailbox.") }
+    let handle = imap_from_settings()
+    if handle == 0 { return failure("IMAP connection or authentication failed.") }
+    defer Transport.close(handle)
+    let .Some(capabilities) = imap_capabilities(handle) else { return failure("IMAP capabilities unavailable.") }
+    let .Some(boxes) = mailbox_list(handle, capabilities) else { return failure("IMAP mailbox listing failed.") }
+    if listed_folder(destination, boxes).is_none() { return failure("Destination mailbox is unavailable.") }
+    if !select_remote(handle, id) { return failure("IMAP message is stale or the folder is not writable.") }
+    if destination == id.folder {
+        output("${std.json.encode(MoveResult { ok: true, id: raw_id.clone() })}\n")
+        return 0
+    }
+    let .Some(target) = quoted_imap(destination) else { return failure("Invalid destination mailbox.") }
+    let result: Option<Vec<str>> = .None
+    if has_capability(capabilities, "move") || has_capability(capabilities, "imap4rev2") {
+        result = copy_request(handle, "UID MOVE ${id.uid} ${target}")
+    } else if has_capability(capabilities, "uidplus") {
+        result = copy_request(handle, "UID COPY ${id.uid} ${target}")
+        if result.is_some() {
+            if imap_request(handle, "UID STORE ${id.uid} +FLAGS.SILENT (\\Deleted)").is_none() ||
+               imap_request(handle, "UID EXPUNGE ${id.uid}").is_none() {
+                return failure("IMAP copy accepted but source removal is unconfirmed. Refresh both folders before retrying.")
+            }
+        }
+    } else { return failure("The server cannot safely move this message.") }
+    let .Some(lines) = result else { return failure("IMAP move unconfirmed. Refresh both folders before retrying.") }
+    let new_id = copied_id(lines, id, destination)
+    output("${std.json.encode(MoveResult { ok: true, id: new_id })}\n")
+    0
+}
+
+@derive(std.Json)
+struct MoveResult { ok: bool, id: str }

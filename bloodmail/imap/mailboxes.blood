@@ -4,7 +4,10 @@ namespace bloodmail_imap
 struct Mailbox { name: str, role: str, delimiter: str }
 
 @derive(std.Json)
-struct Mailboxes { mailboxes: Vec<Mailbox> }
+struct ListedMailbox { id: str, name: str, role: str, delimiter: str, folder: str, kind: str }
+
+@derive(std.Json)
+struct Mailboxes { mailboxes: Vec<ListedMailbox> }
 
 struct ImapToken { value: str, rest: str }
 
@@ -68,7 +71,7 @@ fn list_mailboxes(handle: i64, special: bool) -> Option<Vec<Mailbox>> needs { Tr
         let open = position(line, "(")
         let close = from_position(line, ")", open + 1)
         if open == line.len() || close == line.len() { return .None }
-        let flags = line[(open + 1)..close]
+        let flags = line[(open + 1)..close].clone()
         let .Some(delimiter) = imap_token(line[(close + 1)..]) else { return .None }
         let .Some(name_token) = imap_token(delimiter.rest) else { return .None }
         let name = name_token.value
@@ -79,6 +82,8 @@ fn list_mailboxes(handle: i64, special: bool) -> Option<Vec<Mailbox>> needs { Tr
             if !end.is_empty() { return .None }
         }
         if name.is_empty() || !no_controls(name) { return .None }
+        if lower(flags).contains("\\noselect") || lower(flags).contains("\\nonexistent") { continue }
+        for existing in boxes { if existing.name == name { return .None } }
         boxes.push(Mailbox { name: name.clone(), role: mailbox_role(flags, name),
             delimiter: if delimiter.value == "NIL" { "" } else { delimiter.value } })
     }
@@ -104,6 +109,35 @@ fn mailboxes_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
     defer Transport.close(handle)
     let .Some(capabilities) = imap_capabilities(handle) else { return failure("IMAP capabilities unavailable.") }
     let .Some(mailboxes) = mailbox_list(handle, capabilities) else { return failure("IMAP mailbox listing failed.") }
-    output("${std.json.encode(Mailboxes { mailboxes })}\n")
+    let listed = Vec.new<ListedMailbox>()
+    for box in mailboxes {
+        let folder = mailbox_folder(box, mailboxes)
+        let kind = if folder.starts_with("IMAP folder ") { "folder" } else { "role" }
+        listed.push(ListedMailbox { id: box.name.clone(), name: box.name.clone(), role: box.role.clone(),
+            delimiter: box.delimiter.clone(), folder: folder, kind: kind })
+    }
+    output("${std.json.encode(Mailboxes { mailboxes: listed })}\n")
     0
+}
+
+fn mailbox_folder(box: Mailbox, boxes: Vec<Mailbox>) -> str {
+    let role = box.role
+    let count = 0u64
+    if !role.is_empty() { for other in boxes { if other.role == role { count += 1 } } }
+    if count == 1 {
+        if role == "inbox" { return "Inbox" }
+        if role == "drafts" { return "Drafts" }
+        if role == "trash" { return "Trash" }
+        if role == "archive" { return "Archive" }
+        if role == "junk" { return "Spam" }
+        if role == "sent" { return "Sent" }
+    }
+    "IMAP folder ${box.name}"
+}
+
+fn listed_folder(name: str, boxes: Vec<Mailbox>) -> Option<str> {
+    for box in boxes {
+        if box.name == name { return .Some(mailbox_folder(box, boxes)) }
+    }
+    .None
 }

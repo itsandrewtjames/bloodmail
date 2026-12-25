@@ -1,7 +1,7 @@
 namespace bloodmail
 
 enum Msg {
-    AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, Label(u64), OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
+    Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, Label(u64), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64,f32), ScrollRows(f32,f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
     Paragraph(u64,ui.FieldChange), ToggleHtml, CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str)
 }
 
@@ -18,6 +18,11 @@ struct State {
     ms_work:bool=false
     sender:SenderChoice = SenderChoice {}
     managed:str=""
+    moving:FolderMove = FolderMove {}
+    scroll_y:f32=0.0
+    free_scroll:bool=false
+    info:AppInfo = AppInfo {}
+    cleanup:Set<str> = Set.new<str>()
     offline:Set<str> = Set.new<str>()
     setup:SetupForm = SetupForm {}
     detached: bool = false
@@ -47,6 +52,8 @@ struct State {
     searching: bool = false
     query: ui.TextField = ui.TextField {}
     labels: Vec<GmailLabel> = []
+    label_name:ui.TextField = ui.TextField {}
+    label_parent:str = ""
     label_id: str = ""
     search_query: str = ""
     online: bool = false
@@ -92,6 +99,8 @@ struct State {
 }
 
 fn refresh(mut s: State) {
+    s.free_scroll=false
+    if s.selected==0 {s.scroll_y=0.0}
     s.anchor=.None
     s.checked = []
     if s.online && s.searching {
@@ -100,7 +109,7 @@ fn refresh(mut s: State) {
         for i in 0..s.mail.messages.len() {
             let m=s.mail.messages[i]
             if !s.hits.contains(merge_key(m)) {continue}
-            if m.thread.is_empty() || threads.insert(m.thread.clone()) {s.rows.push(i)}
+            if m.thread.is_empty() || threads.insert("${m.account.len()}:${m.account}${m.thread}") {s.rows.push(i)}
         }
     } else {s.rows = visible_with_read(s.mail, s.folder, s.query.value, s.account,s.kept_read)}
     if s.selected >= s.rows.len() { s.selected = if s.rows.is_empty() { 0 } else { s.rows.len()-1 } }
@@ -322,6 +331,8 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
     match msg {
+        .Folder(action) => folder_action(mut s,action)
+        .About(action) => about_action(mut s,action)
         .Tick => {
             s.theme = palette()
             let now = std.time.wall_ns() / 1000000000
@@ -353,6 +364,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Switch(i) => {
             if i==0 || i<=s.accounts.len() {
                 s.account=if i==0 {""} else {s.accounts[i-1].clone()}
+                if !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
                 s.selected=0
                 s.online=false
                 refresh(mut s)
@@ -399,6 +411,14 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 s.notice=mail_default(action)
             }
         }
+        .LabelNew(parent) => {
+            begin_label(mut s,parent)
+            if s.panel=="New Gmail label" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("label-name"))}
+        }
+        .LabelEdit(c) => {if s.job.is_empty() {let _=s.label_name.apply_change(c)}}
+        .LabelSave => {if s.panel=="New Gmail label" {save_label(mut s)}}
+        .LabelCancel => {if s.job.is_empty() {s.panel="Gmail labels";s.notice=""}}
+        .RefreshFolders => request_folders(mut s)
         .Labels => start_labels(mut s)
         .Label(i) => {
             if i<s.labels.len() && s.remote is .Some(m) && s.job.is_empty() {
@@ -417,15 +437,28 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .ClientPath(c) => {let _=s.client_path.apply_change(c)}
         .Login(provider) => start_login(mut s,provider)
         .RowAction(pos,action) => row_action(mut s,pos,action)
-        .Extend(delta) => extend_selection(mut s,delta)
+        .Extend(delta,h) => {
+            extend_selection(mut s,delta)
+            s.free_scroll=false
+            s.scroll_y=reveal_row(s.scroll_y,s.selected,s.rows.len(),h)
+        }
+        .ScrollRows(delta,h) => {
+            if s.panel.is_empty() {
+                let base=if s.free_scroll {s.scroll_y} else {reveal_row(s.scroll_y,s.selected,s.rows.len(),h)}
+                s.free_scroll=true
+                s.scroll_y=std.num.clamp(base+delta,0.0f32,list_limit(s.rows.len(),h))
+            }
+        }
         .Member(delta) => member(mut s,delta)
         .Suggest(delta) => {if !s.suggestions.is_empty() {s.suggestion=std.num.clamp(s.suggestion.to_i64()+delta,0i64,s.suggestions.len().to_i64()-1).to_u64()}}
         .Complete(i) => complete_recipient(mut s,i)
         .Pick(pos) => open_row(mut s,pos)
-        .Step(delta) => {
+        .Step(delta,h) => {
+            s.free_scroll=false
             s.anchor=.None
             if !s.rows.is_empty() {
                 s.selected = std.num.clamp(s.selected.to_i64()+delta,0i64,s.rows.len().to_i64()-1).to_u64()
+                s.scroll_y=reveal_row(s.scroll_y,s.selected,s.rows.len(),h)
             }
         }
         .Sync(source) => {
@@ -435,7 +468,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if account.is_empty() && s.accounts.len()==1 { account=s.accounts[0].clone() }
             if s.accounts.contains("Demo") { s.notice = "Demo mail stays offline." }
             else if account.is_empty() { s.panel="Accounts" }
-            else if !launch(mut s,sync_operation(account,s.folder),account) { s.notice="Another job is running or the mailbox is offline." }
+            else if !launch(mut s,if !provider_folder(s,account,s.folder).is_empty() {"sync-box"} else {sync_operation(account,s.folder)},account) { s.notice="Another job is running or the mailbox is offline." }
         }
         .AssistantEdit(c) => { let _ = s.assistant.question.apply_change(c) }
         .AssistantModelEdit(c) => {let _=s.assistant.model_field.apply_change(c)}
@@ -544,6 +577,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 if s.accounts[i] == s.account && i+1 < s.accounts.len() { next = s.accounts[i+1].clone() }
             }
             s.account = move next
+            if !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
             s.selected = 0
             refresh(mut s)
         }
@@ -572,7 +606,11 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if s.panel=="Review suggestion" {s.panel="Assistant"}
             else if s.panel=="Assistant" {close_assistant(mut s)}
             else if s.panel=="Disconnect mailbox?" {s.panel="Mailbox settings"}
+            else if s.panel=="Confirm move" {s.panel="Move message"}
+            else if s.panel=="Move message" {s.panel="Server actions"}
+            else if s.panel=="About BloodMail" {s.panel="Accounts";s.notice=""}
             else if s.panel=="Mailbox settings" {s.panel="Accounts"}
+            else if s.panel=="New Gmail label" {if s.job.is_empty() {s.panel="Gmail labels";s.notice=""}}
             else if s.panel=="Remote images" {remote_images_close(mut s)}
             else if s.panel=="Calendar settings" || s.panel=="Calendar reminders" {s.panel="Month"}
             else if s.panel=="Image preview" {preview_close(mut s);s.panel="Attachments"}
@@ -664,12 +702,18 @@ pub fn main() -> u8 {
         }
         if !state.accounts.contains("Demo") && known_mailboxes() is .Some(known) {
             for id in state.accounts {
-                if id.starts_with("gmail:") && !known.contains(id) {let _=state.offline.insert(id.clone())}
+                if id.starts_with("gmail:") && !known.accounts.contains(id) {let _=state.offline.insert(id.clone())}
             }
-            if !detached {for id in known { if !state.accounts.contains(id) {state.accounts.push(id.clone())} }}
+            for id in known.cleanup {
+                let _=state.cleanup.insert(id.clone())
+                let _=state.offline.insert(id.clone())
+                if !detached && !state.accounts.contains(id) {state.accounts.push(id.clone())}
+            }
+            if !detached {for id in known.accounts { if !state.accounts.contains(id) {state.accounts.push(id.clone())} }}
         }
         load_contacts(mut state)
         load_preferences(mut state)
+        if state.info.check_on_launch {check_release(mut state,true)}
         if std.sys.Env.var("BLOODMAIL_AUTO_SYNC") is .Some(auto) {state.auto_sync=auto=="1"}
         refresh(mut state)
         if detached {

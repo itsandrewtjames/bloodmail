@@ -1,0 +1,109 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct MoveRequest {id:str,target:str}
+
+@derive(std.Json)
+struct MoveReceipt {ok:bool,id:str=""}
+
+struct FolderMove {account:str="",id:str="",source:str="",target:str="",folder:str="",name:str=""}
+
+enum FolderAction { Browse, Choose(u64), Apply }
+
+fn movable(m:Letter) -> bool {
+    (m.account=="imap" || m.account=="outlook") && !m.id.starts_with("local-") && m.folder!="Drafts" && m.sendToken.is_empty()
+}
+
+fn destinations(s:State,m:Letter) -> Vec<ProviderMailbox> {
+    let out=Vec.new<ProviderMailbox>()
+    for index in s.mail.indexes {
+        if index.account!=m.account {continue}
+        for box in index.boxes {
+            if box.folder==m.folder || box.folder=="Drafts" || m.id.ends_with(":${box.id}") {continue}
+            out.push(box.clone())
+        }
+    }
+    out
+}
+
+fn folder_action(mut s:State,action:FolderAction) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let .Some(m)=s.remote else {return}
+    if !movable(m) || !s.job.is_empty() || s.pending.is_some() {s.notice="Finish the current task first.";return}
+    if s.offline.contains(m.account) {s.notice="Reconnect this mailbox first.";return}
+    if action is .Browse && s.panel=="Server actions" {
+        s.panel="Move message"
+        s.notice=""
+        if destinations(s,m).is_empty() && !launch(mut s,"folders",m.account) {s.notice="Could not load folders."}
+        return
+    }
+    if action is .Choose(i) && s.panel=="Move message" {
+        let boxes=destinations(s,m)
+        if i>=boxes.len() {return}
+        let box=boxes[i]
+        s.moving=FolderMove {account:m.account.clone(),id:m.id.clone(),source:m.folder.clone(),target:box.id.clone(),folder:box.folder.clone(),name:box.name.clone()}
+        s.panel="Confirm move"
+        return
+    }
+    if action is .Apply && s.panel=="Confirm move" {
+        let plan=s.moving.clone()
+        if m.id!=plan.id || m.account!=plan.account || provider_folder(s,m.account,plan.folder)!=plan.target {return}
+        for row in s.mail.messages {
+            if row.account!=plan.account || row.id!=plan.id || row.folder!=plan.source || !movable(row) {continue}
+            if launch(mut s,"move",plan.account) {s.panel="";s.notice="Moving message…"}
+            else {s.notice="Unable to start move."}
+            return
+        }
+        s.notice="This message changed. Select it again."
+    }
+}
+
+fn finish_move(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
+    s.notice="Move unconfirmed. Refresh both folders before retrying."
+    if !ok {return}
+    let receipt=try {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16384)?
+        std.json.decode<MoveReceipt>(raw.to_str()?)?
+    } catch {_=>return}
+    let plan=s.moving.clone()
+    if !receipt.ok || s.job_account!=plan.account || plan.id.is_empty() {return}
+    let old=s.mail.clone()
+    for i in 0..old.messages.len() {
+        let m=old.messages[i]
+        if m.account!=plan.account || m.id!=plan.id {continue}
+        if receipt.id.is_empty() {
+            // A confirmed move invalidates the source UID. Do not invent a new one.
+            try {let _=s.mail.messages.remove(i)?} catch {_=>return}
+        } else {
+            if !receipt.id.ends_with(":${plan.target}") {return}
+            s.mail.messages[i].id=receipt.id.clone()
+            s.mail.messages[i].folder=plan.folder.clone()
+            s.mail.messages[i].localFolder=false
+            s.mail.messages[i].due=0
+        }
+        s.mail.reverse=Changes {}
+        s.undo=.None
+        if persist(mut s,old) {
+            s.notice=if receipt.id.is_empty() {"Moved. Refresh ${plan.name} to load the new copy."} else {"Moved to ${plan.name}."}
+        }
+        return
+    }
+}
+
+fn move_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let .Some(m)=s.remote else {return}
+    v.text_box("subject",clipped(m.subject,64),.Fill,.Hug,hint)
+    if s.panel=="Confirm move" {
+        v.text_box("account","Move this message in ${mailbox_name(m.account)} to ${s.moving.name}? This changes the server copy.",.Fill,.Hug,hint)
+        v.button_box("cancel","Cancel",.Fill,.Hug,field,.Close)
+        v.button_box("apply","Move message",.Fill,.Hug,primary,.Folder(.Apply))
+    } else {
+        let boxes=destinations(s,m)
+        v.scroll("list",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+            if boxes.is_empty() && s.job.is_empty() {v.text_box("empty","No other folders available.",.Fill,.Hug,hint)}
+            for i in 0..boxes.len() {
+                v.button_box("box-${i}",boxes[i].name,.Fill,.Hug,field,.Folder(.Choose(i)))
+            }
+        }
+    }
+    v.text_box("notice",s.notice,.Fill,.Hug,hint)
+}

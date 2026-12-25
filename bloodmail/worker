@@ -19,12 +19,23 @@ fi
 trap 'rm -f "$path.request" "$path.tmp"; printf failed >"$path.failed"' EXIT
 account=$3
 case "$account" in
+    application) [[ $2 == check-release ]] || exit 2 ;;
     gmail) [[ $2 == login ]] || exit 2; provider=(./run-linux gmail) ;;
     imap|outlook|jmap|graph|hey) provider=(./run-linux "$account") ;;
     gmail:*@*) provider=(./run-linux gmail --account "${account#gmail:}") ;;
     *) exit 2 ;;
 esac
 case "$2" in
+    check-release)
+        [[ $account == application ]] || exit 2
+        curl -q --proto '=https' --fail --silent --max-time 8 --max-filesize 2097152 \
+            'https://api.github.com/repos/itsandrewtjames/bloodmail/releases?per_page=30' |
+            jq -erj --arg current 0.1.0 '
+              if type!="array" then error("invalid response") else . end |
+              [.[] | select(.draft==false and .prerelease==false) | .tag_name |
+                select(test("^v?[0-9]{1,8}[.][0-9]{1,8}[.][0-9]{1,8}$")) |
+                ltrimstr("v") | split(".") | map(tonumber)] |
+              if length==0 then "none" elif max > ($current|split(".")|map(tonumber)) then "newer" else "current" end' > "$path.tmp" ;;
     logout)
         case "$account" in
             gmail:*@*)
@@ -90,6 +101,10 @@ case "$2" in
     send-as)
         [[ $account == gmail:* ]] || exit 2
         "${provider[@]}" send-as | jq -ce 'select(type=="array")' > "$path.tmp" ;;
+    create-label)
+        [[ $account == gmail:* && -s $path.request ]] || exit 2
+        "${provider[@]}" create-label "$(<"$path.request")" >"$path.tmp"
+        rm -f "$path.request" ;;
     labels)
         [[ $account == gmail:* ]] || exit 2
         "${provider[@]}" labels >"$path.tmp" ;;
@@ -97,9 +112,25 @@ case "$2" in
         [[ $account == gmail:* ]] || exit 2
         "${provider[@]}" label "$(jq -er .id "$path.request")" "$(jq -er .action "$path.request")" "$(jq -er .label "$path.request")" >"$path.tmp"
         rm -f "$path.request" ;;
-    search|sync|sync-drafts|sync-sent|sync-spam|sync-trash|sync-starred|sync-archive|sync-all)
+    move)
+        [[ $account == imap || $account == outlook ]] || exit 2
+        source=$(jq -er .id "$path.request")
+        target=$(jq -er .target "$path.request")
+        "${provider[@]}" move "$source" "$target" | jq -ce 'select(.ok==true and (.id|type)=="string")' > "$path.tmp"
+        rm -f "$path.request" ;;
+    folders)
+        [[ $account == hey || $account == graph || $account == jmap || $account == imap || $account == outlook ]] || exit 2
+        "${provider[@]}" mailboxes >"$path.tmp" ;;
+    sync-box|hey-box-*|search|sync|sync-drafts|sync-sent|sync-spam|sync-trash|sync-starred|sync-archive|sync-all)
         args=(sync)
-        if [[ $2 == search ]]; then
+        if [[ $2 == sync-box ]]; then
+            [[ $account =~ ^(jmap|graph|imap|outlook)$ && -s $path.request ]] || exit 2
+            args=(sync-box "$(<"$path.request")")
+            rm -f "$path.request"
+        elif [[ $2 == hey-box-* ]]; then
+            [[ $account == hey && ${2#hey-box-} =~ ^(imbox|feedbox|asidebox|laterbox|trailbox|bubblebox|drafts|trash|label:[0-9]+)$ ]] || exit 2
+            args=(sync-box "${2#hey-box-}")
+        elif [[ $2 == search ]]; then
             args=(search "$(<"$path.request")")
             rm -f "$path.request"
         elif [[ $2 != sync ]]; then [[ $account == gmail:* ]] || exit 2; args+=("${2#sync-}"); fi

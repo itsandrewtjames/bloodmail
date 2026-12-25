@@ -56,7 +56,7 @@ fn calendar_source_hidden(prefs: CalendarPreferences, id: str) -> bool {
 }
 
 fn calendar_source_id(e: MonthEvent) -> str {
-    if e.sourceId.is_empty() && e.calendar=="Local" {return "local"}
+    if e.eventId!=0 && e.calendar=="Local" {return "local"}
     let parts=e.sourceId.split(":")
     if parts.len()>=4 && parts[0]=="google" {return "google:${parts[1]}:${parts[2]}"}
     if parts.len()>=4 && parts[0]=="dav" {return "dav:${parts[1]}:${parts[2]}:${e.calendar}"}
@@ -99,7 +99,7 @@ fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process } {
     sources
 }
 
-fn calendar_receipts(prefs: CalendarPreferences, now: std.time.Date, minute: i64) -> Vec<CalendarReminder> needs { std.sys.Fs, std.sys.Env } {
+fn calendar_receipts(now: std.time.Date, minute: i64) -> Vec<CalendarReminder> needs { std.sys.Fs, std.sys.Env } {
     let rows=Vec.new<CalendarReminder>()
     let root=if std.sys.Env.var("XDG_DATA_HOME") is .Some(dir) {
         if !dir.starts_with("/") {return rows}
@@ -114,12 +114,19 @@ fn calendar_receipts(prefs: CalendarPreferences, now: std.time.Date, minute: i64
     } catch { _ => return rows }
     let current=std.time.days_from_civil(now)*1440+minute
     for receipt in log.receipts {
-        if receipt.title.is_empty() || receipt.minute>current || current-receipt.minute>1440 || prefs.dismissed.contains(receipt.key) {continue}
+        if receipt.title.is_empty() || receipt.minute<current-1440 {continue}
         let key=try {std.json.decode<CalendarReminderKey>(receipt.key)?} catch { _ => continue }
         if key.id.is_empty() || key.id.starts_with("-") || key.id.len()>4096 {continue}
+        let safe=true
+        for i in 0..key.id.len() {if key.id.byte(i)<32 || key.id.byte(i)==127 {safe=false}}
+        if !safe {continue}
         rows.push(CalendarReminder {receipt:receipt.clone(),key})
     }
     rows
+}
+
+fn calendar_receipt_token(receipt: CalendarReceipt) -> str {
+    "${receipt.key}\n${receipt.minute}"
 }
 
 fn calendar_reminder_unique(rows: Vec<CalendarReminder>, index: u64) -> bool {
@@ -137,7 +144,7 @@ fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.P
         return true
     }
     if option=="reminders" {
-        s.month.receipts=if s.month.prefs.reminders {calendar_receipts(s.month.prefs,local_day(),calendar_now_minute())} else {[]}
+        s.month.receipts=if s.month.prefs.reminders {calendar_receipts(local_day(),calendar_now_minute())} else {[]}
         s.month.error=""
         s.panel="Calendar reminders"
         return true
@@ -170,30 +177,41 @@ fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.P
             let i=try {std.num.parse_u64(option[8..option.len()])?} catch { _ => return true }
             if i>=s.month.receipts.len() {return true}
             if prefs.dismissed.len()>=256 {let _=try {prefs.dismissed.remove(0)?} catch { _ => "" }}
-            prefs.dismissed.push(s.month.receipts[i].receipt.key.clone())
+            prefs.dismissed.push(calendar_receipt_token(s.month.receipts[i].receipt))
         }
         if !calendar_preferences_write(prefs) {s.month.error="Calendar settings could not be saved.";return true}
         s.month.prefs=move prefs
         s.month.error=""
         if option.starts_with("dismiss|") {
-            s.month.receipts=calendar_receipts(s.month.prefs,local_day(),calendar_now_minute())
+            s.month.receipts=calendar_receipts(local_day(),calendar_now_minute())
         }
         return true
     }
     if option.starts_with("snooze|") {
         let i=try {std.num.parse_u64(option[7..option.len()])?} catch { _ => return true }
         if !calendar_reminder_unique(s.month.receipts,i) {s.month.error="This reminder cannot be identified uniquely for snoozing.";return true}
-        let id=s.month.receipts[i].key.id.clone()
+        let chosen=s.month.receipts[i]
+        let fresh=calendar_receipts(local_day(),calendar_now_minute())
+        let match_index=fresh.len()
+        for j in 0..fresh.len() {
+            if fresh[j].receipt.key==chosen.receipt.key && fresh[j].receipt.minute==chosen.receipt.minute {match_index=j;break}
+        }
+        if !calendar_reminder_unique(fresh,match_index) || s.month.prefs.dismissed.contains(calendar_receipt_token(chosen.receipt)) {
+            s.month.receipts=move fresh
+            s.month.error="This reminder changed or cannot be identified uniquely."
+            return true
+        }
+        let id=chosen.key.id.clone()
         if calendar_call(["snooze",id,"${s.month.prefs.snoozeMinutes}"]).is_none() {
             s.month.error="Snooze was not confirmed. Check BloodCal before retrying."
         } else {
             s.month.error=""
-            s.month.receipts=calendar_receipts(s.month.prefs,local_day(),calendar_now_minute())
+            s.month.receipts=calendar_receipts(local_day(),calendar_now_minute())
         }
         return true
     }
     if option=="refresh-reminders" {
-        s.month.receipts=if s.month.prefs.reminders {calendar_receipts(s.month.prefs,local_day(),calendar_now_minute())} else {[]}
+        s.month.receipts=if s.month.prefs.reminders {calendar_receipts(local_day(),calendar_now_minute())} else {[]}
         s.month.error=""
         return true
     }
@@ -233,9 +251,11 @@ fn calendar_reminders_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, ac
     v.scroll("calendar-reminders",ui.Box {w:.Fill,h:.Fill,gap:8.0}) {mut v =>
         v.text_box("label","Recent BloodCal reminders",.Fill,.Hug,hint)
         if !s.month.prefs.reminders {v.text_box("off","Reminder inbox is off in calendar settings.",.Fill,.Hug,field)}
-        else if s.month.receipts.is_empty() {v.text_box("empty","No reminders in the last 24 hours.",.Fill,.Hug,field)}
+        let shown=0u64
         for i in 0..s.month.receipts.len() {
             let row=s.month.receipts[i]
+            if s.month.prefs.dismissed.contains(calendar_receipt_token(row.receipt)) {continue}
+            shown+=1
             let status=if row.receipt.again>0 {"Snoozed"} else {"Delivered"}
             v.text_box("title-${i}","${row.receipt.title}  ·  ${row.key.date}  ${row.key.time}  ·  ${status}",.Fill,.Hug,field)
             v.row("actions-${i}",ui.Box {w:.Fill,gap:4.0}) {mut v =>
@@ -245,8 +265,35 @@ fn calendar_reminders_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, ac
                 v.button_box("dismiss","Dismiss here",.Hug,.Hug,button,.CalendarOption("dismiss|${i}"))
             }
         }
+        if s.month.prefs.reminders && shown==0 {v.text_box("empty","No reminders in the last 24 hours.",.Fill,.Hug,field)}
         if !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}
         v.button_box("refresh","Refresh",.Fill,.Hug,button,.CalendarOption("refresh-reminders"))
         v.button_box("back","Back to calendar",.Fill,.Hug,button,.CalendarOption("settings-back"))
     }
+}
+
+test "calendar source visibility uses provider identities" {
+    let base=std.json.decode<MonthEvent>("{\"eventId\":1,\"sourceId\":\"\",\"title\":\"One\",\"date\":\"2026-12-24\",\"time\":\"09:00\",\"endTime\":\"10:00\",\"endDate\":\"\",\"allDay\":false,\"location\":\"\",\"description\":\"\",\"calendar\":\"Local\",\"recurring\":false,\"startMs\":null}")?
+    assert calendar_source_id(base)=="local"
+    assert calendar_source_id(MonthEvent {sourceId:"imported-uid@example.test",..base.clone()})=="local"
+    let google=MonthEvent {sourceId:"google:person%40example.test:work:event:etag",calendar:"Work",..base.clone()}
+    let dav=MonthEvent {sourceId:"dav:abcd:1234:href:etag",calendar:"Work",..base.clone()}
+    let feed=MonthEvent {sourceId:"webcal:Public:one",calendar:"Public",..base.clone()}
+    assert calendar_source_id(google)=="google:person%40example.test:work"
+    assert calendar_source_id(dav)=="dav:abcd:1234:Work"
+    assert calendar_source_id(feed)=="webcal:Public"
+    let prefs=CalendarPreferences {hidden:[CalendarSource {id:calendar_source_id(google),name:"Work"}]}
+    assert calendar_source_hidden(prefs,calendar_source_id(google))
+    assert !calendar_source_hidden(prefs,calendar_source_id(dav))
+}
+
+test "reminder snooze requires a unique BloodCal identity" {
+    let key=CalendarReminderKey {id:"local:12",date:"2026-12-24",time:"09:00",title:"",lead:"5"}
+    let receipt=CalendarReceipt {key:"first",minute:100,title:"One"}
+    let first=CalendarReminder {key:key.clone(),receipt:receipt.clone()}
+    let later=CalendarReminder {key:CalendarReminderKey {date:"2026-12-25",..key.clone()},receipt:CalendarReceipt {key:"second",minute:101,..receipt.clone()}}
+    assert calendar_reminder_unique([first.clone()],0)
+    assert !calendar_reminder_unique([first.clone(),later],0)
+    assert !calendar_reminder_unique([first],1)
+    assert calendar_receipt_token(receipt)!=calendar_receipt_token(CalendarReceipt {minute:101,..receipt.clone()})
 }
