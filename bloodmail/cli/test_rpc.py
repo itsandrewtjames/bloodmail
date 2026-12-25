@@ -12,6 +12,7 @@ import unittest
 STUB = r'''
 namespace mailcli
 struct RpcSession {serving:bool=false,  calls:u64=0 }
+fn rpc_receipt_error(method:str,value:std.json.Value) -> str {""}
 fn ps_finish_cli_send(result:RpcResult) -> RpcResult {result.clone()}
 fn ar_begin(mut session:RpcSession,value:std.json.Value) -> Option<RpcReply> {.None}
 fn ar_collect(mut session:RpcSession,eof:bool) -> bool {true}

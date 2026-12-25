@@ -27,24 +27,3 @@ fn mail_id_error(provider:str,id:str) -> str {
     }
     ""
 }
-
-// Preview a provider operation without fetching messages or asking for secrets.
-// Keep the request order and collapse duplicates only in the target set.
-fn registered_preview(account:Account,o:Options,op:str) -> u8 needs {std.sys.Stdio} {
-    let start=if o.command=="mark" {1u64} else {0u64}
-    if o.positional.len()<=start || o.positional.len()-start>500 {return cli_error(o.json,"invalid_params")}
-    let requested=Vec.new<str>()
-    let targets=Vec.new<str>()
-    let seen=Set.new<str>()
-    for i in start..o.positional.len() {
-        let id=o.positional[i]
-        let error=mail_id_error(account.provider,id)
-        if !error.is_empty() {return cli_error(o.json,error)}
-        requested.push(id.clone())
-        if seen.insert(id.clone()) {targets.push(id.clone())}
-    }
-    let preview=ActionPreview {operation:op.clone(),accountId:account_public_id(account),dryRun:true,executed:false,
-        requestedIds:requested,targetIds:targets}
-    if o.json {return if emit_task(std.json.encode(preview),true) {0} else {1}}
-    if emit("Preview ${op} for ${preview.targetIds.len()} messages in ${preview.accountId}") {0} else {1}
-}

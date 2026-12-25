@@ -151,9 +151,23 @@ class GmailRPC(unittest.TestCase):
         self.assertIn("result", repeated[0], repeated)
         self.assertEqual(self.requests_since(start)[-1]["method"], "GET")
 
+    def test_opaque_message_ids_stay_in_one_url_segment(self):
+        start = self.request_count()
+        ids = ["opaque:id", "../profile", "part/one?x#y%2F"]
+        changes = dict(addLabelIds=["STARRED"], removeLabelIds=[])
+        replies = self.rpc(*[("trash", dict(id=key)) for key in ids],
+                           ("batchModify", dict(ids=ids, **changes)))
+        self.assertEqual(len(replies), 8, replies)
+        self.assertTrue(all(event["params"]["ok"] for event in replies[1::2]))
+        requests = self.requests_since(start)
+        self.assertEqual([req["url"].split("/users/me/")[1] for req in requests], [
+            "messages/opaque%3Aid/trash", "messages/..%2Fprofile/trash",
+            "messages/part%2Fone%3Fx%23y%252F/trash", "messages/batchModify"])
+        self.assertEqual(json.loads(requests[-1]["body"])["ids"], ids)
+
     def test_invalid(self):
         before = self.log.read_text()
-        replies = self.rpc(("trash",dict(id="../profile")),("batchModify",dict(ids=[])),
+        replies = self.rpc(("trash",dict(id="..")),("batchModify",dict(ids=[])),
                            ("deleteDraft",dict(id="a",extra=True)),("send",dict(raw="!")),
                            ("read",dict(id="x",full=1)),("list",dict(pageSize=101)),
                            ("modify",dict(id="m1")),("attachment",dict(messageId="m1",attachmentId="..")),

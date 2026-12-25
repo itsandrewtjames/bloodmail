@@ -5,7 +5,7 @@ The reference is `core/src/cli/{mod,mail,output,call}.rs` and the mail contracts
 | Area | BloodMail behavior |
 | --- | --- |
 | Commands | List, read, mark, archive, trash, spam, send, account and provider lists, info, version, and message parse are available. Native search and show remain available. |
-| Mutation consent | Changes preview by default. `--execute` and `--confirm` use the native worker and cache lock. Unconfirmed sends remain pending for reconciliation. |
+| Mutation consent | Changes preview by default. Registered actions check capabilities and destinations, resolve JMAP conversation targets and reconcile confirmed IDs with the cache. The native cache path still uses the local worker. Unconfirmed sends require reconciliation. |
 | Provider discovery | Omamail mode returns provider descriptions, auth types, and capability flags. These describe provider ceilings, not permissions for a connected account. Native mode retains its short list. |
 | Ordering | Cached lists and searches sort by received instant across Gmail milliseconds, ISO dates with offsets and fractions, and RFC mail dates. Local pending drafts come first. Unknown dates come last. Ties keep cache order. |
 | Pagination | Cached tokens bind the snapshot, account, mailbox, and query. Provider tokens use each adapter’s paging rules. |

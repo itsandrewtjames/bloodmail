@@ -223,7 +223,7 @@ class PreparedSendTest(unittest.TestCase):
                         state = value["result"]["outbox"]["entries"][-1]["state"]
                         self.assertEqual(state, "unknown" if unknown else "sent", (value, stderr))
                         self.assertNotIn("Private body", stdout)
-                        if generic or not unknown:
+                        if not unknown:
                             self.assertEqual(child.returncode, 0, (value, stderr))
                             self.assertTrue(value["ok"])
                         else:

@@ -1,6 +1,6 @@
 # Omamail workflow audit
 
-Reference revision `bb6168b` of [Omamail](../README.md), with its [keyboard guide](../docs/KEYS.md) and [mailbox guide](../docs/MAILBOXES.md). This audit covers the Linux Blood app in this directory. Provider tests are synthetic. Full parity is open. See the [source comparison and acceptance checks](WORKFLOWS.md).
+Reference revision `bb6168b` of [Omamail](../README.md), with its [keyboard guide](../docs/KEYS.md) and [mailbox guide](../docs/MAILBOXES.md). This audit covers the Linux Blood app in this directory. All 73 rows in the [Linux workflow matrix](WORKFLOWS.md) have a native implementation and focused test evidence. The [CLI audit](cli/PARITY.md) separately covers the 207 backend methods. The provider tests use synthetic profiles and local peers. Production service behavior, other operating systems, and the edge cases listed below remain unverified.
 
 | Area | Working in this build | Remaining work |
 | --- | --- | --- |
@@ -17,6 +17,7 @@ Reference revision `bb6168b` of [Omamail](../README.md), with its [keyboard guid
 
 ## Linux validation notes
 
+- The registered action suite exercises seven scenarios, including per-message JMAP confirmation, malformed acknowledgements, provider capability checks, uncached targets, option-shaped message IDs and account-scoped cache reconciliation. The Gmail transport suite verifies that punctuation in a message ID stays in one encoded URL segment. The original ID survives in JSON batches.
 - The subsequent Linux ARM64 integration passed the desktop, pointer, keyboard, provider, search and CLI groups with 200 private Wayland captures. The draft test reopens a reply and checks the saved quote and signature on disk. The sidebar keeps its focus bindings out of dialogs. A separate Shift+F10 check opened an implicit Gmail parent and created a sublabel through the fake provider. The menu omits rename and delete for paths without an ID.
 - Synthetic JMAP reads checked thread IDs and folder membership before exposing conversation members. Synthetic one-shot Gmail sends exercised acknowledged and unknown delivery outcomes. These tests used isolated profiles and fake HTTP responses.
 - The Linux ARM64 sidebar build passed 338 native app tests. F6 focuses the selected mailbox. Up and Down move through visible folders, Left and Right navigate the tree, Home and End jump to the edges, and Tab leaves it. The private Wayland test compared mailbox titles and message selection before and after focus moved. Native tests cover creating a Gmail label under a missing parent and restoring the previous dialog.
@@ -127,5 +128,6 @@ The integration for `61bb22f` passed 176 native app tests, 27 IMAP model tests, 
 | An incomplete swipe snapped to rest | A damped return stops if the row changes | The user can see the action was cancelled |
 | A read-only JMAP mailbox silently lost toolbar actions | The toolbar explains the restriction and leaves local snooze available | A user can distinguish a permission limit from an empty selection |
 | English names and times appeared backwards in Arabic replies | The reader shapes each directional run separately. Selection and copy retain the original text | Names and times stay readable in context |
+| Delete extended below the label dialog | The menu fits six actions and scrolls on shorter screens. Implicit Gmail parents only offer creation. | Destructive actions stay inside the panel and unavailable actions are hidden |
 
 The screen harness exercises 375-pixel, 480-pixel, desktop and 2× layouts. Physical devices, screen readers, production mailboxes and complete keyboard equivalence remain unverified.

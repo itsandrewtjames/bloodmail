@@ -249,7 +249,14 @@ fn rpc_call(mut session:RpcSession,method:str,json:bool) -> u8 needs {OAuthSocke
     } else {rpc_dispatch(mut session,method,params.encode())}
     if method=="mail.send" && result.error.is_empty() {result=ps_finish_cli_send(result)}
     if !result.error.is_empty() {return rpc_call_error(json,result.error)}
-    if rpc_parse(result.result) is .None {return rpc_call_error(json,"internal_error")}
+    let .Some(value)=rpc_parse(result.result) else {return rpc_call_error(json,"internal_error")}
+    let failure=rpc_receipt_error(method,value)
+    if !failure.is_empty() {
+        if json {
+            let _=rpc_write("{\"ok\":false,\"error\":{\"code\":${std.json.encode(failure)}},\"result\":${result.result}}")
+        } else {let _=rpc_write(result.result)}
+        return 1
+    }
     let out=if json {"{\"ok\":true,\"result\":${result.result}}"} else {result.result}
     if rpc_write(out) {0} else {1}
 }

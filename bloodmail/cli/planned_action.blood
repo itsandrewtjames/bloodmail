@@ -1,0 +1,191 @@
+namespace mailcli
+
+@derive(std.Json)
+struct PlannedAction {
+    requested:Vec<str>,
+    targets:Vec<str>,
+    operation:str
+}
+
+// Reject control and bidirectional formatting characters without rewriting IDs.
+fn pa_opaque(id:str) -> bool {
+    if id.is_empty() || !safe_arg(id,8192) {return false}
+    for i in 0..id.len() {
+        let a=id.byte(i)
+        if i+1<id.len() {
+            let b=id.byte(i+1)
+            if (a==194 && b>=128 && b<=159) || (a==216 && b==156) {return false}
+            if i+2<id.len() {
+                let c=id.byte(i+2)
+                if (a==226 && b==128 && (c==142 || c==143 || (c>=170 && c<=174))) ||
+                   (a==226 && b==129 && c>=166 && c<=169) {return false}
+            }
+        }
+    }
+    true
+}
+
+fn pa_id_error(provider:str,id:str) -> str {
+    if !pa_opaque(id) {return "invalid_params"}
+    if provider=="gmail" {return if id.trim().is_empty() || id=="." || id==".." {"invalid_params"} else {""}}
+    if provider=="jmap" {return ""}
+    let issue=mail_id_error(provider,id)
+    if !issue.is_empty() {return issue}
+    if provider=="hey" && !hr_id(id,false) {return "invalid_params"}
+    if provider=="graph" && m35_decode_id(id).is_none() {return "invalid_params"}
+    ""
+}
+
+fn pa_capability(provider:str,op:str) -> bool {
+    if op=="star" || op=="unstar" {return provider=="gmail" || provider=="jmap" || provider=="imap" || provider=="outlook" || provider=="graph"}
+    if op=="archive" {return provider=="gmail" || provider=="jmap" || provider=="imap" || provider=="outlook" || provider=="graph"}
+    if op=="spam" {return provider=="gmail" || provider=="jmap" || provider=="hey"}
+    cal_rpc_in(op,"read|unread|trash") && cal_rpc_in(provider,"gmail|jmap|imap|outlook|graph|hey")
+}
+
+fn pa_payload(account:str,op:str,ids:Vec<str>) -> str {
+    q_object(["accountId","operation","ids"],
+        [q_s(account),q_s(op),q_parse(std.json.encode(ids))]).encode()
+}
+
+fn pa_prepare(account:Account,o:Options,op:str) -> RpcResult needs {
+    std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Stdio
+} {
+    let start=if o.command=="mark" {1u64} else {0u64}
+    if o.positional.len()<=start || o.positional.len()-start>1000 {return RpcResult {error:"invalid_params"}}
+    let requested:Vec<str>=[]
+    let targets:Vec<str>=[]
+    let seen=Set.new<str>()
+    for i in start..o.positional.len() {
+        let id=o.positional[i].clone()
+        let issue=pa_id_error(account.provider,id)
+        if !issue.is_empty() {return RpcResult {error:issue}}
+        requested.push(id.clone())
+        if seen.insert(id.clone()) {targets.push(id)}
+    }
+    if !pa_capability(account.provider,op) {return RpcResult {error:"mail_action_unavailable"}}
+    let public=account_public_id(account)
+    if account.provider=="hey" {
+        let .Some(bound)=hey_profile_account() else {return RpcResult {error:"auth_account_missing"}}
+        if lower(bound)!=lower(account.email) {return RpcResult {error:"auth_account_missing"}}
+    }
+    if account.provider=="jmap" {
+        let reply=rpc_jmap("jmap.actionPlan",pa_payload(public,op,requested))
+        if !reply.error.is_empty() {return reply}
+        let data=rpc_parse(reply.result) ?? .Null
+        let values=q_get(q_get(data,"data"),"targetIds")
+        if !values.is_array() || values.len()==0 || values.len()>2000 {return RpcResult {error:"mail_action_invalid_target"}}
+        targets.clear()
+        let unique=Set.new<str>()
+        for value in q_rows(values) {
+            let .Some(id)=value.as_str() else {return RpcResult {error:"mail_action_invalid_target"}}
+            if !pa_id_error(account.provider,id).is_empty() || !unique.insert(id.clone()) {return RpcResult {error:"mail_action_invalid_target"}}
+            targets.push(id)
+        }
+    } else if (account.provider=="imap" || account.provider=="outlook") && (op=="archive" || op=="trash") {
+        let reply=rpc_imap("imap.folders","{\"accountId\":${std.json.encode(public)}}")
+        if !reply.error.is_empty() {return reply}
+        let folders=rpc_parse(reply.result) ?? .Null
+        let special=q_get(folders,"special")
+        let caps=q_get(folders,"capabilities")
+        let archive=!q_str(q_get(special,"\\archive")).is_empty() ||
+            (!q_str(q_get(special,"\\all")).is_empty() && q_contains(q_rows(caps),q_s("X-GM-EXT-1")))
+        let trash=!q_str(q_get(special,"\\trash")).is_empty()
+        if (op=="archive" && !archive) || (op=="trash" && !trash) {return RpcResult {error:"mail_action_destination_unavailable"}}
+    } else if account.provider=="graph" && (op=="archive" || op=="trash") {
+        let reply=rpc_m365("m365.verify","{\"accountId\":${std.json.encode(public)}}")
+        if !reply.error.is_empty() {return reply}
+        let data=rpc_parse(reply.result) ?? .Null
+        let roles=q_get(data,"roles")
+        if op=="archive" && (q_has(q_get(data,"refusals"),"archive") || q_get(roles,"archive") is .Null) {
+            return RpcResult {error:"mail_action_unavailable"}
+        }
+        if op=="trash" && q_get(roles,"trash") is .Null {return RpcResult {error:"mail_action_destination_unavailable"}}
+    }
+    RpcResult {result:std.json.encode(PlannedAction {requested,targets,operation:op.clone()})}
+}
+
+fn pa_labels(op:str) -> std.json.Value {
+    let add:Vec<str>=[]
+    let remove:Vec<str>=[]
+    match op {
+        "read"=>{remove.push("UNREAD")}
+        "unread"=>{add.push("UNREAD")}
+        "star"=>{add.push("STARRED")}
+        "unstar"=>{remove.push("STARRED")}
+        "archive"=>{remove.push("INBOX")}
+        "trash"=>{add.push("TRASH")}
+        "spam"=>{add.push("SPAM");remove.push("INBOX")}
+        _=>{}
+    }
+    q_object(["addLabelIds","removeLabelIds"],[q_parse(std.json.encode(add)),q_parse(std.json.encode(remove))])
+}
+
+fn pa_mutate(account:Account,op:str,targets:Vec<str>) -> Vec<str> needs {
+    std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Stdio
+} {
+    let public=account_public_id(account)
+    let succeeded:Vec<str>=[]
+    let chunk_size=if account.provider=="gmail" && op=="trash" {1u64}
+        else if account.provider=="imap" || account.provider=="outlook" {500u64}
+        else if account.provider=="graph" {50u64} else {1000u64}
+    let at=0u64
+    while at<targets.len() {
+        let end=if at+chunk_size<targets.len() {at+chunk_size} else {targets.len()}
+        let ids:Vec<str>=[]
+        for i in at..end {ids.push(targets[i].clone())}
+        let p=q_object(["accountId","ids"],[q_s(public),q_parse(std.json.encode(ids))])
+        let labels=pa_labels(op)
+        let modified=q_put(q_put(p,"addLabelIds",q_get(labels,"addLabelIds")),"removeLabelIds",q_get(labels,"removeLabelIds"))
+        let session=RpcSession {}
+        let reply=if account.provider=="gmail" {
+            if op=="trash" {
+                let params=q_object(["accountId","id"],[q_s(public),q_s(ids[0])])
+                gmail_rpc(mut session,"gmail.trash",params.encode())
+            } else {gmail_rpc(mut session,"gmail.batchModify",modified.encode())}
+        } else if account.provider=="jmap" {
+            rpc_jmap("jmap.actionApply",pa_payload(public,op,ids))
+        } else if account.provider=="imap" || account.provider=="outlook" {
+            if op=="trash" {rpc_imap("imap.trash",p.encode())}
+            else {rpc_imap("imap.modify",modified.encode())}
+        } else if account.provider=="graph" {
+            if op=="trash" {rpc_m365("m365.trash",p.encode())}
+            else {rpc_m365("m365.modify",modified.encode())}
+        } else {
+            let verb=if op=="read" {"markRead"} else if op=="unread" {"markUnread"} else {op.clone()}
+            rpc_hey("hey.act",q_object(["verb","ids"],[q_s(verb),q_parse(std.json.encode(ids))]).encode())
+        }
+        if reply.error.is_empty() {
+            let result=q_parse(reply.result)
+            let data=if account.provider=="jmap" {
+                q_get(result,"data")
+            } else {result.clone()}
+            if account.provider=="jmap" || account.provider=="graph" {
+                // Partial acknowledgements must be a complete, disjoint partition.
+                let good=q_get(data,"succeededIds")
+                let bad=q_get(data,"failedIds")
+                if good.is_array() && bad.is_array() {
+                    let seen=Set.new<str>()
+                    let confirmed=Set.new<str>()
+                    let valid=true
+                    for value in q_rows(good) {
+                        let id=q_str(value)
+                        if !ids.contains(id) || !seen.insert(id.clone()) {valid=false}
+                        else {confirmed.insert(id)}
+                    }
+                    for value in q_rows(bad) {
+                        let id=q_str(value)
+                        if !ids.contains(id) || !seen.insert(id) {valid=false}
+                    }
+                    if valid && seen.len()==ids.len() {
+                        for id in ids {if confirmed.contains(id) {succeeded.push(id.clone())}}
+                    }
+                }
+            } else if !(data is .Null) {
+                for id in ids {succeeded.push(id.clone())}
+            }
+        }
+        at=end
+    }
+    succeeded
+}

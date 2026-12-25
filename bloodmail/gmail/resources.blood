@@ -9,6 +9,17 @@ struct ResourceRequest {
     ids:Vec<str>=[], addLabelIds:Vec<str>=[], removeLabelIds:Vec<str>=[]
 }
 
+// A Gmail message ID is an opaque value. Keep the original in JSON and
+// percent-encode the complete segment at each URL boundary.
+fn resource_message_id(id:str) -> bool {
+    if id.trim().is_empty() || id.len()>8192 || id=="." || id==".." {return false}
+    for i in 0..id.len() {
+        let c=id.byte(i)
+        if c<32 || c==127 || (c==194 && i+1<id.len() && id.byte(i+1)>=128 && id.byte(i+1)<=159) {return false}
+    }
+    true
+}
+
 fn resource_request(store:Store,p:ResourceRequest) -> Option<str> needs {std.sys.Process} {
     if p.accountId!=store.email {return .None}
     let verb="GET"
@@ -17,7 +28,9 @@ fn resource_request(store:Store,p:ResourceRequest) -> Option<str> needs {std.sys
     let id=p.id.clone()
     let method=p.method.clone()
     let requireId:Vec<str>=["read","modify","trash","untrash","labelCounts","renameLabel","deleteLabel","updateDraft","deleteDraft"]
-    if requireId.contains(method) && !safe_id(id) {return .None}
+    if method=="read" || method=="modify" || method=="trash" || method=="untrash" {
+        if !resource_message_id(id) {return .None}
+    } else if requireId.contains(method) && !safe_id(id) {return .None}
     match method {
         "profile" => {path="profile"}
         "sendAs" => {path="settings/sendAs"}
@@ -30,13 +43,13 @@ fn resource_request(store:Store,p:ResourceRequest) -> Option<str> needs {std.sys
             if !p.pageToken.is_empty() {path.push("&pageToken=${escape(p.pageToken)}")}
         }
         "read" => {
-            path="messages/${id}?format="
+            path="messages/${escape(id)}?format="
             path.push(if p.full {"full"} else {"metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=List-Unsubscribe"})
         }
         "attachment" => {
-            if !safe_id(p.messageId) || p.attachmentId.is_empty() || p.attachmentId.len()>8192 {return .None}
+            if !resource_message_id(p.messageId) || p.attachmentId.is_empty() || p.attachmentId.len()>8192 {return .None}
             for part in p.attachmentId.split(".") {if part.is_empty() {return .None}}
-            path="messages/${p.messageId}/attachments/${escape(p.attachmentId)}"
+            path="messages/${escape(p.messageId)}/attachments/${escape(p.attachmentId)}"
         }
         "threadDrafts" => {
             if !safe_id(p.threadId) {return .None}
@@ -46,9 +59,9 @@ fn resource_request(store:Store,p:ResourceRequest) -> Option<str> needs {std.sys
             if p.addLabelIds.len()>100 || p.removeLabelIds.len()>100 || p.ids.len()>1000 {return .None}
             for item in p.addLabelIds {if !safe_id(item) {return .None}}
             for item in p.removeLabelIds {if !safe_id(item) {return .None}}
-            for item in p.ids {if !safe_id(item) {return .None}}
+            for item in p.ids {if !resource_message_id(item) {return .None}}
             verb="POST"
-            path="messages/${id}/modify"
+            path="messages/${escape(id)}/modify"
             body="{\"addLabelIds\":${std.json.encode(p.addLabelIds)},\"removeLabelIds\":${std.json.encode(p.removeLabelIds)}"
             if method=="batchModify" {
                 if p.ids.is_empty() {return .None}
@@ -57,7 +70,7 @@ fn resource_request(store:Store,p:ResourceRequest) -> Option<str> needs {std.sys
             }
             body.push("}")
         }
-        "trash" | "untrash" => {verb="POST";path="messages/${id}/${method}"}
+        "trash" | "untrash" => {verb="POST";path="messages/${escape(id)}/${method}"}
         "deleteLabel" => {verb="DELETE";path="labels/${id}"}
         "renameLabel" | "createLabel" => {
             if !label_path_safe(p.name) {return .None}

@@ -1,0 +1,101 @@
+namespace mailcli
+
+// Keep the desktop cache locked across execution and reconciliation. If there
+// is no cache yet, the provider remains usable without a cached message.
+fn pa_cache_apply(path:str,account:Account,op:str,confirmed:Vec<str>) -> bool needs {std.sys.Fs,std.sys.Process} {
+    if confirmed.is_empty() {return true}
+    let exists=try {std.sys.Fs.exists(path)?} catch {_=>return false}
+    if !exists {return true}
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(path,67108864)?.to_str()?.clone()} catch {_=>return false}
+    let change=q_object(["account","operation","provider","ids"],
+        [q_s(account.id),q_s(op),q_s(account.provider),q_parse(std.json.encode(confirmed))]).encode()
+    let cmd=std.sys.command("jq")
+    let filter=r##"
+      .action as $a |
+      .cache | .messages |= map(
+        . as $m |
+        if .account != $a.account or (.localEdits // false) or
+           (($a.ids | index($m.id)) == null) then .
+        elif ($a.provider == "imap" or $a.provider == "outlook") and
+             ($a.operation == "archive" or $a.operation == "trash" or $a.operation == "spam") then empty
+        elif $a.operation == "read" or $a.operation == "unread" then
+          .unread=($a.operation=="unread") | .localRead=false | .readUntil=((now|floor)+60)
+        elif $a.operation == "star" or $a.operation == "unstar" then
+          .starred=($a.operation=="star") | .localStar=false | .starUntil=((now|floor)+60)
+        else
+          .folder=(if $a.operation=="archive" then "Archive"
+                   elif $a.operation=="trash" then "Trash" else "Spam" end) |
+          .localFolder=false | .due=0
+        end)
+    "##
+    for arg in ["-c",filter] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,30000000000u64)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return false}
+    let input="{\"cache\":${raw},\"action\":${change}}"
+    let wrote=try {child.write_all(std.bytes.of_str(input))?;true} catch {_=>false}
+    child.close_stdin()
+    let reply=try {child.close()?} catch {_=>return false}
+    if !wrote || reply.timed_out || !(reply.status is .Code {code:0}) || reply.stdout.len()>67108864 {return false}
+    let valid=try {std.json.decode<Cache>(reply.stdout)?;true} catch {_=>false}
+    valid && write_private(path,reply.stdout)
+}
+
+fn pa_finish(path:str,account:Account,o:Options,plan:PlannedAction) -> u8 needs {
+    std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Stdio
+} {
+    let confirmed=pa_mutate(account,plan.operation,plan.targets)
+    let good=Set.new<str>()
+    for id in confirmed {good.insert(id.clone())}
+    let failed:Vec<str>=[]
+    for id in plan.targets {if !good.contains(id) {failed.push(id.clone())}}
+    if !pa_cache_apply(path,account,plan.operation,confirmed) {
+        std.sys.Stdio.eprintln("bloodmail cli: cache refresh required after action")
+    }
+    let result=ActionDone {dryRun:false,executed:true,operation:plan.operation.clone(),accountId:account_public_id(account),
+        requestedIds:plan.requested.clone(),targetIds:plan.targets.clone(),succeededIds:confirmed,failedIds:failed}
+    if o.json {
+        let raw=std.json.encode(result)
+        // The public action result includes failed IDs even if every target
+        // failed. Preserve that receipt through the JSON-RPC task boundary.
+        if !result.failedIds.is_empty() && !o.rpcTask && o.omamail {
+            let _=emit_task_failure(raw,"mail_action_failed")
+        } else {let _=emit_task(raw,o.omamail)}
+    } else {
+        let _=emit("Confirmed: ${result.operation} on ${printable(result.accountId)}")
+        let _=emit("Succeeded: ${result.succeededIds.len()}, unconfirmed or failed: ${result.failedIds.len()}")
+    }
+    if o.rpcTask || result.failedIds.is_empty() {0} else {1}
+}
+
+fn pa_locked(path:str,account:Account,o:Options,plan:PlannedAction) -> u8 needs {
+    std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Stdio
+} {
+    let .Some(snap)=read_snapshot(path) else {return cli_error(o.json,"cache_busy_or_unavailable")}
+    if !snap.cache.batch.items.is_empty() || !snap.cache.batchToken.is_empty() {return cli_error(o.json,"mail_batch_pending")}
+    pa_finish(path,account,o,plan)
+}
+
+fn registered_action(path:str,account:Account,o:Options,op:str) -> u8 needs {
+    std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Stdio
+} {
+    let prepared=pa_prepare(account,o,op)
+    if !prepared.error.is_empty() {return cli_error(o.json,prepared.error)}
+    let plan=try {std.json.decode<PlannedAction>(prepared.result)?} catch {_=>return cli_error(o.json,"mail_action_invalid_target")}
+    if !o.confirm {
+        let preview=ActionPreview {operation:plan.operation,accountId:account_public_id(account),dryRun:true,executed:false,
+            requestedIds:plan.requested,targetIds:plan.targets}
+        if o.json {return if emit_task(std.json.encode(preview),true) {0} else {1}}
+        return if emit("Preview ${preview.operation} for ${preview.targetIds.len()} messages in ${printable(preview.accountId)}") {0} else {1}
+    }
+    let dir=try {std.path.parent(path)?} catch {_=>return cli_error(o.json,"cache_path_unavailable")}
+    let exists=try {std.sys.Fs.exists(dir)?} catch {_=>return cli_error(o.json,"cache_busy_or_unavailable")}
+    if !exists {return pa_finish(path,account,o,plan)}
+    let private=try {let st=std.sys.Fs.lstat(dir)?;st.mode/4096==4 && st.mode%64==0} catch {_=>false}
+    if !private {return cli_error(o.json,"cache_directory_not_private")}
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${path}.lock"),.ReadWriteCreateNoFollow,384u32)?}
+        catch {_=>return cli_error(o.json,"cache_busy_or_unavailable")}
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked=try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?;true} catch {_=>false}
+    if !locked {return cli_error(o.json,"cache_busy_or_unavailable")}
+    pa_locked(path,account,o,plan)
+}

@@ -64,8 +64,11 @@ fn rpc_task(method:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sy
         if p.operation=="read" || p.operation=="unread" || p.operation=="star" || p.operation=="unstar" {args.push("mark")}
         else if p.operation!="archive" && p.operation!="spam" && p.operation!="trash" {return cli_error(true,"invalid_params")}
         args.push(p.operation.clone())
+        if p.execute {args.push("--execute")}
+        // An opaque target such as "--execute" is always a literal ID.
+        args.push("--")
         for id in p.ids {
-            if id.is_empty() || id.starts_with("-") {return cli_error(true,"invalid_params")}
+            if id.is_empty() {return cli_error(true,"invalid_params")}
             args.push(id.clone())
         }
     } else if method=="mail.send" {
@@ -78,8 +81,9 @@ fn rpc_task(method:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sy
         args.push("--subject");args.push(p.subject.clone())
         for f in p.attachments {args.push("--attach");args.push(f.path.clone())}
     } else {return cli_error(true,"unknown_method")}
-    if p.execute {args.push("--execute")}
+    if p.execute && method!="mail.act" {args.push("--execute")}
     let .Some(options)=parse(args) else {return cli_error(true,"invalid_params")}
+    options.rpcTask=true
     if method=="reader.readRaw" {options.readerRaw=true}
     if method=="mail.send" {options.rpcBody=.Some(p.body.clone())}
     run(mut options)
@@ -249,4 +253,12 @@ fn rpc_params_valid(method:str,params:str) -> bool {
         if !fields.contains(key) || !seen.insert(key.clone()) {return false}
     }
     true
+}
+
+// One-shot commands retain the receipt on failure. The persistent server
+// returns the per-item result directly so the client can reconcile each ID.
+fn rpc_receipt_error(method:str,value:std.json.Value) -> str {
+    if method=="mail.send" {return ps_send_failure(value)}
+    if method=="mail.act" && !q_rows(q_get(value,"failedIds")).is_empty() {return "mail_action_failed"}
+    ""
 }

@@ -132,6 +132,7 @@ struct ProviderDetail {id:str, name:str, summary:str, auth:str, capabilities:Pro
 
 struct Options {
     readerRaw:bool=false
+    rpcTask:bool=false
     rpcBody:Option<str> = .None
     registered:Option<Account> = .None
     command:str="", positional:Vec<str> = [], account:str="", mailbox:str="inbox", query:str="",
@@ -1061,12 +1062,7 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.
             let .Some(row)=o.registered.clone() else {return cli_error(o.json,"mail_account_unknown")}
             if sending {return ps_cli_send(row,o)}
             if action is .Some(op) {
-                if !o.confirm {return registered_preview(row,o,op)}
-                for i in 0..o.positional.len() {
-                    if i==0 && o.command=="mark" {continue}
-                    let error=mail_id_error(row.provider,o.positional[i])
-                    if !error.is_empty() {return cli_error(o.json,error)}
-                }
+                return registered_action(path,row,o,op)
             } else if !sending {
                 if reading {
                     let error=mail_id_error(row.provider,o.positional[0])
@@ -1075,6 +1071,11 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.
                 return remote_mail_read(o,registry,reading)
             }
         }
+    }
+    if o.rpcTask && action.is_some() {
+        // Only registered providers have an opaque-ID lookup. Preserve the
+        // local cache's input error before opening its mutation lock.
+        for id in o.positional {if id.starts_with("-") {return cli_error(o.json,"invalid_params")}}
     }
     if o.confirm && action is .Some(op) {return execute_action(path,o,op)}
     let .Some(snap)=snapshot(path) else {return cli_error(o.json,"cache_busy_or_unavailable")}

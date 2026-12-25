@@ -602,6 +602,9 @@ def read_messages(ctx, wanted, roles, full=False, blocks=False):
 
 
 def applies(action, boxes, roles):
+    # Planned mutations already checked membership while expanding the plan.
+    if boxes is None:
+        return True
     if action == "archive":
         return not roles["inbox"] or bool(boxes.get(roles["inbox"]))
     if action == "inbox":
@@ -658,6 +661,163 @@ def learns_junk(doc, account):
     return (isinstance(doc.get("capabilities", {}).get("urn:stalwart:jmap"), dict)
             or isinstance(doc.get("accounts", {}).get(account, {}).get("accountCapabilities", {}).get("urn:stalwart:jmap"), dict)
             or (urlsplit(doc.get("apiUrl", "")).hostname or "").endswith(".fastmail.com"))
+
+
+def action_id(value):
+    # Opaque IDs are never trimmed or coerced. Bidi controls can obscure a
+    # reviewed target in a terminal just as control characters can.
+    if (not clean(value, 8192) or not value or any(
+            ord(c) in (0x061c, 0x200e, 0x200f) or 0x202a <= ord(c) <= 0x202e
+            or 0x2066 <= ord(c) <= 0x2069 for c in value)):
+        fail("mail_action_invalid_target")
+    return value
+
+
+def action_availability(ctx, roles, operation):
+    if operation not in ("read", "unread", "star", "unstar", "archive", "trash", "spam"):
+        fail()
+    if operation == "archive" and not roles["archive"]:
+        fail("mail_action_unavailable")
+    if operation == "spam" and (not roles["junk"] or not learns_junk(ctx[2], ctx[3])):
+        fail("mail_action_unavailable")
+    if operation == "trash" and not roles["trash"]:
+        fail("mail_action_destination_unavailable")
+
+
+def action_emails(ctx, wanted):
+    result = {}
+    limit = object_limit(ctx, "maxObjectsInGet", 256)
+    for offset in range(0, len(wanted), limit):
+        chunk = wanted[offset:offset + limit]
+        args = {"accountId": ctx[3], "ids": chunk, "properties": ["id", "threadId", "mailboxIds"]}
+        rows = argument(api(ctx, [["Email/get", args, "0"]]), "0", "Email/get").get("list")
+        if not isinstance(rows, list):
+            fail("jmap_invalid_response")
+        for row in rows:
+            if not isinstance(row, dict):
+                fail("mail_action_invalid_target")
+            id_ = action_id(row.get("id"))
+            boxes = row.get("mailboxIds")
+            if (id_ not in chunk or id_ in result or not isinstance(boxes, dict)
+                    or any(v is not True for v in boxes.values())):
+                fail("mail_action_invalid_target")
+            result[id_] = row
+    if len(result) != len(wanted):
+        fail("mail_action_target_unknown")
+    return result
+
+
+def action_plan(ctx, roles, p):
+    operation, raw = p.get("operation"), p.get("ids")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 1000:
+        fail()
+    requested = list(dict.fromkeys(action_id(i) for i in raw))
+    action_availability(ctx, roles, operation)
+    representatives = action_emails(ctx, requested)
+    if operation == "star":
+        return requested
+    threads = list(dict.fromkeys(action_id(representatives[i].get("threadId")) for i in requested))
+    members, seen_members, all_ids = {}, set(), []
+    count = size = 0
+    limit = object_limit(ctx, "maxObjectsInGet", 256)
+    for offset in range(0, len(threads), limit):
+        chunk = threads[offset:offset + limit]
+        args = {"accountId": ctx[3], "ids": chunk}
+        rows = argument(api(ctx, [["Thread/get", args, "0"]]), "0", "Thread/get").get("list")
+        if not isinstance(rows, list):
+            fail("jmap_invalid_response")
+        for row in rows:
+            if not isinstance(row, dict):
+                fail("mail_action_invalid_target")
+            tid = action_id(row.get("id"))
+            values = row.get("emailIds")
+            if tid not in chunk or tid in members or not isinstance(values, list):
+                fail("mail_action_invalid_target")
+            count += len(values)
+            if count > 2000:
+                fail("mail_action_target_limit")
+            members[tid] = []
+            for value in values:
+                id_ = action_id(value)
+                size += len(id_.encode())
+                if size > 4 * 1024 * 1024:
+                    fail("jmap_response_too_large")
+                members[tid].append(id_)
+                if id_ not in seen_members:
+                    seen_members.add(id_)
+                    all_ids.append(id_)
+    if len(members) != len(threads):
+        fail("mail_action_target_unknown")
+    emails = action_emails(ctx, all_ids)
+    targets, seen = [], set()
+    projected_count = projected_bytes = 0
+    for id_ in requested:
+        representative = representatives[id_]
+        boxes = representative["mailboxIds"]
+        viewed = roles["junk"] if roles["junk"] and boxes.get(roles["junk"]) else (
+            roles["trash"] if roles["trash"] and boxes.get(roles["trash"]) else "")
+        for member in members[representative["threadId"]]:
+            row = emails[member]
+            if row.get("threadId") != representative["threadId"]:
+                fail("mail_action_invalid_target")
+            membership = row["mailboxIds"]
+            if viewed:
+                if not membership.get(viewed):
+                    continue
+            elif any(role and membership.get(role) for role in (roles["junk"], roles["trash"])):
+                continue
+            # The planner excludes non-Inbox members for archive and Sent
+            # members for spam. Other operations include every visible member.
+            applicable = (not roles["inbox"] or bool(membership.get(roles["inbox"]))) if operation == "archive" else (
+                not roles["sent"] or not membership.get(roles["sent"])) if operation == "spam" else True
+            if applicable:
+                projected_count += 1
+                projected_bytes += len(member.encode())
+                if projected_count > 2000:
+                    fail("mail_action_target_limit")
+                if projected_bytes > 4 * 1024 * 1024:
+                    fail("jmap_response_too_large")
+                if member not in seen:
+                    seen.add(member)
+                    targets.append(member)
+    if not targets:
+        fail("mail_action_target_unknown")
+    return targets
+
+
+def action_apply(ctx, roles, p):
+    operation, raw = p.get("operation"), p.get("ids")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 2000:
+        fail()
+    targets = list(dict.fromkeys(action_id(i) for i in raw))
+    action_availability(ctx, roles, operation)
+    changes = {"read": ([], ["UNREAD"]), "unread": (["UNREAD"], []),
+               "star": (["STARRED"], []), "unstar": ([], ["STARRED"]),
+               "archive": ([], ["INBOX"]), "trash": (["TRASH"], []),
+               "spam": (["SPAM"], ["INBOX"])}
+    added, removed = changes[operation]
+    patch_value = patch(added, removed, roles, None)
+    if not patch_value:
+        fail()
+    succeeded = []
+    limit = object_limit(ctx, "maxObjectsInSet", 128)
+    for offset in range(0, len(targets), limit):
+        chunk = targets[offset:offset + limit]
+        try:
+            reply = argument(api(ctx, [["Email/set", {"accountId": ctx[3],
+                "update": {id_: patch_value for id_ in chunk}}, "0"]]), "0", "Email/set")
+            updated, failed = reply.get("updated"), reply.get("notUpdated")
+            updated = {} if updated is None else updated
+            failed = {} if failed is None else failed
+            if not isinstance(updated, dict) or not isinstance(failed, dict):
+                break
+            if set(updated) & set(failed) or set(updated) | set(failed) != set(chunk):
+                break
+            succeeded.extend(id_ for id_ in chunk if id_ in updated)
+        except Failure:
+            # Never retry an uncertain submission or send later chunks.
+            break
+    return {"succeededIds": succeeded, "failedIds": [i for i in targets if i not in succeeded]}
 
 
 def modify(ctx, p, roles, method):
@@ -971,6 +1131,11 @@ def dispatch(method, account_id, p):
         fail()
     if method == "jmap.verify":
         return verify(p)
+    if method == "jmap.actionPlan":
+        if set(p) != {"accountId", "operation", "ids"}:
+            fail()
+        ctx, _, roles = snapshot()
+        return {"data": {"targetIds": action_plan(ctx, roles, p)}}
     if method == "jmap.cancel":
         return {"cancelled": True}
     if method in ("jmap.stream.poll", "jmap.stream.close"):
@@ -1034,6 +1199,11 @@ def dispatch(method, account_id, p):
                 fail("jmap_destination_refused")
             save_state(path, ctx[4], blocks)
             result = jmap_rpc_stream.open_stream(text(p, "streamId"), endpoint, ctx[1], ctx[3], str(path))
+        elif method == "jmap.actionApply":
+            if set(p) != {"accountId", "operation", "ids"}:
+                fail()
+            result = action_apply(ctx, roles, p)
+            blocks.clear()
         elif method in ("jmap.modify", "jmap.batchModify", "jmap.trash", "jmap.untrash"):
             result = modify(ctx, p, roles, method)
             blocks.clear()
@@ -1046,7 +1216,7 @@ def dispatch(method, account_id, p):
         try:
             save_state(path, ctx[4], blocks)
         except Failure:
-            if method not in ("jmap.send", "jmap.saveDraft", "jmap.modify", "jmap.batchModify", "jmap.trash", "jmap.untrash"):
+            if method not in ("jmap.send", "jmap.saveDraft", "jmap.modify", "jmap.batchModify", "jmap.trash", "jmap.untrash", "jmap.actionApply"):
                 raise
         return {"data": result, "state": {"session": ctx[2], "mailboxes": boxes, "knownStates": ctx[4]}}
     finally:

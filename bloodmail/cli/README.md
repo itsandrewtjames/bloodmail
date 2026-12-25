@@ -17,6 +17,18 @@ Omit `--execute` to preview mutations. The native `--confirm` flag remains avail
 
 With a registered profile, `--omamail` lists and reads mail through the provider. An explicit cache uses a local snapshot. A preview can query sender identities and read the selected files.
 
+## Reviewing mailbox changes
+
+With a registered account, preview a change before applying it. `requestedIds` records the input, including repeated IDs. `targetIds` lists the messages the operation will affect. For JMAP this can include other messages in the same conversation. The preview checks visible folders and provider capabilities, so it may contact the provider.
+
+For IDs beginning with a dash, put the options before the message IDs and use `--` to end option parsing.
+
+```sh
+./run-linux cli --omamail --json --account me@example.org mark star -- --example-id
+```
+
+Check `succeededIds` and `failedIds` after execution. If any target lacks confirmation, the one-shot command returns a failure status with the receipt. The persistent server returns the per-message result. Review unconfirmed changes before retrying.
+
 ## Backend calls
 
 Use trusted local input. Backend methods can read files, change accounts and send mail.
@@ -26,7 +38,7 @@ printf '{}\n' | ./run-linux cli call system.info --json
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"system.info","params":{}}' | ./run-linux cli serve
 ```
 
-The persistent server accepts one JSON-RPC frame per line. Match replies by ID and handle notifications separately. For an executed `mail.send`, use the returned send ID to follow the outbox. Acceptance alone does not confirm delivery. A one-shot `call mail.send` waits for a terminal outbox state. Inspect that state even when the backend call succeeds. A one-shot `--omamail send --execute` returns failure if delivery is uncertain. Check Sent before retrying.
+The persistent server accepts one JSON-RPC frame per line. Match replies by ID and handle notifications separately. For an executed `mail.send`, use the returned send ID to follow the outbox. Acceptance alone does not confirm delivery. A one-shot `call mail.send` waits for a terminal outbox state. Both `call mail.send` and `--omamail send --execute` exit with an error if delivery is uncertain. The JSON response keeps the outbox receipt. Check Sent before retrying.
 
 See [the CLI comparison](PARITY.md) for supported behavior and remaining differences.
 
