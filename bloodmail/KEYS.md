@@ -66,6 +66,8 @@ In the assistant question field, `Enter` sends or chooses a command. `Shift+Ente
 | `Enter` / `O` | Open the selected event |
 | `D` / `W` / `M` / `A` | Day, week, month, agenda |
 | `H` / `L`, `Left` / `Right` | Previous or next period in the grid or agenda |
+| `G`, arrow keys, `Enter` | Open the date picker, move by days or weeks, go to the selected date |
+| `Page Up` / `Page Down` in the picker | Move by month. Hold Shift to move by year |
 | `T`, `C`, `U` | Today, create event, undo an eligible local change |
 | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Adjust or reset hour height in day and week |
 | `Alt+C`, `Ctrl+Shift+M` | Return to mail |

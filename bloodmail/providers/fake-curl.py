@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-import json, os, sys
+import base64, email, email.policy, email.utils, json, os, sys
 from pathlib import Path
 from urllib.parse import parse_qs
 root = Path(__file__).resolve().parent
@@ -52,14 +52,48 @@ elif url.endswith("/me/messages/m1/$value"):
     sys.stdout.write("\n200")
     sys.exit()
 elif url.endswith("/me/messages") and method == "POST":
+    if "Content-Type: text/plain" in headers:
+        raw = base64.b64decode(body)
+        message = email.message_from_bytes(raw, policy=email.policy.default)
+        def addresses(header):
+            return [{"emailAddress":{"address":address}} for _, address in email.utils.getaddresses(
+                message.get_all(header, []))]
+        part = message.get_body(preferencelist=("html", "plain"))
+        attachments = []
+        for item in message.iter_attachments():
+            data = item.get_payload(decode=True)
+            attachments.append({"@odata.type":"#microsoft.graph.fileAttachment", "name":item.get_filename(),
+                                "contentType":item.get_content_type(), "isInline":False, "size":len(data),
+                                "contentBytes":base64.b64encode(data).decode()})
+        state = {"subject":str(message["Subject"] or ""), "body":{"contentType":
+                 "HTML" if part.get_content_type() == "text/html" else "Text", "content":part.get_content()},
+                 "toRecipients":addresses("To"), "ccRecipients":addresses("Cc"), "bccRecipients":addresses("Bcc"),
+                 "replyTo":addresses("Reply-To"), "attachments":attachments}
+        second = (root / "graph-draft.json").exists()
+        suffix = "-2" if second else ""
+        (root / ("graph-draft-raw" + suffix + ".eml")).write_bytes(raw)
+        state.update({"id":"draft2" if second else "draft1", "isDraft":True, "changeKey":"v1", "@odata.etag":'W/"v1"'})
+        (root / ("graph-draft" + suffix + ".json")).write_text(json.dumps(state))
+        if second and (root / "change-old-draft").exists():
+            old_path = root / "graph-draft.json"
+            old = json.loads(old_path.read_text())
+            old.update({"changeKey":"v9", "@odata.etag":'W/"v9"'})
+            old_path.write_text(json.dumps(old))
+        sys.stdout.write(json.dumps(state) + "\n201")
+        sys.exit()
     state = json.loads(body)
     state.update({"id":"draft1", "isDraft":True, "changeKey":"v1", "@odata.etag":'W/"v1"'})
     (root / "graph-draft.json").write_text(json.dumps(state))
     result = state
-elif "/me/messages/draft1" in url:
-    path = root / "graph-draft.json"
+elif "/me/messages/draft1" in url or "/me/messages/draft2" in url:
+    suffix = "-2" if "/me/messages/draft2" in url else ""
+    path = root / ("graph-draft" + suffix + ".json")
     state = json.loads(path.read_text())
     if url.endswith("/$value"):
+        raw = root / ("graph-draft-raw" + suffix + ".eml")
+        if raw.exists():
+            sys.stdout.buffer.write(raw.read_bytes() + b"\n200")
+            sys.exit()
         kind = state.get("body", {}).get("contentType", "text").lower()
         sys.stdout.write("Content-Type: text/" + ("plain" if kind == "text" else "html") + "\r\n\r\nBody\n200")
         sys.exit()
@@ -72,6 +106,13 @@ elif "/me/messages/draft1" in url:
             result = {"id":"a" + str(len(state["attachments"]))}
         else:
             result = {"value":[dict(a, id="a" + str(i), isInline=a.get("isInline", False)) for i, a in enumerate(state.get("attachments", []))]}
+    elif method == "DELETE":
+        if 'If-Match: ' + state["@odata.etag"] not in headers:
+            sys.stdout.write("{}\n412")
+        else:
+            path.unlink()
+            sys.stdout.write("\n204")
+        sys.exit()
     elif method == "PATCH":
         if 'If-Match: ' + state["@odata.etag"] not in headers or (root / "draft-conflict").exists():
             sys.stdout.write("{}\n412")

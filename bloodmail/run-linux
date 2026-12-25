@@ -102,7 +102,28 @@ if [[ ! -e $file ]]; then printf '{"messages":[]}\n' >"$file"; fi
 if [[ $# == 0 && -f $file.window && ! -e $file.returned ]]; then
     "$root/draft-window" "$file" --recover
 fi
-if [[ $# == 0 ]]; then exec "$root/bloodmail" "$file"; fi
+if [[ $# == 0 ]]; then
+    if [[ $file != "$dir/mail.json" || ! -f $root/update.pem ]]; then
+        exec "$root/bloodmail" "$file"
+    fi
+    # Only trusted installations have a supervised exit. Keep the mailbox
+    # lock across activation. Exit 42 requests a restart after explicit review.
+    status=0
+    "$root/bloodmail" "$file" || status=$?
+    if [[ $status != 0 && $status != 42 ]]; then exit "$status"; fi
+    if [[ -d $root/../.bloodmail-update ]]; then
+        exec 8>"$file.window.lock"
+        if flock -n 8; then
+            "$root/desktop/update" apply || echo 'Could not apply the signed BloodMail update.' >&2
+        fi
+        exec 8>&-
+    fi
+    if [[ $status == 42 ]]; then
+        exec 9>&-
+        exec "$root/run-linux"
+    fi
+    exit 0
+fi
 [[ $# == 2 ]] || { echo 'Run bloodmail --help for usage.' >&2; exit 2; }
 stage=$(mktemp -d "$dir/.sync.XXXXXX")
 trap 'rm -rf "$stage"' EXIT

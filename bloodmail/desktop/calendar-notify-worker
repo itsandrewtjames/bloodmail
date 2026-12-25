@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Deliver a Google reminder and queue its identity when the notification is opened."""
+import fcntl
+import html
+import json
+import os
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def private_read(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Not a private file")
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("File too large")
+    return json.loads(data)
+
+
+def private_write(path, value):
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".calendar-", delete=False) as file:
+            name = file.name
+            os.chmod(name, 0o600)
+            file.write(json.dumps(value).encode())
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(name, path)
+        name = None
+    finally:
+        if name:
+            os.unlink(name)
+
+
+def retry(directory, record):
+    lock = os.open(directory / "google-reminder-ledger.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(lock)
+        # Blood's lock file may be 0644. It contains no data, but must not be
+        # writable by another user.
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            return
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = directory / "google-reminder-ledger.json"
+        ledger = private_read(path, 16 * 1024 * 1024)
+        matches = [item for item in ledger["records"] if item.get("key") == record["key"]]
+        if len(matches) != 1:
+            return
+        item = matches[0]
+        if item.get("delivered") != record["delivered"] or item.get("dismissed") or item.get("snoozeUntil", 0):
+            return
+        item["delivered"] = 0
+        item["snoozeUntil"] = int(time.time() * 1000) + 60000
+        private_write(path, ledger)
+    finally:
+        os.close(lock)
+
+
+def publish(directory, record):
+    queue = directory / "calendar-notification-requests"
+    queue.mkdir(mode=0o700, exist_ok=True)
+    info = queue.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        return False
+    target = queue / f"notice-{time.time_ns():020d}-{secrets.token_hex(8)}.json"
+    private_write(target, {"key": record["key"], "delivered": record["delivered"]})
+    return True
+
+
+def main():
+    if len(sys.argv) != 2 or not sys.argv[1].isascii() or not sys.argv[1].isdigit() or len(sys.argv[1]) > 32:
+        return 2
+    directory = Path(os.environ.get("BLOODMAIL_DIR", ""))
+    root = Path(os.environ.get("BLOODMAIL_ROOT", ""))
+    if not directory.is_absolute() or not root.is_absolute():
+        return 2
+    request = directory / f"calendar-notify-{sys.argv[1]}.request"
+    record = private_read(request, 65536)
+    try:
+        if (not isinstance(record.get("key"), str) or not 0 < len(record["key"]) <= 4096 or
+                not isinstance(record.get("delivered"), int) or record["delivered"] <= 0):
+            return 2
+        environment = {key: os.environ[key] for key in (
+            "PATH", "HOME", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+        ) if key in os.environ}
+        title = " ".join(str(record.get("title", "Calendar event")).split())[:160] or "Calendar event"
+        body = " ".join(str(record.get(key, "")) for key in ("date", "time")).strip()[:80]
+        try:
+            result = subprocess.run(
+                ["notify-send", "--app-name=BloodMail", "--icon=bloodmail", "--action=default=Open event",
+                 "--wait", "--", html.escape(title), html.escape(body)],
+                env=environment, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3600, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            retry(directory, record)
+            return 1
+        if result.returncode:
+            retry(directory, record)
+            return 1
+        if result.stdout.strip() == b"default" and publish(directory, record):
+            subprocess.Popen([str(root / "run-linux")], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return 0
+    finally:
+        request.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError):
+        sys.exit(1)

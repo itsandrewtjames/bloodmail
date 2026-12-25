@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Queue a synthetic calendar notification in the private desktop test home."""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import time
+
+home = Path(os.environ["HOME"])
+data = Path(os.environ["BLOODMAIL_DIR"])
+assert Path(os.environ["BLOODMAIL_ROOT"]) == home / "mock"
+assert data.is_relative_to(home) and (home / "calendar-grant").is_file()
+assert sys.argv[1:] in (["stale"], ["valid"])
+
+
+def private_json(path, value):
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w") as file:
+        json.dump(value, file)
+
+
+if sys.argv[1] == "stale":
+    start = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(hours=1)
+    millis = int(start.timestamp() * 1000)
+    delivered = int(time.time() * 1000)
+    row = {
+        "eventId": 0, "sourceId": "gcal:reader%40example.test:notice_1:%22rev1%22",
+        "title": "Notification event", "date": start.date().isoformat(), "time": start.strftime("%H:%M"),
+        "endTime": (start + timedelta(hours=1)).strftime("%H:%M"),
+        "endDate": (start + timedelta(hours=1)).date().isoformat(), "allDay": False,
+        "location": "", "description": "", "calendar": "Google", "recurring": False,
+        "startMs": millis, "uid": "notice@example.test", "organizer": "reader@example.test",
+    }
+    key = json.dumps({"uid": row["uid"], "organizer": row["organizer"], "startMs": millis, "lead": 5},
+                     separators=(",", ":"))
+    record = {"key": key, "sourceId": row["sourceId"], "account": "reader@example.test",
+              "title": row["title"], "date": row["date"], "time": row["time"], "startMs": millis,
+              "endMs": millis + 3600000, "due": millis - 300000, "delivered": delivered}
+    private_json(home / "calendar-notice-event.json", row)
+    private_json(data / "google-reminder-ledger.json", {"records": [record]})
+
+record = json.loads((data / "google-reminder-ledger.json").read_text())["records"][0]
+queue = data / "calendar-notification-requests"
+queue.mkdir(mode=0o700, exist_ok=True)
+target = {"key": record["key"], "delivered": record["delivered"] - (sys.argv[1] == "stale")}
+private_json(queue / f"notice-{time.time_ns():020d}-{secrets.token_hex(8)}.json", target)

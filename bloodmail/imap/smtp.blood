@@ -117,9 +117,9 @@ fn encoded_binary(data: [u8]) -> str {
 struct OutgoingFile { name: str, data: Vec<u8> }
 
 fn load_files(paths: Vec<str>) -> Option<Vec<OutgoingFile>> needs { Transport } {
-    if paths.len() > 10 { return .None }
+    if paths.len() > 32 { return .None }
     let files = Vec.new<OutgoingFile>()
-    let remaining = 16777216u64
+    let remaining = 20971520u64
     for path in paths {
         if !path.starts_with("/") || path.len() >= 4096 || !no_controls(path) { return .None }
         let segments = path.split("/")
@@ -277,7 +277,7 @@ fn send_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio, std.sys.C
     let .Some(cc) = addresses(outgoing.cc, false) else { return failure("Invalid Cc address.") }
     let .Some(bcc) = addresses(outgoing.bcc, false) else { return failure("Invalid Bcc address.") }
     let .Some(files) = load_files(outgoing.attachments) else {
-        return failure("Cannot read attachments. Use absolute regular files without links, up to 10 files and 16 MiB total.")
+        return failure("Cannot read attachments. Use absolute regular files without links, up to 32 files and 20 MiB total.")
     }
     let .Some(message) = compose(outgoing, sender, to, cc, files) else { return failure("Cannot compose message.") }
     let handle = smtp_connect(host, port, user, password)

@@ -110,6 +110,18 @@ fn new_label_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId
 
 fn labels_view(s: State,mut v: ui.View<Msg>,hint:ui.StyleId,btn:ui.StyleId) {
     let .Some(m)=s.remote else {return}
+    if !s.row_folder_pick.members.is_empty() {
+        v.text_box("message","Move ${s.row_folder_pick.members.len()} selected conversations in ${account_title(s,m.account)}.",.Fill,.Hug,hint)
+        v.scroll("labels",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+            for i in label_order(s) {
+                let label=s.labels[i]
+                if gmail_box(m.account,label.id)==s.folder {continue}
+                v.button_box("move-${i}","${label_indent(label.name)}Move to ${label.name}…",.Fill,.Hug,btn,.GmailMove(i))
+            }
+        }
+        v.text_box("status",s.notice,.Fill,.Hug,hint)
+        return
+    }
     v.text_box("message",clipped(m.subject,64),.Fill,.Hug,hint)
     v.text_box("info","Apply a label or create one in Gmail.",.Fill,.Hug,hint)
     v.button_box("new","New label…",.Fill,.Hug,btn,.LabelNew(""))
@@ -168,18 +180,18 @@ test "Gmail moves remove Inbox and only the selected source label" {
 @derive(std.Json)
 struct GmailMoveReceipt {ok:bool,id:str}
 
-fn finish_gmail_move(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
+fn finish_gmail_move(mut s:State,ok:bool,path:str) -> bool needs {std.sys.Fs} {
     s.notice="Move unconfirmed. Refresh the source and destination before retrying."
-    if !ok {return}
+    if !ok {return false}
     let receipt=try {
         let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16384)?
         std.json.decode<GmailMoveReceipt>(raw.to_str()?)?
-    } catch {_=>return}
+    } catch {_=>return false}
     let plan=s.moving.clone()
     if !receipt.ok || receipt.id!=plan.id || s.job_account!=plan.account || !plan.account.starts_with("gmail:") ||
-        !gmail_label_id(plan.target) || plan.id.is_empty() {return}
+        !gmail_label_id(plan.target) || plan.id.is_empty() {return false}
     let source=gmail_source_id(plan.account,plan.source)
-    if source==plan.target {return}
+    if source==plan.target {return false}
     let old=s.mail.clone()
     for i in 0..s.mail.messages.len() {
         let m=s.mail.messages[i].clone()
@@ -188,9 +200,10 @@ fn finish_gmail_move(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
         if m.folder=="Inbox" {s.mail.messages[i].folder="Archive"}
         s.mail.reverse=Changes {}
         s.undo=.None
-        if persist(mut s,old) {s.notice="Moved to ${plan.name}."}
-        return
+        if persist(mut s,old) {s.notice="Moved to ${plan.name}.";return true}
+        return false
     }
+    false
 }
 
 fn finish_create_label(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.parse
 import urllib.request
@@ -199,10 +200,17 @@ class CalendarTests(unittest.TestCase):
             script.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{HERE}" {mode} "$@"\n')
             script.chmod(0o700)
         notify = root / "bin" / "notify-send"
-        notify.write_text('#!/bin/sh\n[ -z "$MOCK_NOTIFY_FAIL" ] || exit 1\nprintf "%s\\n" "$*" >> "$MOCK_NOTIFY"\n')
+        notify.write_text(f'#!/bin/sh\n[ ! -e "{root}/notify-fail" ] || exit 1\n'
+                          f'printf "%s\\n" "$*" >> "{root}/notify"\n'
+                          f'[ ! -e "{root}/notify-click" ] || echo default\n')
         notify.chmod(0o700)
+        (root / "desktop").mkdir()
+        (root / "desktop" / "calendar-notify-worker").symlink_to(HERE.parents[2] / "desktop" / "calendar-notify-worker")
+        launcher = root / "run-linux"
+        launcher.write_text(f'#!/bin/sh\ntouch "{root}/opened"\n')
+        launcher.chmod(0o700)
         self.env = dict(os.environ, HOME=str(root / "home"), XDG_DATA_HOME=str(root / "data"),
-                        BLOODMAIL_GCAL_DIR=str(root / "gcal"), BLOODMAIL_DIR=str(root / "app"),
+                        BLOODMAIL_GCAL_DIR=str(root / "gcal"), BLOODMAIL_DIR=str(root / "app"), BLOODMAIL_ROOT=str(root),
                         PATH=str(root / "bin") + ":/usr/bin:/bin",
                         TZ="UTC",
                         BLOODMAIL_NOTIFICATIONS="1",
@@ -237,6 +245,11 @@ class CalendarTests(unittest.TestCase):
         file.write_text(json.dumps(request))
         file.chmod(0o600)
         self.call("job", str(token))
+        if request.get("operation") == "remind":
+            deadline = time.monotonic() + 5
+            while list((self.root / "app").glob("calendar-notify-*.request")) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(list((self.root / "app").glob("calendar-notify-*.request")))
         result = Path(str(base) + ".result")
         self.assertTrue(result.exists())
         self.assertFalse(file.exists())
@@ -488,6 +501,34 @@ class CalendarTests(unittest.TestCase):
         saved = json.loads((self.root / "master").read_text())
         self.assertEqual(saved["start"], {"dateTime": "2026-12-26T11:00:00Z", "timeZone": "Europe/Paris"})
         self.assertEqual(saved["end"], {"dateTime": "2026-12-26T12:00:00Z", "timeZone": "Europe/Paris"})
+
+    def test_single_and_occurrence_time_zone_changes_preserve_instants(self):
+        self.login()
+        details = {"title": "Meeting", "date": "2026-12-25", "time": "09:00", "endTime": "10:00",
+                   "endDate": "", "location": "", "description": ""}
+        create = {"operation": "create", "account": "reader@example.test", "eventId": "bm123456789",
+                  "notify": False, "guests": [], "timeZone": "Europe/Paris", "details": details}
+        self.assertTrue(self.job(create, 1)["ok"])
+        created = json.loads((self.root / "event").read_text())
+        self.assertEqual(created["start"], {"dateTime": "2026-12-25T09:00:00+00:00", "timeZone": "Europe/Paris"})
+        self.assertFalse(self.job(dict(create, details=dict(details, time="", endTime="")), 2)["ok"])
+        request = {"operation": "patch", "account": "reader@example.test", "eventId": "event_1", "etag": '"rev1"',
+                   "uid": "uid@example.test", "organizer": "reader@example.test", "updateGuests": False,
+                   "notify": False, "timeZone": "America/New_York"}
+        for index, recurring in enumerate((False, True), 3):
+            event = dict(self.event, start={"dateTime": "2026-12-25T09:00:00Z", "timeZone": "UTC"},
+                         end={"dateTime": "2026-12-25T10:00:00Z", "timeZone": "UTC"})
+            if recurring:
+                event["recurringEventId"] = "series_1"
+            (self.root / "event").write_text(json.dumps(event))
+            self.assertTrue(self.job(request, index)["ok"])
+            saved = json.loads((self.root / "event").read_text())
+            self.assertEqual(saved["start"], {"dateTime": "2026-12-25T09:00:00Z", "timeZone": "America/New_York"})
+            self.assertEqual(saved["end"], {"dateTime": "2026-12-25T10:00:00Z", "timeZone": "America/New_York"})
+            self.assertEqual(saved.get("recurringEventId"), event.get("recurringEventId"))
+        all_day = dict(self.event, start={"date": "2026-12-25"}, end={"date": "2026-12-26"})
+        (self.root / "event").write_text(json.dumps(all_day))
+        self.assertFalse(self.job(request, 5)["ok"])
 
     def test_discovery_failure_and_revoked_write_role_do_not_write(self):
         self.enable_discovery()
@@ -915,6 +956,26 @@ class CalendarTests(unittest.TestCase):
         self.assertTrue(self.job({"operation": "remind"}, 4)["ok"])
         self.assertEqual(len((self.root / "notify").read_text().splitlines()), 2)
 
+    def test_reminder_notification_activation_queues_only_ledger_identity(self):
+        self.login()
+        (self.root / "notify-click").touch()
+        start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+        event = dict(self.event, start={"dateTime": start.isoformat().replace("+00:00", "Z")},
+                     end={"dateTime": (start + timedelta(hours=1)).isoformat().replace("+00:00", "Z")},
+                     reminders={"useDefault": False, "overrides": [{"method": "popup", "minutes": 5}]})
+        (self.root / "event").write_text(json.dumps(event))
+        self.assertTrue(self.job({"operation": "remind"}, 1)["ok"])
+        ledger = json.loads((self.root / "app" / "google-reminder-ledger.json").read_text())
+        requests = list((self.root / "app" / "calendar-notification-requests").glob("notice-*.json"))
+        self.assertEqual(len(requests), 1)
+        target = json.loads(requests[0].read_text())
+        self.assertEqual(target, {"key": ledger["records"][0]["key"], "delivered": ledger["records"][0]["delivered"]})
+        self.assertEqual(requests[0].stat().st_mode & 0o077, 0)
+        deadline = time.monotonic() + 2
+        while not (self.root / "opened").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue((self.root / "opened").exists())
+
     def test_reminder_policy_and_settings_disable_delivery(self):
         self.login()
         self.env["MOCK_DEFAULTS"] = json.dumps([{"method": "popup", "minutes": 5}])
@@ -1017,7 +1078,7 @@ class CalendarTests(unittest.TestCase):
         event = dict(self.event, start={"dateTime": start.isoformat().replace("+00:00", "Z")},
                      end={"dateTime": (start + timedelta(hours=1)).isoformat().replace("+00:00", "Z")})
         (self.root / "event").write_text(json.dumps(event))
-        self.env["MOCK_NOTIFY_FAIL"] = "1"
+        (self.root / "notify-fail").touch()
         self.assertTrue(self.job({"operation": "remind"}, 1)["ok"])
         ledger = self.root / "app" / "google-reminder-ledger.json"
         data = json.loads(ledger.read_text())
@@ -1025,7 +1086,7 @@ class CalendarTests(unittest.TestCase):
         self.assertGreater(data["records"][0]["snoozeUntil"], 0)
         data["records"][0]["snoozeUntil"] = 1
         ledger.write_text(json.dumps(data))
-        del self.env["MOCK_NOTIFY_FAIL"]
+        (self.root / "notify-fail").unlink()
         self.assertTrue(self.job({"operation": "remind"}, 2)["ok"])
         self.assertEqual(len((self.root / "notify").read_text().splitlines()), 1)
         self.assertEqual(len(json.loads(ledger.read_text())["records"]), 1)

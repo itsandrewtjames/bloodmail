@@ -13,6 +13,7 @@ printf '#!/bin/sh\nexit 2\n' >"$scratch/worker"
 chmod +x "$scratch/worker"
 cc -Wall -Wextra -O2 tests/calendar-pointer.c -lwayland-client -o "$scratch/pointer"
 export CALENDAR_FIXTURE="$root/tests/calendar-fixture"
+export CALENDAR_NOTIFY_FIXTURE="$root/tests/calendar-notification-fixture" TZ=UTC
 export POINTER="$scratch/pointer" BLOODMAIL_CALENDAR_TEST_POINTER=1
 export DATA=mock MODE=1280x800 SCALE=1
 python3 - "$scratch/tests/screen" <<'PY'
@@ -78,7 +79,25 @@ workflow = '''
             done
             jq -se '[.[]|select(.operation=="undo")] |
                 length==1 and .[0].eventId=="series_1" and .[0].undo.reminders.useDefault==true' \
-                "$HOME/calendar-jobs.jsonl" >/dev/null ;;
+                "$HOME/calendar-jobs.jsonl" >/dev/null
+            # Stale notification actions must not load or open any event.
+            "$CALENDAR_NOTIFY_FIXTURE" stale
+            for _ in {1..80}; do
+                if ! compgen -G "$BLOODMAIL_DIR/calendar-notification-requests/notice-*.json" >/dev/null; then break; fi
+                sleep .1
+            done
+            ! grep -q '"operation": "read"' "$HOME/calendar-jobs.jsonl"
+            "$CALENDAR_NOTIFY_FIXTURE" valid
+            for _ in {1..100}; do
+                if grep -q '"operation": "read"' "$HOME/calendar-jobs.jsonl"; then break; fi
+                sleep .1
+            done
+            jq -se '[.[]|select(.operation=="read")] |
+                length==1 and .[0].account=="reader@example.test" and .[0].eventId=="notice_1" and
+                .[0].uid=="notice@example.test" and .[0].organizer=="reader@example.test"' \
+                "$HOME/calendar-jobs.jsonl" >/dev/null
+            sleep .7
+            if [[ -n ${CALENDAR_CAPTURE_DIR:-} ]]; then grim "$CALENDAR_CAPTURE_DIR/notification.png"; fi ;;
 '''
 s = s.replace(launch, setup + '\n' + launch)
 s = s.replace('    case "$k" in\n', '    case "$k" in\n' + case + workflow)

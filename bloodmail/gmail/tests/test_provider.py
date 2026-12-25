@@ -1121,14 +1121,28 @@ class ProviderTest(unittest.TestCase):
         symlink.symlink_to(regular)
         large = self.root / "large"
         with large.open("wb") as file:
-            file.truncate(8388609)
+            file.truncate(20971521)
         bad_paths = [str(symlink), str(self.root), str(large), "regular", str(self.root / "bad\nname")]
         count = len(self.requests())
         for path in bad_paths:
             self.cli("send", data=json.dumps({"recipient": "a@example.com", "attachments": [path]}), ok=False)
         self.assertEqual(len(self.requests()), count)
-        self.cli("draft", data=json.dumps({"recipient": "a@example.com", "attachments": [str(regular)] * 11}), ok=False)
+        self.cli("draft", data=json.dumps({"recipient": "a@example.com", "attachments": [str(regular)] * 33}), ok=False)
         self.assertEqual(len(self.requests()), count)
+
+    def test_draft_accepts_more_than_ten_files_and_two_mib(self):
+        self.connect()
+        small = self.root / "small.bin"
+        small.write_bytes(b"file")
+        large = self.root / "large.bin"
+        large.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+        paths = [str(large)] + [str(small)] * 10
+        receipt = json.loads(self.cli("draft", data=json.dumps({
+            "recipient": "a@example.com", "body": "Files", "attachments": paths})).stdout)
+        drafts = json.loads(Path(self.env["MOCK_DRAFTS"]).read_text())
+        parts = drafts[receipt["id"]]["message"]["payload"]["parts"]
+        self.assertEqual(len(parts), 12)
+        self.assertEqual(parts[1]["body"]["size"], large.stat().st_size)
 
     def test_secret_service_storage_and_failure(self):
         tool = self.bin / "secret-tool"

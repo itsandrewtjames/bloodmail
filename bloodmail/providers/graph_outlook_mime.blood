@@ -86,15 +86,21 @@ fn calendar_reply_mime(input: SendInput, sender: str) -> Option<str> needs { std
 
 fn outlook_graph_mime(input: SendInput, auth: GraphAuth, files: Vec<Attachment>) -> Option<str>
     needs { std.sys.Clock, std.sys.Random } {
+    if !auth.outlook {return .None}
+    graph_message_mime(input,auth.account,files,false)
+}
+
+fn graph_message_mime(input:SendInput, sender:str, files:Vec<Attachment>, draft:bool) -> Option<str>
+    needs {std.sys.Clock,std.sys.Random} {
     let .Some(images) = inline_parts(input.inlineImages.clone(), input.htmlBody.clone()) else { return .None }
-    if !auth.outlook || !valid_address(auth.account) ||
-        (!input.fromAddress.is_empty() && std.text.ascii_lower_str(input.fromAddress) != auth.account) ||
+    if !valid_address(sender) ||
+        (!input.fromAddress.is_empty() && std.text.ascii_lower_str(input.fromAddress) != std.text.ascii_lower_str(sender)) ||
         !outlook_header_text(input.subject, 8192) || !outlook_header_text(input.inReplyTo, 960) ||
         !outlook_header_text(input.references, 960) || graph_recipients(input.replyTo).is_none() { return .None }
     let random = try { std.rand.below(1000000000)? } catch { _ => return .None }
     let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
     let date = std.time.format_civil(std.time.utc(stamp), "%a, %d %b %Y %H:%M:%S +0000")
-    let message = "From: <${auth.account}>\r\n"
+    let message = "From: <${sender}>\r\n"
     message = outlook_address_header(message, "To", input.recipient)
     message = outlook_address_header(message, "Cc", input.cc)
     message = outlook_address_header(message, "Bcc", input.bcc)
@@ -106,6 +112,8 @@ fn outlook_graph_mime(input: SendInput, auth: GraphAuth, files: Vec<Attachment>)
     let body = ""
     if input.htmlBody.is_empty() {
         body = outlook_text_part("plain", input.body)
+    } else if draft && images.is_empty() {
+        body = outlook_text_part("html",input.htmlBody)
     } else {
         let alt = "=_bloodmail_alt_${stamp.ns}_${random}"
         body.push("Content-Type: multipart/alternative; boundary=\"${alt}\"\r\n\r\n")
@@ -145,7 +153,7 @@ fn outlook_graph_submit(token: str, message: str) -> bool needs { std.sys.Env, s
     if !safe_token(token) { return false }
     let encoded = std.enc.base64_str(std.bytes.of_str(message), .Standard)
     let config = std.text.join([
-        "url = \"https://graph.microsoft.com/v1.0/me/sendMail\"\nrequest = \"POST\"\nsilent\nmax-time = 30\nwrite-out = \"\\n%{http_code}\"\n",
+        "url = \"https://graph.microsoft.com/v1.0/me/sendMail\"\nrequest = \"POST\"\nsilent\nmax-time = 120\nwrite-out = \"\\n%{http_code}\"\n",
         "header = ", std.json.encode("Authorization: Bearer ${token}"), "\n",
         "header = \"Content-Type: text/plain\"\ndata-binary = ", std.json.encode(encoded), "\n"
     ], "")
@@ -156,12 +164,36 @@ fn outlook_graph_submit(token: str, message: str) -> bool needs { std.sys.Env, s
     }
     cmd.env = .Some(environment)
     for arg in ["-q", "--globoff", "--proto", "=https", "--config", "-"] { std.sys.arg(mut cmd, arg.clone()) }
-    std.sys.timeout(mut cmd, 35000000000)
+    std.sys.timeout(mut cmd, 125000000000)
     let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => return false }
     let wrote = try { child.write_all(std.bytes.of_str(config))?; true } catch { _ => false }
     child.close_stdin()
     let result = try { child.close()? } catch { _ => return false }
     wrote && !result.timed_out && (result.status is .Code { code: 0 }) && result.stdout == "\n202"
+}
+
+fn graph_mime_create(token:str,message:str) -> Option<str> needs {std.sys.Env,std.sys.Process} {
+    if !safe_token(token) {return .None}
+    let encoded=std.enc.base64_str(std.bytes.of_str(message),.Standard)
+    let config=std.text.join([
+        "url = \"https://graph.microsoft.com/v1.0/me/messages\"\nrequest = \"POST\"\nsilent\nmax-time = 120\nwrite-out = \"\\n%{http_code}\"\n",
+        "header = ",std.json.encode("Authorization: Bearer ${token}"),"\n",
+        "header = \"Content-Type: text/plain\"\nheader = \"Prefer: IdType=\\\"ImmutableId\\\"\"\ndata-binary = ",std.json.encode(encoded),"\n"
+    ],"")
+    let cmd=std.sys.command("curl")
+    let environment=Vec.new<str>()
+    for key in ["PATH","CURL_CA_BUNDLE","SSL_CERT_FILE","HTTPS_PROXY","HTTP_PROXY","NO_PROXY","https_proxy","http_proxy","no_proxy"] {
+        if std.sys.Env.var(key) is .Some(value) {environment.push(std.text.join([key.clone(),"=",value],""))}
+    }
+    cmd.env=.Some(environment)
+    for arg in ["-q","--globoff","--proto","=https","--config","-"] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,125000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return .None}
+    let wrote=try {child.write_all(std.bytes.of_str(config))?;true} catch {_=>false}
+    child.close_stdin()
+    let result=try {child.close()?} catch {_=>return .None}
+    if !wrote || result.timed_out || !(result.status is .Code {code:0}) || !result.stdout.ends_with("\n201") {return .None}
+    .Some(result.stdout[0..result.stdout.len()-4].clone())
 }
 
 fn outlook_graph_send(auth: GraphAuth, input: SendInput, files: Vec<Attachment>) -> u8

@@ -1,0 +1,211 @@
+namespace bloodmail
+
+struct RowFolderItem {
+    plan:FolderMove=FolderMove {}, folder:str="", labels:Vec<str>=[], subject:str="", sender:str="", date:str=""
+}
+
+struct RowFolderBatch {
+    items:Vec<RowFolderItem>=[], index:u64=0, active:bool=false
+}
+
+fn row_folder_needs_batch(s:State,target:RowMenuTarget) -> bool {
+    if target.members.len()>1 {return true}
+    if target.members.len()!=1 {return false}
+    for i in 0..s.mail.messages.len() {
+        if same_row_identity(target.members[0],row_identity(s.mail.messages[i])) {
+            return action_members(s.mail,i,[],"archive").len()>1
+        }
+    }
+    false
+}
+
+fn row_folder_pick_allowed(s:State,target:RowMenuTarget) -> bool {
+    if target.members.is_empty() || target.members.len()>500 || s.offline.contains(target.current.account) {return false}
+    let account=target.current.account
+    for identity in target.members {
+        if identity.account!=account {return false}
+        let found=false
+        for m in s.mail.messages {
+            if !same_row_identity(identity,row_identity(m)) {continue}
+            if m.folder=="Drafts" || m.id.starts_with("local-") || !m.sendToken.is_empty() ||
+                (!account.starts_with("gmail:") && !movable(m)) {return false}
+            found=true
+            break
+        }
+        if !found {return false}
+    }
+    true
+}
+
+fn row_folder_item_current(s:State,item:RowFolderItem) -> bool {
+    let plan=item.plan
+    if s.offline.contains(plan.account) || provider_folder(s,plan.account,plan.folder)!=plan.target {return false}
+    for m in s.mail.messages {
+        if m.account!=plan.account || m.id!=plan.id {continue}
+        if m.folder!=item.folder || m.labelIds!=item.labels || m.folder=="Drafts" ||
+            m.id.starts_with("local-") || !m.sendToken.is_empty() {return false}
+        if plan.account.starts_with("gmail:") {return gmail_label_id(plan.target)}
+        return movable(m) && m.folder==plan.source
+    }
+    false
+}
+
+fn row_folder_target_current(s:State,target:RowMenuTarget) -> bool {
+    for pos in 0..s.rows.len() {
+        if s.rows[pos]>=s.mail.messages.len() || !same_row_identity(row_identity(s.mail.messages[s.rows[pos]]),target.current) {continue}
+        return same_row_target(row_menu_capture_at(s,pos),target)
+    }
+    false
+}
+
+fn row_folder_batch_review(mut s:State,target:RowMenuTarget,box:str) {
+    if !s.job.is_empty() || s.pending.is_some() {s.notice="Wait for the current task.";return}
+    if !row_folder_pick_allowed(s,target) || !row_folder_target_current(s,target) {
+        s.notice="The selection changed. Select the messages again."
+        return
+    }
+    let indices=Set.new<u64>()
+    for identity in target.members {
+        for i in 0..s.mail.messages.len() {
+            if !same_row_identity(identity,row_identity(s.mail.messages[i])) {continue}
+            let members=action_members(s.mail,i,[],"archive")
+            for member in 0..s.mail.messages.len() {if members.contains(member) {let _=indices.insert(member)}}
+            break
+        }
+    }
+    if indices.is_empty() || indices.len()>500 {s.notice="Select up to 500 messages.";return}
+    let batch=RowFolderBatch {}
+    for i in 0..s.mail.messages.len() {
+        if !indices.contains(i) {continue}
+        let m=s.mail.messages[i]
+        if m.account!=target.current.account {s.notice="Move messages from one mailbox at a time.";return}
+        let .Some(plan)=row_folder_plan(s,row_identity(m),box) else {
+            s.notice="A selected message cannot move to this folder. Refresh the folder list."
+            return
+        }
+        batch.items.push(RowFolderItem {plan,folder:m.folder.clone(),labels:m.labelIds.clone(),subject:m.subject.clone(),
+            sender:m.sender.clone(),date:m.date.clone()})
+    }
+    if batch.items.is_empty() {return}
+    s.row_folder_batch=batch
+    s.row_folder_pick=RowMenuTarget {}
+    s.panel="Confirm folder moves"
+    s.notice=""
+}
+
+fn row_folder_batch_stop(mut s:State,message:str) {
+    let completed=s.row_folder_batch.index
+    let total=s.row_folder_batch.items.len()
+    s.row_folder_batch=RowFolderBatch {}
+    s.row_folder_pick=RowMenuTarget {}
+    s.notice="${completed} of ${total} moves confirmed. ${message}"
+}
+
+fn row_folder_batch_next(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let batch=s.row_folder_batch.clone()
+    if !batch.active || batch.index>=batch.items.len() {return}
+    let item=batch.items[batch.index]
+    if !s.job.is_empty() || s.pending.is_some() || !row_folder_item_current(s,item) {
+        row_folder_batch_stop(mut s,"Refresh the folders before retrying.")
+        return
+    }
+    s.moving=item.plan.clone()
+    if !launch(mut s,"move",item.plan.account) {
+        row_folder_batch_stop(mut s,"Could not start the next move.")
+        return
+    }
+    s.notice="Moving message ${batch.index+1} of ${batch.items.len()}…"
+}
+
+fn row_folder_batch_confirm(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    if s.panel!="Confirm folder moves" || s.row_folder_batch.active || s.row_folder_batch.items.is_empty() {return}
+    if !s.job.is_empty() || s.pending.is_some() {s.notice="Wait for the current task.";return}
+    for item in s.row_folder_batch.items {
+        if !row_folder_item_current(s,item) {
+            row_folder_batch_stop(mut s,"The selection changed. Select the messages again.")
+            s.panel=""
+            return
+        }
+    }
+    s.row_folder_batch.active=true
+    s.panel=""
+    row_folder_batch_next(mut s)
+}
+
+fn row_folder_batch_result(mut s:State,ok:bool,path:str) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let batch=s.row_folder_batch.clone()
+    if !batch.active || batch.index>=batch.items.len() {return}
+    let plan=batch.items[batch.index].plan
+    if s.job_account!=plan.account || s.moving.id!=plan.id || s.moving.target!=plan.target {
+        row_folder_batch_stop(mut s,"The move result could not be matched. Refresh both folders.")
+        return
+    }
+    let confirmed=if plan.account.starts_with("gmail:") {finish_gmail_move(mut s,ok,path)} else {finish_move(mut s,ok,path)}
+    if !confirmed {
+        row_folder_batch_stop(mut s,"A move was not confirmed. Refresh both folders before retrying.")
+        return
+    }
+    s.row_folder_batch.index+=1
+    if s.row_folder_batch.index==s.row_folder_batch.items.len() {
+        let count=s.row_folder_batch.index
+        s.row_folder_batch=RowFolderBatch {}
+        s.notice="Moved ${count} messages to ${plan.name}."
+        return
+    }
+    row_folder_batch_next(mut s)
+}
+
+fn row_folder_batch_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let batch=s.row_folder_batch
+    if batch.items.is_empty() {return}
+    let plan=batch.items[0].plan
+    v.text_box("summary","Move ${batch.items.len()} messages in ${account_title(s,plan.account)} to ${plan.name}? This changes the server copies.",.Fill,.Hug,hint)
+    if plan.account.starts_with("gmail:") {
+        v.text_box("filing","Gmail removes Inbox and the current label. Other labels stay.",.Fill,.Hug,hint)
+    }
+    v.scroll("messages",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+        for i in 0..batch.items.len() {
+            let item=batch.items[i]
+            v.text_box("message-${i}",if item.subject.is_empty() {"(No subject)"} else {clipped(item.subject,64)},.Fill,.Hug,hint)
+            v.text_box("sender-${i}",clipped("${item.sender}  ·  ${item.date}",72),.Fill,.Hug,hint)
+        }
+    }
+    v.button_box("cancel","Cancel",.Fill,.Hug,field,.Close)
+    v.button_box("apply","Move messages",.Fill,.Hug,primary,.RowFolderConfirm)
+}
+
+test "folder move review binds all selected messages and rejects changed copies" {
+    let a=Letter {id:"42.7:INBOX",account:"imap",sender:"",subject:"One",body:""}
+    let b=Letter {id:"42.8:INBOX",subject:"Two",..a.clone()}
+    let folder=ProviderMailbox {id:"Projects/Plans",name:"Plans",folder:"IMAP folder Projects/Plans",kind:"folder"}
+    let s=State {theme:dark_palette(),path:"",account:"imap",rows:[0,1],checked:[0,1],mail:Mailbox {
+        messages:[a.clone(),b.clone()],indexes:[FolderIndex {account:"imap",boxes:[folder.clone()]}]}}
+    let target=row_menu_capture(s)
+    row_folder_batch_review(mut s,target,folder.folder)
+    assert s.panel=="Confirm folder moves" && s.row_folder_batch.items.len()==2
+    assert row_folder_item_current(s,s.row_folder_batch.items[0])
+    s.mail.messages[1].folder="Archive"
+    assert !row_folder_item_current(s,s.row_folder_batch.items[1])
+    s.mail.messages[1]=Letter {account:"outlook",..b.clone()}
+    assert !row_folder_pick_allowed(s,row_menu_capture(s))
+}
+
+test "Gmail folder review includes conversation members and retains the source label" {
+    let account="gmail:reader@example.test"
+    let box=gmail_box(account,"Label_2")
+    let a=Letter {id:"a",account:account.clone(),sender:"",subject:"One",body:"",thread:"t",labelIds:["INBOX","Label_1"]}
+    let b=Letter {id:"b",subject:"Reply",..a.clone()}
+    let c=Letter {id:"c",thread:"u",subject:"Two",..a.clone()}
+    let folder=ProviderMailbox {id:"Label_2",name:"Plans",folder:box.clone(),kind:"label"}
+    let s=State {theme:dark_palette(),path:"",account:account.clone(),folder:gmail_box(account,"Label_1"),rows:[0,2],checked:[0,2],
+        mail:Mailbox {messages:[a.clone(),b.clone(),c.clone()],indexes:[FolderIndex {account:account.clone(),boxes:[folder]}]}}
+    let target=row_menu_capture(s)
+    row_folder_batch_review(mut s,target,box)
+    assert s.row_folder_batch.items.len()==3
+    assert s.row_folder_batch.items[0].plan.source==gmail_box(account,"Label_1")
+    assert row_folder_item_current(s,s.row_folder_batch.items[1])
+    s.mail.messages[1].labelIds=["INBOX"]
+    assert !row_folder_item_current(s,s.row_folder_batch.items[1])
+    s.checked=[]
+    assert row_folder_needs_batch(s,row_menu_capture(s))
+}

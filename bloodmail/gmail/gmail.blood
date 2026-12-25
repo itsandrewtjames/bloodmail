@@ -366,7 +366,7 @@ fn draft_filename(name: str) -> bool {
 
 fn draft_with_files(p: Part) -> bool {
     if lower(p.mimeType)!="multipart/mixed" || !p.filename.is_empty() || !header(p,"content-disposition").is_empty() ||
-        p.parts.len()<2 || p.parts.len()>11 ||
+        p.parts.len()<2 || p.parts.len()>33 ||
         (!editable_draft(p.parts[0]) && !draft_rich_candidate(p.parts[0])) { return false }
     let total=0u64
     let ids=Set.new<str>()
@@ -376,7 +376,7 @@ fn draft_with_files(p: Part) -> bool {
             lower(header(part,"content-disposition")).split(";")[0].trim()!="attachment" || !header(part,"content-id").is_empty() { return false }
         let .Some(body)=part.body else { return false }
         let size=body.size ?? -1
-        if size<0 || size>2097152 {return false}
+        if size<0 || size>20971520 {return false}
         let locator=if !body.attachmentId.is_empty() {
             if !safe_id(body.attachmentId) || (body.data ?? "")!="" {return false}
             "attachment~${body.attachmentId}"
@@ -388,7 +388,7 @@ fn draft_with_files(p: Part) -> bool {
         }
         if !ids.insert(locator) {return false}
         total+=size.to_u64()
-        if total>2097152 { return false }
+        if total>20971520 { return false }
     }
     true
 }
@@ -618,7 +618,7 @@ fn http(method: str, url: str, bearer: str, body: str, form: bool) -> Option<str
         url != "https://oauth2.googleapis.com/token" && url != "https://oauth2.googleapis.com/revoke" { return .None }
     if !bearer.is_empty() && !safe_token(bearer) { return .None }
     if !body.is_empty() && body.byte(0) == 64 { return .None }
-    let config = "url = ${std.json.encode(url)}\nrequest = ${std.json.encode(method)}\nsilent\nshow-error\nmax-time = 30\nmax-filesize = 41943040\nwrite-out = \"\\n%{http_code}\"\n"
+    let config = "url = ${std.json.encode(url)}\nrequest = ${std.json.encode(method)}\nsilent\nshow-error\nmax-time = 30\nmax-filesize = 67108864\nwrite-out = \"\\n%{http_code}\"\n"
     if !bearer.is_empty() { config.push("header = ${std.json.encode("Authorization: Bearer ${bearer}")}\n") }
     if !body.is_empty() {
         config.push("header = ${std.json.encode(if form { "Content-Type: application/x-www-form-urlencoded" } else { "Content-Type: application/json" })}\n")
@@ -635,7 +635,7 @@ fn http(method: str, url: str, bearer: str, body: str, form: bool) -> Option<str
     let raw = result.stdout
     if raw.len() < 4 { return .None }
     let end = raw.len() - 4
-    if raw.byte(end) != 10 || raw.byte(end+1) != 50 || end > 41943040 { return .None }
+    if raw.byte(end) != 10 || raw.byte(end+1) != 50 || end > 67108864 { return .None }
     .Some(raw[0..end].clone())
 }
 
@@ -956,18 +956,18 @@ fn subject_header(s: str) -> str {
 struct OutgoingFile { name: str, data: Vec<u8> }
 
 fn read_attachments(paths: Vec<str>, body_size: u64) -> Option<Vec<OutgoingFile>> needs { std.sys.Fs } {
-    if paths.len() > 10 || body_size > 8388608 { return .None }
+    if paths.len() > 32 || body_size > 8388608 { return .None }
     let files = Vec.new<OutgoingFile>()
-    let total = body_size
+    let total = 0u64
     for path in paths {
         if !path.starts_with("/") || path.len() > 4096 || !header_safe(path) || path.ends_with("/") { return .None }
         let parts = std.text.split(path, "/")
         if parts.is_empty() { return .None }
         let name = parts[parts.len() - 1]
         if name.is_empty() || name == "." || name == ".." || name.len() > 255 { return .None }
-        let data = try { std.sys.Fs.read_regular_bounded_nofollow(path, 8388608)? } catch { _ => return .None }
+        let data = try { std.sys.Fs.read_regular_bounded_nofollow(path, 20971520-total)? } catch { _ => return .None }
         total += data.len()
-        if total > 16777216 { return .None }
+        if total > 20971520 { return .None }
         files.push(OutgoingFile { name: name.clone(), data: std.bytes.Bytes.into_vec(move data) })
     }
     .Some(files)
@@ -1076,7 +1076,7 @@ fn draft_file_match(store: Store, message_id: str, part: Part, files: Vec<Outgoi
         !header(part, "content-id").is_empty() { return .None }
     let .Some(body) = part.body else { return .None }
     let size = body.size ?? -1
-    if size < 0 || size > 8388608 { return .None }
+    if size < 0 || size > 20971520 { return .None }
     let data = (body.data ?? "").clone()
     if !body.attachmentId.is_empty() {
         if !safe_id(body.attachmentId) || !data.is_empty() { return .None }
@@ -1085,7 +1085,7 @@ fn draft_file_match(store: Store, message_id: str, part: Part, files: Vec<Outgoi
         if !attachment.attachmentId.is_empty() || (attachment.size ?? -1) != size { return .None }
         data = (attachment.data ?? "").clone()
     }
-    if data.len() > 11184812 { return .None }
+    if data.len() > 27962028 { return .None }
     let .Some(bytes) = decode64_bytes(data) else { return .None }
     if bytes.len().to_i64() != size { return .None }
     for i in 0..files.len() {
@@ -1669,7 +1669,7 @@ fn download(store: Store, id: str, attachment: str, dest: str) -> bool needs { s
         try { std.json.decode<PartBody>(raw)? } catch { _ => return false }
     }
     let .Some(data) = body.data else { return false }
-    if (attachment.starts_with("inline~") || attachment.starts_with("file~")) && data.len() > 22369632 { return false }
+    if data.len() > 27962028 { return false }
     let .Some(bytes) = decode64_bytes(data) else { return false }
     let path = std.bytes.Bytes.new()
     path.push_str(dest)

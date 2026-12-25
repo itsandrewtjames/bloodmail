@@ -2,10 +2,15 @@ namespace bloodmail
 
 struct RowIdentity { account:str="", id:str="" }
 
+struct RowFocus {
+    valid:bool=false, current:RowIdentity=RowIdentity {}, member:RowIdentity=RowIdentity {},
+    anchor:RowIdentity=RowIdentity {}, checked:Vec<RowIdentity>=[], reading:bool=false
+}
+
 // A menu owns identities, since a list refresh can recycle its row indices.
 struct RowMenuTarget {
     current:RowIdentity=RowIdentity {}, members:Vec<RowIdentity>=[],
-    pointer:bool=false, x:f32=0.0, y:f32=0.0
+    pointer:bool=false, x:f32=0.0, y:f32=0.0, previous:RowFocus=RowFocus {}
 }
 
 // Keep a pointer-opened menu in the viewport, flipping at the right and bottom edges.
@@ -45,6 +50,109 @@ fn row_identity(m:Letter) -> RowIdentity {
 
 fn same_row_identity(a:RowIdentity,b:RowIdentity) -> bool {
     a.account==b.account && a.id==b.id && !a.id.is_empty()
+}
+
+fn row_focus_capture(s:State) -> RowFocus {
+    let focus=RowFocus {valid:true,reading:s.reading}
+    if s.selected<s.rows.len() && s.rows[s.selected]<s.mail.messages.len() {
+        focus.current=row_identity(s.mail.messages[s.rows[s.selected]])
+        if s.reading && s.focused_member is .Some(i) && i<s.mail.messages.len() {
+            focus.member=row_identity(s.mail.messages[i])
+        }
+    }
+    if s.anchor is .Some(pos) && pos<s.rows.len() && s.rows[pos]<s.mail.messages.len() {
+        focus.anchor=row_identity(s.mail.messages[s.rows[pos]])
+    }
+    for i in s.checked {if i<s.mail.messages.len() {focus.checked.push(row_identity(s.mail.messages[i]))}}
+    focus
+}
+
+fn row_focus_apply(mut s:State,focus:RowFocus) {
+    if !focus.valid {return}
+    s.reading=false
+    s.focused_member=.None
+    s.anchor=.None
+    s.checked=[]
+    for pos in 0..s.rows.len() {
+        let index=s.rows[pos]
+        if index>=s.mail.messages.len() {continue}
+        let identity=row_identity(s.mail.messages[index])
+        if same_row_identity(identity,focus.current) {
+            s.selected=pos
+            s.reading=focus.reading
+            if focus.reading && !focus.member.id.is_empty() {
+                for i in 0..s.mail.messages.len() {
+                    if same_row_identity(row_identity(s.mail.messages[i]),focus.member) &&
+                        reader_member(s.mail.messages[index],s.mail.messages[i]) {s.focused_member=.Some(i);break}
+                }
+            }
+        }
+        if same_row_identity(identity,focus.anchor) {s.anchor=.Some(pos)}
+        for checked in focus.checked {
+            if same_row_identity(identity,checked) {s.checked.push(index);break}
+        }
+    }
+}
+
+fn row_menu_underlay(s:State) -> State {
+    let copy=s.clone()
+    if s.row_menu_target.previous.valid {row_focus_apply(mut copy,s.row_menu_target.previous)}
+    move copy
+}
+
+fn row_menu_selected(s:State) -> u64 {
+    if !s.row_menu_target.previous.valid {return s.selected}
+    let current=s.row_menu_target.previous.current
+    for pos in 0..s.rows.len() {
+        if s.rows[pos]<s.mail.messages.len() && same_row_identity(row_identity(s.mail.messages[s.rows[pos]]),current) {return pos}
+    }
+    0
+}
+
+fn row_menu_checked(s:State,index:u64) -> bool {
+    if !s.row_menu_target.previous.valid {return s.checked.contains(index)}
+    if index>=s.mail.messages.len() {return false}
+    let identity=row_identity(s.mail.messages[index])
+    for checked in s.row_menu_target.previous.checked {if same_row_identity(identity,checked) {return true}}
+    false
+}
+
+fn row_menu_restore(mut s:State) {
+    let focus=s.row_menu_target.previous.clone()
+    s.row_menu_target.previous=RowFocus {}
+    row_focus_apply(mut s,focus)
+}
+
+test "pointer menu restores reader and checked identities after a refresh" {
+    let a=Letter {id:"a",account:"gmail:reader@example.test",sender:"",subject:"",body:"",thread:"t"}
+    let b=Letter {id:"b",account:"imap",sender:"",subject:"",body:""}
+    let c=Letter {id:"c",account:"imap",sender:"",subject:"",body:""}
+    let member=Letter {id:"member",folder:"Sent",..a.clone()}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[a.clone(),b.clone(),c.clone(),member.clone()]},
+        rows:[0,1,2],selected:0,reading:true,focused_member:.Some(3),checked:[0,2],anchor:.Some(2)}
+    let previous=row_focus_capture(s)
+    row_action(mut s,1,"menu")
+    s.row_menu_target.previous=previous
+    assert s.selected==1 && s.checked.is_empty()
+    let visible=row_menu_underlay(s)
+    assert visible.selected==0 && visible.checked.len()==2 && reader_index(visible)==3
+    s.mail.messages=[c.clone(),b.clone(),member.clone(),a.clone()]
+    s.rows=[0,1,3]
+    row_menu_restore(mut s)
+    assert s.selected==2 && s.reading && reader_index(s)==2
+    assert s.checked.len()==2 && s.checked.contains(0) && s.checked.contains(3)
+    assert s.anchor==.Some(0) && !s.row_menu_target.previous.valid
+}
+
+test "a removed reader target cannot restore a recycled row" {
+    let a=Letter {id:"a",account:"imap",sender:"",subject:"",body:""}
+    let b=Letter {id:"b",account:"imap",sender:"",subject:"",body:""}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[a.clone(),b.clone()]},rows:[0,1],reading:true}
+    let previous=row_focus_capture(s)
+    s.mail.messages=[b.clone()]
+    s.rows=[0]
+    row_focus_apply(mut s,previous)
+    assert !s.reading && s.checked.is_empty()
 }
 
 fn row_menu_capture_at(s:State,pos:u64) -> RowMenuTarget {
@@ -152,7 +260,8 @@ fn row_menu(s:State,mut v:ui.View<Msg>,field:ui.StyleId,hint:ui.StyleId) {
             if selection.archive && !selection.allTrash {
                 v.button_box("archive",if selection.allArchive {"Move to Inbox    E"} else {"Archive    E"},.Fill,.Hug,field,.Act("Archive"))
             }
-            if single && !selection.allTrash && (movable(m) || m.account.starts_with("gmail:")) {
+            if !selection.allTrash && ((single && (movable(m) || m.account.starts_with("gmail:"))) ||
+                (!single && row_folder_pick_allowed(s,row_menu_capture(s)))) {
                 v.button_box("move","Move to…    V",.Fill,.Hug,field,.Act("Move to"))
             }
             v.button_box("trash",if selection.allTrash {"Restore    D"} else {"Move to trash    D"},.Fill,.Hug,field,.Act("Trash"))
@@ -197,7 +306,8 @@ fn row_menu_keys(s:State,mut v:ui.View<Msg>) {
     if selection.offline || selection.drafts {return}
     if selection.archive && !selection.allTrash {v.key(.Char {ch:101},plain,.Act("Archive"))}
     if selection.star {v.key(.Char {ch:115},plain,.Act("Star"))}
-    if selection.count==1 && !selection.allTrash && (movable(m) || m.account.starts_with("gmail:")) {
+    if !selection.allTrash && ((selection.count==1 && (movable(m) || m.account.starts_with("gmail:"))) ||
+        (selection.count>1 && row_folder_pick_allowed(s,row_menu_capture(s)))) {
         v.key(.Char {ch:118},plain,.Act("Move to"))
     }
     v.key(.Char {ch:100},plain,.Act("Trash"))

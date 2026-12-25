@@ -1218,7 +1218,7 @@ fn drag_payload(e:Event,d:EventDetails,email:str) -> Option<Vec<str>> needs {std
 }
 
 fn calendar_zone_patch(e:Event,details:Option<EventDetails>,zone:str,email:str) -> Option<(Vec<str>,i64,i64)> needs {std.sys.Fs,std.sys.Process} {
-    if !valid_zone(zone) || !e.recurringEventId.is_empty() || !e.start.date.is_empty() {return .None}
+    if !valid_zone(zone) || !e.start.date.is_empty() {return .None}
     let .Some(row)=event_row(e,email) else {return .None}
     let start=e.start.dateTime.clone()
     let end=e.end.dateTime.clone()
@@ -1381,7 +1381,10 @@ fn create_payload(job: Job) -> Option<str> needs {std.sys.Process,std.sys.Env,st
     }
     let allDay=d.time.is_empty() && d.endTime.is_empty()
     let zone=Option<str>.None
-    if !job.timeZone.is_empty() && (allDay || job.recurrence is .None || !valid_zone(job.timeZone)) {return .None}
+    if !job.timeZone.is_empty() {
+        if allDay || !valid_zone(job.timeZone) {return .None}
+        zone=.Some(job.timeZone.clone())
+    }
     if job.recurrence is .Some(r) {
         let ruleZone=if allDay {""} else if !job.timeZone.is_empty() {job.timeZone.clone()} else {
             let .Some(name)=local_zone() else {return .None}
@@ -1548,6 +1551,8 @@ fn undo_payload(snapshot:UndoSnapshot) -> Option<str> needs {std.sys.Fs} {
 fn undo_snapshot(e:Event,saved:Event,job:Job,email:str) -> Option<UndoSnapshot> needs {std.sys.Fs} {
     if (job.operation!="patch" && job.operation!="drag") || job.updateGuests || !job.meetRequest.is_empty() ||
         undo_has_other_guests(e,email) || undo_has_other_guests(saved,email) || !safe_etag(saved.etag) {return .None}
+    // A patch that omits the old zone would retain the new one on the server.
+    if !job.timeZone.is_empty() && (e.start.timeZone.is_empty() || e.end.timeZone.is_empty()) {return .None}
     let result=UndoSnapshot {etag:saved.etag.clone()}
     if job.details is .Some(_) || !job.timeZone.is_empty() {
         result.details=.Some(UndoDetails {title:e.summary.clone(),description:e.description.clone(),location:e.location.clone(),
@@ -1660,8 +1665,7 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
             }
         }
         if !zoneName.is_empty() {
-            if job.operation!="patch" || job.clearRecurrence {return JobResult {error:"The series time zone cannot be changed here."}}
-            if e.recurrence.is_empty() && job.recurrence is .None {return JobResult {error:"Open the entire series to change its time zone."}}
+            if job.operation!="patch" || job.clearRecurrence {return JobResult {error:"The event time zone cannot be changed here."}}
             let .Some((times,a,b))=calendar_zone_patch(e,job.details,zoneName,store.email) else {
                 return JobResult {error:"Invalid series time zone or ambiguous event time."}
             }
@@ -1917,16 +1921,25 @@ fn reminder_cache(dir: str, first: str, last: str, linked: Vec<str>,prefs:Remind
     .Some(cache)
 }
 
-fn reminder_notify(record: ReminderRecord) -> bool needs {std.sys.Process} {
-    let cmd=std.sys.command("notify-send")
-    for arg in ["--app-name=BloodMail","--",record.title.clone(),"${record.date} ${record.time}"] {
+fn reminder_notify(record:ReminderRecord) -> bool needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Clock} {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    if !root.starts_with("/") || root=="/" {return false}
+    let worker="${root}/desktop/calendar-notify-worker"
+    if !(try {std.sys.Fs.exists(worker)?} catch {_=>false}) {return false}
+    let token="${std.time.wall_ns()}"
+    let .Some(path)=app_path("calendar-notify-${token}.request") else {return false}
+    if !write_private_json(path,std.json.encode(record)) {return false}
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","sh","-c","exec \"$1\" \"$2\" </dev/null >/dev/null 2>&1","sh",worker,token] {
         std.sys.arg(mut cmd,arg.clone())
     }
     std.sys.timeout(mut cmd,2000000000)
-    try {let result=std.sys.Process.run(cmd)?;!result.timed_out && (result.status is .Code {code:0})} catch { _ => false }
+    let started=try {let result=std.sys.Process.run(cmd)?;!result.timed_out && (result.status is .Code {code:0})} catch {_=>false}
+    if !started {let _=unlink_store(path)}
+    started
 }
 
-fn reminder_dispatch(cache: ReminderCache, prefs: ReminderPreferences, millis: i64) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+fn reminder_dispatch(cache: ReminderCache, prefs: ReminderPreferences, millis: i64) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
     let .Some(path)=app_path("google-reminder-ledger.json") else {return false}
     let .Some(lockpath)=app_path("google-reminder-ledger.lock") else {return false}
     let fd=try {std.sys.Fs.open(lockpath,.ReadWriteCreateNoFollow)?} catch { _ => return false }
@@ -2029,7 +2042,7 @@ fn remind(dir: str) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock
 }
 
 fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
-    if job.operation!="create" && job.operation!="patch" && !job.timeZone.is_empty() {return JobResult {error:"Time zone changes require a series edit."}}
+    if job.operation!="create" && job.operation!="patch" && !job.timeZone.is_empty() {return JobResult {error:"Time zone changes require an event edit."}}
     if job.operation!="create" && job.operation!="patch" && !job.meetRequest.is_empty() {return JobResult {error:"Meet creation requires an event edit."}}
     if (job.operation!="create" && job.operation!="patch") && (!job.transparency.is_empty() || !job.visibility.is_empty()) {
         return JobResult {error:"Calendar options require an event edit."}

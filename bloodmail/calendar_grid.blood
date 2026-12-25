@@ -82,7 +82,8 @@ fn calendar_modes(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active: ui.
     v.row("calendar-modes",ui.Box {w:.Fill,gap:4.0}) {mut v =>
         for mode in ["day","week","month"] {
             let label=match mode {"day"=>"Day","week"=>"Week",_=>"Month"}
-            v.button_box(mode,label,.Hug,.Hug,if s.month.mode==mode {active} else {button},.CalendarOption("view|${mode}"))
+            let action=calendar_view_action(mode,v.width(),v.height())
+            v.button_box(mode,label,.Hug,.Hug,if s.month.mode==mode {active} else {button},action)
         }
     }
     v.row("calendar-tools",ui.Box {w:.Fill,gap:4.0}) {mut v =>
@@ -132,7 +133,7 @@ fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active:
     let first=if !week {s.month.day} else if compact {std.time.add_days(week_first,(offset/3)*3)} else {week_first}
     let days=if !week {1u64} else if !compact {7u64} else if offset/3==2 {1u64} else {3u64}
     let gutter=if v.width()<500.0 {40.0} else {52.0}
-    let scale=s.hour_height.to_f32()
+    let scale=shown_hour_height(s.hour_height,timeline_space(v.height(),compact))
     let muted=v.style(ui.Style {color:.Some(s.theme.text),font:ui.Font {size_pt:11.0},text_align:.Some(.Center)})
     let grid=v.style(ui.Style {text_align:.Some(.Center),color:.Some(s.theme.accent),bg:.Some(blend(s.theme.bg,s.theme.surface,0.45)),border:.Some(s.theme.border),border_w:0.5,pad:ui.Insets.zero(),hover_bg:.Some(s.theme.surface),radius:0.0})
     let current=v.style(ui.Style {bg:.Some(blend(s.theme.bg,s.theme.accent,0.16)),border:.Some(s.theme.border),border_w:0.5,pad:ui.Insets.zero(),hover_bg:.Some(s.theme.surface)})
@@ -142,10 +143,8 @@ fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active:
     let base=0i64
     calendar_modes(s,mut v,button,active)
     v.row("period",ui.Box {w:.Fill,gap:5.0,align:.Center}) {mut v =>
-        let label=if week {
-            "${std.time.format_date(week_first)} to ${std.time.format_date(std.time.add_days(week_first,6))}"
-        } else {std.time.format_date(s.month.day)}
-        v.text_box("date",label,.Fill,.Hug,hint)
+        let label=if week {calendar_range_label(week_first,v.width()<620.0)} else {std.time.format_date(s.month.day)}
+        v.button_box("date",label,.Fill,.Hug,button,.PickDate(.Open))
         v.button_box("prev","Prev",.Hug,.Hug,button,.CalendarOption("prev"))
         v.button_box("today","Today",.Hug,.Hug,button,.CalendarOption("today"))
         v.button_box("next","Next",.Hug,.Hug,button,.CalendarOption("next"))
@@ -202,7 +201,7 @@ fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active:
             v.col("hours",ui.Box {w:.Fill,h:.Fill}) {mut v =>
                 for row in 0..24u64 {
                     let hour=(row+(base/60).to_u64())%24
-                    let time=calendar_hour(hour.to_i64())
+                    let time=if scale<11.0 && hour%2==1 {""} else {calendar_hour(hour.to_i64())}
                     v.row("hour-${hour}",ui.Box {w:.Fill,h:.Fixed {pt:scale},gap:4.0}) {mut v =>
                         v.text_box("label",time,.Fixed {pt:gutter},.Fill,muted)
                         for column in 0..days {
@@ -272,4 +271,79 @@ test "overlapping calendar blocks share the available lanes" {
     assert blocks.len()==3
     assert blocks[0].start==0 && blocks[0].end==600 && blocks[0].lane==0
     assert blocks[1].lane==1 && blocks[2].lane==0
+}
+
+// Reserve the dialog header, calendar controls, date row and all-day strip.
+// The compact week also has day paging controls.
+fn timeline_space(height:f32,compact_week:bool) -> f32 {
+    let inside=height-2.0*panel_margin(height,870.0)
+    std.num.max(0.0f32,inside-(if compact_week {311.0f32} else {266.0f32}))
+}
+
+fn normalized_hour_height(value:i64) -> i64 {
+    if value<=0 {0} else {std.num.clamp(value,10i64,120i64)}
+}
+
+fn shown_hour_height(saved:i64,available:f32) -> f32 {
+    let height=if saved<=0 {std.num.clamp(available/16.0,27.5f32,60.0f32)} else {normalized_hour_height(saved).to_f32()}
+    std.num.max(available/24.0,height)
+}
+
+fn zoom_hour_height(saved:i64,available:f32,direction:i64) -> i64 {
+    if direction==0 {return 0}
+    let from=shown_hour_height(saved,available)
+    let fill=std.num.max(10.0f32,available/24.0)
+    if (direction<0 && from<=fill) || (direction>0 && from>=120.0) {return normalized_hour_height(saved)}
+    let next=calendar_drag_floor(from+0.5)+direction*5
+    std.num.clamp(next,calendar_drag_floor(fill),120i64)
+}
+
+test "calendar automatic scale fits sixteen hours, clamps and resets after zoom" {
+    assert shown_hour_height(0,480.0)==30.0
+    assert shown_hour_height(0,200.0)==27.5
+    assert shown_hour_height(0,1000.0)==60.0
+    assert zoom_hour_height(0,480.0,1)==35
+    assert zoom_hour_height(60,480.0,-1)==55
+    assert zoom_hour_height(0,480.0,0)==0
+    assert zoom_hour_height(23,480.0,-1)==20
+    assert zoom_hour_height(20,480.0,-1)==20
+    assert normalized_hour_height(-3)==0 && normalized_hour_height(3)==10 && normalized_hour_height(900)==120
+}
+
+fn calendar_range_label(first:std.time.Date,compact:bool) -> str {
+    let last=std.time.add_days(first,6)
+    if !compact {return "${std.time.format_date(first)} – ${std.time.format_date(last)}"}
+    let months=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    let start=months[first.month.to_u64()-1]
+    if first.month==last.month {return "${start} ${first.day.to_i64()}–${last.day.to_i64()}"}
+    "${start} ${first.day.to_i64()}–${months[last.month.to_u64()-1]} ${last.day.to_i64()}"
+}
+
+fn calendar_view_action(mode:str,width:f32,height:f32) -> Msg {
+    if mode=="month" {return .CalendarOption("view|month")}
+    let compact=mode=="week" && width<500.0
+    .OpenGrid(mode.clone(),timeline_space(height,compact),compact)
+}
+
+fn calendar_first_hour(blocks:Vec<CalendarBlock>) -> i64 {
+    let hour=24i64
+    for block in blocks {hour=std.num.min(hour,block.start/60)}
+    if hour==24 {7} else {hour}
+}
+
+fn calendar_scroll_start(s:State,available:f32,compact:bool) -> f32 {
+    let day=s.month.day
+    let week=calendar_week_start(day)
+    let offset=std.time.days_from_civil(day)-std.time.days_from_civil(week)
+    let first=if s.month.mode=="day" {day} else if compact {std.time.add_days(week,(offset/3)*3)} else {week}
+    let count=if s.month.mode=="day" {1u64} else if !compact {7u64} else if offset/3==2 {1u64} else {3u64}
+    let hour=calendar_first_hour(calendar_blocks(s.month.rows,first,count))
+    std.num.max(0.0f32,hour.to_f32()*shown_hour_height(s.hour_height,available)-10.0)
+}
+
+test "week headers and initial time scroll handle empty weeks and early calls" {
+    assert calendar_range_label(std.time.Date {year:2026,month:12,day:28},true)=="Dec 28–Jan 3"
+    assert calendar_range_label(std.time.Date {year:2026,month:12,day:7},true)=="Dec 7–13"
+    assert calendar_first_hour([])==7
+    assert calendar_first_hour([CalendarBlock {index:0,column:1,start:618,end:700,lane:0},CalendarBlock {index:1,column:0,start:345,end:400,lane:0}])==5
 }

@@ -5,6 +5,8 @@ enum AboutAction { Open, Check, Stage, Toggle, Releases, Diagnose, Copy }
 struct AppInfo {
     check_on_launch:bool=false
     offer:str=""
+    staged:bool=false
+    restart:bool=false
     startup:bool=false
     status:str=""
     report:str=""
@@ -23,7 +25,7 @@ fn diagnosis(s:State) -> str {
 }
 
 fn check_release(mut s:State,quiet:bool) needs {std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Fs} {
-    if s.accounts.contains("Demo") || s.detached {return}
+    if s.accounts.contains("Demo") || s.detached || s.info.staged {return}
     if s.pending.is_some() || !launch(mut s,"check-release","application") {
         if !quiet {s.info.status="Finish the current task first."}
         return
@@ -39,7 +41,8 @@ fn release_result(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
     if s.job_op=="stage-release" {
         if result=="staged" {
             s.info.offer=""
-            s.info.status="Signature verified. Close BloodMail and reopen to install."
+            s.info.staged=true
+            s.info.status="Verified. The update will install when you quit and all draft windows are closed."
         } else {s.info.status="Could not stage this release. Check the package and its signature."}
         s.notice=s.info.status.clone()
         return
@@ -92,7 +95,10 @@ fn about_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId,hint:
                 v.button_box("releases","View releases ↗",.Fill,.Hug,btn,.About(.Releases))
             }
             if !s.info.offer.is_empty() && s.job.is_empty() {
-                v.button_box("stage","Download ${s.info.offer} and install on next launch",.Fill,.Hug,primary,.About(.Stage))
+                v.button_box("stage","Download ${s.info.offer} and install on quit",.Fill,.Hug,primary,.About(.Stage))
+            }
+            if s.info.staged {
+                v.button_box("restart","Restart to update",.Fill,.Hug,primary,.RestartUpdated)
             }
             v.button_box("startup",if s.info.check_on_launch {"Check at launch    On"} else {"Check at launch    Off"},.Fill,.Hug,btn,.About(.Toggle))
             if !s.info.status.is_empty() {v.text_box("status",s.info.status,.Fill,.Hug,hint)}

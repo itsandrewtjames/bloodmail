@@ -738,6 +738,29 @@ else:
             self.assertIn(b"filename*=UTF-8''r%C3%A9sum%C3%A9.pdf", server.message)
             self.assertNotIn(str(root).encode(), server.message)
 
+    def test_smtp_accepts_more_than_ten_files_and_two_mib(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            large = root / "large.bin"
+            small = root / "small.bin"
+            large.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+            small.write_bytes(b"small")
+            server = TLSFixture(directory, "smtp")
+            env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_SMTP_HOST="localhost",
+                       BLOODMAIL_SMTP_PORT=str(server.port), BLOODMAIL_SMTP_USER="ada",
+                       BLOODMAIL_SMTP_PASSWORD="synthetic", BLOODMAIL_SMTP_FROM="ada@example.test")
+            outgoing = dict(recipient="one@example.test", subject="Files", body="Test",
+                            attachments=[str(large)] + [str(small)] * 10)
+            result = subprocess.run([BINARY, "send"], input=json.dumps(outgoing), env=env,
+                                    capture_output=True, text=True, timeout=60)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            message = BytesParser(policy=policy.default).parsebytes(server.message)
+            parts = list(message.iter_attachments())
+            self.assertEqual(len(parts), 11)
+            self.assertEqual(parts[0].get_payload(decode=True), large.read_bytes())
+            self.assertEqual(parts[-1].get_payload(decode=True), small.read_bytes())
+
     def test_attachment_paths_reject_links_relative_and_oversize_before_connect(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -747,7 +770,7 @@ else:
             (root / "dirlink").symlink_to(root, target_is_directory=True)
             large = root / "large"
             with large.open("wb") as stream:
-                stream.truncate(16777217)
+                stream.truncate(20971521)
             env = dict(os.environ, BLOODMAIL_SMTP_FROM="ada@example.test",
                        BLOODMAIL_SMTP_HOST="127.0.0.1", BLOODMAIL_SMTP_PORT="1")
             for path in ("relative", str(root / "link"), str(root / "dirlink" / "source"), str(large)):

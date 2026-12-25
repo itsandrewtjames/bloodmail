@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Build the actual local release and start its CLI with a temporary home."""
+import os
+from pathlib import Path
+import platform
+import subprocess
+import tarfile
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    dist = home / "out"
+    env = dict(PATH=os.environ["PATH"], HOME=tmp, XDG_DATA_HOME=str(home / "data"),
+               XDG_CONFIG_HOME=str(home / "config"), TMPDIR=tmp)
+    subprocess.run([root / "desktop/package-release", dist], check=True, env=env)
+    package = dist / f"bloodmail-linux-{platform.machine()}.tar.gz"
+    runtime = home / "lib" / "bloodmail"
+    with tarfile.open(package) as tar:
+        members = tar.getmembers()
+        assert len(members) == len(set(tar.getnames())) < 512
+        assert sum(m.size for m in members) < 512 * 1024 * 1024
+        for item in members:
+            assert item.isfile() and item.uid == item.gid == 0
+            assert Path(item.name).name not in {"account.json", "mail.json", "update.pem", "launcher"}
+        tar.extractall(runtime, filter="data")
+    assert (runtime / "ARCH").read_text().strip() == platform.machine()
+    assert (runtime / "VERSION").read_text().strip() == (root / "VERSION").read_text().strip()
+    for name in ("run-linux", "bloodmail", "desktop/update", "worker", "imap/bloodmail-imap",
+                 "cli/bloodmail-cli", "gmail/bloodmail-gmail", "gcal/bloodmail-gcal",
+                 "providers/bloodmail-provider.bin"):
+        assert os.access(runtime / name, os.X_OK), name
+    for flags in (["--help"], ["cli", "--help"]):
+        result = subprocess.run([runtime / "run-linux", *flags], env=env, capture_output=True, timeout=8)
+        assert result.returncode == 0 and b"bloodmail" in (result.stdout + result.stderr).lower(), result
+    assert not list(home.rglob("mail.json"))
+print("Packaged launcher and CLI passed.")

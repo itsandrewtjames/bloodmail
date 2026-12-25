@@ -13,6 +13,9 @@ struct CalendarGoogleReminderLedger {records:Vec<CalendarGoogleReminderRecord>=[
 struct CalendarGoogleReminderKey {uid:str,organizer:str,startMs:i64,lead:i64}
 
 @derive(std.Json)
+struct CalendarNotificationTarget {key:str,delivered:i64}
+
+@derive(std.Json)
 struct GoogleCalendarReminderSetting {mode:str,minutes:i64=0}
 
 struct CalendarReminderState {
@@ -253,13 +256,71 @@ fn calendar_google_reminder_start() -> Option<str> needs {std.sys.Env,std.sys.Fs
     .Some(token)
 }
 
+fn calendar_google_notification_record(target:CalendarNotificationTarget) -> Option<CalendarGoogleReminderRecord>
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if target.key.is_empty() || target.key.len()>4096 || target.delivered<=0 {return .None}
+    let prefs=calendar_preferences_read()
+    if !prefs.reminders {return .None}
+    let .Some(ledger)=calendar_google_reminder_read() else {return .None}
+    let found=Option<CalendarGoogleReminderRecord>.None
+    for record in ledger.records {
+        if record.key!=target.key {continue}
+        if found is .Some(_) {return .None}
+        found=.Some(record.clone())
+    }
+    let .Some(record)=found else {return .None}
+    if record.delivered!=target.delivered || record.dismissed || record.snoozeUntil!=0 ||
+        record.endMs<=std.time.wall_ns()/1000000 || prefs.reminderDisabled.contains(calendar_google_reminder_source(record)) {
+        return .None
+    }
+    let .Some(id)=google_calendar_id(record.sourceId) else {return .None}
+    let linked=google_calendar_accounts()
+    if lower(id.account)!=lower(record.account) || !linked.contains(lower(record.account)) ||
+        !google_calendar_in_catalog(id,google_calendar_catalog(linked)) {return .None}
+    let key=try {std.json.decode<CalendarGoogleReminderKey>(record.key)?} catch {_=>return .None}
+    if key.uid.is_empty() || key.organizer.is_empty() {return .None}
+    .Some(record)
+}
+
+fn calendar_google_notification_poll(mut s:State) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if s.detached || (!s.panel.is_empty() && s.panel!="Month" && s.panel!="Calendar reminders") ||
+        s.pending is .Some(_) || !s.job.is_empty() || s.month.googlePending is .Some(_) {return false}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return false}
+    if !dir.starts_with("/") || dir=="/" {return false}
+    let queue=std.path.join(dir,"calendar-notification-requests")
+    let private=try {let st=std.sys.Fs.lstat(queue)?;st.mode/4096==4 && st.mode%64==0} catch {_=>false}
+    if !private {return false}
+    let entries=try {std.sys.Fs.list(queue)?} catch {_=>return false}
+    let first=""
+    for entry in entries {
+        if notification_request_name(entry.name) && (first.is_empty() || entry.name<first) {first=entry.name.clone()}
+    }
+    if first.is_empty() {return false}
+    let path=std.path.join(queue,first)
+    let target=try {
+        let st=std.sys.Fs.lstat(path)?
+        if st.mode/4096!=8 || st.mode%64!=0 {return false}
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,8192)?.to_str()?
+        std.json.decode<CalendarNotificationTarget>(raw)?
+    } catch {_=>CalendarNotificationTarget {key:"",delivered:0}}
+    if !(try {std.sys.Fs.remove(path)?;true} catch {_=>false}) {return false}
+    let .Some(record)=calendar_google_notification_record(target) else {return false}
+    let day=try {std.time.parse_date(record.date)?} catch {_=>return false}
+    s.calendarReminders.openRecord=.Some(record)
+    calendar_open(mut s,day,"day")
+    s.notice="Loading the reminder event."
+    true
+}
+
 fn calendar_reminder_tick(mut s: State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
     if s.detached || s.accounts.contains("Demo") {return}
+    if calendar_google_notification_poll(mut s) {return}
     if s.panel=="Month" && !s.calendarReminders.transientSource.is_empty() {
         let source=s.calendarReminders.transientSource.clone()
         let rows=Vec.new<MonthEvent>()
         for row in s.month.rows {
-            if row.sourceId==source && calendar_source_hidden(s.month.prefs,calendar_source_id(row)) {continue}
+            if row.sourceId==source && (calendar_source_hidden(s.month.prefs,calendar_source_id(row)) ||
+                !calendar_source_in_scope(s.month.prefs,s.account,calendar_source_id(row))) {continue}
             rows.push(row.clone())
         }
         s.month.rows=move rows
@@ -386,7 +447,8 @@ fn calendar_google_reminder_read_finish(mut s:State,recordKey:str,result:GoogleC
     let row=result.rows[0]
     let index=s.month.rows.len()
     s.month.rows.push(row.clone())
-    if calendar_source_hidden(s.month.prefs,calendar_source_id(row)) {s.calendarReminders.transientSource=row.sourceId.clone()}
+    if calendar_source_hidden(s.month.prefs,calendar_source_id(row)) ||
+        !calendar_source_in_scope(s.month.prefs,s.account,calendar_source_id(row)) {s.calendarReminders.transientSource=row.sourceId.clone()}
     event_form(mut s,index)
 }
 

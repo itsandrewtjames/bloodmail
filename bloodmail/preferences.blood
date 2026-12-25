@@ -183,6 +183,7 @@ fn preferences_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId
                 v.button_box("reset","Reset",.Hug,.Hug,btn,.Zoom(0))
                 v.button_box("bigger","+",.Hug,.Hug,btn,.Zoom(1))
             }
+            v.button_box("keys","Keyboard shortcuts    F1",.Fill,.Hug,btn,.Act("Help"))
         } else if s.settings_section=="Mail" {
             v.text_box("writing","Sending",.Fill,.Hug,heading)
             v.row("delay",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
@@ -194,19 +195,27 @@ fn preferences_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId
             if !s.accounts.contains("Demo") {
                 v.button_box("defaults","Default mail app and hotkeys",.Fill,.Hug,btn,.DefaultMail("status"))
             }
-            v.text_box("sign-in","Browser sign-in",.Fill,.Hug,heading)
-            v.text_box("port-label","Loopback port",.Fill,.Hug,hint)
-            v.text_field("oauth-port","Automatic",s.oauth_port,ui.FieldSpec {style:field},{move c => Msg.OAuthPortEdit(move c)})
-            v.text_box("port-help","Used for Google and Microsoft sign-in. Leave blank to choose an available port.",.Fill,.Hug,hint)
-            v.row("port-actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
-                v.button_box("default","Use 9481",.Fill,.Hug,btn,.Act("Default OAuth port"))
-                v.button_box("auto","Automatic",.Fill,.Hug,btn,.Act("Automatic OAuth port"))
-                v.button_box("save","Save port",.Fill,.Hug,primary,.Act("Save OAuth port"))
-            }
             if !s.accounts.contains("Demo") {
                 v.text_box("notifications","Notifications",.Fill,.Hug,heading)
                 v.col("alerts",ui.Box {w:.Fill,gap:6.0}) {mut v =>
                     notification_settings_view(s,mut v,btn,primary,hint,hint)
+                }
+            }
+            if !s.accounts.contains("Demo") {
+                v.text_box("sign-in","Browser sign-in",.Fill,.Hug,heading)
+                let connected=false
+                for mailbox in s.accounts {if mailbox.starts_with("gmail:") {connected=true;break}}
+                v.button_box("google-client",if connected {"Change Google client…"} else {"Set up Google client…"},.Fill,.Hug,btn,.Act("Connect Gmail"))
+                v.button_box("advanced",if s.settings_advanced {"Hide sign-in port"} else {"Advanced sign-in port…"},.Fill,.Hug,btn,.SettingsSection("Advanced"))
+                if s.settings_advanced {
+                    v.text_box("port-label","Loopback port",.Fill,.Hug,hint)
+                    v.text_field("oauth-port","Automatic",s.oauth_port,ui.FieldSpec {style:field},{move c => Msg.OAuthPortEdit(move c)})
+                    v.text_box("port-help","Used for Google and Microsoft sign-in. Leave blank to choose an available port.",.Fill,.Hug,hint)
+                    v.row("port-actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                        v.button_box("default","Use 9481",.Fill,.Hug,btn,.Act("Default OAuth port"))
+                        v.button_box("auto","Automatic",.Fill,.Hug,btn,.Act("Automatic OAuth port"))
+                        v.button_box("save","Save port",.Fill,.Hug,primary,.Act("Save OAuth port"))
+                    }
                 }
             }
         } else {

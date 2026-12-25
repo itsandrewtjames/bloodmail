@@ -60,11 +60,13 @@ fn hey_compose(is_draft:bool) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.S
        graph_recipients(input.bcc).is_none() {return 2}
     if !is_draft && input.recipient.is_empty() && input.cc.is_empty() && input.bcc.is_empty() {return 2}
     if input.body.contains("\0") || input.attachments.len()>32 {return 2}
+    let remaining=20971520u64
     for path in input.attachments {
-        if attachment_file(path.clone(),20971520).is_none() {
+        let .Some(file)=attachment_file(path.clone(),remaining) else {
             std.sys.Stdio.eprintln("HEY attachment is unavailable or exceeds 20 MiB.")
             return 2
         }
+        remaining-=file.bytes.len()
     }
     let draft:Option<str> = .None
     if !input.draftId.is_empty() {

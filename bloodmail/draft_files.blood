@@ -76,7 +76,7 @@ fn poll_draft_files(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
             let data=std.sys.Fs.read_regular_bounded_nofollow(ready,1048576)?
             std.json.decode<ForwardResult>(data.to_str()?)?
         } catch { _ => ForwardResult {} }
-        let valid=!result.paths.is_empty() && result.paths.len()<=10 &&
+        let valid=!result.paths.is_empty() && result.paths.len()<=compose_file_count() &&
             result.paths.len()==result.attachments.len() && result.paths.len()==result.sizes.len()
         let total=0u64
         let seen=Set.new<str>()
@@ -86,16 +86,16 @@ fn poll_draft_files(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
                 let item=result.attachments[i]
                 if !item.contentId.is_empty() || item.name.is_empty() || item.name.contains("/") || item.name.contains("\\") ||
                     item.name=="." || item.name==".." || result.paths[i]!="${s.draft_files.stage}/${i}/${item.name}" ||
-                    result.sizes[i]!=item.size || item.size>2097152 || !seen.insert(item.part.clone()) {
+                    result.sizes[i]!=item.size || item.size>compose_file_cap() || !seen.insert(item.part.clone()) {
                     paths.clear()
                     break
                 }
                 total+=item.size
-                if total>2097152 {paths.clear();break}
+                if total>compose_file_cap() {paths.clear();break}
                 paths.push(result.paths[i].clone())
             }
         }
-        if !paths.is_empty() && paths.len()==result.paths.len() && s.picker.files.len()+paths.len()<=10 {
+        if !paths.is_empty() && paths.len()==result.paths.len() && s.picker.files.len()+paths.len()<=compose_file_count() {
             if is_graph(s.source) || s.source.starts_with("gmail:") {s.draft_files.originals=paths.clone()}
             for path in paths {if !s.picker.files.contains(path) {s.picker.files.push(path.clone())}}
             s.draft_files.phase=.Ready

@@ -17,24 +17,44 @@ p = Path(sys.argv[1])
 s = p.read_text()
 assert s.count('    many) jq ') == 1 and s.count('        click:*) "$POINTER"') == 1
 setup = '''
-    rowfolders)
+    rowfolders|rowbatch|rowbatch-fail)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
         cat >"$BLOODMAIL_ROOT/worker" <<'WORKER'
 #!/bin/sh
 set -eu
 [ "$2" = move ] || exit 2
+if [ "$DATA" = rowbatch ] || [ "$DATA" = rowbatch-fail ]; then
+    request="$BLOODMAIL_DIR/job-$1.request"
+    id=$(jq -er .id "$request")
+    target=$(jq -er .target "$request")
+    [ "$target" = Projects/Plans ] || exit 2
+    printf '%s\n' "$id" >>"$HOME/move-requests"
+    if [ "$DATA" = rowbatch-fail ] && [ "$id" = 42.8:INBOX ]; then
+        : >"$BLOODMAIL_DIR/job-$1.failed"
+        exit 0
+    fi
+    uid=${id#42.}; uid=${uid%%:*}
+    printf '{"ok":true,"id":"55.1%s:Projects/Plans"}\n' "$uid" >"$BLOODMAIL_DIR/job-$1.tmp"
+    mv "$BLOODMAIL_DIR/job-$1.tmp" "$BLOODMAIL_DIR/job-$1.ready"
+    exit 0
+fi
 cp "$BLOODMAIL_DIR/job-$1.request" "$HOME/move-request"
 exit 2
 WORKER
         chmod +x "$BLOODMAIL_ROOT/worker"
         jq '.messages=[(.messages[0] | .account="imap" | .id="42.7:INBOX" | .folder="Inbox" | .thread="" | .unread=false),
-                       (.messages[1] | .account="imap" | .id="42.8:INBOX" | .folder="Inbox" | .thread="" | .unread=false)] |
+                       (.messages[1] | .account="imap" | .id="42.8:INBOX" | .folder="Inbox" | .thread="" | .unread=false),
+                       (.messages[2] | .account="imap" | .id="42.9:INBOX" | .folder="Inbox" | .thread="" | .unread=false)] |
             .indexes=[{account:"imap",boxes:[{id:"INBOX",name:"Inbox",folder:"Inbox",kind:"inbox"},
                                              {id:"Projects/Plans",name:"Plans",folder:"IMAP folder Projects/Plans",kind:"folder"}]}]' tests/demo.json >"$tmp/mail.json" ;;
 '''
 s = s.replace('    many) jq ', setup + '    many) jq ')
 actions = '''
+        ctrl-click:*) wtype -M ctrl -s 150 -s 1000 -m ctrl & modifier=$!
+            sleep .3
+            "$POINTER" ${k#ctrl-click:}
+            wait "$modifier" ;;
         right:*) "$POINTER" --right ${k#right:} ;;
         middle:*) "$POINTER" --middle ${k#middle:} ;;
         move:*) "$POINTER" --move ${k#move:} ;;
@@ -44,6 +64,26 @@ actions = '''
             "$POINTER" 640 305
             for _ in {1..80}; do [[ -s $HOME/move-request ]] && break; sleep .1; done
             jq -e '.id=="42.8:INBOX" and .target=="Projects/Plans"' "$HOME/move-request" >/dev/null ;;
+        row-batch-pick)
+            [[ $DATA == rowbatch && ! -e $HOME/move-requests ]]
+            "$POINTER" 420 238 ;;
+        row-batch-confirm)
+            [[ $DATA == rowbatch || $DATA == rowbatch-fail ]]
+            [[ ! -e $HOME/move-requests ]]
+            wtype -s 200 -M ctrl -k Return -m ctrl -s 200
+            for _ in {1..100}; do
+                if [[ -f $HOME/move-requests ]] && [[ $(wc -l <"$HOME/move-requests") -ge 2 ]] &&
+                    ! compgen -G "$BLOODMAIL_DIR/job-*.ready" >/dev/null &&
+                    ! compgen -G "$BLOODMAIL_DIR/job-*.failed" >/dev/null; then break; fi
+                sleep .1
+            done
+            if [[ $DATA == rowbatch ]]; then
+                [[ $(wc -l <"$HOME/move-requests") == 3 ]]
+                jq -e '[.messages[] | select(.folder=="IMAP folder Projects/Plans")] | length==3' "$tmp/mail.json" >/dev/null
+            else
+                [[ $(wc -l <"$HOME/move-requests") == 2 ]]
+                jq -e 'any(.messages[]; .id=="42.9:INBOX" and .folder=="Inbox")' "$tmp/mail.json" >/dev/null
+            fi ;;
 '''
 s = s.replace('        click:*) "$POINTER"', actions + '        click:*) "$POINTER"')
 p.write_text(s)
@@ -62,9 +102,19 @@ run_screen menu demo 'any(.messages[]; .id=="b" and .folder=="Trash") and any(.m
     'right:350 230' 'click:420 519'
 run_screen dismiss demo 'any(.messages[]; .id=="c" and .folder=="Trash") and any(.messages[]; .id=="b" and .folder!="Trash")' \
     'right:350 230' 'click:900 500' 'right:350 315' d
+run_screen restore-reader demo 'any(.messages[]; .id=="a1" and .starred!=true) and any(.messages[]; .id=="b" and .starred!=true)' \
+    'right:350 230' Escape s
+run_screen restore-checks demo 'any(.messages[]; .id=="a1" and .starred==true) and any(.messages[]; .id=="c" and .starred==true) and any(.messages[]; .id=="b" and .starred!=true)' \
+    'click:350 150' 'ctrl-click:350 315' 'right:350 230' Escape s
 run_screen hover demo 'any(.messages[]; .id=="b" and .starred==true)' 'move:350 230' 'click:336 254'
 run_screen middle demo 'any(.messages[]; .id=="b" and .folder=="Archive")' 'middle:350 230'
 run_screen drag demo 'any(.messages[]; .id=="b" and .folder=="Archive")' 'drag:350 230 75 419'
 run_screen folder rowfolders 'any(.messages[]; .id=="42.8:INBOX" and .folder=="Inbox")' \
     'drag:350 230 60 502' row-folder-confirm
+run_screen folder-batch rowbatch '[.messages[] | select(.folder=="IMAP folder Projects/Plans")] | length==3' \
+    'ctrl-click:350 150' 'ctrl-click:350 230' 'ctrl-click:350 315' 'drag:350 150 60 502' row-batch-confirm
+run_screen folder-batch-fail rowbatch-fail 'any(.messages[]; .id=="42.9:INBOX" and .folder=="Inbox")' \
+    'ctrl-click:350 150' 'ctrl-click:350 230' 'ctrl-click:350 315' 'drag:350 150 60 502' row-batch-confirm
+run_screen folder-batch-keyboard rowbatch '[.messages[] | select(.folder=="IMAP folder Projects/Plans")] | length==3' \
+    'ctrl-click:350 150' 'ctrl-click:350 230' 'ctrl-click:350 315' v row-batch-pick row-batch-confirm
 echo 'Row pointer tests passed.'

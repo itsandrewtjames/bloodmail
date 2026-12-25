@@ -382,10 +382,11 @@ fn google_calendar_zone_reset(mut s:State) {
 }
 
 fn google_calendar_zone_visible(s:State) -> bool {
-    if s.month.allDay {return false}
-    if google_calendar_new_account(s) is .Some(_) {return !s.month.repeat.is_empty() && s.month.repeat!="keep"}
-    if s.panel!="Event" || s.month.selected>=s.month.rows.len() || s.month.repeat=="" {return false}
-    s.month.googleSeriesOriginal is .Some(_) || (!s.month.rows[s.month.selected].recurring && s.month.repeat!="keep")
+    if s.month.allDay || s.month.googleDragReview {return false}
+    if google_calendar_new_account(s) is .Some(_) {return true}
+    if s.panel!="Event" || s.month.selected>=s.month.rows.len() {return false}
+    let event=s.month.rows[s.month.selected]
+    event.canEdit && google_calendar_id(event.sourceId) is .Some(_)
 }
 
 fn google_calendar_zone_changed(s:State) -> bool {
@@ -445,9 +446,9 @@ fn google_calendar_composer_options_view(s:State,mut v:ui.View<Msg>,field:ui.Sty
     v.button_box("advanced",if s.month.googleAdvanced {"Hide advanced options"} else {"Advanced options..."},.Hug,.Hug,button,.CalendarOption("google-advanced"))
     if !s.month.googleAdvanced {return}
     if google_calendar_zone_visible(s) {
-        v.text_field("time-zone","Time zone for repeating events (e.g. Europe/Paris)",s.month.googleZone,
+        v.text_field("time-zone","Time zone (e.g. Europe/Paris)",s.month.googleZone,
             ui.FieldSpec {style:field},{move c=>Msg.EventEdit(12,move c)})
-        v.text_box("zone-help","The event's start and end remain the same instants when the time zone changes.",.Fill,.Hug,hint)
+        v.text_box("zone-help","Changing the time zone preserves the event's start and end instants.",.Fill,.Hug,hint)
     }
     let current=if s.panel=="Event" && s.month.selected<s.month.rows.len() {s.month.rows[s.month.selected].clone()} else {MonthEvent {eventId:0,sourceId:"",title:"",date:"",time:"",endTime:"",endDate:"",allDay:false,location:"",description:"",calendar:"",recurring:false,startMs:.None}}
     let busy=if current.transparency=="transparent" {"Free"} else {"Busy"}
@@ -1075,4 +1076,27 @@ test "Calendar guest suggestions rank and isolate the linked account" {
     assert matches[0].email=="adam@example.test"
     assert google_guest_suggestions(state,"missing@example.test","ad").is_empty()
     assert google_guest_suggestions(state,"reader@example.test","").is_empty()
+}
+
+test "Google time zone editor covers timed single events and occurrences" {
+    let s=State {theme:dark_palette(),path:"unused",mail:Mailbox {},panel:"Event"}
+    let event=MonthEvent {eventId:0,sourceId:"gcal:reader%40example.test:event_1:%22rev1%22",title:"Review",
+        date:"2026-12-25",time:"09:00",endTime:"10:00",endDate:"",allDay:false,location:"",description:"",
+        calendar:"Google",recurring:false,startMs:.None,canEdit:true}
+    s.month.rows=[event.clone()]
+    assert google_calendar_zone_visible(s)
+    s.month.rows=[MonthEvent {recurring:true,..event.clone()}]
+    assert google_calendar_zone_visible(s)
+    s.month.rows=[MonthEvent {canEdit:false,..event.clone()}]
+    assert !google_calendar_zone_visible(s)
+    s.month.rows=[event.clone()]
+    s.month.allDay=true
+    assert !google_calendar_zone_visible(s)
+    s.month.allDay=false
+    s.month.googleDragReview=true
+    assert !google_calendar_zone_visible(s)
+    s.month.googleDragReview=false
+    s.panel="New event"
+    s.month.destinations=[CalendarChoice {id:"gcal:reader@example.test",name:"Google",supports_events:true}]
+    assert google_calendar_zone_visible(s)
 }

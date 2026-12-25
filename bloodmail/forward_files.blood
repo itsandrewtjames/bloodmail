@@ -141,12 +141,13 @@ fn handle_forward_files(mut s: State, move msg: ForwardFilesMsg) needs { std.sys
                 s.forward_files.notice=""
             } else {
                 let total=s.forward_files.items[i].size
-                if total>2097152 {s.forward_files.notice="Select files totaling 2 MiB or less.";return}
-                for index in s.forward_files.selected {total+=s.forward_files.items[index].size}
-                if s.forward_files.selected.len()>=10 || total>2097152 {
-                    s.forward_files.notice="Select up to 10 files totaling 2 MiB."
-                    return
+                let cap=compose_file_cap()
+                for index in s.forward_files.selected {
+                    if total>cap || s.forward_files.items[index].size>cap {total=cap+1;break}
+                    total+=s.forward_files.items[index].size
                 }
+                let problem=attachment_problem(s.picker.files,s.forward_files.selected.len()+1,total)
+                if !problem.is_empty() {s.forward_files.notice=problem;return}
                 s.forward_files.selected.push(i)
                 s.forward_files.notice=""
             }
@@ -165,6 +166,10 @@ fn handle_forward_files(mut s: State, move msg: ForwardFilesMsg) needs { std.sys
         }
         .Attach => {
             if !(s.forward_files.phase is .Review) || s.forward_files.paths.len()!=s.forward_files.selected.len() || !s.forward_files.job.is_empty() {return}
+            let combined=s.picker.files.clone()
+            for file in s.forward_files.paths {if !combined.contains(file) {combined.push(file.clone())}}
+            let problem=attachment_problem(combined,0,0)
+            if !problem.is_empty() {s.forward_files.notice=problem;return}
             for i in 0..s.forward_files.paths.len() {
                 let path=s.forward_files.paths[i].clone()
                 if !s.picker.files.contains(path) {s.picker.files.push(path.clone())}
@@ -244,7 +249,7 @@ fn forward_files_view(s: State, mut v: ui.View<Msg>) {
         if !s.forward_files.notice.is_empty() {v.text_box("notice",s.forward_files.notice,.Fill,.Hug,hint)}
         if (s.forward_files.phase is .Choosing) {
             v.text_box("heading","Choose original attachments to forward",.Fill,.Hug,label)
-            v.text_box("limits","Select up to 10 files, totaling 2 MiB. Selection does not download files.",.Fill,.Hug,hint)
+            v.text_box("limits","${compose_file_hint()} Selection does not download files.",.Fill,.Hug,hint)
             for i in 0..s.forward_files.items.len() {
                 let item=s.forward_files.items[i]
                 let added=forward_added(s,i)
@@ -313,11 +318,13 @@ fn forward_tick(mut s:State) needs {std.sys.Env,std.sys.Process,std.sys.Clock,st
             return
         }
         let size=0u64
-        for part in s.forward_files.items {size+=part.size}
-        if s.forward_files.items.len()>10 || size>2097152 {
-            s.forward_files.notice="The original files exceed the limit of 10 files or 2 MiB."
-            return
+        let cap=compose_file_cap()
+        for part in s.forward_files.items {
+            if part.size>cap || size>cap {size=cap+1;break}
+            size+=part.size
         }
+        let problem=attachment_problem(s.picker.files,s.forward_files.items.len(),size)
+        if !problem.is_empty() {s.forward_files.notice=problem;return}
         for i in 0..s.forward_files.items.len() {s.forward_files.selected.push(i)}
         if !forward_launch(mut s,"forward-fetch") {s.forward_files.notice="Could not load original attachments."}
     } else if s.forward_files.phase is .Review {
@@ -326,6 +333,7 @@ fn forward_tick(mut s:State) needs {std.sys.Env,std.sys.Process,std.sys.Clock,st
         handle_forward_files(mut s,.Attach)
         s.panel=panel
         s.dirty=dirty
+        if s.forward_files.phase is .Review {return}
         s.forward_files.origin=.None
         s.notice="Original files attached. Review or remove them in Files."
     }

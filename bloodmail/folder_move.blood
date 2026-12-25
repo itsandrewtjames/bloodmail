@@ -37,6 +37,12 @@ fn review_gmail_move(mut s:State,i:u64) {
     let folder=gmail_box(m.account,label.id)
     if folder==s.folder {s.notice="Already viewing this label.";return}
     if provider_folder(s,m.account,folder)!=label.id {s.notice="Refresh labels before moving.";return}
+    let target=if !s.row_folder_pick.members.is_empty() {s.row_folder_pick.clone()} else {row_menu_capture(s)}
+    if !same_row_identity(target.current,row_identity(m)) {s.notice="The message changed. Select it again.";return}
+    if row_folder_needs_batch(s,target) {
+        row_folder_batch_review(mut s,target,folder)
+        return
+    }
     s.moving=FolderMove {account:m.account.clone(),id:m.id.clone(),source:s.folder.clone(),target:label.id.clone(),folder,name:label.name.clone()}
     s.notice=""
     s.panel="Confirm move"
@@ -58,6 +64,11 @@ fn folder_action(mut s:State,action:FolderAction) needs {std.sys.Env,std.sys.Fs,
         let boxes=destinations(s,m)
         if i>=boxes.len() {return}
         let box=boxes[i]
+        if !s.row_folder_pick.members.is_empty() {
+            let target=s.row_folder_pick.clone()
+            row_folder_batch_review(mut s,target,box.folder)
+            return
+        }
         s.moving=FolderMove {account:m.account.clone(),id:m.id.clone(),source:m.folder.clone(),target:box.id.clone(),folder:box.folder.clone(),name:box.name.clone()}
         s.panel="Confirm move"
         return
@@ -89,24 +100,24 @@ fn folder_move_disposition(receipt:MoveReceipt,plan:FolderMove,mail:Mailbox) -> 
     "update"
 }
 
-fn finish_move(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
+fn finish_move(mut s:State,ok:bool,path:str) -> bool needs {std.sys.Fs} {
     s.notice="Move unconfirmed. Refresh both folders before retrying."
-    if !ok {return}
+    if !ok {return false}
     let receipt=try {
         let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16384)?
         std.json.decode<MoveReceipt>(raw.to_str()?)?
-    } catch {_=>return}
+    } catch {_=>return false}
     let plan=s.moving.clone()
-    if s.job_account!=plan.account || plan.id.is_empty() {return}
+    if s.job_account!=plan.account || plan.id.is_empty() {return false}
     let disposition=folder_move_disposition(receipt,plan,s.mail)
-    if disposition=="ignore" {return}
+    if disposition=="ignore" {return false}
     let old=s.mail.clone()
     for i in 0..old.messages.len() {
         let m=old.messages[i]
         if m.account!=plan.account || m.id!=plan.id {continue}
         if disposition=="evict" {
             // The source UID may have changed. Refresh before using it again.
-            try {let _=s.mail.messages.remove(i)?} catch {_=>return}
+            try {let _=s.mail.messages.remove(i)?} catch {_=>return false}
         } else {
             s.mail.messages[i].id=receipt.id.clone()
             s.mail.messages[i].folder=plan.folder.clone()
@@ -118,9 +129,11 @@ fn finish_move(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
         if persist(mut s,old) {
             s.notice=if receipt.uncertain {"Move unconfirmed. Refresh both folders before retrying."}
                 else if disposition=="evict" {"Moved. Refresh ${plan.name} to load the new copy."} else {"Moved to ${plan.name}."}
+            return disposition=="update" && !receipt.uncertain
         }
-        return
+        return false
     }
+    false
 }
 
 test "IMAP direct move reconciliation validates IDs and account collisions" {
@@ -141,7 +154,9 @@ test "IMAP direct move reconciliation validates IDs and account collisions" {
 
 fn move_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
     let .Some(m)=s.remote else {return}
-    v.text_box("subject",clipped(m.subject,64),.Fill,.Hug,hint)
+    if !s.row_folder_pick.members.is_empty() && s.panel=="Move message" {
+        v.text_box("subject","Move ${s.row_folder_pick.members.len()} selected messages in ${account_title(s,m.account)}.",.Fill,.Hug,hint)
+    } else {v.text_box("subject",clipped(m.subject,64),.Fill,.Hug,hint)}
     if s.panel=="Confirm move" {
         v.text_box("account","Move this message in ${account_title(s,m.account)} to ${s.moving.name}? This changes the server copy.",.Fill,.Hug,hint)
         if m.account.starts_with("gmail:") {

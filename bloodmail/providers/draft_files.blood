@@ -62,7 +62,7 @@ fn draft_mixed_count(raw: str) -> Option<u64> {
     let end=try {raw.find("\r\n\r\n")?} catch { _ => return .None }
     let body=raw[end+4..].clone()
     let parts="\r\n${body}".split("\r\n--${boundary}")
-    if parts.len()<4 || parts.len()>13 || !parts[0].is_empty() || parts[parts.len()-1].trim()!="--" {return .None}
+    if parts.len()<4 || parts.len()>35 || !parts[0].is_empty() || parts[parts.len()-1].trim()!="--" {return .None}
     for i in 1..parts.len()-1 {
         if !parts[i].starts_with("\r\n") {return .None}
         let part=parts[i][2..].clone()
@@ -91,7 +91,7 @@ fn draft_mixed_body_html(raw:str) -> bool {
 }
 
 fn graph_draft_files(id: str, token: str, count: u64) -> bool needs { std.sys.Env, std.sys.Process } {
-    if count==0 || count>10 {return false}
+    if count==0 || count>32 {return false}
     let base=std.text.join(["https://graph.microsoft.com/v1.0/me/messages/",graph_escape(id),"/attachments"],"")
     let url=std.text.join([base.clone(),"?$$top=100&$$select=id,name,contentType,size,isInline,contentId"],"")
     let .Some(raw)=request("GET",url,token,"","IdType=\"ImmutableId\"") else {return false}
@@ -106,9 +106,9 @@ fn graph_draft_files(id: str, token: str, count: u64) -> bool needs { std.sys.En
         let kind=try {cursor.field("value")?.index(i)?.opt_str("@odata.type")?} catch { _ => return false }
         if (kind ?? "")!="#microsoft.graph.fileAttachment" || item.isInline!=.Some(false) ||
             !(item.contentId ?? "").is_empty() || !draft_file_type(item.name ?? "",item.contentType ?? "") ||
-            !seen.insert(item.id.clone()) || item.size>2097152 {return false}
+            !seen.insert(item.id.clone()) || item.size>20971520 {return false}
         total+=item.size
-        if total>2097152 {return false}
+        if total>20971520 {return false}
     }
     true
 }

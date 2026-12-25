@@ -199,6 +199,21 @@ fn graph_identity_matches(access:str,account:str) -> bool needs {std.sys.Env,std
     ascii_lower(identity.mail ?? "")==account || ascii_lower(identity.userPrincipalName ?? "")==account
 }
 
+fn graph_sender(access:str) -> Option<str> needs {std.sys.Env,std.sys.Process} {
+    let .Some(raw)=request("GET","https://graph.microsoft.com/v1.0/me?$$select=mail,userPrincipalName",access,"","") else {return .None}
+    let identity=try {std.json.decode<GraphIdentity>(raw)?} catch {_=>return .None}
+    let mail=ascii_lower(identity.mail ?? "")
+    let principal=ascii_lower(identity.userPrincipalName ?? "")
+    let expected=ascii_lower(std.sys.Env.var("BLOODMAIL_GRAPH_ACCOUNT") ?? "")
+    if !expected.is_empty() {
+        if valid_address(expected) && (expected==mail || expected==principal) {return .Some(expected)}
+        return .None
+    }
+    if valid_address(mail) {return .Some(mail)}
+    if valid_address(principal) {return .Some(principal)}
+    .None
+}
+
 fn graph_token() -> Option<str> needs { std.sys.Env, std.sys.Process } {
     let .Some(profile) = microsoft_profile("graph") else { return .None }
     if profile.is_empty() && std.sys.Env.var("BLOODMAIL_GRAPH_TOKEN") is .Some(token) {

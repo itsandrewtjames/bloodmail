@@ -567,11 +567,24 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 result = self.run_cli(["jmap", "send"], env, json.dumps(dict(payload, attachments=[str(text_file)])))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(server.uploads[-1], ("hello 雪".encode(), "Bearer synthetic-token", "text/plain"))
+                large = pathlib.Path(tmp) / "large.bin"
+                large.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+                before = len(server.uploads)
+                result = self.run_cli(["jmap", "send"], env, json.dumps(
+                    dict(payload, attachments=[str(large)] + [str(attachment)] * 10)))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(server.uploads), before + 11)
+                self.assertEqual(server.uploads[before][0], large.read_bytes())
+                before = len(server.uploads)
+                result = self.run_cli(["jmap", "send"], env, json.dumps(
+                    dict(payload, attachments=[str(attachment)] * 33)))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(len(server.uploads), before)
                 server.calls.clear()
                 server.upload_url = "https://evil.example/upload/{accountId}"
                 result = self.run_cli(["jmap", "send"], env, json.dumps(dict(payload, attachments=[str(attachment)])))
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(len(server.uploads), 2)
+                self.assertEqual(len(server.uploads), before)
                 self.assertFalse(any(len(call) == 3 and call[2]["methodCalls"][0][0] == "Email/set"
                                      for call in server.calls))
                 server.calls.clear()
@@ -799,13 +812,13 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {"accepted": True})
             calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
-            self.assertEqual(len(calls), 1)
-            message = json.loads(calls[0]["body"])["message"]
-            self.assertEqual(message["toRecipients"], [{"emailAddress":{"address":"a@example.org"}}])
-            self.assertEqual(message["ccRecipients"], [{"emailAddress":{"address":"b@example.org"}}])
-            self.assertEqual(message["bccRecipients"], [{"emailAddress":{"address":"c@example.org"}}])
-            self.assertEqual(message["body"]["content"], "Line 1\nLine 2")
-            self.assertEqual(message["body"]["contentType"], "Text")
+            self.assertEqual(len(calls), 2)
+            self.assertIn("Content-Type: text/plain", calls[1]["headers"])
+            message = email.message_from_bytes(base64.b64decode(calls[1]["body"]), policy=email.policy.default)
+            self.assertEqual(str(message["To"]), "a@example.org")
+            self.assertEqual(str(message["Cc"]), "b@example.org")
+            self.assertEqual(str(message["Bcc"]), "c@example.org")
+            self.assertEqual(message.get_body().get_content().strip(), "Line 1\r\nLine 2")
             attachment = root / "report.bin"
             attachment.write_bytes(b"binary\x00\xff")
             html = '<p>Hello <strong>雪 &amp; friends</strong></p>'
@@ -814,15 +827,15 @@ print("302" if (root / "redirect").exists() else "204", end="")
                                   json.dumps(dict(payload, htmlBody=html, attachments=[str(attachment)])))
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
-            self.assertEqual(len(calls), 1)
-            message = json.loads(calls[0]["body"])["message"]
-            self.assertEqual(message["body"], {"contentType":"HTML", "content":html})
-            self.assertEqual(base64.b64decode(message["attachments"][0]["contentBytes"]), attachment.read_bytes())
+            self.assertEqual(len(calls), 2)
+            message = email.message_from_bytes(base64.b64decode(calls[1]["body"]), policy=email.policy.default)
+            self.assertEqual(message.get_body(preferencelist=("html",)).get_content().strip(), html)
+            self.assertEqual(list(message.iter_attachments())[0].get_payload(decode=True), attachment.read_bytes())
             calls_path.unlink()
             (root / "reject").touch()
             result = self.run_cli(["graph", "send"], env, json.dumps(payload))
             self.assertEqual(result.returncode, 6)
-            self.assertEqual(len(calls_path.read_text().splitlines()), 1)
+            self.assertEqual(len(calls_path.read_text().splitlines()), 2)
             calls_path.unlink()
             result = self.run_cli(["graph", "send"], env, json.dumps(dict(payload, recipient="bad\r\nBcc: x@y")))
             self.assertNotEqual(result.returncode, 0)
@@ -1106,6 +1119,73 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(json.loads(result.stdout)["messages"][1].get("draftRichCandidate", False))
 
+    def test_graph_mime_draft_restores_large_files_and_checks_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            curl = root / "curl"
+            curl.write_text(FAKE_CURL)
+            curl.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_GRAPH_TOKEN="synthetic-token")
+            large, small = root / "large.bin", root / "small.txt"
+            large.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+            small.write_bytes(b"notes")
+            files = [str(large)] + [str(small)] * 10
+            compose = {"recipient":"a@example.org", "bcc":"blind@example.org", "subject":"Draft",
+                       "body":"Title", "htmlBody":"<div><h2>Title</h2></div>", "attachments":files}
+            result = self.run_cli(["graph", "draft"], env, json.dumps(compose))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            stamp = json.loads(result.stdout)["id"]
+            raw = (root / "graph-draft-raw.eml").read_bytes()
+            message = email.message_from_bytes(raw, policy=email.policy.default)
+            self.assertEqual(len(list(message.iter_attachments())), 11)
+            self.assertEqual(list(message.iter_attachments())[0].get_payload(decode=True), large.read_bytes())
+            (root / "sync-draft").touch()
+            result = self.run_cli(["graph", "sync"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            draft = json.loads(result.stdout)["messages"][1]
+            self.assertTrue(draft["draftNeedsFiles"])
+            self.assertTrue(draft["draftRichCandidate"])
+            reviewed = dict(compose, draftRevision="draft1", draftOriginalFiles=files, subject="Reviewed")
+            result = self.run_cli(["graph", "draft-send", stamp], env, json.dumps(reviewed))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sent = json.loads((root / "graph-sent.json").read_text())
+            self.assertEqual(sent["subject"], "Reviewed")
+            self.assertEqual(base64.b64decode(sent["attachments"][0]["contentBytes"]), large.read_bytes())
+            calls = root / "calls.jsonl"
+            calls.unlink()
+            result = self.run_cli(["graph", "draft-send", stamp], env, json.dumps(reviewed))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(any(r["method"] in ("PATCH", "POST") for r in
+                                 map(json.loads, calls.read_text().splitlines())))
+
+    def test_graph_mime_replacement_preserves_changed_original(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                curl = root / "curl"
+                curl.write_text(FAKE_CURL)
+                curl.chmod(0o755)
+                env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_GRAPH_TOKEN="synthetic-token")
+                compose = {"recipient":"a@example.org", "subject":"Draft", "body":"Original"}
+                result = self.run_cli(["graph", "draft"], env, json.dumps(compose))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                old = json.loads(result.stdout)["id"]
+                large = root / "large.bin"
+                large.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+                if changed:
+                    (root / "change-old-draft").touch()
+                result = self.run_cli(["graph", "draft"], env, json.dumps(
+                    dict(compose, draftId=old, attachments=[str(large)], subject="New")))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                receipt = json.loads(result.stdout)
+                self.assertEqual(receipt["id"], "draft2~v1")
+                self.assertEqual(receipt["warning"], "older-copy" if changed else "")
+                self.assertTrue((root / "graph-draft-2.json").exists())
+                self.assertEqual((root / "graph-draft.json").exists(), changed)
+                calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+                deletes = [call for call in calls if call["method"] == "DELETE"]
+                self.assertEqual(len(deletes), 0 if changed else 1)
+
     def test_graph_mailboxes_and_folder_scoped_sync(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -1227,11 +1307,11 @@ print("302" if (root / "redirect").exists() else "204", end="")
             result = self.run_cli(["graph", "send"], env, json.dumps(payload))
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = root / "calls.jsonl"
-            message = json.loads(json.loads(calls.read_text().splitlines()[-1])["body"])["message"]
-            part = message["attachments"][0]
-            self.assertTrue(part["isInline"])
-            self.assertEqual((part["contentId"], part["contentType"]), (image["cid"], image["mimeType"]))
-            self.assertEqual(base64.b64decode(part["contentBytes"]), base64.b64decode(image["data"]))
+            request = json.loads(calls.read_text().splitlines()[-1])
+            message = email.message_from_bytes(base64.b64decode(request["body"]), policy=email.policy.default)
+            part = next(p for p in message.walk() if p["Content-ID"])
+            self.assertEqual((part["Content-ID"], part.get_content_type()), ("<" + image["cid"] + ">", image["mimeType"]))
+            self.assertEqual(part.get_payload(decode=True), base64.b64decode(image["data"]))
             calls.unlink()
             for invalid in (dict(image, mimeType="image/jpeg"), dict(image, cid="bad\r\n@bloodmail"),
                             dict(image, data="iVBORw0KGgo")):
@@ -1269,11 +1349,11 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = root / "calls.jsonl"
             messages = [json.loads(line) for line in calls.read_text().splitlines()]
-            self.assertEqual(len(messages), 1)
-            file = json.loads(messages[0]["body"])["message"]["attachments"][0]
-            self.assertEqual(file["@odata.type"], "#microsoft.graph.fileAttachment")
-            self.assertEqual(file["name"], attachment.name)
-            self.assertEqual(base64.b64decode(file["contentBytes"]), attachment.read_bytes())
+            self.assertEqual(len(messages), 2)
+            message = email.message_from_bytes(base64.b64decode(messages[1]["body"]), policy=email.policy.default)
+            file = list(message.iter_attachments())[0]
+            self.assertEqual(file.get_filename(), attachment.name)
+            self.assertEqual(file.get_payload(decode=True), attachment.read_bytes())
             calls.unlink()
             link = root / "link"
             link.symlink_to(attachment)
@@ -1282,13 +1362,24 @@ print("302" if (root / "redirect").exists() else "204", end="")
             fifo = root / "fifo"
             os.mkfifo(fifo)
             oversized = root / "large.bin"
-            oversized.write_bytes(b"x" * 2097153)
+            with oversized.open("wb") as file:
+                file.truncate(20971521)
             for path in [link, dirlink / attachment.name, fifo, root, oversized, pathlib.Path("relative")]:
                 with self.subTest(path=path):
                     result = self.run_cli(["graph", "send"], env,
                                           json.dumps(dict(payload, attachments=[str(path)])))
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertFalse(calls.exists())
+            large = root / "larger.bin"
+            large.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+            result = self.run_cli(["graph", "send"], env, json.dumps(
+                dict(payload, attachments=[str(large)] + [str(attachment)] * 10)))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            requests = [json.loads(line) for line in calls.read_text().splitlines()]
+            message = email.message_from_bytes(base64.b64decode(requests[-1]["body"]), policy=email.policy.default)
+            files = list(message.iter_attachments())
+            self.assertEqual(len(files), 11)
+            self.assertEqual(files[0].get_payload(decode=True), large.read_bytes())
 
     def test_outlook_graph_consent_is_separate_and_never_falls_back(self):
         with tempfile.TemporaryDirectory() as tmp:

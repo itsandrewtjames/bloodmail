@@ -1,0 +1,87 @@
+namespace bloodmail
+
+enum DateChoice { Open, Days(i64), Months(i64), Today, Select(std.time.Date), Accept }
+
+fn date_picker_active(s:State) -> bool {
+    (s.panel=="Month" || s.panel=="Calendar") && s.date_cursor.is_some()
+}
+
+fn date_picker_step(day:std.time.Date,action:DateChoice) -> std.time.Date {
+    let next=match action {
+        .Days(n) => std.time.add_days(day,n)
+        .Months(n) => std.time.add_months(day,n)
+        .Select(date) => date
+        _ => day
+    }
+    if next.year<1 || next.year>9999 {day} else {next}
+}
+
+fn date_picker_action(mut s:State,action:DateChoice) needs {std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Fs} {
+    if s.panel!="Month" && s.panel!="Calendar" {return}
+    if action is .Open {s.date_cursor=.Some(s.month.day);return}
+    let .Some(day)=s.date_cursor else {return}
+    if action is .Today {s.date_cursor=.Some(local_day());return}
+    let next=date_picker_step(day,action.clone())
+    if action is .Accept || action is .Select(_) {
+        s.date_cursor=.None
+        if s.panel=="Calendar" {show_agenda(mut s,next)}
+        else {let mode=s.month.mode.clone();calendar_open(mut s,next,mode)}
+    } else {s.date_cursor=.Some(next)}
+}
+
+fn date_picker_keys(mut v:ui.View<Msg>) {
+    let plain=ui.Mods {}
+    v.key(.Left,plain,.PickDate(.Days(-1)))
+    v.key(.Right,plain,.PickDate(.Days(1)))
+    v.key(.Up,plain,.PickDate(.Days(-7)))
+    v.key(.Down,plain,.PickDate(.Days(7)))
+    v.key(.PageUp,plain,.PickDate(.Months(-1)))
+    v.key(.PageDown,plain,.PickDate(.Months(1)))
+    v.key(.PageUp,ui.Mods {shift:true},.PickDate(.Months(-12)))
+    v.key(.PageDown,ui.Mods {shift:true},.PickDate(.Months(12)))
+    v.key(.Char {ch:116},plain,.PickDate(.Today))
+    v.key(.Enter,plain,.PickDate(.Accept))
+}
+
+fn date_picker_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let .Some(day)=s.date_cursor else {return}
+    let selected=std.time.format_date(day)
+    let first=monday_grid(day)
+    let names=["January","February","March","April","May","June","July","August","September","October","November","December"]
+    let label=v.style(ui.Style {text_align:.Some(.Center),color:.Some(s.theme.text),font:ui.Font {size_pt:14.0}})
+    let muted=v.style(ui.Style {text_align:.Some(.Center),color:.Some(s.theme.accent),font:ui.Font {size_pt:12.0}})
+    v.row("nav",ui.Box {w:.Fill,gap:4.0,align:.Center}) {mut v =>
+        v.button_box("prev-year","«",.Hug,.Hug,btn,.PickDate(.Months(-12)))
+        v.button_box("prev","‹",.Hug,.Hug,btn,.PickDate(.Months(-1)))
+        v.text_box("date","${names[day.month.to_u64()-1]} ${day.year}",.Fill,.Hug,label)
+        v.button_box("next","›",.Hug,.Hug,btn,.PickDate(.Months(1)))
+        v.button_box("next-year","»",.Hug,.Hug,btn,.PickDate(.Months(12)))
+    }
+    v.row("days",ui.Box {w:.Fill,gap:3.0}) {mut v =>
+        for name in ["Mo","Tu","We","Th","Fr","Sa","Su"] {v.text_box(name,name,.Fill,.Hug,muted)}
+    }
+    v.scroll("dates",ui.Box {w:.Fill,h:.Fill,gap:4.0}) {mut v =>
+        for w in 0..6u64 {
+            v.row("week-${w}",ui.Box {w:.Fill,gap:3.0}) {mut v =>
+                for d in 0..7u64 {
+                    let date=std.time.add_days(first,(w*7+d).to_i64())
+                    let key=std.time.format_date(date)
+                    if date.month!=day.month {v.spacer(key,.Fill,.Fixed {pt:32.0})}
+                    else {v.button_box(key,"${date.day.to_i64()}",.Fill,.Fixed {pt:32.0},if key==selected {primary} else {btn},.PickDate(.Select(date)))}
+                }
+            }
+        }
+    }
+    v.row("accept",ui.Box {w:.Fill,gap:7.0}) {mut v =>
+        v.button_box("today","Today",.Hug,.Hug,btn,.PickDate(.Today))
+        v.button_box("choose","Go to ${selected}",.Fill,.Hug,primary,.PickDate(.Accept))
+    }
+}
+
+test "date picker moves by calendar months and weeks across leap days" {
+    let day=std.time.Date {year:2024,month:1,day:31}
+    let leap=date_picker_step(day,.Months(1))
+    assert std.time.format_date(leap)=="2024-02-29"
+    assert std.time.format_date(date_picker_step(leap,.Days(7)))=="2024-03-07"
+    assert std.time.format_date(date_picker_step(leap,.Months(12)))=="2025-02-28"
+}

@@ -695,9 +695,9 @@ fn recipient_list(values:Vec<str>,mut seen:Set<str>) -> Option<Vec<str>> {
 }
 
 fn attachment_info(paths:Vec<str>) -> Option<Vec<SendFile>> needs {std.sys.Fs} {
-    if paths.len()>10 {return .None}
+    if paths.len()>32 {return .None}
     let files=Vec.new<SendFile>()
-    let remaining=16777216u64
+    let remaining=20971520u64
     for path in paths {
         if !path.starts_with("/") || path.len()>4096 || !safe_arg(path,4096) {return .None}
         let parts=path.split("/")
@@ -903,13 +903,6 @@ fn send_message(path:str,o:Options,snap:Snapshot,account:str) -> u8 needs {
     let .Some(files)=attachment_info(o.attach) else {return cli_error(o.json,"mail_send_attachment_unreadable")}
     let .Some(body)=read_send_body() else {return cli_error(o.json,"mail_send_invalid_body")}
     if provider=="hey" && o.subject.starts_with("-") {return cli_error(o.json,"mail_send_invalid_subject")}
-    let attachment_total=0u64
-    for file in files {
-        if provider=="gmail" && file.size>8388608 {return cli_error(o.json,"mail_send_attachment_unreadable")}
-        attachment_total+=file.size
-    }
-    if (provider=="graph" || provider=="jmap") && attachment_total>2097152 {return cli_error(o.json,"mail_send_attachment_unreadable")}
-    if provider=="gmail" && body.len()+attachment_total>16777216 {return cli_error(o.json,"mail_send_attachment_unreadable")}
     let from=if provider=="hey" {
         let .Some(email)=hey_profile_account() else {return cli_error(o.json,"mail_send_sender_unavailable")}
         email

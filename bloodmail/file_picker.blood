@@ -9,6 +9,42 @@ struct Picker {
     error: str = ""
 }
 
+fn compose_file_cap() -> u64 {20971520u64}
+fn compose_file_count() -> u64 {32u64}
+fn compose_file_hint() -> str {"Choose up to 32 files totaling 20 MiB."}
+
+fn attachment_problem(paths:Vec<str>,extra_count:u64,extra_bytes:u64) -> str needs {std.sys.Fs} {
+    let cap=compose_file_cap()
+    if paths.len()+extra_count>compose_file_count() || extra_bytes>cap {return compose_file_hint()}
+    let remaining=cap-extra_bytes
+    for path in paths {
+        let missing="Attachment missing. Remove or replace it in Files before continuing."
+        if !path.starts_with("/") {return missing}
+        let st=try {std.sys.Fs.lstat(path)?} catch {_=>return missing}
+        if st.mode/4096!=8 {return missing}
+        if st.len>remaining {return compose_file_hint()}
+        remaining-=st.len
+    }
+    ""
+}
+
+test "a combined attachment budget includes existing and forwarded files" {
+    provide {std.sys.Host} {
+        assert attachment_problem([],32,20971520).is_empty()
+        assert !attachment_problem([],33,1).is_empty()
+        assert !attachment_problem([],1,20971521).is_empty()
+        assert attachment_problem([],11,2097153).is_empty()
+        assert !attachment_problem(["relative.txt"],0,0).is_empty()
+        let dir=std.r#test.TempDir.with_prefix("bloodmail_files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path=std.path.join(dir.path(),"existing")
+        std.sys.Fs.write_atomic(path,std.bytes.of_str("file"))?
+        assert attachment_problem([path.clone()],31,20971516).is_empty()
+        assert !attachment_problem([path.clone()],31,20971517).is_empty()
+        assert !attachment_problem([path.clone()],32,1).is_empty()
+    }
+}
+
 fn visit(mut s: State, path: str) needs { std.sys.Fs } {
     if !path.starts_with("/") || path.contains("\n") || path.contains("\r") {
         s.picker.error="Enter an absolute path."
@@ -30,7 +66,14 @@ fn visit(mut s: State, path: str) needs { std.sys.Fs } {
         return
     }
     if kind==8 {
-        if !s.picker.files.contains(path) { s.picker.files.push(path.clone()); s.dirty=true }
+        if !s.picker.files.contains(path) {
+            let files=s.picker.files.clone()
+            files.push(path.clone())
+            let error=attachment_problem(files,0,0)
+            if !error.is_empty() {s.picker.error=error;return}
+            s.picker.files=move files
+            s.dirty=true
+        }
         s.picker.error=""
         s.picker.path.set(s.picker.base)
         return
@@ -83,12 +126,7 @@ fn check_attached_files(mut s:State) -> bool needs {std.sys.Fs} {
         s.notice="Finish loading the original files or choose to omit them."
         return false
     }
-    for path in s.picker.files {
-        let regular=try {std.sys.Fs.lstat(path)?.mode / 4096==8} catch {_=>false}
-        if !regular || !path.starts_with("/") {
-            s.notice="Attachment missing. Remove or replace it in Files before continuing."
-            return false
-        }
-    }
+    let problem=attachment_problem(s.picker.files,0,0)
+    if !problem.is_empty() {s.notice=problem;return false}
     true
 }

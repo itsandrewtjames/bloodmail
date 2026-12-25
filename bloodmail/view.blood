@@ -34,6 +34,8 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:122},ui.Mods {opt:true},.UndoSend)
     v.key(.Escape,plain,if at_mail_root(s) {Msg.ExitRoot} else {Msg.Close})
     v.key(.Escape,ui.Mods {opt:true},.Close)
+    if date_picker_active(s) {date_picker_keys(mut v);return}
+    if s.panel=="Month" || s.panel=="Calendar" {v.key(.Char {ch:103},plain,.PickDate(.Open))}
     if s.panel=="Help" {
         v.key(.F {n:1},plain,.Close)
         v.key(.Char {ch:63},ui.Mods {shift:true},.Close)
@@ -131,7 +133,13 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="New folder" {v.key(.Enter,ui.Mods {cmd:true},.NewFolder(.Save))}
     if s.panel=="Move message" {for i in 0..9u64 {v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.Folder(.Choose(i)))}}
     if s.panel=="Confirm move" {v.key(.Enter,ui.Mods {cmd:true},.Folder(.Apply))}
+    if s.panel=="Confirm folder moves" {v.key(.Enter,ui.Mods {cmd:true},.RowFolderConfirm)}
     if s.panel=="Preferences" {
+        v.key(.F {n:1},plain,.Act("Help"))
+        if s.settings_section=="Mail" && !s.accounts.contains("Demo") {
+            v.key(.Char {ch:103},ui.Mods {opt:true},.Act("Connect Gmail"))
+            v.key(.Char {ch:112},ui.Mods {opt:true},.SettingsSection("Advanced"))
+        }
         let sections:Vec<str>=["Reading","Mail","Assistant","About"]
         for i in 0..sections.len() {v.key(.Char {ch:49+i.to_u32()},ui.Mods {cmd:true},.SettingsSection(sections[i].clone()))}
         if s.settings_section=="Reading" {
@@ -185,13 +193,20 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Enter,plain,.CalendarMove(0))
         v.key(.Char {ch:111},plain,.CalendarMove(0))
     }
-    if s.panel=="Month" {
-        v.key(.Char {ch:43},ui.Mods {cmd:true,shift:true},.HourHeight(8))
-        v.key(.Char {ch:61},ui.Mods {cmd:true},.HourHeight(8))
-        v.key(.Char {ch:45},ui.Mods {cmd:true},.HourHeight(-8))
+    if s.panel=="Month" && s.month.mode!="month" {
+        let available=timeline_space(v.height(),v.width()<500.0 && s.month.mode=="week")
+        let increase=zoom_hour_height(s.hour_height,available,1)
+        let decrease=zoom_hour_height(s.hour_height,available,-1)
+        v.key(.Char {ch:43},ui.Mods {cmd:true,shift:true},.HourHeight(increase))
+        v.key(.Char {ch:61},ui.Mods {cmd:true},.HourHeight(increase))
+        v.key(.Char {ch:45},ui.Mods {cmd:true},.HourHeight(decrease))
         v.key(.Char {ch:48},ui.Mods {cmd:true},.HourHeight(0))
-        v.key(.Char {ch:100},plain,.CalendarOption("view|day"))
-        v.key(.Char {ch:119},plain,.CalendarOption("view|week"))
+    }
+    if s.panel=="Month" {
+        let day=calendar_view_action("day",v.width(),v.height())
+        let week=calendar_view_action("week",v.width(),v.height())
+        v.key(.Char {ch:100},plain,day)
+        v.key(.Char {ch:119},plain,week)
         v.key(.Char {ch:109},plain,.CalendarOption("view|month"))
         v.key(.Left,plain,.CalendarOption("prev"))
         v.key(.Right,plain,.CalendarOption("next"))
@@ -350,6 +365,8 @@ fn rail(s: State, mut v: ui.View<Msg>) {
 }
 
 fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
+    let visible_selected=row_menu_selected(s)
+    let selected_count=if s.row_menu_target.previous.valid {s.row_menu_target.previous.checked.len()} else {s.checked.len()}
     let p = s.theme
     let title = ink(mut v,p.text,21.0,true)
     let normal = ink(mut v,p.text,14.0,false)
@@ -363,10 +380,10 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
     v.col("listing",ui.Box {w,h:.Fill,pad:ui.Insets.xy(12.0,14.0),gap:9.0}) { mut v =>
         v.row("label",ui.Box {w:.Fill,align:.Center,gap:10.0,pad:ui.Insets.xy(7.0,1.0)}) { mut v =>
             v.text("name",if s.query.value.is_empty() {clipped(folder_title(s,s.folder),22)} else if s.online {"Server results"} else {"Results"},title)
-            v.text("count",if s.checked.is_empty() {"${items}"} else {"${s.checked.len()} selected"},accent)
+            v.text("count",if selected_count==0 {"${items}"} else {"${selected_count} selected"},accent)
         }
         let height=list_viewport(v.height())
-        let offset=if s.free_scroll {s.scroll_y} else {reveal_row(s.scroll_y,s.selected,items,height)}
+        let offset=if s.free_scroll {s.scroll_y} else {reveal_row(s.scroll_y,visible_selected,items,height)}
         let at=list_window(offset,items,height)
         v.list("threads",ui.Box {w:.Fill,h:.Fill,gap:4.0},at) { mut v =>
             if s.mail.messages.is_empty() {
@@ -379,8 +396,8 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
             for pos in at.first..at.end {
                 let m = s.mail.messages[s.rows[pos]]
                 let flags=row_flags(s,m)
-                let chosen = pos == s.selected
-                let checked=s.checked.contains(s.rows[pos])
+                let chosen = pos == visible_selected
+                let checked=row_menu_checked(s,s.rows[pos])
                 let style = v.style(ui.Style {bg:.Some(if chosen {blend(p.bg,p.accent,0.18)} else if checked {blend(p.bg,p.accent,0.10)} else {p.bg}),hover_bg:.Some(if chosen || checked {blend(p.bg,p.accent,0.21)} else {p.surface}),
                     pad:ui.Insets.xy(11.0,9.0),radius:9.0,clip_children:true})
                 let card = v.open_col("thread-${pos}",ui.Box {w:.Fill,h:.Fixed {pt:82.0},style,gap:4.0})
@@ -576,8 +593,8 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
     let inset=if compact && editing {14.0f32} else {22.0f32}
     let bg = v.style(ui.Style {bg:.Some(p.surface),border:.Some(p.border),border_w:1.0,radius:14.0,pad:ui.Insets.all(inset),blocks_input:true})
     let calendar=s.panel=="Month"
-    let width=if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {940.0f32} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
-    let height=if s.panel=="Switch account" {
+    let width=if date_picker_active(s) {380.0f32} else if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {940.0f32} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
+    let height=if date_picker_active(s) {426.0f32} else if s.panel=="Switch account" {
         200.0f32+std.num.min(8u64,s.accounts.len()+1).to_f32()*39.0
     } else if s.panel=="Unsubscribe" || s.panel=="Review unsubscribe" {380.0f32} else if s.panel=="Connect Outlook" {if s.ms_work {610.0f32} else {550.0f32}} else if s.panel=="Restore attachments" {180.0f32} else if s.panel=="Connect Microsoft" {400.0f32} else if s.panel=="Connect HEY" {if compact {280.0f32} else {230.0f32}} else if s.panel=="Preferences" {627.0f32} else if s.panel=="Connect Gmail" {375.0f32} else if s.panel=="Open link?" {
         if s.url.len()>250 {440.0f32} else if s.url.starts_with("mailto:") {338.0f32} else if v.width()<520.0 {320.0f32} else {248.0f32}
@@ -595,12 +612,13 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
         v.col("center",ui.Box {w:.Fill,h:.Fill,pad}) { mut v =>
             v.col("dialog",ui.Box {w:.Fill,h:.Fill,style:bg,gap:10.0}) { mut v =>
                 v.row("title",ui.Box {w:.Fill,align:.Center}) { mut v =>
-                    v.text_box("panel",dialog_title(s),.Fill,.Hug,head)
+                    v.text_box("panel",if date_picker_active(s) {"Choose a date"} else {dialog_title(s)},.Fill,.Hug,head)
                     if s.panel=="Compose" {v.button_box("ask","Ask…",.Hug,.Hug,btn,.AskDraft)}
                     if s.panel=="Compose" && !s.detached {v.button_box("detach",if compact {"Detach"} else {"New window"},.Hug,.Hug,btn,.DetachWindow)}
                     if s.panel=="Accounts" {v.button_box("prefs","Preferences",.Hug,.Hug,btn,.Act("Preferences"))}
                     v.button_box("close","Esc",.Hug,.Hug,btn,.Close)
                 }
+                if date_picker_active(s) {date_picker_view(s,mut v,btn,primary,hint);return}
                 if s.panel=="Restore attachments" {
                     v.text_box("status",s.draft_files.notice,.Fill,.Hug,hint)
                     if s.draft_files.phase is .Failed {
@@ -680,6 +698,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                 } else if s.panel=="New Gmail label" {new_label_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Gmail labels" {labels_view(s,mut v,hint,field)
                 } else if s.panel=="New folder" {new_folder_view(s,mut v,field,primary,hint)
+                } else if s.panel=="Confirm folder moves" {row_folder_batch_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Move message" || s.panel=="Confirm move" {move_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Server actions" {
                     if s.remote is .Some(m) {
@@ -880,7 +899,10 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             v.row("content",ui.Box {w:.Fill,h:.Fill}) { mut v =>
                 if sidebar { rail(s,mut v) }
                 if wide || !s.reading { listing(s,mut v,wide) }
-                if wide || s.reading { reader(s,mut v,wide) }
+                if wide || s.reading {
+                    if s.row_menu_target.previous.valid {reader(row_menu_underlay(s),mut v,wide)}
+                    else {reader(s,mut v,wide)}
+                }
             }
             v.row("status",ui.Box {w:.Fill,align:.Center,pad:ui.Insets.xy(16.0,7.0),gap:12.0}) { mut v =>
                 v.text_box("left",if s.notice.is_empty() && v.width()<520.0 {"J / K   Navigate      F1   Help"} else if s.notice.is_empty() {"J / K   Navigate      Enter   Open      C   Compose      F1   Help"} else {s.notice.clone()},.Fill,.Hug,foot)

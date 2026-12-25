@@ -86,6 +86,27 @@ cp "$HOME/$file" "$2"
         self.assertEqual((self.app/"VERSION").read_text(),"9.0.0")
         self.stage(ok=False)
 
+    def exit_with_download(self, code):
+        self.package()
+        (self.app/"bloodmail").write_text(
+            '#!/bin/bash\nset -e\necho original\n'
+            'echo v9.0.0 >"$BLOODMAIL_DIR/job-2.request"\n'
+            '"$BLOODMAIL_ROOT/worker" 2 stage-release application\n'
+            f'exit {code}\n')
+        return self.invoke(self.app/"run-linux", ok=code in (0, 42))
+
+    def test_activation_after_normal_exit(self):
+        self.assertEqual(self.exit_with_download(0), "original")
+        self.assertEqual((self.app/"VERSION").read_text(), "9.0.0")
+
+    def test_explicit_restart_runs_updated_app(self):
+        self.assertEqual(self.exit_with_download(42), "original\nupdated")
+
+    def test_failed_app_exit_defers_install(self):
+        self.exit_with_download(1)
+        self.assertNotEqual((self.app/"VERSION").read_text(), "9.0.0")
+        self.assertEqual(self.invoke(self.app/"run-linux"), "updated")
+
     def test_tamper_before_and_after_stage(self):
         self.package()
         (self.base/"signature").write_bytes(b"invalid")

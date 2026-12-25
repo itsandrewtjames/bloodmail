@@ -31,12 +31,17 @@ fn row_drop_hover(s:State,hover:ui.Id) -> str {
     ""
 }
 
-// Folder moves already have a review and a receipt path for a single message.
 fn row_drop_folder_plan(s:State,target:RowMenuTarget,box:str) -> Option<FolderMove> {
-    if target.members.len()!=1 || box.is_empty() || s.folder==box {return .None}
+    if target.members.len()!=1 {return .None}
     let identity=target.members[0]
     let account=search_source(s)
-    if identity.account!=account || s.offline.contains(account) {return .None}
+    if identity.account!=account {return .None}
+    row_folder_plan(s,identity,box)
+}
+
+fn row_folder_plan(s:State,identity:RowIdentity,box:str) -> Option<FolderMove> {
+    let account=identity.account
+    if box.is_empty() || s.folder==box || s.offline.contains(account) {return .None}
     for m in s.mail.messages {
         if !same_row_identity(identity,row_identity(m)) {continue}
         if m.folder=="Drafts" || m.folder==box || m.id.starts_with("local-") || !m.sendToken.is_empty() {return .None}
@@ -133,7 +138,10 @@ fn row_drag_handle(mut s:State,pos:u64,ev:ui.DragEvent,hover:str) needs {std.sys
     }
     if !(ev.kind is .End) {return}
     s.row_drag=RowDrag {}
-    if drag.rejected {return}
+    if drag.rejected {
+        if hover.is_empty() || dx<40.0 {return}
+        drag.moved=true
+    }
     if !drag.moved {
         if dx<12.0 && dy<=10.0 {
             s.searching=false
@@ -148,6 +156,10 @@ fn row_drag_handle(mut s:State,pos:u64,ev:ui.DragEvent,hover:str) needs {std.sys
     if gap_x>2.0 || gap_y>2.0 || hover!=drag.hover || ev.x>=174.0 {return}
     if row_drop_is_folder(s,hover) {
         if !s.job.is_empty() || s.pending.is_some() {s.notice="Wait for the current task.";return}
+        if row_folder_needs_batch(s,drag.target) {
+            row_folder_batch_review(mut s,drag.target,hover)
+            return
+        }
         let .Some(plan)=row_drop_folder_plan(s,drag.target,hover) else {
             s.notice="Move one synced message to a folder at a time."
             return
