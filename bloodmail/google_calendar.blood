@@ -3,7 +3,66 @@ namespace bloodmail
 @derive(std.Json)
 struct GoogleCalendarAccounts {accounts:Vec<str>=[]}
 
-struct GoogleCalendarId {account:str,eventId:str,etag:str}
+struct GoogleCalendarId {account:str,eventId:str,etag:str,calendarId:str}
+
+@derive(std.Json)
+struct GoogleCalendarSource {account:str,id:str,name:str,writable:bool,primary:bool,selected:bool=true}
+
+@derive(std.Json)
+struct GoogleCalendarSources {sources:Vec<GoogleCalendarSource>=[]}
+
+fn google_calendar_safe_id(id: str) -> bool {
+    if id.is_empty() || id.len()>512 || id=="." || id==".." {return false}
+    for i in 0..id.len() {
+        let c=id.byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) ||
+            c==45 || c==46 || c==64 || c==95 || c==43) {return false}
+    }
+    true
+}
+
+fn google_calendar_source_id(account: str, calendar: str) -> str {
+    if calendar.is_empty() || calendar=="primary" {return "gcal:${lower(account)}"}
+    "gcal:${lower(account)}:${invite_escape(calendar)}"
+}
+
+fn google_calendar_target(id: str) -> Option<(str,str)> {
+    let parts=id.split(":")
+    if (parts.len()!=2 && parts.len()!=3) || parts[0]!="gcal" || !contact_email_valid(parts[1]) {return .None}
+    let calendar="primary"
+    if parts.len()==3 {
+        let .Some(value)=unsubscribe_unescape(parts[2]) else {return .None}
+        if !google_calendar_safe_id(value) || value=="primary" || invite_escape(value)!=parts[2] {return .None}
+        calendar=value
+    }
+    .Some((lower(parts[1]),calendar))
+}
+
+fn google_calendar_catalog(accounts: Vec<str>) -> Vec<GoogleCalendarSource> needs {std.sys.Fs,std.sys.Env} {
+    let out=Vec.new<GoogleCalendarSource>()
+    let cached=GoogleCalendarSources {}
+    if std.sys.Env.var("BLOODMAIL_DIR") is .Some(dir) && dir.starts_with("/") && dir!="/" {
+        cached=try {
+            let raw=std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir,"gcal-calendars.json"),2097152)?.to_str()?
+            std.json.decode<GoogleCalendarSources>(raw)?
+        } catch { _ => GoogleCalendarSources {} }
+    }
+    let seen=Set.new<str>()
+    for account in accounts {
+        if !contact_email_valid(account) {continue}
+        let primary=false
+        for source in cached.sources {
+            if lower(source.account)!=lower(account) || !google_calendar_safe_id(source.id) ||
+                (source.primary && source.id!="primary") || (!source.primary && source.id=="primary") {continue}
+            let id=google_calendar_source_id(account,source.id)
+            if !seen.insert(id) {continue}
+            if source.primary {primary=true}
+            out.push(source.clone())
+        }
+        if !primary {out.push(GoogleCalendarSource {account:lower(account),id:"primary",name:account.clone(),writable:true,primary:true})}
+    }
+    out
+}
 
 @derive(std.Json)
 struct GoogleCalendarDetails {
@@ -16,6 +75,7 @@ struct GoogleCalendarRepeat {frequency:str,interval:str="",days:str="",count:str
 @derive(std.Json)
 struct GoogleCalendarJob {
     operation:str,account:str="",eventId:str="",etag:str="",uid:str="",organizer:str="",
+    calendarId:str="",
     guests:Vec<str>=[],notify:Option<bool>=.None,answer:str="",from:str="",to:str="",
     details:Option<GoogleCalendarDetails>=.None,updateGuests:bool=true,reminder:Option<GoogleCalendarReminderSetting>=.None,recurrence:Option<GoogleCalendarRepeat>=.None
 }
@@ -32,7 +92,7 @@ struct GoogleCalendarPending {
 
 fn google_calendar_id(source: str) -> Option<GoogleCalendarId> {
     let parts=source.split(":")
-    if parts.len()!=4 || parts[0]!="gcal" {return .None}
+    if (parts.len()!=4 && parts.len()!=5) || parts[0]!="gcal" {return .None}
     let .Some(account)=unsubscribe_unescape(parts[1]) else {return .None}
     let .Some(id)=unsubscribe_unescape(parts[2]) else {return .None}
     let .Some(etag)=unsubscribe_unescape(parts[3]) else {return .None}
@@ -42,7 +102,13 @@ fn google_calendar_id(source: str) -> Option<GoogleCalendarId> {
         if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45 || c==95) {return .None}
     }
     for i in 0..etag.len() {if etag.byte(i)<32 || etag.byte(i)==127 {return .None}}
-    .Some(GoogleCalendarId {account,eventId:id,etag})
+    let calendarId="primary"
+    if parts.len()==5 {
+        let .Some(value)=unsubscribe_unescape(parts[4]) else {return .None}
+        if !google_calendar_safe_id(value) || value=="primary" || invite_escape(value)!=parts[4] {return .None}
+        calendarId=value
+    }
+    .Some(GoogleCalendarId {account,eventId:id,etag,calendarId})
 }
 
 fn google_calendar_accounts() -> Vec<str> needs {std.sys.Env,std.sys.Process} {
@@ -71,6 +137,16 @@ fn google_calendar_replaces_source(source: str, accounts: Vec<str>) -> bool {
 
 fn google_calendar_replaces(row: MonthEvent, accounts: Vec<str>) -> bool {
     google_calendar_replaces_source(row.sourceId,accounts)
+}
+
+fn google_calendar_replaces_catalog(source: str, accounts: Vec<str>, catalog:Vec<GoogleCalendarSource>) -> bool {
+    if google_calendar_replaces_source(source,accounts) {return true}
+    let p=source.split(":")
+    if (p.len()!=3 && p.len()!=5) || p[0]!="google" {return false}
+    let .Some(account)=unsubscribe_unescape(p[1]) else {return false}
+    let .Some(calendar)=unsubscribe_unescape(p[2]) else {return false}
+    for item in catalog {if !item.primary && lower(item.account)==lower(account) && item.id==calendar {return true}}
+    false
 }
 
 fn google_calendar_cache_path() -> Option<str> needs {std.sys.Env} {
@@ -132,11 +208,12 @@ fn google_calendar_range(day: std.time.Date, mode: str) -> (str,str) {
     (std.time.format_date(first),std.time.format_date(std.time.add_days(first,span)))
 }
 
-fn google_calendar_apply(mut s: State, cache: GoogleCalendarCache, accounts: Vec<str>) {
+fn google_calendar_apply(mut s: State, cache: GoogleCalendarCache, accounts: Vec<str>) needs {std.sys.Fs,std.sys.Env} {
     let (first,last)=google_calendar_range(s.month.day,s.month.mode)
     let rows=Vec.new<MonthEvent>()
+    let catalog=google_calendar_catalog(accounts)
     for row in s.month.rows {
-        if row.sourceId.starts_with("gcal:") || google_calendar_replaces(row,accounts) {continue}
+        if row.sourceId.starts_with("gcal:") || google_calendar_replaces_catalog(row.sourceId,accounts,catalog) {continue}
         rows.push(row.clone())
     }
     for row in cache.rows {
@@ -208,7 +285,8 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
             s.attachments.responseNote=if result.ok {"Google Calendar confirmed your response."} else {result.error.clone()}
         }
         if result.ok {
-            let source="gcal:${invite_escape(lower(pending.job.account))}:${invite_escape(pending.job.eventId)}:${invite_escape(pending.job.etag)}"
+            let suffix=if pending.job.calendarId.is_empty() || pending.job.calendarId=="primary" {""} else {":${invite_escape(pending.job.calendarId)}"}
+            let source="gcal:${invite_escape(lower(pending.job.account))}:${invite_escape(pending.job.eventId)}:${invite_escape(pending.job.etag)}${suffix}"
             google_calendar_invalidate(source)
             google_calendar_refresh_cache(mut s)
         }
@@ -248,9 +326,16 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
     if pending.origin=="sync" {
         let cache=GoogleCalendarCache {from:pending.job.from.clone(),to:pending.job.to.clone(),rows:result.rows}
         if google_calendar_cache_path() is .Some(path) {let _=google_calendar_write(path,std.json.encode(cache))}
+        let accounts=google_calendar_accounts()
+        let prefs=calendar_preferences_read()
+        let defaults=calendar_google_defaults(prefs,google_calendar_catalog(accounts))
+        if defaults.googleSeen.len()!=prefs.googleSeen.len() && calendar_preferences_write(defaults) {s.month.prefs=defaults}
         if s.panel=="Month" {
             s.month.error=""
-            google_calendar_apply(mut s,cache,google_calendar_accounts())
+            google_calendar_apply(mut s,cache,accounts)
+        } else if s.panel=="Calendar settings" {
+            s.month.sources=calendar_sources(s)
+            s.month.destinations=calendar_destinations()
         }
         if s.panel=="Month" {
             let (first,last)=google_calendar_range(s.month.day,s.month.mode)
@@ -278,7 +363,7 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
 fn google_calendar_event_job(event: MonthEvent, operation: str) -> Option<GoogleCalendarJob> {
     let .Some(id)=google_calendar_id(event.sourceId) else {return .None}
     if event.uid.is_empty() || event.organizer.is_empty() {return .None}
-    .Some(GoogleCalendarJob {operation:operation.clone(),account:id.account,eventId:id.eventId,etag:id.etag,uid:event.uid.clone(),organizer:event.organizer.clone()})
+    .Some(GoogleCalendarJob {operation:operation.clone(),account:id.account,calendarId:id.calendarId,eventId:id.eventId,etag:id.etag,uid:event.uid.clone(),organizer:event.organizer.clone()})
 }
 
 test "Google Calendar source identities and duplicate sources are scoped" {
@@ -336,9 +421,7 @@ fn google_guest_suggestions(s: State, account: str, value: str) -> Vec<ContactRo
 fn google_calendar_new_account(s: State) -> Option<str> {
     if s.panel!="New event" || s.month.destination>=s.month.destinations.len() {return .None}
     let id=s.month.destinations[s.month.destination].id
-    if !id.starts_with("gcal:") {return .None}
-    let account=id[5..].clone()
-    if !contact_email_valid(account) {return .None}
+    let .Some((account,_))=google_calendar_target(id) else {return .None}
     .Some(account)
 }
 
@@ -408,7 +491,8 @@ fn google_calendar_save_new(mut s: State) needs {std.sys.Env,std.sys.Process,std
         endTime:if s.month.allDay {""} else {f[3].value.trim()},
         endDate:if last==date {""} else {last},location:f[4].value.trim(),description:f[5].value.clone()}
     let id=s.month.googleCreateId.clone()
-    let job=GoogleCalendarJob {operation:"create",account,eventId:id.clone(),details:.Some(details),guests,
+    let .Some((_,calendarId))=google_calendar_target(s.month.destinations[s.month.destination].id) else {return}
+    let job=GoogleCalendarJob {operation:"create",account,calendarId,eventId:id.clone(),details:.Some(details),guests,
         notify:.Some(s.month.notifyGuests)}
     if !s.month.repeat.is_empty() && s.month.fields.len()>=12 {
         job.recurrence=.Some(GoogleCalendarRepeat {frequency:s.month.repeat.clone(),interval:f[8].value.trim(),

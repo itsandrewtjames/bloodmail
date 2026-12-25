@@ -810,7 +810,7 @@ fn sync(store: Store, folder: str, search: str) -> Option<Inbox> needs { std.sys
 struct Compose {
     recipient: str = "", subject: str = "", body: str = "", htmlBody: str = "", cc: str = "", bcc: str = "",
     threadId: str = "", inReplyTo: str = "", references: str = "", attachments: Vec<str> = [], draftId: str = "",
-    fromAddress: str = "", replyTo: str = ""
+    fromAddress: str = "", replyTo: str = "", inlineImages: Vec<InlineImage> = []
 }
 
 @derive(std.Json)
@@ -889,7 +889,7 @@ fn folded64(bytes: [u8]) -> str {
     out
 }
 
-fn compose_body(c: Compose) -> str {
+fn compose_body(c: Compose, images: Vec<InlinePart>) -> str {
     let body = ""
     if !c.htmlBody.is_empty() {
         body.push("Content-Type: multipart/alternative; boundary=bloodmail-alternative-1\r\n\r\n")
@@ -899,8 +899,17 @@ fn compose_body(c: Compose) -> str {
     body.push(folded64(std.bytes.of_str(c.body)))
     if c.body.is_empty() { body.push("\r\n") }
     if !c.htmlBody.is_empty() {
-        body.push("--bloodmail-alternative-1\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+        body.push("--bloodmail-alternative-1\r\n")
+        if !images.is_empty() {
+            body.push("Content-Type: multipart/related; boundary=bloodmail-related-1\r\n\r\n--bloodmail-related-1\r\n")
+        }
+        body.push("Content-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
         body.push(folded64(std.bytes.of_str(c.htmlBody)))
+        for image in images {
+            body.push("--bloodmail-related-1\r\nContent-Type: ${image.mime}\r\nContent-ID: <${image.cid}>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+            body.push(folded64(image.bytes.view_of()))
+        }
+        if !c.inlineImages.is_empty() { body.push("--bloodmail-related-1--\r\n") }
         body.push("--bloodmail-alternative-1--\r\n")
     }
     body
@@ -916,6 +925,7 @@ fn reply_addresses_safe(s: str) -> bool {
 }
 
 fn compose_raw(c: Compose, sender: str, display_name: str, files: Vec<OutgoingFile>) -> Option<str> {
+    let .Some(images) = inline_parts(c.inlineImages.clone(), c.htmlBody.clone()) else { return .None }
     if !safe_email(sender) || !reply_addresses_safe(c.replyTo) || !header_safe(c.inReplyTo) || !header_safe(c.references) || (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
        !header_safe(c.recipient) || !header_safe(c.cc) ||
        !header_safe(c.bcc) || !header_safe(c.subject) || c.body.len() + c.htmlBody.len() > 8388608 { return .None }
@@ -932,11 +942,11 @@ fn compose_raw(c: Compose, sender: str, display_name: str, files: Vec<OutgoingFi
     raw.push(subject_header(c.subject))
     raw.push("MIME-Version: 1.0\r\n")
     if files.is_empty() {
-        raw.push(compose_body(c))
+        raw.push(compose_body(c, images))
     } else {
         raw.push("Content-Type: multipart/mixed; boundary=bloodmail-mixed-1\r\n\r\n")
         raw.push("--bloodmail-mixed-1\r\n")
-        raw.push(compose_body(c))
+        raw.push(compose_body(c, images))
         for file in files {
             raw.push("--bloodmail-mixed-1\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''${escape(file.name)}\r\nContent-Transfer-Encoding: base64\r\n\r\n")
             raw.push(folded64(file.data.view_of()))
@@ -1000,7 +1010,54 @@ fn draft_body_replaceable(part: Part, has_html: bool) -> bool {
     editable_draft(Part { mimeType: "text/plain", ..html.clone() })
 }
 
-fn draft_can_replace(store: Store, id: str, files: Vec<OutgoingFile>, has_html: bool) -> bool needs { std.sys.Process } {
+fn draft_inline_match(store: Store, message_id: str, part: Part, images: Vec<InlinePart>, matched: Set<u64>) -> Option<u64>
+    needs { std.sys.Process } {
+    if !part.filename.is_empty() || !part.parts.is_empty() ||
+        lower(header(part, "content-disposition")).split(";")[0].trim() != "inline" { return .None }
+    let cid = header(part, "content-id").trim()
+    let .Some(body) = part.body else { return .None }
+    let size = body.size ?? -1
+    if size < 0 || size > 524288 { return .None }
+    let data = (body.data ?? "").clone()
+    if !body.attachmentId.is_empty() {
+        if !safe_id(body.attachmentId) || !data.is_empty() { return .None }
+        let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${message_id}/attachments/${body.attachmentId}", store.access_token, "", false) else { return .None }
+        let attachment = try { std.json.decode<PartBody>(raw)? } catch { _ => return .None }
+        if !attachment.attachmentId.is_empty() || (attachment.size ?? -1) != size { return .None }
+        data = (attachment.data ?? "").clone()
+    }
+    if data.len() > 699052 { return .None }
+    let .Some(bytes) = decode64_bytes(data) else { return .None }
+    if bytes.len().to_i64() != size { return .None }
+    for i in 0..images.len() {
+        if matched.contains(i) || cid != "<${images[i].cid}>" || lower(part.mimeType) != images[i].mime || bytes.len() != images[i].bytes.len() { continue }
+        let equal = true
+        for j in 0..bytes.len() { if bytes[j] != images[i].bytes[j] { equal = false; break } }
+        if equal { return .Some(i) }
+    }
+    .None
+}
+
+fn draft_body_with_inline(store: Store, message_id: str, part: Part, has_html: bool, images: Vec<InlinePart>) -> bool
+    needs { std.sys.Process } {
+    if draft_body_replaceable(part, has_html) { return true }
+    if !has_html || images.is_empty() || lower(part.mimeType) != "multipart/alternative" || !part.filename.is_empty() ||
+        !header(part, "content-disposition").is_empty() || part.parts.len() != 2 || !editable_draft(part.parts[0]) { return false }
+    let related = part.parts[1]
+    if lower(related.mimeType) != "multipart/related" || !related.filename.is_empty() ||
+        !header(related, "content-disposition").is_empty() || related.parts.len() != images.len()+1 { return false }
+    let html = related.parts[0]
+    if lower(html.mimeType) != "text/html" || !header(html, "content-disposition").is_empty() ||
+        !header(html, "content-id").is_empty() || !editable_draft(Part {mimeType:"text/plain",..html.clone()}) { return false }
+    let matched = Set.new<u64>()
+    for i in 1..related.parts.len() {
+        let .Some(index) = draft_inline_match(store, message_id, related.parts[i], images, matched) else { return false }
+        let _ = matched.insert(index)
+    }
+    true
+}
+
+fn draft_can_replace(store: Store, id: str, files: Vec<OutgoingFile>, has_html: bool, images: Vec<InlinePart>) -> bool needs { std.sys.Process } {
     if !safe_id(id) { return false }
     let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/drafts/${id}?format=full", store.access_token, "", false) else { return false }
     let draft = try { std.json.decode<Draft>(raw)? } catch { _ => return false }
@@ -1009,10 +1066,10 @@ fn draft_can_replace(store: Store, id: str, files: Vec<OutgoingFile>, has_html: 
     for label in draft.message.labelIds { if label == "DRAFT" { is_draft = true } }
     if !is_draft { return false }
     let .Some(payload) = draft.message.payload else { return false }
-    if draft_body_replaceable(payload, has_html) { return true }
+    if draft_body_with_inline(store, draft.message.id, payload, has_html, images) { return true }
     if lower(payload.mimeType) != "multipart/mixed" || !payload.filename.is_empty() ||
         !header(payload, "content-disposition").is_empty() || payload.parts.len() != files.len() + 1 ||
-        files.is_empty() || !draft_body_replaceable(payload.parts[0], has_html) { return false }
+        files.is_empty() || !draft_body_with_inline(store, draft.message.id, payload.parts[0], has_html, images) { return false }
     let matched = Set.new<u64>()
     for i in 1..payload.parts.len() {
         let .Some(index) = draft_file_match(store, draft.message.id, payload.parts[i], files, matched) else { return false }
@@ -1578,7 +1635,7 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         let bytes = std.bytes.Bytes.new()
         loop {
             let n = try { std.sys.Stdio.read_in(mut bytes)? } catch { _ => return 1 }
-            if bytes.len() > 8388608 { std.sys.Stdio.eprintln("Message is too large."); return 2 }
+            if bytes.len() > 16777216 { std.sys.Stdio.eprintln("Message is too large."); return 2 }
             if n == 0 { break }
         }
         let c = try { std.json.decode<Compose>(bytes.to_str()?)? } catch { _ => { std.sys.Stdio.eprintln("Invalid message JSON."); return 2 } }
@@ -1586,7 +1643,8 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
            (!c.fromAddress.is_empty() && !safe_email(c.fromAddress)) || !header_safe(c.recipient) || !header_safe(c.cc) ||
            !header_safe(c.bcc) || !header_safe(c.subject) || !header_safe(c.inReplyTo) || !header_safe(c.references) ||
            (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
-           (!c.draftId.is_empty() && (action != "draft" || !safe_id(c.draftId))) || c.body.len() + c.htmlBody.len() > 8388608 {
+           (!c.draftId.is_empty() && (action != "draft" || !safe_id(c.draftId))) || c.body.len() + c.htmlBody.len() > 8388608 ||
+           inline_parts(c.inlineImages.clone(), c.htmlBody.clone()).is_none() {
             std.sys.Stdio.eprintln("Invalid message headers or body.")
             return 2
         }
@@ -1712,7 +1770,8 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
             return 2
         }
         let existing = if action == "draft-send" { args[1].clone() } else if action == "draft" { c.draftId.clone() } else { "" }
-        if !existing.is_empty() && !draft_can_replace(store, existing, files, !c.htmlBody.is_empty()) {
+        let .Some(images) = inline_parts(c.inlineImages.clone(), c.htmlBody.clone()) else { return 2 }
+        if !existing.is_empty() && !draft_can_replace(store, existing, files, !c.htmlBody.is_empty(), images) {
             std.sys.Stdio.eprintln("Gmail draft could not be safely replaced. Refresh Drafts and preserve its existing attachments or formatting.")
             return 4
         }

@@ -720,6 +720,28 @@ class ProviderTest(unittest.TestCase):
                 self.assertEqual(html.get_content_type(), "text/html")
                 self.assertEqual(html.get_content(), payload["htmlBody"])
 
+    def test_inline_signature_is_related_and_draft_preserves_the_image(self):
+        self.connect()
+        image = {"cid":"sig1@bloodmail", "mimeType":"image/png", "data":"iVBORw0KGgo="}
+        payload = {"recipient":"a@example.com", "subject":"Signature", "body":"Hello",
+                   "htmlBody":'<p>Hello<img src="cid:sig1@bloodmail"></p>', "inlineImages":[image]}
+        self.cli("send", data=json.dumps(payload))
+        raw = json.loads(self.requests()[-1]["body"])["raw"]
+        message = BytesParser(policy=policy.default).parsebytes(unb64(raw))
+        plain, related = list(message.iter_parts())
+        self.assertEqual(plain.get_content(), "Hello")
+        self.assertEqual(related.get_content_type(), "multipart/related")
+        html, part = list(related.iter_parts())
+        self.assertEqual(html.get_content(), payload["htmlBody"])
+        self.assertEqual(part["Content-ID"], "<sig1@bloodmail>")
+        self.assertEqual(part.get_content_disposition(), "inline")
+        self.assertEqual(part.get_payload(decode=True), base64.b64decode(image["data"]))
+        draft = json.loads(self.cli("draft", data=json.dumps(payload)).stdout)["id"]
+        changed = dict(payload, draftId=draft, inlineImages=[dict(image, data="aGVsbG8=")])
+        self.cli("draft", data=json.dumps(changed), ok=False)
+        updated = json.loads(self.cli("draft", data=json.dumps(dict(payload, draftId=draft, body="Updated"))).stdout)["id"]
+        self.cli("draft-send", updated, data=json.dumps(payload))
+
     def test_remote_draft_lifecycle_uses_draft_ids_and_reviewed_content(self):
         self.connect()
         compose = {

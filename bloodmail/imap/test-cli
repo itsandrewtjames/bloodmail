@@ -318,6 +318,30 @@ class NetworkTests(unittest.TestCase):
             self.assertEqual(html.get_content_type(), "text/html")
             self.assertEqual(html.get_content(), "<p>Hello <b>世界</b></p>\r\n<p>Next</p>")
 
+    def test_smtp_sends_inline_signature_as_related(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "smtp")
+            env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_SMTP_HOST="localhost",
+                       BLOODMAIL_SMTP_PORT=str(server.port), BLOODMAIL_SMTP_USER="ada",
+                       BLOODMAIL_SMTP_PASSWORD="synthetic", BLOODMAIL_SMTP_FROM="ada@example.test")
+            image = {"cid":"sig1@bloodmail", "mimeType":"image/png", "data":"iVBORw0KGgo="}
+            outgoing = dict(recipient="one@example.test", bcc="hidden@example.test", subject="Signature", body="Hello",
+                            htmlBody='<p>Hello<img src="cid:sig1@bloodmail"></p>', inlineImages=[image])
+            result = subprocess.run([BINARY, "send"], input=json.dumps(outgoing), env=env,
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            message = BytesParser(policy=policy.default).parsebytes(server.message)
+            self.assertIsNone(message["Bcc"])
+            plain, related = list(message.iter_parts())
+            self.assertEqual(plain.get_content(), "Hello")
+            self.assertEqual(related.get_content_type(), "multipart/related")
+            html, part = list(related.iter_parts())
+            self.assertEqual(html.get_content(), outgoing["htmlBody"])
+            self.assertEqual(part["Content-ID"], "<sig1@bloodmail>")
+            self.assertEqual(part.get_content_disposition(), "inline")
+            self.assertEqual(part.get_payload(decode=True), base64.b64decode(image["data"]))
+
     def test_invalid_address_does_not_connect(self):
         outgoing = dict(recipient="one@example.test\r\nRCPT TO:<bad@example.test>",
                         subject="test", body="test")

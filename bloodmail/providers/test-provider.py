@@ -655,6 +655,14 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 self.assertEqual(json.loads(result.stdout), {"accepted":True})
                 self.assertEqual(server.sent_record["bodyValues"]["body"]["value"], "Reviewed")
                 self.assertIn(second_id, server.draft_records)
+                server.draft_change_before_destroy = False
+                image = {"cid":"sig1@bloodmail", "mimeType":"image/png", "data":"iVBORw0KGgo="}
+                signed = dict(payload, htmlBody='<p>Signed<img src="cid:sig1@bloodmail"></p>', inlineImages=[image])
+                result = self.run_cli(["jmap", "send"], env, json.dumps(signed))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                part = server.sent_record["attachments"][-1]
+                self.assertEqual(part, {"blobId":"blob1", "type":"image/png", "disposition":"inline", "cid":"sig1@bloodmail"})
+                self.assertEqual(server.uploads[-1][0], base64.b64decode(image["data"]))
                 server.calls.clear()
                 server.api_url = "https://evil.example/api"
                 result = self.run_cli(["jmap", "sync"], env)
@@ -1153,6 +1161,49 @@ print("302" if (root / "redirect").exists() else "204", end="")
             result = self.run_cli(["graph", "action", "trash", ".."], env)
             self.assertEqual(result.returncode, 2)
             self.assertFalse(calls.exists())
+
+    def test_inline_signature_graph_and_hey(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            curl = root / "curl"
+            curl.write_text(FAKE_CURL)
+            curl.chmod(0o755)
+            hey = root / "hey"
+            hey.write_text("#!/bin/sh\ntouch \"$MOCK_HEY_CALLED\"\nexit 1\n")
+            hey.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+                       BLOODMAIL_GRAPH_TOKEN="synthetic-token", MOCK_HEY_CALLED=str(root / "hey-called"))
+            image = {"cid":"sig1@bloodmail", "mimeType":"image/png", "data":"iVBORw0KGgo="}
+            payload = {"recipient":"a@example.org", "subject":"Signed", "body":"Hello",
+                       "htmlBody":'<p>Hello<img src="cid:sig1@bloodmail"></p>', "inlineImages":[image]}
+            result = self.run_cli(["graph", "send"], env, json.dumps(payload))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = root / "calls.jsonl"
+            message = json.loads(json.loads(calls.read_text().splitlines()[-1])["body"])["message"]
+            part = message["attachments"][0]
+            self.assertTrue(part["isInline"])
+            self.assertEqual((part["contentId"], part["contentType"]), (image["cid"], image["mimeType"]))
+            self.assertEqual(base64.b64decode(part["contentBytes"]), base64.b64decode(image["data"]))
+            calls.unlink()
+            for invalid in (dict(image, mimeType="image/jpeg"), dict(image, cid="bad\r\n@bloodmail"),
+                            dict(image, data="iVBORw0KGgo")):
+                result = self.run_cli(["graph", "send"], env, json.dumps(dict(payload, inlineImages=[invalid])))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(calls.exists())
+            result = self.run_cli(["graph", "draft"], env, json.dumps(payload))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            draft = json.loads(result.stdout)["id"]
+            result = self.run_cli(["graph", "draft"], env, json.dumps(dict(payload, draftId=draft, subject="Updated")))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            updated = json.loads(result.stdout)["id"]
+            result = self.run_cli(["graph", "draft-send", updated], env, json.dumps(payload))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sent = json.loads((root / "graph-sent.json").read_text())
+            self.assertEqual(sent["attachments"][0]["contentId"], image["cid"])
+            for action in ("send", "draft"):
+                result = self.run_cli(["hey", action], env, json.dumps(payload))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / "hey-called").exists())
 
     def test_graph_attachments_are_encoded_and_unsafe_files_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

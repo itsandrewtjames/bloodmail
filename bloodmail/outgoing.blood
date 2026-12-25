@@ -1,7 +1,7 @@
 namespace bloodmail
 
 @derive(std.Json)
-struct Signature { account:str, text:str }
+struct Signature { account:str, text:str, rich:ImportedSignature=ImportedSignature {} }
 
 fn signature_for(s:State) -> str {
     for sig in s.signatures {if sig.account==s.source {return sig.text.clone()}}
@@ -9,13 +9,10 @@ fn signature_for(s:State) -> str {
 }
 
 fn edit_format(mut s:State) {
-    let lines=signature_for(s).split("\n")
-    s.signature_fields=[]
-    for i in 0..3u64 {
-        let f=ui.TextField {}
-        if i<lines.len() {f.set(lines[i])}
-        s.signature_fields.push(move f)
-    }
+    signature_lines(mut s,signature_for(s))
+    s.edit_rich=ImportedSignature {}
+    s.signature_note=""
+    for entry in s.signatures {if entry.account==s.source {s.edit_rich=entry.rich.clone()}}
     s.panel="Formatting"
 }
 
@@ -25,16 +22,20 @@ fn set_signature(mut s:State) needs {std.sys.Fs} {
     for item in s.signatures {
         if item.account!=s.source {entries.push(item.clone())}
     }
-    let lines=Vec.new<str>()
-    for field in s.signature_fields {
-        if !field.value.trim().is_empty() {lines.push(field.value.clone())}
+    let value=signature_text(s.signature_fields)
+    if value.len()>65536 {s.signature_note="Use up to 64 KiB of signature text.";return}
+    if !value.is_empty() || !s.edit_rich.html.is_empty() {
+        entries.push(Signature {account:s.source.clone(),text:value.clone(),rich:s.edit_rich.clone()})
     }
-    let value=std.text.join(lines,"\n")
-    if !value.is_empty() {entries.push(Signature {account:s.source.clone(),text:value.clone()})}
+    let old=s.signatures.clone()
     s.signatures=move entries
-    s.signature=value.clone()
+    if !write_preferences(mut s) {
+        s.signatures=move old
+        s.signature_note="Could not save the signature. Check disk space and settings size."
+        return
+    }
+    signature_load(mut s)
     s.dirty=true
-    save_preferences(mut s)
     s.panel="Compose"
 }
 
@@ -50,7 +51,7 @@ fn message_text(s:State) -> str {
 }
 
 fn message_html(s:State) -> str {
-    if !s.styles.contains("Heading") && !s.styles.contains("Quote") && !s.styles.contains("Code") && !s.styles.contains("Bold") {return ""}
+    if s.signature_rich.html.is_empty() && !s.styles.contains("Heading") && !s.styles.contains("Quote") && !s.styles.contains("Code") && !s.styles.contains("Bold") {return ""}
     let html="<div>"
     for i in 0..s.lines.len() {
         let text=escape_mail(s.lines[i].value)
@@ -62,7 +63,9 @@ fn message_html(s:State) -> str {
         else if style=="Bold" {html.push("<div><strong>${text}</strong></div>")}
         else {html.push("<div>${text}</div>")}
     }
-    if !s.signature.is_empty() {
+    if !s.signature_rich.html.is_empty() {
+        html.push("<br><div>-- <br>${s.signature_rich.html}</div>")
+    } else if !s.signature.is_empty() {
         let sign=escape_mail(s.signature).replace("\n","<br>")
         html.push("<br><div>-- <br>${sign}</div>")
     }
@@ -90,11 +93,32 @@ fn format_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,primar
         }
     }
     v.text_box("signature","Signature for ${account_title(s,s.source)}",.Fill,.Hug,hint)
-    for i in 0..s.signature_fields.len() {
-        v.text_field("sig-${i}","Line ${i+1}",s.signature_fields[i],ui.FieldSpec {style:field},{move c => Msg.SignatureEdit(i,move c)})
+    if !s.signature_note.is_empty() {v.text_box("note",s.signature_note,.Fill,.Hug,hint)}
+    v.scroll("signature-lines",ui.Box {w:.Fill,h:.Fill,gap:4.0}) {mut v =>
+        if !s.edit_rich.html.is_empty() {
+            formatted_body_width(mut v,s.edit_rich.html,s.theme,90,420.0,false)
+            for i in 0..s.signature_previews.len() {
+                let preview=s.signature_previews[i]
+                if !preview.image.is_none() {
+                    let scale=std.num.min(1.0f32,std.num.min(230.0f32/preview.width.to_f32(),88.0f32/preview.height.to_f32()))
+                    v.image("embedded-${i}",ui.Size {w:preview.width.to_f32()*scale,h:preview.height.to_f32()*scale},preview.image)
+                } else if preview.job.is_empty() {v.text_box("failed-${i}","Image preview unavailable",.Fill,.Hug,hint)}
+            }
+            v.text_box("plain","Plain text alternative",.Fill,.Hug,hint)
+        }
+        for i in 0..s.signature_fields.len() {
+            v.text_field("sig-${i}",if i==0 {"Name, title or contact details"} else {""},s.signature_fields[i],ui.FieldSpec {style:field},{move c => Msg.SignatureEdit(i,move c)})
+            v.on_key(.Enter,ui.Mods {},.SignatureBreak(i))
+        }
+    }
+    if s.source!="hey" {
+        v.row("import",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+            v.button_box("choose","Import HTML or image…",.Fill,.Hug,btn,.SignatureImport)
+            if !s.edit_rich.html.is_empty() {v.button_box("remove","Remove formatting",.Fill,.Hug,btn,.SignaturePlain)}
+        }
     }
     v.button_box("save","Save signature for this account",.Fill,.Hug,primary,.SignatureSave)
-    if !s.signature.is_empty() {v.button_box("skip","Omit from this message",.Fill,.Hug,btn,.SignatureSkip)}
+    if !s.signature.is_empty() || !s.signature_rich.html.is_empty() {v.button_box("skip","Omit from this message",.Fill,.Hug,btn,.SignatureSkip)}
 }
 
 test "outgoing formatting never evaluates user markup and keeps a text alternative" {

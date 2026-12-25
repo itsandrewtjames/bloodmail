@@ -65,6 +65,26 @@ fn graph_attachments(files: Vec<Attachment>) -> str {
     std.text.join(["[", std.text.join(items, ","), "]"], "")
 }
 
+fn graph_attachment_objects(files: Vec<Attachment>, images: Vec<InlinePart>) -> Vec<str> {
+    let items = Vec.new<str>()
+    for file in files {
+        let array = graph_attachments([file.clone()])
+        items.push(array[1..array.len()-1].clone())
+    }
+    for image in images {
+        items.push(std.text.join([
+            "{\"@odata.type\":\"#microsoft.graph.fileAttachment\",\"name\":", std.json.encode(image.cid),
+            ",\"contentType\":", std.json.encode(image.mime), ",\"isInline\":true,\"contentId\":", std.json.encode(image.cid),
+            ",\"contentBytes\":", std.json.encode(std.enc.base64_str(image.bytes, .Standard)), "}"
+        ], ""))
+    }
+    items
+}
+
+fn graph_attachments_inline(files: Vec<Attachment>, images: Vec<InlinePart>) -> str {
+    std.text.join(["[", std.text.join(graph_attachment_objects(files, images), ","), "]"], "")
+}
+
 @derive(std.Json)
 struct UploadedBlob { accountId: str, blobId: str, size: u64 }
 
@@ -94,4 +114,25 @@ fn jmap_attachments(session: Session, account: str, token: str, files: Vec<Attac
         parts.push(JmapAttachment { blobId: uploaded.blobId, r#type: file.mime.clone(), name: file.name.clone(), disposition: "attachment" })
     }
     .Some(std.json.encode(parts))
+}
+
+@derive(std.Json)
+struct JmapInline { blobId: str, r#type: str, disposition: str, cid: str }
+
+fn jmap_attachments_inline(session: Session, account: str, token: str, files: Vec<Attachment>, images: Vec<InlinePart>) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(existing) = jmap_attachments(session, account, token, files) else { return .None }
+    if images.is_empty() { return .Some(existing) }
+    let .Some(template) = session.uploadUrl else { return .None }
+    let url = template.replace("{accountId}", graph_escape(account))
+    if url.contains("{") || url.contains("}") || (origin(url) ?? "") != (origin(session.apiUrl) ?? "") { return .None }
+    let entries = Vec.new<str>()
+    if existing.len() > 2 { entries.push(existing[1..existing.len()-1].clone()) }
+    for image in images {
+        let file = Attachment { name: image.cid.clone(), mime: image.mime.clone(), bytes: image.bytes.clone() }
+        let .Some(uploaded) = upload_attachment(url, token, file) else { return .None }
+        if uploaded.accountId != account || uploaded.size != image.bytes.len() || !valid_message_id(uploaded.blobId) { return .None }
+        entries.push(std.json.encode(JmapInline { blobId: uploaded.blobId, r#type: image.mime.clone(), disposition: "inline", cid: image.cid.clone() }))
+    }
+    .Some(std.text.join(["[", std.text.join(entries, ","), "]"], ""))
 }

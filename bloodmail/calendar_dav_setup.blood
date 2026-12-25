@@ -1,0 +1,137 @@
+namespace bloodmail
+
+struct CalendarDavSetupState {
+    open:bool=false,url:ui.TextField=ui.TextField {},username:ui.TextField=ui.TextField {},
+    token:str="",started:i64=0,status:str="",colorSource:Option<u64>=.None
+}
+
+@derive(std.Json)
+struct CalendarDavSetupRequest {url:str,username:str}
+
+@derive(std.Json)
+struct CalendarDavSetupResult {ok:bool=false,message:str=""}
+
+fn calendar_dav_valid_url(url: str) -> bool {
+    if !url.starts_with("https://") || url.len()>2048 || url.contains("?") || url.contains("#") {return false}
+    for i in 0..url.len() {
+        let c=url.byte(i)
+        if c<33 || c>126 || c==92 {return false}
+    }
+    let tail=url[8..].clone()
+    let host=tail.split("/")[0].clone()
+    if host.is_empty() || host.contains("@") || host.starts_with("-") || host.ends_with(":") {return false}
+    true
+}
+
+fn calendar_dav_valid_user(user: str) -> bool {
+    if user.is_empty() || user.len()>254 || user.contains(":") {return false}
+    for i in 0..user.len() {if user.byte(i)<33 || user.byte(i)==127 {return false}}
+    true
+}
+
+fn calendar_dav_setup_path(token: str, suffix: str) -> Option<str> needs {std.sys.Env} {
+    if token.is_empty() || token.len()>32 {return .None}
+    for i in 0..token.len() {if token.byte(i)<48 || token.byte(i)>57 {return .None}}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !dir.starts_with("/") || dir=="/" {return .None}
+    .Some(std.path.join(dir,"caldav-setup-${token}.${suffix}"))
+}
+
+fn calendar_dav_setup_edit(mut s: State, index: u64, change: ui.FieldChange) {
+    if !s.calendarDav.open || !s.calendarDav.token.is_empty() {return}
+    if index==0 {let _=s.calendarDav.url.apply_change(change)}
+    else if index==1 {let _=s.calendarDav.username.apply_change(change)}
+}
+
+fn calendar_dav_setup_start(mut s: State) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !s.calendarDav.open || !s.calendarDav.token.is_empty() || s.detached || s.accounts.contains("Demo") {return false}
+    let url=s.calendarDav.url.value.trim().clone()
+    let username=s.calendarDav.username.value.trim().clone()
+    if !calendar_dav_valid_url(url) || !calendar_dav_valid_user(username) {
+        s.calendarDav.status="Enter an HTTPS CalDAV URL and a valid username."
+        return false
+    }
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    if !root.starts_with("/") {return false}
+    let token="${std.time.wall_ns()}"
+    let .Some(path)=calendar_dav_setup_path(token,"request") else {return false}
+    let file=try {std.sys.AtomicFile.create(path,384)?} catch { _ => return false }
+    let request=CalendarDavSetupRequest {url,username}
+    try {file.write_all(std.bytes.of_str(std.json.encode(request)))?} catch { _ => {file.abort();return false} }
+    if !(try {file.commit()?;true} catch { _ => false }) {return false}
+    let cmd=std.sys.command("setsid")
+    let script="exec \"$1\" \"$2\" </dev/null >/dev/null 2>&1"
+    for a in ["-f","sh","-c",script,"sh","${root}/calendar-dav-worker",token.clone()] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let started=try {let r=std.sys.Process.run(cmd)?;!r.timed_out && (r.status is .Code {code:0})} catch { _ => false }
+    if !started {google_calendar_remove(path);return false}
+    s.calendarDav.token=token
+    s.calendarDav.started=std.time.wall_ns()/1000000000
+    s.calendarDav.status="Enter the password in the secure prompt. Calendar discovery may take a moment."
+    true
+}
+
+fn calendar_dav_setup_option(mut s: State, option: str) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if option=="calendar-dav-open" {
+        if s.panel=="Calendar settings" && s.calendarDav.token.is_empty() {s.calendarDav.open=true;s.calendarDav.status=""}
+        return true
+    }
+    if option=="calendar-dav-cancel" {
+        if s.calendarDav.token.is_empty() {s.calendarDav.open=false;s.calendarDav.url.set("");s.calendarDav.username.set("");s.calendarDav.status=""}
+        return true
+    }
+    if option=="calendar-dav-save" {
+        if s.panel=="Calendar settings" && !calendar_dav_setup_start(mut s) && s.calendarDav.status.is_empty() {
+            s.calendarDav.status="Could not start CalDAV setup."
+        }
+        return true
+    }
+    false
+}
+
+fn calendar_dav_setup_tick(mut s: State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if s.calendarDav.token.is_empty() {return}
+    let .Some(path)=calendar_dav_setup_path(s.calendarDav.token,"result") else {s.calendarDav.token="";return}
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(path,16384)?.to_str()?} catch { _ => "" }
+    if raw.is_empty() && std.time.wall_ns()/1000000000-s.calendarDav.started<810 {return}
+    let result=try {std.json.decode<CalendarDavSetupResult>(raw)?} catch { _ =>
+        CalendarDavSetupResult {message:"CalDAV setup is unconfirmed. Check BloodCal before retrying."} }
+    if !raw.is_empty() {google_calendar_remove(path)}
+    s.calendarDav.token=""
+    s.calendarDav.status=result.message.clone()
+    if result.ok {
+        s.calendarDav.open=false
+        s.calendarDav.url.set("")
+        s.calendarDav.username.set("")
+        if s.panel=="Calendar settings" {
+            s.month.sources=calendar_sources(s)
+            s.month.destinations=calendar_destinations()
+        }
+    }
+    s.notice=result.message.clone()
+}
+
+fn calendar_dav_setup_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, field: ui.StyleId, hint: ui.StyleId) {
+    if !s.calendarDav.status.is_empty() {v.text_box("dav-status",s.calendarDav.status,.Fill,.Hug,hint)}
+    if !s.calendarDav.open {
+        v.button_box("dav-open","Connect a CalDAV calendar",.Fill,.Hug,button,.CalendarOption("calendar-dav-open"))
+        return
+    }
+    v.text_box("dav-intro","Connect to your calendar server over HTTPS. BloodCal stores the password in the keyring or its private data directory.",.Fill,.Hug,hint)
+    v.text_field("dav-url","HTTPS CalDAV URL",s.calendarDav.url,ui.FieldSpec {style:field},{move c => Msg.CalendarDavEdit(0,move c)})
+    v.text_field("dav-user","CalDAV username",s.calendarDav.username,ui.FieldSpec {style:field},{move c => Msg.CalendarDavEdit(1,move c)})
+    if s.calendarDav.token.is_empty() {
+        v.button_box("dav-save","Choose password and connect",.Fill,.Hug,button,.CalendarOption("calendar-dav-save"))
+        v.button_box("dav-cancel","Cancel",.Fill,.Hug,button,.CalendarOption("calendar-dav-cancel"))
+    }
+}
+
+test "CalDAV setup accepts HTTPS endpoints without credentials or control characters" {
+    assert calendar_dav_valid_url("https://calendar.example.test/dav/")
+    assert !calendar_dav_valid_url("http://calendar.example.test/")
+    assert !calendar_dav_valid_url("https://user:password@calendar.example.test/")
+    assert !calendar_dav_valid_url("https://calendar.example.test/?x=1")
+    assert !calendar_dav_valid_url("https://calendar.example.test/\n")
+    assert calendar_dav_valid_user("reader@example.test")
+    assert !calendar_dav_valid_user("reader:password")
+}

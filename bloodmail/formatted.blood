@@ -1,7 +1,8 @@
 namespace bloodmail
 
-struct MailSpan { text: str, flags: u64 }
+struct MailSpan { anchor:u64=0, text: str, flags: u64 }
 struct MailBlock {
+    source:str=""
     sender:SenderStyle=SenderStyle {}
     text: str
     kind: u64
@@ -12,6 +13,7 @@ struct MailBlock {
 }
 struct MailList { ordered: bool, next: u64 }
 struct MailFlow {
+    anchor:u64=0
     sender:SenderStyle=SenderStyle {}
     parents:Vec<(str,SenderStyle)>=[]
     blocks: Vec<MailBlock> = []
@@ -57,6 +59,10 @@ fn mail_tag_name(tag: str) -> str {
 
 fn mail_attr(tag: str, wanted: str) -> Option<str> {
     if tag.len()>8192 {return .None}
+    parse_mail_attr(tag,wanted)
+}
+
+fn parse_mail_attr(tag:str,wanted:str) -> Option<str> {
     let i=0u64
     while i<tag.len() && !mail_space(tag.byte(i)) && tag.byte(i)!=47 {i+=1}
     while i<tag.len() {
@@ -185,11 +191,11 @@ fn mail_append(mut flow: MailFlow, chunk: str) {
     }
     if normalized.is_empty() {return}
     flow.text.push(normalized)
-    if !flow.spans.is_empty() && flow.spans[flow.spans.len()-1].flags==flow.flags {
+    if !flow.spans.is_empty() && flow.spans[flow.spans.len()-1].flags==flow.flags && flow.spans[flow.spans.len()-1].anchor==flow.anchor {
         let last=flow.spans.len()-1
         flow.spans[last].text.push(normalized)
     } else if flow.spans.len()<512 {
-        flow.spans.push(MailSpan {text:normalized,flags:flow.flags})
+        flow.spans.push(MailSpan {text:normalized,flags:flow.flags,anchor:flow.anchor})
     }
 }
 
@@ -258,6 +264,10 @@ fn mail_sender_scope(mut flow:MailFlow,tag:str,name:str,closing:bool) {
 }
 
 fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
+    parse_mail_blocks(html,original,false)
+}
+
+fn parse_mail_blocks(html:str,original:bool,signature:bool) -> Vec<MailBlock> {
     let flow=MailFlow {}
     let hidden=""
     let hidden_depth=0u64
@@ -279,7 +289,8 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
         }
         let end=mail_tag_end(html,i+1)
         if end>=limit {break}
-        let tag=html[i+1..end].trim()
+        let offset=i+1
+        let tag=html[offset..end].trim()
         let closing=tag.starts_with("/")
         let name=mail_tag_name(tag)
         i=end+1
@@ -299,7 +310,7 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
             continue
         }
         if !closing {
-            if mail_void(name) && name!="br" && name!="hr" {continue}
+            if mail_void(name) && name!="br" && name!="hr" && !(signature && name=="img") {continue}
             let style=if mail_attr(tag,"style") is .Some(value) {
                 std.text.ascii_lower_str(value).replace(" ","").replace("\t","").replace("\n","").replace("\r","")
             } else {""}
@@ -307,6 +318,16 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
                 if !tag.ends_with("/") && !mail_void(name) {hidden=name;hidden_depth=1}
                 continue
             }
+        }
+        if signature && name=="img" && !closing {
+            let flags=flow.flags
+            let anchor=flow.anchor
+            flow.flags=256
+            flow.anchor=offset
+            mail_append(mut flow,"[Image]")
+            flow.anchor=anchor
+            flow.flags=flags
+            continue
         }
         if name=="table" {
             mail_flush(mut flow)
@@ -400,8 +421,9 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
             continue
         }
         let flag=(if name=="a" {
-            if mail_attr(tag,"href") is .Some(url) && !link_host(url).is_empty() {128u64} else {0u64}
+            if !closing && !reviewable_link(anchor_href(tag)).is_empty() {128u64} else {0u64}
         } else {mail_style_flag(name)}) | (if closing {0u64} else {mail_css_flags(tag)})
+        if name=="a" {flow.anchor=if flag & 128 != 0 && flow.styles.len()<64 {offset} else {0u64}}
         if !closing && !mail_void(name) && flag!=0 && flow.styles.len()<64 {
             flow.styles.push((name.clone(),flow.flags))
             flow.flags=flow.flags | flag
@@ -411,6 +433,7 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
                 j-=1
                 if flow.styles[j].0==name {
                     flow.flags=flow.styles[j].1
+                    if flow.flags & 128 == 0 {flow.anchor=0}
                     while flow.styles.len()>j {let _=flow.styles.pop() ?? ("",0u64)}
                     break
                 }
@@ -446,15 +469,15 @@ fn mail_style(mut v: ui.View<Msg>, kind: u64, flags: u64, theme: ui.Theme, size:
     v.style(ui.Style {text_align:.Some(align),color:.Some(color),bg,font:script_font(text,mail_font(kind,flags,size)),clip_children:true})
 }
 
-struct MailRun { text: str, flags: u64, width: f32 }
+struct MailRun { anchor:u64=0, text: str, flags: u64, width: f32 }
 struct MailLine { runs: Vec<MailRun>, width: f32 }
 
-fn mail_add_run(mut line: MailLine, text: str, flags: u64, width: f32) {
-    if !line.runs.is_empty() && line.runs[line.runs.len()-1].flags==flags {
+fn mail_add_run(mut line: MailLine, text: str, flags: u64, width: f32, anchor:u64) {
+    if !line.runs.is_empty() && line.runs[line.runs.len()-1].flags==flags && line.runs[line.runs.len()-1].anchor==anchor {
         let last=line.runs.len()-1
         line.runs[last].text.push(text)
         line.runs[last].width+=width
-    } else {line.runs.push(MailRun {text:text.clone(),flags,width})}
+    } else {line.runs.push(MailRun {text:text.clone(),flags,width,anchor})}
     line.width+=width
 }
 
@@ -481,10 +504,10 @@ fn mail_lines(mut v: ui.View<Msg>, block: MailBlock, size: f32, width: f32) -> V
                 line=MailLine {runs:[],width:0.0}
                 let w=v.measure_text(token,font)
                 if w+3.0>width {return []}
-                mail_add_run(mut line,token,span.flags,w)
+                mail_add_run(mut line,token,span.flags,w,span.anchor)
             } else {
                 if measured+3.0>width {return []}
-                mail_add_run(mut line,with_space,span.flags,measured)
+                mail_add_run(mut line,with_space,span.flags,measured,span.anchor)
             }
         }
     }
@@ -532,6 +555,7 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
                     if flags & 8 != 0 {
                         v.stack("run-${j}",ui.Box {w:.Fixed {pt:w},h:.Hug}) {mut v =>
                             v.text_box("text",run.text,.Fill,.Hug,style)
+                            if run.anchor>0 && !block.source.is_empty() {v.on_click(.InlineLink(block.source.clone(),run.anchor))}
                             v.col("strike-layer",ui.Box {w:.Fill,h:.Hug}) {mut v =>
                                 v.spacer("offset",.Fill,.Fixed {pt:size*0.72})
                                 let rule=v.style(ui.Style {bg:.Some(theme.text)})
@@ -541,6 +565,7 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
                     } else if flags & 16 != 0 || flags & 128 != 0 {
                         v.col("run-${j}",ui.Box {w:.Fixed {pt:w},gap:0.0}) {mut v =>
                             v.text_box("text",run.text,.Fill,.Hug,style)
+                            if run.anchor>0 && !block.source.is_empty() {v.on_click(.InlineLink(block.source.clone(),run.anchor))}
                             let rule=v.style(ui.Style {bg:.Some(if flags & 128 != 0 {theme.accent} else {theme.text})})
                             v.col("underline",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:rule}) {mut _v =>}
                         }
@@ -559,20 +584,20 @@ fn formatted_body_direction(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,
     let viewport=v.width()
     let width=std.num.max(100.0f32,std.num.min(480.0f32,viewport -
         (if viewport>=990.0 {552.0} else if viewport>=670.0 {218.0} else {60.0})))
-    formatted_body_width_direction(mut v,html,theme,zoom,width,false,mode)
+    formatted_body_width_direction(mut v,html,theme,zoom,width,false,mode,"")
 }
 
 fn formatted_body_width(mut v: ui.View<Msg>, html: str, theme: ui.Theme, zoom: i64, available: f32, original:bool) {
-    formatted_body_width_direction(mut v,html,theme,zoom,available,original,"Auto")
+    formatted_body_width_direction(mut v,html,theme,zoom,available,original,"Auto","")
 }
 
-fn formatted_body_width_direction(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,available:f32,original:bool,mode:str) {
+fn formatted_body_width_direction(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,available:f32,original:bool,mode:str,source:str) {
     let size=reader_points(zoom)
     let limit=if original {800.0f32} else {size*36.4}
     let width=std.num.max(100.0f32,std.num.min(limit,available-12.0))
     let blocks=styled_blocks(html,original)
     let paragraphs=Vec.new<str>()
-    for block in blocks {paragraphs.push(block.text.clone())}
+    for i in 0..blocks.len() {blocks[i].source=source.clone();paragraphs.push(blocks[i].text.clone())}
     let rtl=resolve_body_rtl(std.text.join(paragraphs,"\n"),mode)
     v.col("formatted-body",ui.Box {w:.Fixed {pt:width},gap:0.0}) {mut v =>
         render_blocks(mut v,blocks,theme,size,width,rtl)

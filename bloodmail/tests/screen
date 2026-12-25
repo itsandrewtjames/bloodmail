@@ -30,6 +30,10 @@ case ${DATA:-demo} in
         mkdir -p "$BLOODMAIL_DIR"
         cp tests/demo.json "$tmp/mail.json" ;;
     many) jq ' .messages=[range(0;80) as $i | .messages[0] | .id=($i|tostring) | .thread=.id | .subject=("Conversation "+.id)]' tests/demo.json >"$tmp/mail.json" ;;
+    signature)
+        export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_DIR"
+        cp tests/demo.json "$tmp/mail.json" ;;
     demo) cp tests/demo.json "$tmp/mail.json" ;;
     empty) echo '{"messages":[]}' >"$tmp/mail.json" ;;
     headers)
@@ -206,6 +210,7 @@ if [[ -n ${RSVP_CASE:-} ]]; then
 set -eu
 [[ $2 == imap:1111111111111111 && $3 == inspect ]]
 echo '{"events":[{"summary":"Studio review","organizer":"mailto:other@example.test","method":"REQUEST","start":"20261228T140000Z","end":"20261228T150000Z","uid":"fixture","attendees":["mailto:inbox1@example.test"]}]}' > "$BLOODMAIL_DIR/parts-$1.ready"
+printf "%s" "$1" > "$HOME/inspected"
 MOCK
     cat >"$BLOODMAIL_ROOT/worker" <<'MOCK'
 #!/bin/bash
@@ -242,16 +247,28 @@ for k in "${@:2}"; do
     case "$k" in
         review-rsvp)
             [[ $DATA == profiles && -n ${RSVP_CASE:-} && $BLOODMAIL_ROOT == "$tmp/mock" ]]
-            wtype -s 250 -M alt -k 1 -m alt -s 400 -k i -s 2400 -M alt -k r -m alt -s 450 -M alt -k 2 -m alt -s 400
+            wtype -s 250 -M alt -k 1 -m alt -s 400 -k i
+            for _ in {1..100}; do
+                if [[ -s $HOME/inspected && ! -e "$BLOODMAIL_DIR/parts-$(cat "$HOME/inspected").ready" ]]; then break; fi
+                sleep .1
+            done
+            test -s "$HOME/inspected"
+            test ! -e "$BLOODMAIL_DIR/parts-$(cat "$HOME/inspected").ready"
+            wtype -s 350 -M alt -k r -m alt -s 450 -M alt -k 2 -m alt -s 400
             [[ ! -f $HOME/rsvps ]] ;;
         confirm-rsvp)
             [[ $DATA == profiles && -n ${RSVP_CASE:-} && $BLOODMAIL_ROOT == "$tmp/mock" ]]
-            wtype -M ctrl -k Return -m ctrl -s 2300
+            wtype -s 320 -M ctrl -k Return -m ctrl
+            for _ in {1..100}; do
+                if [[ -s $HOME/rsvps ]] && ! compgen -G "$BLOODMAIL_DIR/job-*.ready" >/dev/null; then break; fi
+                sleep .1
+            done
+            if [[ ! -s "$HOME/rsvps" ]]; then grim "$1.failure.png"; exit 1; fi
             [[ $(cat "$HOME/rsvps") == true ]]
             expected=pending
             if [[ $RSVP_CASE == confirmed ]]; then expected=maybe;fi
             [[ $(cat "$BLOODMAIL_DIR"/rsvp-*.response) == "$expected" ]]
-            wtype -M alt -k r -m alt -s 350 -M alt -k 2 -m alt -s 300 -M ctrl -k Return -m ctrl -s 500
+            wtype -s 320 -M alt -k r -m alt -s 350 -M alt -k 2 -m alt -s 300 -M ctrl -k Return -m ctrl -s 500
             [[ $(cat "$HOME/rsvps") == true ]] ;;
         watch-inbox)
             [[ ${WATCH_CASE:-} == oversized ]]
@@ -319,6 +336,23 @@ for k in "${@:2}"; do
             wtype -s 200 -k b -s 450
             grep -Fxq 'https://mail.google.com/mail/u/0/#all/a1' "$tmp/opened-url" ;;
         quote-off) wtype -s 150 -M alt -k q -m alt -s 200 ;;
+        signature-import)
+            cat >"$tmp/signature.html" <<'SIGNATURE'
+<strong>Design Studio</strong><br><a href="https://example.org">Studio</a><img src="https://tracker.example.org/read"><script>BAD</script><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=">
+SIGNATURE
+            wtype -s 300 -M alt -k f -m alt -s 400 -M ctrl -k o -m ctrl -s 400 -M ctrl -k a -m ctrl -s 200 -d 45 "$tmp/signature.html" -s 300 -k Return -s 500 ;;
+        signature-preview)
+            [[ $DATA == signature ]]
+            sleep 2
+            test -z "$(find "$BLOODMAIL_DIR" -name "signature-preview-*" -print -quit)" ;;
+        signature-save)
+            wtype -s 300 -M ctrl -k s -m ctrl -s 400 -M ctrl -k s -m ctrl -s 500
+            jq -e '.messages[0] | .folder=="Drafts" and (.signature|contains("Design Studio")) and (.html|contains("cid:sig1@bloodmail")) and (.html|contains("BAD")|not) and (.html|contains("tracker")|not) and (.signatureRich.images|length)==1 and (.localFiles|length)==0' "$tmp/mail.json" ;;
+        confirm-inline-mail)
+            [[ $DATA == email-link ]]
+            wtype -s 250 -M ctrl -k Return -m ctrl -s 500 -M ctrl -k s -m ctrl -s 550
+            test ! -e "$tmp/opened-url"
+            jq -e '.messages[0] | .folder=="Drafts" and .recipient=="studio@example.org" and .subject=="Review" and .cc=="team@example.org" and .body=="Hello"' "$tmp/mail.json" ;;
         open-mail)
             wtype -s 250 -k l -s 300 -k Return -s 300 -M ctrl -k Return -m ctrl -s 500
             test ! -e "$tmp/opened-url" ;;

@@ -144,6 +144,7 @@ case $1 in
     accounts) if [[ -f $HOME/linked ]]; then jq -n --arg user "$(cat "$HOME/linked")" '{accounts:[$user]}'; else echo '{"accounts":[]}'; fi ;;
     setup) [[ $2 == "$HOME/calendar client.json" ]] && touch "$HOME/calendar-configured" ;;
     login) test -e "$HOME/calendar-configured"; [[ $2 == reader@example.test ]]; printf '%s' "$2" >"$HOME/linked" ;;
+    enable-calendars) [[ $(cat "$HOME/linked") == "$2" ]]; touch "$HOME/calendar-list" ;;
     logout) [[ $(cat "$HOME/linked") == "$2" ]]; mv "$HOME/linked" "$HOME/local-signout"; echo '{"disconnected":true,"revoked":false}' ;;
     *) exit 1 ;;
 esac
@@ -156,6 +157,13 @@ jq -n --arg client "$HOME/calendar client.json" '{client:$client,email:"reader@e
 "$tmp/worker" 711 calendar-login calendar
 jq -e '.accounts==["reader@example.test"]' "$dir/job-711.ready"
 echo '{"email":"reader@example.test","client":""}' >"$dir/job-712.request"
+printf '%s' '{"email":"other@example.test"}' >"$dir/job-714.request"
+if "$tmp/worker" 714 calendar-enable calendar; then exit 1; fi
+test ! -e "$HOME/calendar-list"
+printf '%s' '{"email":"reader@example.test"}' >"$dir/job-715.request"
+"$tmp/worker" 715 calendar-enable calendar
+test -e "$HOME/calendar-list"
+jq -e '.accounts==["reader@example.test"]' "$dir/job-715.ready"
 "$tmp/worker" 712 calendar-logout calendar
 jq -e '.accounts==[] and .revoked==false' "$dir/job-712.ready"
 echo '{"email":"--invalid","client":""}' >"$dir/job-713.request"

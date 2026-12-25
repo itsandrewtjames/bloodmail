@@ -18,20 +18,6 @@ fn url_segment(s: str) -> str {
     out
 }
 
-fn web_message(m:Letter) -> str {
-    if m.id.is_empty() || m.id.starts_with("local-") {return ""}
-    if m.account.starts_with("gmail:") {return "https://mail.google.com/mail/u/0/#all/${url_segment(m.id)}"}
-    if m.account=="hey" {
-        let parts=m.id.split(":")
-        if parts.len()==2 && !parts[1].is_empty() {
-            let id=parts[1]
-            for i in 0..id.len() {if id.byte(i)<48 || id.byte(i)>57 {return ""}}
-            return "https://app.hey.com/topics/${id}"
-        }
-    }
-    ""
-}
-
 fn link_host(url:str) -> str {
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.len()>4096 {return ""}
     for i in 0..url.len() {
@@ -136,9 +122,21 @@ fn message_links(m:Letter) -> Vec<str> {
 fn links_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
     if s.panel=="Open link?" {
         let draft=s.url.starts_with("mailto:")
-        v.text_box("host",if draft {"Email link"} else {link_host(s.url)},.Fill,.Hug,hint)
-        v.scroll("address",ui.Box {w:.Fill,h:.Fill}) {mut v =>
-            v.text_box("full",s.url,.Fill,.Hug,field)
+        if link_draft(s.url) is .Some(mail) {
+            v.scroll("address",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+                for (label,value) in [("To",mail.recipient),("Cc",mail.cc),("Bcc",mail.bcc),("Subject",mail.subject),("Message",mail.body)] {
+                    if value.is_empty() {continue}
+                    v.row(label,ui.Box {w:.Fill,gap:8.0}) {mut v =>
+                        v.text_box("label",label,.Fixed {pt:72.0},.Hug,hint)
+                        v.text_box("value",value,.Fill,.Hug,field)
+                    }
+                }
+            }
+        } else {
+            v.text_box("host",link_host(s.url),.Fill,.Hug,hint)
+            v.scroll("address",ui.Box {w:.Fill,h:.Fill}) {mut v =>
+                v.text_box("full",s.url,.Fill,.Hug,field)
+            }
         }
         v.text_box("privacy",if draft {"Review all recipients and the message before sending."} else if s.url.starts_with("http:") {"Unencrypted HTTP link. The site can record your visit."} else {"Opening this link lets the site know you visited it."},.Fill,.Hug,hint)
         v.button_box("open",if draft {"Review draft"} else {"Open in browser"},.Fill,.Hug,primary,.OpenLink)
@@ -169,4 +167,40 @@ test "plain links preserve UTF-8 boundaries and skip malformed schemes" {
     let m=Letter {id:"1",sender:"",subject:"",body:"時間: 12:45 📨:https:bad HTTPS://example.org/calendar, mailto:reader@example.org"}
     let links=message_links(m)
     assert links.len()==2 && links[0]=="https://example.org/calendar" && links[1]=="mailto:reader@example.org"
+}
+
+fn inline_destination(html:str,offset:u64) -> str {
+    if offset==0 || offset>=html.len() || html.byte(offset-1)!=60 {return ""}
+    let end=mail_tag_end(html,offset)
+    if end>=html.len() {return ""}
+    let tag=html[offset..end].trim()
+    if mail_tag_name(tag)!="a" {return ""}
+    reviewable_link(anchor_href(tag))
+}
+
+fn review_inline(mut s:State,source:str,offset:u64) {
+    if !s.panel.is_empty() || s.selected>=s.rows.len() {return}
+    for i in reader_sequence(s) {
+        let item=s.mail.messages[i]
+        if merge_key(item)!=source {continue}
+        let url=inline_destination(item.html,offset)
+        if url.is_empty() {return}
+        s.links=message_links(item)
+        if !s.links.contains(url) {s.notice="This link is outside the review limit.";return}
+        s.inline_review=true
+        s.link_from=source.clone()
+        s.url=url.clone()
+        s.panel="Open link?"
+        return
+    }
+}
+
+test "adjacent links keep distinct destinations across nested styles" {
+    let html="<a href='https://example.org'>One<b>bold</b></a><a href='mailto:a@example.org'>Two</a><a href='javascript:void(0)'>Three</a>"
+    let spans=styled_blocks(html,false)[0].spans
+    assert spans.len()==4
+    assert inline_destination(html,spans[0].anchor)=="https://example.org"
+    assert spans[1].anchor==spans[0].anchor
+    assert inline_destination(html,spans[2].anchor)=="mailto:a@example.org"
+    assert spans[3].anchor==0
 }

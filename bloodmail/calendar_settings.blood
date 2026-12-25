@@ -10,6 +10,9 @@ struct CalendarDefault { owner: str, id: str }
 struct CalendarInvitationTarget { mailbox: str, target: str }
 
 @derive(std.Json)
+struct CalendarSourceColor { id:str,key:str }
+
+@derive(std.Json)
 struct CalendarPreferences {
     hidden: Vec<CalendarSource> = []
     reminders: bool = true
@@ -18,6 +21,8 @@ struct CalendarPreferences {
     reminderDisabled:Vec<str> = []
     defaults:Vec<CalendarDefault> = []
     invitationTargets:Vec<CalendarInvitationTarget> = []
+    colors:Vec<CalendarSourceColor> = []
+    googleSeen:Vec<str> = []
 }
 
 @derive(std.Json)
@@ -64,9 +69,59 @@ fn calendar_source_hidden(prefs: CalendarPreferences, id: str) -> bool {
     false
 }
 
+fn calendar_google_defaults(prefs:CalendarPreferences, catalog:Vec<GoogleCalendarSource>) -> CalendarPreferences {
+    let next=prefs.clone()
+    for source in catalog {
+        let id=google_calendar_source_id(source.account,source.id)
+        if next.googleSeen.contains(id) {continue}
+        next.googleSeen.push(id.clone())
+        if !source.selected {
+            if !calendar_source_hidden(next,id) {next.hidden.push(CalendarSource {id:id.clone(),name:source.name.clone()})}
+            if !next.reminderDisabled.contains(id) {next.reminderDisabled.push(id.clone())}
+        }
+    }
+    next
+}
+
+fn calendar_color_keys() -> Vec<str> {
+    let keys=Vec.new<str>()
+    for key in ["accent","red","green","yellow","blue","magenta","cyan"] {keys.push(key.clone())}
+    keys
+}
+
+fn calendar_source_color_key(prefs: CalendarPreferences, id: str) -> str {
+    for entry in prefs.colors {
+        if entry.id==id && calendar_color_keys().contains(entry.key) {return entry.key.clone()}
+    }
+    "accent"
+}
+
+fn calendar_color_set(prefs: CalendarPreferences, id: str, key: str) -> Option<CalendarPreferences> {
+    if id.is_empty() || !calendar_color_keys().contains(key) {return .None}
+    let next=prefs.clone()
+    let keep=Vec.new<CalendarSourceColor>()
+    for entry in prefs.colors {if entry.id!=id {keep.push(entry.clone())}}
+    if key!="accent" {keep.push(CalendarSourceColor {id:id.clone(),key:key.clone()})}
+    next.colors=move keep
+    .Some(next)
+}
+
+fn calendar_source_tone(prefs: CalendarPreferences, id: str, theme: ui.Theme) -> ui.Color {
+    let light=light_palette(theme)
+    match calendar_source_color_key(prefs,id) {
+        "red"=>if light {ui.Color.srgb(172,49,65,1.0)} else {ui.Color.srgb(244,112,126,1.0)}
+        "green"=>if light {ui.Color.srgb(35,112,65,1.0)} else {ui.Color.srgb(114,207,144,1.0)}
+        "yellow"=>if light {ui.Color.srgb(133,91,0,1.0)} else {ui.Color.srgb(236,190,91,1.0)}
+        "blue"=>if light {ui.Color.srgb(38,90,166,1.0)} else {ui.Color.srgb(111,166,249,1.0)}
+        "magenta"=>if light {ui.Color.srgb(139,58,150,1.0)} else {ui.Color.srgb(213,132,229,1.0)}
+        "cyan"=>if light {ui.Color.srgb(0,107,119,1.0)} else {ui.Color.srgb(83,205,215,1.0)}
+        _=>theme.accent
+    }
+}
+
 fn calendar_source_id(e: MonthEvent) -> str {
     if e.eventId!=0 && e.calendar=="Local" {return "local"}
-    if google_calendar_id(e.sourceId) is .Some(id) {return "gcal:${lower(id.account)}"}
+    if google_calendar_id(e.sourceId) is .Some(id) {return google_calendar_source_id(id.account,id.calendarId)}
     let parts=e.sourceId.split(":")
     if parts.len()>=4 && parts[0]=="google" {return "google:${parts[1]}:${parts[2]}"}
     if parts.len()>=4 && parts[0]=="dav" {return "dav:${parts[1]}:${parts[2]}:${e.calendar}"}
@@ -86,11 +141,7 @@ struct CalendarChoice { id: str, name: str, supports_events: bool }
 fn calendar_choice_owner(id: str) -> str {
     if id=="local" {return "local"}
     if google_calendar_id(id) is .Some(_) {return ""}
-    if id.starts_with("gcal:") {
-        let account=id[5..]
-        if contact_email_valid(account) {return "google:${lower(account)}"}
-        return ""
-    }
+    if google_calendar_target(id) is .Some((account,_)) {return "google:${account}"}
     let parts=id.split(":")
     if parts.len()==3 && parts[0]=="google" {
         let .Some(account)=unsubscribe_unescape(parts[1]) else {return ""}
@@ -160,9 +211,9 @@ fn calendar_invitation_target(prefs: CalendarPreferences, mailbox: str) -> Optio
     let found=Option<str>.None
     for entry in prefs.invitationTargets {
         if entry.mailbox!=mailbox {continue}
-        if found is .Some(_) || !entry.target.starts_with("gcal:") ||
-            !contact_email_valid(entry.target[5..]) {return .None}
-        found=.Some("gcal:${lower(entry.target[5..])}")
+        if found is .Some(_) {return .None}
+        let .Some((account,calendar))=google_calendar_target(entry.target) else {return .None}
+        found=.Some(google_calendar_source_id(account,calendar))
     }
     found
 }
@@ -173,23 +224,26 @@ fn calendar_invitation_target_read(mailbox: str) -> Option<str> needs {std.sys.F
 
 fn calendar_invitation_target_set(prefs: CalendarPreferences, mailbox: str, target: str) -> Option<CalendarPreferences> {
     if !calendar_invitation_mailbox(mailbox) {return .None}
-    if !target.is_empty() && (!target.starts_with("gcal:") || !contact_email_valid(target[5..])) {return .None}
+    if !target.is_empty() && google_calendar_target(target) is .None {return .None}
     let next=prefs.clone()
     let keep=Vec.new<CalendarInvitationTarget>()
     for old in prefs.invitationTargets {if old.mailbox!=mailbox {keep.push(old.clone())}}
-    if !target.is_empty() {keep.push(CalendarInvitationTarget {mailbox:mailbox.clone(),target:"gcal:${lower(target[5..])}"})}
+    if google_calendar_target(target) is .Some((account,calendar)) {
+        keep.push(CalendarInvitationTarget {mailbox:mailbox.clone(),target:google_calendar_source_id(account,calendar)})
+    }
     next.invitationTargets=move keep
     .Some(next)
 }
 
-fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process,std.sys.Env } {
+fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process,std.sys.Env,std.sys.Fs } {
     let sources=Vec.new<CalendarSource>()
     let accounts=google_calendar_accounts()
+    let catalog=google_calendar_catalog(accounts)
     let result=calendar_call(["calendars"])
     if result is .Some(raw) {
         let choices=try {std.json.decode<Vec<CalendarChoice>>(raw)?} catch { _ => [] }
         for choice in choices {
-            if !choice.supports_events || google_calendar_replaces_source(choice.id,accounts) {continue}
+            if !choice.supports_events || google_calendar_replaces_catalog(choice.id,accounts,catalog) {continue}
             let parts=choice.id.split(":")
             let id=if parts.len()>=5 && parts[0]=="dav" && parts[1]=="calendar" {
                 "dav:${parts[2]}:${parts[3]}:${choice.name}"
@@ -204,7 +258,10 @@ fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process,std
             if !name.is_empty() && name!="No WebCal subscriptions." {calendar_add_source(mut sources,"webcal:${name}",name)}
         }
     }
-    for account in accounts {calendar_add_source(mut sources,"gcal:${lower(account)}","Google · ${account}")}
+    for source in catalog {
+        calendar_add_source(mut sources,google_calendar_source_id(source.account,source.id),
+            if source.primary {"Google · ${source.account}"} else {"${source.name} · ${source.account}"})
+    }
     for e in s.month.rows {calendar_add_source(mut sources,calendar_source_id(e),e.calendar)}
     for source in s.month.prefs.hidden {calendar_add_source(mut sources,source.id,source.name)}
     sources
@@ -248,8 +305,10 @@ fn calendar_reminder_unique(rows: Vec<CalendarReminder>, index: u64) -> bool {
 }
 
 fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if calendar_dav_setup_option(mut s,option) {return true}
     if calendar_google_reminder_option(mut s,option) {return true}
     if option=="settings" {
+        s.calendarDav.colorSource=.None
         s.month.sources=calendar_sources(s)
         s.month.destinations=calendar_destinations()
         s.month.error=""
@@ -269,6 +328,27 @@ fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.P
         calendar_open(mut s,day,mode)
         return true
     }
+    if option.starts_with("source-color-open|") {
+        if s.panel!="Calendar settings" {return true}
+        let i=try {std.num.parse_u64(option[18..option.len()])?} catch { _ => return true }
+        if i>=s.month.sources.len() {return true}
+        s.calendarDav.colorSource=if s.calendarDav.colorSource==.Some(i) {.None} else {.Some(i)}
+        return true
+    }
+    if option.starts_with("source-color|") {
+        if s.panel!="Calendar settings" {return true}
+        let raw=option[13..option.len()].clone()
+        let parts=raw.split("|")
+        if parts.len()!=2 {return true}
+        let i=try {std.num.parse_u64(parts[0])?} catch { _ => return true }
+        if i>=s.month.sources.len() || s.calendarDav.colorSource!=.Some(i) {return true}
+        let .Some(prefs)=calendar_color_set(s.month.prefs,s.month.sources[i].id,parts[1]) else {return true}
+        if !calendar_preferences_write(prefs) {s.month.error="Calendar settings could not be saved.";return true}
+        s.month.prefs=move prefs
+        s.calendarDav.colorSource=.None
+        s.month.error=""
+        return true
+    }
     if option.starts_with("invite-target|") {
         if s.panel!="Calendar settings" {return true}
         let raw=option[14..option.len()].clone()
@@ -282,7 +362,8 @@ fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.P
             if j-1>=s.month.destinations.len() {return true}
             let choice=s.month.destinations[j-1]
             if !choice.supports_events || !choice.id.starts_with("gcal:") {return true}
-            if !google_calendar_accounts().contains(lower(choice.id[5..])) {return true}
+            let .Some((account,_))=google_calendar_target(choice.id) else {return true}
+            if !google_calendar_accounts().contains(account) {return true}
             target=choice.id.clone()
         }
         let .Some(prefs)=calendar_invitation_target_set(s.month.prefs,s.accounts[i],target) else {return true}
@@ -387,8 +468,19 @@ fn calendar_settings_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, act
             let source=s.month.sources[i]
             let shown= !calendar_source_hidden(s.month.prefs,source.id)
             v.button_box("source-${i}","${if shown {"Shown"} else {"Hidden"}}  ·  ${source.name}",.Fill,.Hug,if shown {active} else {button},.CalendarOption("source|${i}"))
+            v.button_box("source-color-open-${i}","Color · ${calendar_source_color_key(s.month.prefs,source.id)}",.Hug,.Hug,button,.CalendarOption("source-color-open|${i}"))
+            if s.calendarDav.colorSource==.Some(i) {
+                for key in calendar_color_keys() {
+                    let choice=CalendarPreferences {colors:[CalendarSourceColor {id:source.id.clone(),key:key.clone()}]}
+                    let tone=calendar_source_tone(choice,source.id,s.theme)
+                    let style=v.style(ui.Style {color:.Some(tone),bg:.Some(s.theme.surface),border:.Some(tone),border_w:1.0,
+                        radius:4.0,pad:ui.Insets.xy(6.0,3.0),font:ui.Font {size_pt:13.0}})
+                    v.button_box("source-color-${i}-${key}",key,.Hug,.Hug,style,.CalendarOption("source-color|${i}|${key}"))
+                }
+            }
         }
         if s.month.sources.is_empty() {v.text_box("empty","No calendar sources found.",.Fill,.Hug,field)}
+        calendar_dav_setup_view(s,mut v,button,field,hint)
         let has_defaults=false
         for i in 0..s.month.destinations.len() {
             let choice=s.month.destinations[i]
@@ -530,6 +622,21 @@ test "calendar defaults and invitation targets remain account scoped" {
     assert calendar_invitation_target_set(with_target,"gmail:two@example.test","gcal:two@example.test").is_none()
     let cleared=calendar_invitation_target_set(with_target,"imap:0123456789abcdef","") ?? with_target
     assert calendar_invitation_target(cleared,"imap:0123456789abcdef").is_none()
+}
+
+test "calendar source colors remain scoped and reset to the theme" {
+    let prefs=calendar_color_set(CalendarPreferences {},"local","blue") ?? CalendarPreferences {}
+    let next=calendar_color_set(prefs,"gcal:work@example.test","red") ?? CalendarPreferences {}
+    assert calendar_source_color_key(next,"local")=="blue"
+    assert calendar_source_color_key(next,"gcal:work@example.test")=="red"
+    assert calendar_source_color_key(next,"other")=="accent"
+    assert calendar_color_set(next,"local","invalid").is_none()
+    assert calendar_color_set(next,"","red").is_none()
+    let reset=calendar_color_set(next,"local","accent") ?? next
+    assert calendar_source_color_key(reset,"local")=="accent"
+    assert calendar_source_color_key(reset,"gcal:work@example.test")=="red"
+    let saved=std.json.decode<CalendarPreferences>(std.json.encode(reset))?
+    assert calendar_source_color_key(saved,"gcal:work@example.test")=="red"
 }
 
 test "reminder snooze requires a unique BloodCal identity" {

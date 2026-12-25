@@ -134,10 +134,15 @@ class JMAPPeer(http.server.BaseHTTPRequestHandler):
         can_send = getattr(self.server, "can_send", True)
         caps = {core:{}, mail:{}}
         account_caps = {mail:{"emailQuerySortOptions":["receivedAt"]}}
+        if getattr(self.server, "global_junk", False):
+            caps["urn:stalwart:jmap"] = {}
+        if getattr(self.server, "scoped_junk", False):
+            account_caps["urn:stalwart:jmap"] = {}
         if can_send:
             caps[submission] = account_caps[submission] = {}
         self.reply({"username":getattr(self.server, "username", "ada@example.test"),
-                    "apiUrl":self.server.api, "capabilities":caps, "accounts":{account:{"accountCapabilities":account_caps}},
+                    "apiUrl":self.server.api, "capabilities":caps, "accounts":{account:{"accountCapabilities":account_caps,
+                        "isReadOnly":getattr(self.server, "read_only", False)}},
                     "primaryAccounts":{mail:account, **({submission:account} if can_send else {})}})
 
     def do_POST(self):
@@ -151,7 +156,10 @@ class JMAPPeer(http.server.BaseHTTPRequestHandler):
         if methods not in (["Mailbox/get", "Identity/get"], ["Mailbox/get"]):
             self.send_error(400)
             return
-        responses = [["Mailbox/get", {"list":[{"role":"drafts"},{"role":"sent"}]}, "0"]]
+        roles = [{"role":"drafts"},{"role":"sent"}]
+        if getattr(self.server, "junk_folder", False):
+            roles.append({"role":"junk"})
+        responses = [["Mailbox/get", {"list":roles}, "0"]]
         if "Identity/get" in methods:
             responses.append(["Identity/get", {"list":[{"id":"ident","email":"ada@example.test"}]}, "1"])
         self.reply({"methodResponses":responses})
@@ -417,6 +425,47 @@ class Accounts(unittest.TestCase):
         self.assertEqual(self.call(["setup", account], cfg, {"TEST_EXPECT_JMAP":token}).returncode, 0)
         upgraded = json.loads(profile_path.read_bytes())
         self.assertEqual((upgraded["canSend"], upgraded["identityId"]), (True, "ident"))
+
+    def test_jmap_junk_capability_is_verified_persisted_and_bound_to_account(self):
+        server = JMAPServer(("127.0.0.1", 0), JMAPPeer)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, self.key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.api = f"https://localhost:{server.server_port}/api"
+        server.calls, server.other_account = [], False
+        self.server(server)
+        cfg = {"url":f"https://localhost:{server.server_port}/session", "identity":"ident"}
+        account = "jmap:" + "c" * 16
+        path = self.data / (account + ".profile")
+        for global_junk, scoped_junk, junk_folder, read_only, expected in (
+                (False, False, True, False, False), (True, False, False, False, False),
+                (True, False, True, False, True), (False, True, True, False, True),
+                (False, True, True, True, False)):
+            server.global_junk, server.scoped_junk = global_junk, scoped_junk
+            server.junk_folder, server.read_only = junk_folder, read_only
+            result = self.call(["setup", account], cfg)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIs(json.loads(path.read_bytes())["learnsJunk"], expected)
+        original = path.read_bytes()
+        changed = json.loads(original)
+        changed["learnsJunk"] = not changed["learnsJunk"]
+        path.write_text(json.dumps(changed))
+        self.assertNotEqual(self.call(["run", account, "/bin/true"]).returncode, 0)
+        path.write_bytes(original)
+        self.assertEqual(self.call(["run", account, "/bin/true"]).returncode, 0)
+        self.assertTrue(all(ok for _, ok in server.calls))
+
+    def test_jmap_junk_host_and_account_scope(self):
+        helper = runpy.run_path(str(ROOT / "account-helper"))
+        learns = helper["jmap_learns_junk"]
+        session = {"capabilities":{}, "accounts":{"a":{"accountCapabilities":{}},
+                   "b":{"accountCapabilities":{"urn:stalwart:jmap":{}}}}}
+        self.assertFalse(learns(session, "a", "https://mail.example.test/api"))
+        self.assertTrue(learns(session, "b", "https://mail.example.test/api"))
+        self.assertTrue(learns(session, "a", "https://API.FASTMAIL.COM:443/api"))
+        for api in ("https://fastmail.com.evil.test/api", "https://evilfastmail.com/api",
+                    "https://example.test/api.fastmail.com", "https://api.fastmail.com@evil.test/api"):
+            self.assertFalse(learns(session, "a", api))
 
     def test_jmap_discovery_probe_and_typed_server(self):
         helper = runpy.run_path(str(ROOT / "account-helper"))

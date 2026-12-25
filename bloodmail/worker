@@ -23,15 +23,18 @@ if [[ $account == *:* && $kind != gmail ]]; then
     [[ $account =~ ^(imap|jmap|graph|outlook):[a-f0-9]{16,32}$ ]] || exit 2
 fi
 case "$account" in
-    calendar) [[ $2 == calendar-accounts || $2 == calendar-login || $2 == calendar-logout ]] || exit 2 ;;
+    calendar) [[ $2 == calendar-enable || $2 == calendar-accounts || $2 == calendar-login || $2 == calendar-logout ]] || exit 2 ;;
     application) [[ $2 == check-release ]] || exit 2 ;;
     gmail) [[ $2 == login ]] || exit 2; provider=(./run-linux gmail) ;;
     imap|imap:*|outlook|outlook:*|jmap|jmap:*|graph|graph:*|hey) provider=(./run-linux "$account") ;;
     gmail:*@*) provider=(./run-linux gmail --account "${account#gmail:}") ;;
     *) exit 2 ;;
 esac
+if [[ $account == hey && ( $2 == send || $2 == draft ) ]]; then
+    jq -e '(.inlineImages // []) | type=="array" and length==0' "$path.request" >/dev/null || exit 2
+fi
 case "$2" in
-    calendar-accounts|calendar-login|calendar-logout)
+    calendar-accounts|calendar-login|calendar-enable|calendar-logout)
         [[ $account == calendar ]] || exit 2
         revoked=true
         if [[ $2 != calendar-accounts ]]; then
@@ -43,6 +46,9 @@ case "$2" in
                     ./gcal/bloodmail-gcal setup "$client"
                 fi
                 ./gcal/bloodmail-gcal login "$email"
+            elif [[ $2 == calendar-enable ]]; then
+                ./gcal/bloodmail-gcal accounts | jq -e --arg email "$email" '.accounts | index($email) != null' >/dev/null
+                ./gcal/bloodmail-gcal enable-calendars "$email"
             else
                 result=$(./gcal/bloodmail-gcal logout "$email")
                 jq -e '.disconnected==true' <<<"$result" >/dev/null
@@ -320,6 +326,16 @@ case "$2" in
                     done_ids+=("$index")
                     moves+=("$receipt")
                 elif jq -e 'select(.ok==false and .uncertain==true)' <<<"$result" >/dev/null; then
+                    uncertain+=("$index")
+                fi
+            elif [[ ${source%%:*} =~ ^(graph|jmap)$ ]]; then
+                [[ $verb != unarchive ]] || continue
+                status=0
+                result=$(./run-linux "${action[@]}" "$verb" "$id" </dev/null) || status=$?
+                if ((status==0)) && jq -e 'select(.applied==true)' <<<"$result" >/dev/null 2>&1; then
+                    done_ids+=("$index")
+                elif ((status!=2)); then
+                    # A provider may fail after the mutation, including while writing its receipt.
                     uncertain+=("$index")
                 fi
             elif ./run-linux "${action[@]}" "$verb" "$id" </dev/null >/dev/null; then

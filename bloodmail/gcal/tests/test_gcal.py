@@ -19,11 +19,12 @@ def fake_browser(url):
     parsed = urllib.parse.urlsplit(url)
     assert parsed.scheme == "https" and parsed.netloc == "accounts.google.com"
     q = urllib.parse.parse_qs(parsed.query)
-    assert set(q["scope"][0].split()) == {
-        "openid", "email", "https://www.googleapis.com/auth/calendar.events"
-    }
+    scopes = set(q["scope"][0].split())
+    basic = {"openid", "email", "https://www.googleapis.com/auth/calendar.events"}
+    assert scopes in (basic, basic | {"https://www.googleapis.com/auth/calendar.calendarlist.readonly"})
     assert q["code_challenge_method"] == ["S256"]
     Path(os.environ["MOCK_CHALLENGE"]).write_text(q["code_challenge"][0])
+    Path(os.environ["MOCK_CHALLENGE"] + ".scope").write_text(q["scope"][0])
     redirect = urllib.parse.urlsplit(q["redirect_uri"][0])
     assert redirect.hostname == "127.0.0.1" and redirect.scheme == "http"
     callback = q["redirect_uri"][0] + "?" + urllib.parse.urlencode({"code": "test-code", "state": q["state"][0]})
@@ -58,16 +59,26 @@ def fake_curl():
             actual = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
             if actual != Path(os.environ["MOCK_CHALLENGE"]).read_text() or form["code"] != ["test-code"]:
                 status = 400
+        scope = Path(os.environ["MOCK_CHALLENGE"] + ".scope").read_text()
+        if os.environ.get("MOCK_OMIT_DISCOVERY_SCOPE"):
+            scope = "openid email https://www.googleapis.com/auth/calendar.events"
         result = {"access_token": os.environ.get("MOCK_TOKEN", "test-access"), "refresh_token": "test-refresh", "expires_in": 3600,
-                  "scope": "openid email https://www.googleapis.com/auth/calendar.events"}
+                  "scope": scope}
     elif url == "https://openidconnect.googleapis.com/v1/userinfo":
         result = {"email": os.environ.get("MOCK_EMAIL", "reader@example.test"), "email_verified": True}
     elif url == "https://oauth2.googleapis.com/revoke":
         status = 400 if os.environ.get("MOCK_REVOKE_FAIL") else 200
-    elif url.startswith("https://www.googleapis.com/calendar/v3/calendars/primary/events"):
+    elif url.startswith("https://www.googleapis.com/calendar/v3/users/me/calendarList?"):
+        result = {"items": json.loads(os.environ.get("MOCK_CALENDARS", "[]"))}
+        if os.environ.get("MOCK_FAIL_DISCOVERY"):
+            status = 503
+    elif url.startswith("https://www.googleapis.com/calendar/v3/calendars/"):
         event_path = Path(os.environ["MOCK_EVENT"])
-        event = json.loads(event_path.read_text())
         path = urllib.parse.urlsplit(url)
+        calendar = urllib.parse.unquote(path.path.split("/")[4])
+        if calendar != "primary":
+            event_path = event_path.with_name("event-secondary")
+        event = json.loads(event_path.read_text()) if event_path.exists() else {}
         invite_path = Path(os.environ["MOCK_INVITES"])
         invites = json.loads(invite_path.read_text()) if invite_path.exists() else []
         instance_path = invite_path.with_name("instance")
@@ -211,6 +222,70 @@ class CalendarTests(unittest.TestCase):
 
     def login(self):
         self.call("login", "reader@example.test")
+
+    def enable_discovery(self):
+        self.login()
+        self.call("enable-calendars", "reader@example.test")
+        self.env["MOCK_CALENDARS"] = json.dumps([
+            {"id": "reader@example.test", "summary": "Primary", "primary": True, "accessRole": "owner", "selected": True},
+            {"id": "team@example.test", "summary": "Team", "accessRole": "writer", "selected": True},
+            {"id": "read@example.test", "summary": "Read only", "accessRole": "reader", "selected": False},
+            {"id": "busy@example.test", "summary": "Busy", "accessRole": "freeBusyReader"},
+        ])
+        (self.root / "event-secondary").write_text(json.dumps(self.event))
+
+    def test_discovery_requires_consent_and_preserves_login_on_failure(self):
+        self.login()
+        self.call("enable-calendars", "reader@example.test", ok=False,
+                  env=dict(self.env, MOCK_OMIT_DISCOVERY_SCOPE="1"))
+        self.assertEqual(json.loads(self.call("accounts").stdout)["accounts"], ["reader@example.test"])
+        result = self.job({"operation": "sync", "from": "2026-12-25", "to": "2026-12-25"}, 1)
+        self.assertTrue(result["ok"])
+        self.assertFalse(any("calendarList?" in item["url"] for item in self.log()))
+        sources = json.loads((self.root / "app" / "gcal-calendars.json").read_text())["sources"]
+        self.assertEqual([source["id"] for source in sources], ["primary"])
+
+    def test_discovered_calendars_are_scoped_and_read_only_is_enforced(self):
+        self.enable_discovery()
+        result = self.job({"operation": "sync", "from": "2026-12-25", "to": "2026-12-25"}, 1)
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["rows"]), 3)
+        primary, team, readonly = result["rows"]
+        self.assertEqual(primary["sourceId"].count(":"), 3)
+        self.assertTrue(team["sourceId"].endswith(":team%40example.test"))
+        self.assertTrue(team["canEdit"])
+        self.assertFalse(readonly["canEdit"] or readonly["canReply"] or readonly["canDelete"])
+        sources = json.loads((self.root / "app" / "gcal-calendars.json").read_text())["sources"]
+        self.assertEqual([s["id"] for s in sources], ["primary", "team@example.test", "read@example.test"])
+        self.assertFalse(sources[2]["selected"])
+        request = {"operation": "patch", "account": "reader@example.test", "calendarId": "team@example.test",
+                   "eventId": "event_1", "etag": '"rev1"', "uid": "uid@example.test",
+                   "organizer": "reader@example.test", "guests": ["guest@example.test"], "notify": True}
+        self.assertTrue(self.job(request, 2)["ok"])
+        writes = [e for e in self.log() if e["method"] == "PATCH"]
+        self.assertEqual(len(writes), 1)
+        self.assertIn("/calendars/team%40example.test/events/event_1", writes[0]["url"])
+        request["calendarId"] = "read@example.test"
+        self.assertFalse(self.job(request, 3)["ok"])
+        request["calendarId"] = "../primary"
+        self.assertFalse(self.job(request, 4)["ok"])
+        self.assertEqual(len([e for e in self.log() if e["method"] == "PATCH"]), 1)
+
+    def test_discovery_failure_and_revoked_write_role_do_not_write(self):
+        self.enable_discovery()
+        self.env["MOCK_FAIL_DISCOVERY"] = "1"
+        self.assertFalse(self.job({"operation": "sync", "from": "2026-12-25", "to": "2026-12-25"}, 1)["ok"])
+        request = {"operation": "create", "account": "reader@example.test", "calendarId": "team@example.test",
+                   "eventId": "bm123456789", "notify": False, "guests": [], "details": {
+                       "title": "New", "date": "2026-12-25", "time": "09:00", "endTime": "10:00",
+                       "endDate": "", "location": "", "description": ""}}
+        self.assertFalse(self.job(request, 2)["ok"])
+        del self.env["MOCK_FAIL_DISCOVERY"]
+        calendars = json.loads(self.env["MOCK_CALENDARS"])
+        calendars[1]["accessRole"] = "reader"
+        self.env["MOCK_CALENDARS"] = json.dumps(calendars)
+        self.assertFalse(self.job(request, 3)["ok"])
+        self.assertFalse(any(e["method"] in ("POST", "PATCH", "DELETE") and "/events" in e["url"] for e in self.log()))
 
     def test_private_invitation_import_update_and_remove(self):
         self.login()

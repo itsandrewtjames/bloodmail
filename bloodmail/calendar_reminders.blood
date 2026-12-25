@@ -20,6 +20,13 @@ struct CalendarReminderState {
     formMode:str="keep",formMinutes:ui.TextField=ui.TextField {}
 }
 
+fn calendar_google_reminder_source(record: CalendarGoogleReminderRecord) -> str {
+    if google_calendar_id(record.sourceId) is .Some(id) && lower(id.account)==lower(record.account) {
+        return google_calendar_source_id(id.account,id.calendarId)
+    }
+    "gcal:${lower(record.account)}"
+}
+
 fn calendar_google_reminder_form_reset(mut s: State) {
     s.calendarReminders.formMode="keep"
     s.calendarReminders.formMinutes.set("10")
@@ -109,7 +116,7 @@ fn calendar_google_reminders_load(mut s: State) needs {std.sys.Env,std.sys.Fs,st
     let now=std.time.wall_ns()/1000000
     for record in ledger.records {
         if record.dismissed || record.delivered<=0 || record.endMs<=now || !linked.contains(lower(record.account)) {continue}
-        if prefs.reminderDisabled.contains("gcal:${lower(record.account)}") {continue}
+        if prefs.reminderDisabled.contains(calendar_google_reminder_source(record)) {continue}
         s.calendarReminders.records.push(record.clone())
     }
 }
@@ -222,7 +229,7 @@ fn calendar_google_reminder_option(mut s: State, option: str) -> bool needs {std
     if i>=s.calendarReminders.records.len() {return true}
     let record=s.calendarReminders.records[i].clone()
     let prefs=calendar_preferences_read()
-    if !prefs.reminders || prefs.reminderDisabled.contains("gcal:${lower(record.account)}") {
+    if !prefs.reminders || prefs.reminderDisabled.contains(calendar_google_reminder_source(record)) {
         s.month.error="Reminders are off for this calendar."
         calendar_google_reminders_load(mut s)
         return true
@@ -241,6 +248,7 @@ fn calendar_google_reminder_option(mut s: State, option: str) -> bool needs {std
             let row=s.month.rows[j]
             let sameStart=row.startMs==.Some(key.startMs) || (row.allDay && record.time.is_empty() && row.date==record.date)
             if google_calendar_id(row.sourceId) is .Some(id) && lower(id.account)==lower(record.account) &&
+                google_calendar_source_id(id.account,id.calendarId)==calendar_google_reminder_source(record) &&
                 row.uid==key.uid && sameStart {
                 if found is .Some(_) {return true}
                 found=.Some(j)

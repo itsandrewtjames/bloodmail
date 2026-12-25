@@ -1,0 +1,76 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct SignatureDimensions { width:u64, height:u64 }
+
+struct SignaturePreview {
+    job:str=""
+    image:ui.ImageId=ui.ImageId.none()
+    width:u64=0
+    height:u64=0
+    started:i64=0
+}
+
+fn signature_preview_cleanup(base:str) needs {std.sys.Fs} {
+    if base.is_empty() {return}
+    for suffix in [".data",".pixels",".ready",".tmp"] {preview_remove("${base}${suffix}")}
+}
+
+fn signature_preview_release(mut s:State) needs {std.sys.Fs,ui.WindowHost} {
+    for item in s.signature_previews {
+        if !item.image.is_none() && s.image_host!=0 {let _=ui.WindowHost.release_image(s.image_host,item.image.raw.to_u64())}
+        signature_preview_cleanup(item.job)
+    }
+    s.signature_previews=[]
+}
+
+fn signature_decode_start(image:SignatureImage) -> SignaturePreview needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    let empty=SignaturePreview {}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return empty}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return empty}
+    if !root.starts_with("/") || !dir.starts_with("/") || image.data.len()>699052 {return empty}
+    let pixels=try {std.enc.base64_decode_vec(std.bytes.of_str(image.data),.Standard)?} catch {_=>return empty}
+    let mime=signature_raster(pixels.view_of())
+    if mime.is_empty() || mime!=image.mimeType {return empty}
+    let now=std.time.wall_ns()
+    let base="${dir}/signature-preview-${now}"
+    let file=try {std.sys.AtomicFile.create("${base}.data",384)?} catch {_=>return empty}
+    try {file.write_all(pixels.view_of())?} catch {_=>{file.abort();return empty}}
+    try {file.commit()?} catch {_=>return empty}
+    let command=std.sys.command("setsid")
+    let script="umask 077; timeout 8 \"$1\" \"$2\" \"$3.data\" \"$3.pixels\" >\"$3.tmp\" 2>/dev/null || echo '{}' >\"$3.tmp\"; if test -f \"$3.data\"; then mv \"$3.tmp\" \"$3.ready\"; else rm -f \"$3.tmp\" \"$3.pixels\"; fi"
+    for arg in ["-f","sh","-c",script,"sh","${root}/imap/preview-image",mime[6..].clone(),base.clone()] {std.sys.arg(mut command,arg.clone())}
+    std.sys.timeout(mut command,2000000000)
+    let ok=try {let result=std.sys.Process.run(command)?;!result.timed_out && result.status is .Code {code:0}} catch {_=>false}
+    if !ok {signature_preview_cleanup(base);return empty}
+    SignaturePreview {job:base,started:now}
+}
+
+fn signature_preview_tick(mut s:State) needs {std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Fs,ui.WindowHost} {
+    if s.panel!="Formatting" || s.edit_rich.images.is_empty() {
+        if !s.signature_previews.is_empty() {signature_preview_release(mut s)}
+        return
+    }
+    if s.signature_previews.len()<std.num.min(8u64,s.edit_rich.images.len()) {
+        let image=s.edit_rich.images[s.signature_previews.len()]
+        s.signature_previews.push(signature_decode_start(image))
+    }
+    for i in 0..s.signature_previews.len() {
+        let base=s.signature_previews[i].job
+        if base.is_empty() {continue}
+        let json=try {std.sys.Fs.read_regular_bounded_nofollow("${base}.ready",1024)?.to_str()?} catch {_=>""}
+        if json.is_empty() && std.time.wall_ns()-s.signature_previews[i].started<10000000000 {continue}
+        let size=try {std.json.decode<SignatureDimensions>(json)?} catch {_=>SignatureDimensions {width:0,height:0}}
+        if size.width>0 && size.width<=1024 && size.height>0 && size.height<=1024 && s.image_host!=0 {
+            let bytes=try {std.sys.Fs.read_regular_bounded_nofollow("${base}.pixels",4194304)?.into_vec()} catch {_=>Vec.new<u8>()}
+            if bytes.len()==size.width*size.height*4 {
+                let raw=ui.WindowHost.image(s.image_host,0,bytes.view_of(),size.width,size.height).to_u32()
+                s.signature_previews[i].image=ui.ImageId {raw}
+                s.signature_previews[i].width=size.width
+                s.signature_previews[i].height=size.height
+            }
+        }
+        signature_preview_cleanup(base)
+        s.signature_previews[i].job=""
+    }
+}

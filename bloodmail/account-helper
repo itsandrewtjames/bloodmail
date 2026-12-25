@@ -23,7 +23,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent
 FIELDS = ("host", "port", "user", "smtpHost", "smtpPort", "fromAddress", "url", "identity")
-META = ("disabled", "credentialId", "accountId", "identityId", "identityEmail", "authScheme", "sessionUser", "canSend")
+META = ("disabled", "credentialId", "accountId", "identityId", "identityEmail", "authScheme", "sessionUser", "canSend", "learnsJunk")
 ACCOUNT = re.compile(r"(imap|jmap)(?::([a-f0-9]{16,32}))?\Z")
 
 
@@ -100,9 +100,10 @@ def read_profile(fd, provider):
             fail("The account profile is invalid.")
     if not isinstance(obj, dict) or set(obj) - set(FIELDS + META):
         fail("The account profile is invalid.")
-    if any(not isinstance(obj.get(k, ""), str) for k in FIELDS + META[1:-1]):
+    if any(not isinstance(obj.get(k, ""), str) for k in FIELDS + META[1:-2]):
         fail("The account profile is invalid.")
-    if not isinstance(obj.get("disabled"), bool) or not isinstance(obj.get("canSend", True), bool):
+    if (not isinstance(obj.get("disabled"), bool) or not isinstance(obj.get("canSend", True), bool) or
+            not isinstance(obj.get("learnsJunk", False), bool)):
         fail("The account profile is invalid.")
     if obj.get("authScheme", "bearer") not in ("basic", "bearer"):
         fail("The account profile is invalid.")
@@ -256,7 +257,7 @@ def key_attrs(provider, credential_id, profile):
     if not re.fullmatch(r"[0-9a-f]{32}", credential_id or ""):
         fail("The stored credential reference is invalid.")
     fields = {k: profile.get(k, "") for k in FIELDS + ("accountId", "identityId", "identityEmail")}
-    for key in ("authScheme", "sessionUser", "canSend"):
+    for key in ("authScheme", "sessionUser", "canSend", "learnsJunk"):
         if key in profile:
             fields[key] = profile[key]
     binding = hashlib.sha256(json.dumps(fields, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
@@ -416,6 +417,20 @@ def jmap_request(url, secret, body=None, scheme="bearer", user=""):
         fail("Invalid JMAP response.")
 
 
+def jmap_learns_junk(session, account, api):
+    capabilities = session.get("capabilities", {})
+    accounts = session.get("accounts", {})
+    details = accounts.get(account, {}) if isinstance(accounts, dict) else {}
+    scoped = details.get("accountCapabilities", {}) if isinstance(details, dict) else {}
+    if isinstance(details, dict) and details.get("isReadOnly") is True:
+        return False
+    if ((isinstance(capabilities, dict) and isinstance(capabilities.get("urn:stalwart:jmap"), dict)) or
+            (isinstance(scoped, dict) and isinstance(scoped.get("urn:stalwart:jmap"), dict))):
+        return True
+    hostname = urllib.parse.urlsplit(api).hostname or ""
+    return hostname.lower().endswith(".fastmail.com")
+
+
 def validate_jmap(cfg, secret):
     schemes = (("basic", "bearer") if cfg["user"] else ("bearer",)) if cfg["authScheme"] == "auto" else (cfg["authScheme"],)
     for scheme in schemes:
@@ -475,16 +490,17 @@ def validate_jmap(cfg, secret):
     if not isinstance(boxes, list):
         fail("Invalid JMAP identity response.")
     roles = {box.get("role") for box in boxes if isinstance(box, dict)}
+    learns_junk = jmap_learns_junk(session, account, api) and "junk" in roles
     can_send = can_send and {"drafts", "sent"} <= roles
     if not can_send:
         return {"accountId": account, "identityId": "", "identityEmail": "", "authScheme": scheme,
-                "sessionUser": session_user, "canSend": False}
+                "sessionUser": session_user, "canSend": False, "learnsJunk": learns_junk}
     identities = results.get(("Identity/get", "1"), {}).get("list")
     if not isinstance(identities, list):
         fail("Invalid JMAP identity response.")
     if not identities:
         return {"accountId": account, "identityId": "", "identityEmail": "", "authScheme": scheme,
-                "sessionUser": session_user, "canSend": False}
+                "sessionUser": session_user, "canSend": False, "learnsJunk": learns_junk}
     selected = [item for item in identities if isinstance(item, dict) and
                 (not cfg["identity"] or item.get("id") == cfg["identity"])]
     if len(selected) != 1:
@@ -493,7 +509,7 @@ def validate_jmap(cfg, secret):
     if not text(identity_id, 255) or not identity_id or not email(identity_email):
         fail("Invalid JMAP identity.")
     return {"accountId": account, "identityId": identity_id, "identityEmail": identity_email,
-            "authScheme": scheme, "sessionUser": session_user, "canSend": True}
+            "authScheme": scheme, "sessionUser": session_user, "canSend": True, "learnsJunk": learns_junk}
 
 
 def validate(provider, cfg, secret):

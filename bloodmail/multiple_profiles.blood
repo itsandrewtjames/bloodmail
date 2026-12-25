@@ -1,6 +1,6 @@
 namespace bloodmail
 
-struct ProfileName {id:str,title:str,address:str=""}
+struct ProfileName {id:str,title:str,address:str="",learnsJunk:bool=false}
 
 fn named_profile(id:str) -> bool {
     let start=if id.starts_with("imap:") || id.starts_with("jmap:") {5u64} else if id.starts_with("outlook:") {8u64} else if id.starts_with("graph:") {6u64} else {return false}
@@ -33,9 +33,15 @@ fn remember_profile(mut s:State,id:str,p:Profile) {
     let base=if address.is_empty() {mailbox_name(id)} else {"${address} · ${provider}"}
     let title=if s.receive_only.contains(id) {"${base} · Read only"} else {base}
     for i in 0..s.profile_names.len() {
-        if s.profile_names[i].id==id {s.profile_names[i].title=title.clone();s.profile_names[i].address=address.clone();return}
+        if s.profile_names[i].id==id {s.profile_names[i].title=title.clone();s.profile_names[i].address=address.clone();s.profile_names[i].learnsJunk=p.learnsJunk;return}
     }
-    s.profile_names.push(ProfileName {id:id.clone(),title,address:address.clone()})
+    s.profile_names.push(ProfileName {id:id.clone(),title,address:address.clone(),learnsJunk:p.learnsJunk})
+}
+
+fn can_report_spam(s:State,account:str) -> bool {
+    if !is_jmap(account) {return true}
+    for profile in s.profile_names {if profile.id==account {return profile.learnsJunk}}
+    false
 }
 
 fn load_named_profiles(mut s:State) needs {std.sys.Env,std.sys.Fs} {
@@ -80,6 +86,18 @@ test "profile identifiers keep provider routing and names isolated" {
     remember_profile(mut s,"imap",Profile {fromAddress:"two@example.test",smtpHost:"smtp.example.test"})
     assert account_title(s,id)=="one@example.test · IMAP · Read only"
     assert s.receive_only.contains(id) && !s.receive_only.contains("imap")
+}
+
+test "JMAP spam capability stays within the verified profile" {
+    let first="jmap:0123456789abcdef"
+    let second="jmap:abcdef0123456789"
+    let s=State {path:"",theme:dark_palette(),mail:Mailbox {}}
+    assert !can_report_spam(s,first) && can_report_spam(s,"graph")
+    remember_profile(mut s,first,Profile {learnsJunk:true})
+    remember_profile(mut s,second,Profile {learnsJunk:false})
+    assert can_report_spam(s,first) && !can_report_spam(s,second) && !can_report_spam(s,"jmap")
+    remember_profile(mut s,first,Profile {learnsJunk:false})
+    assert !can_report_spam(s,first)
 }
 
 fn configured_source(account:str) -> bool needs {std.sys.Env} {

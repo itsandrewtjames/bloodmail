@@ -1,0 +1,190 @@
+namespace bloodmail
+
+struct RecipientEditors {
+    inputs: Vec<ui.TextField> = []
+    done: Vec<Vec<RecipientToken>> = []
+}
+
+enum RecipientMsg {
+    Text(u64,str,u64), Edit(u64,ui.FieldChange), Commit(u64), Remove(u64,u64),
+    Backspace(u64), Focus(u64,i64), Choose(u64,u64)
+}
+
+fn recipient_slot(field: u64) -> Option<u64> {
+    match field {0=>.Some(0),3=>.Some(1),4=>.Some(2),_=>.None}
+}
+
+fn recipient_chips_ensure(mut s: State) {
+    while s.recipient_editors.inputs.len()<3 {
+        s.recipient_editors.inputs.push(ui.TextField {})
+        s.recipient_editors.done.push(Vec.new<RecipientToken>())
+    }
+}
+
+fn recipient_chips_field_load(mut s: State, field: u64) {
+    let .Some(slot)=recipient_slot(field) else {return}
+    if field>=s.fields.len() {return}
+    recipient_chips_ensure(mut s)
+    let parsed=recipient_tokens(recipient_tokens_commit(s.fields[field].value))
+    s.recipient_editors.done[slot]=move parsed.done
+    s.recipient_editors.inputs[slot].set("")
+}
+
+fn recipient_chips_load(mut s: State) {
+    s.recipient_editors=RecipientEditors {}
+    recipient_chips_ensure(mut s)
+    for field in [0u64,3u64,4u64] {recipient_chips_field_load(mut s,field)}
+}
+
+fn recipient_chips_store(mut s: State, field: u64, slot: u64) {
+    let pieces=Vec.new<str>()
+    for token in s.recipient_editors.done[slot] {pieces.push(token.text.clone())}
+    let pending=s.recipient_editors.inputs[slot].value.clone()
+    if !pending.is_empty() {pieces.push(pending)}
+    let value=std.text.join(pieces,", ")
+    if value!=s.fields[field].value {s.fields[field].set(value);s.dirty=true}
+}
+
+fn recipient_chips_after_completion(mut s: State) {
+    recipient_chips_field_load(mut s,s.destination)
+}
+
+fn recipient_chips_focus(mut cmds: ui.Cmds<Msg>, field: u64, index: i64) {
+    let dialog=ui.key("window").child("shade").child("center").child("dialog")
+    if index<0 {cmds.focus(dialog.child("field-${field}"))}
+    else {
+        let chip=index.to_u64()
+        cmds.focus(dialog.child("chips-${field}").child("row-${chip/2}").child("chip-${chip}").child("remove"))
+    }
+}
+
+fn recipient_chips_handle(mut s: State, move action: RecipientMsg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    recipient_chips_ensure(mut s)
+    match move action {
+        .Text(field,text,ns) => {
+            let .Some(slot)=recipient_slot(field) else {return move cmds}
+            let change=ui.FieldChange {operation:.Type,selection:s.recipient_editors.inputs[slot].selection,text,time_ns:ns}
+            return recipient_chips_handle(mut s,.Edit(field,change),move cmds)
+        }
+        .Edit(field,change) => {
+            let .Some(slot)=recipient_slot(field) else {return move cmds}
+            if field>=s.fields.len() {return move cmds}
+            let previous=s.recipient_editors.inputs[slot].value.clone()
+            let _=s.recipient_editors.inputs[slot].apply_change(change)
+            if previous!=s.recipient_editors.inputs[slot].value {
+                let parsed=recipient_tokens(s.recipient_editors.inputs[slot].value)
+                if !parsed.done.is_empty() {
+                    for token in parsed.done {s.recipient_editors.done[slot].push(token.clone())}
+                    s.recipient_editors.inputs[slot].set(parsed.pending)
+                }
+                recipient_chips_store(mut s,field,slot)
+                s.destination=field
+                s.suggestion=0
+                s.suggestions=if s.recipient_editors.inputs[slot].value.is_empty() {[]} else {contact_recipient_matches(s,s.source,s.fields[field].value)}
+            }
+        }
+        .Commit(field) => {
+            let .Some(slot)=recipient_slot(field) else {return move cmds}
+            if field>=s.fields.len() {return move cmds}
+            let pending=s.recipient_editors.inputs[slot].value.trim().clone()
+            if !pending.is_empty() {
+                s.recipient_editors.done[slot].push(recipient_token(pending))
+                s.recipient_editors.inputs[slot].set("")
+                recipient_chips_store(mut s,field,slot)
+            } else {
+                let dialog=ui.key("window").child("shade").child("center").child("dialog")
+                if field==0 {cmds.focus(dialog.child("field-1"))}
+                else if field==3 {recipient_chips_focus(mut cmds,4,-1)}
+                else {cmds.focus(dialog.child("body").child("line-0"))}
+            }
+            s.suggestions=[]
+        }
+        .Remove(field,index) => {
+            let .Some(slot)=recipient_slot(field) else {return move cmds}
+            if field>=s.fields.len() || index>=s.recipient_editors.done[slot].len() {return move cmds}
+            let kept=Vec.new<RecipientToken>()
+            for i in 0..s.recipient_editors.done[slot].len() {
+                if i!=index {kept.push(s.recipient_editors.done[slot][i].clone())}
+            }
+            s.recipient_editors.done[slot]=move kept
+            recipient_chips_store(mut s,field,slot)
+            s.suggestions=[]
+            recipient_chips_focus(mut cmds,field,-1)
+        }
+        .Backspace(field) => {
+            let .Some(slot)=recipient_slot(field) else {return move cmds}
+            if field>=s.fields.len() {return move cmds}
+            if s.recipient_editors.inputs[slot].value.is_empty() && !s.recipient_editors.done[slot].is_empty() {
+                let kept=Vec.new<RecipientToken>()
+                for i in 0..s.recipient_editors.done[slot].len()-1 {kept.push(s.recipient_editors.done[slot][i].clone())}
+                s.recipient_editors.done[slot]=move kept
+                recipient_chips_store(mut s,field,slot)
+                s.suggestions=[]
+            }
+        }
+        .Focus(field,index) => {
+            if recipient_slot(field) is .None || field>=s.fields.len() {return move cmds}
+            let count=s.recipient_editors.done[recipient_slot(field) ?? 0].len()
+            if index<0 || index.to_u64()<count {recipient_chips_focus(mut cmds,field,index)}
+        }
+        .Choose(field,index) => {
+            if s.destination==field && index<s.suggestions.len() {
+                complete_recipient(mut s,index)
+                recipient_chips_after_completion(mut s)
+                recipient_chips_focus(mut cmds,field,-1)
+            }
+        }
+    }
+    move cmds
+}
+
+fn recipient_chips_view(s: State, mut v: ui.View<Msg>, field: u64, style: ui.StyleId, btn: ui.StyleId, hint: ui.StyleId) {
+    if field>=s.fields.len() {return}
+    let .Some(slot)=recipient_slot(field) else {return}
+    if slot>=s.recipient_editors.done.len() {return}
+    let done=s.recipient_editors.done[slot]
+    let pending=s.recipient_editors.inputs[slot].value.clone()
+    let invalid=v.style(ui.Style {bg:.Some(s.theme.surface),color:.Some(ui.Color.srgb(224,90,90,1.0)),border:.Some(ui.Color.srgb(224,90,90,1.0)),border_w:1.0,radius:6.0,pad:ui.Insets.xy(8.0,5.0),font:ui.Font {size_pt:13.0}})
+    let chip_style=v.style(ui.Style {bg:.Some(s.theme.surface),border:.Some(s.theme.border),border_w:1.0,radius:6.0,pad:ui.Insets.xy(6.0,2.0)})
+    let remove_style=v.style(ui.Style {bg:.Some(s.theme.surface),color:.Some(s.theme.text),hover_bg:.Some(s.theme.border),radius:4.0,pad:ui.Insets.xy(6.0,3.0),font:ui.Font {size_pt:14.0}})
+    if !done.is_empty() {
+        v.col("chips-${field}",ui.Box {w:.Fill,gap:3.0}) {mut v =>
+            for row in 0..(done.len()+1)/2 {
+                v.row("row-${row}",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                    for j in row*2..std.num.min(row*2+2,done.len()) {
+                        let token=done[j]
+                        let label=if token.invalid {"Invalid address: ${clipped(token.text,25)}"} else {clipped(token.text,32)}
+                        v.row("chip-${j}",ui.Box {w:.Fill,align:.Center,style:chip_style,gap:3.0}) {mut v =>
+                            v.text_box("label",label,.Fill,.Hug,if token.invalid {invalid} else {hint})
+                            v.button_box("remove","×",.Hug,.Hug,remove_style,.Recipient(.Remove(field,j)))
+                            v.describe(0u8,if token.invalid {"Remove ${token.text} (invalid address)"} else {"Remove ${token.text}"})
+                            v.on_key(.Left,ui.Mods {},.Recipient(.Focus(field,if j==0 {0} else {j.to_i64()-1})))
+                            v.on_key(.Right,ui.Mods {},.Recipient(.Focus(field,if j+1>=done.len() {-1} else {j.to_i64()+1})))
+                            v.on_key(.Backspace,ui.Mods {},.Recipient(.Remove(field,j)))
+                            v.on_key(.Delete,ui.Mods {},.Recipient(.Remove(field,j)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let input=if slot<s.recipient_editors.inputs.len() {s.recipient_editors.inputs[slot]} else {s.fields[field]}
+    let title=if field==0 {"To"} else if field==3 {"Cc"} else {"Bcc"}
+    v.text_field("field-${field}",title,input,ui.FieldSpec {style},{move change => Msg.Recipient(.Edit(field,move change))})
+    v.on_input({move ev => match move ev.kind {
+        .Text {text} => if ev.mods.opt || ev.mods.cmd || ev.mods.ctrl {.Pass} else {.Send(Msg.Recipient(.Text(field,move text,ev.time_ns)))}
+        _ => .Pass
+    }})
+    if input.value.is_empty() {
+        v.on_key(.Backspace,ui.Mods {},.Recipient(.Backspace(field)))
+        if !done.is_empty() {v.on_key(.Left,ui.Mods {},.Recipient(.Focus(field,done.len().to_i64()-1)))}
+    }
+    if s.destination==field && !s.suggestions.is_empty() {
+        v.on_key(.Enter,ui.Mods {},.Recipient(.Choose(field,s.suggestion)))
+        v.on_key(.Down,ui.Mods {},.Suggest(1))
+        v.on_key(.Up,ui.Mods {},.Suggest(-1))
+    } else {v.on_key(.Enter,ui.Mods {},.Recipient(.Commit(field)))}
+    if !pending.is_empty() && compose_address(pending) is .None && (pending.contains("@") || pending.contains("<")) {
+        v.text_box("invalid-${field}","${title} contains an incomplete or invalid address.",.Fill,.Hug,invalid)
+    }
+}

@@ -24,7 +24,7 @@ For a local file, close the normal mailbox window, run `./run-linux import /abso
 
 Accounts → Gmail accepts an absolute path to a desktop client JSON file or reuses a configured client. Accounts → Microsoft displays a sign-in code when the Graph client ID and account environment variables are configured.
 
-Open Accounts with Ctrl+, to set up a provider. Gmail uses a Google desktop OAuth client. Outlook uses IMAP and SMTP with XOAUTH2, while Microsoft 365 uses Graph. Both Microsoft options need a public client application ID, your sign-in address and approval of a device code. After connecting an Outlook work account you can separately authorize Graph sending. BloodMail checks the account address before enabling that route. HEY uses the official HEY CLI and its browser login. A different active CLI identity blocks access to a linked mailbox.
+On first launch choose a provider, or open Accounts with Ctrl+, later. Gmail uses a Google desktop OAuth client. Outlook uses IMAP and SMTP with XOAUTH2, while Microsoft 365 uses Graph. Both Microsoft options need a public client application ID, your sign-in address and approval of a device code. After connecting an Outlook work account you can separately authorize Graph sending. BloodMail checks the account address before enabling that route. HEY uses the official HEY CLI and its browser login. A different active CLI identity blocks access to a linked mailbox.
 
 The IMAP and JMAP forms use a graphical pinentry prompt and Secret Service via `secret-tool`. For IMAP, enter your address and press Alt+S for suggested servers. Check their names before entering a password. IMAP and SMTP use the same login. Leave the outgoing server blank to receive mail only. For JMAP, enter an email address for discovery or provide a trusted HTTPS session URL. Choose Auto, Password or Token. A mail-only account appears as read only. A disconnected account retains its nonsecret profile and cached mail. Gmail, IMAP, JMAP, Outlook and Microsoft 365 support multiple profiles. HEY uses the account in its CLI.
 
@@ -59,7 +59,7 @@ Select a Gmail account and press Shift+F5 to refresh its labels. Use the plus or
 
 Cached search accepts quoted phrases, exclusions and OR. Try `from:alex has:attachment -subject:"old copy"` or `on:2026-12-23`. Attachment matches depend on cached provider metadata. Refresh older mail before relying on that filter.
 
-Press / and type to filter cached mail. Ctrl+Enter searches the selected account on its server. In All accounts, Search all sends the query to each connected provider. Use Ctrl+Enter again to load the next page or retry a failed mailbox. Successful results stay visible while another account retries. The default page size is 25. Server search operators vary by provider.
+Press / and type to filter cached mail. Ctrl+Enter searches the selected account on its server. In All accounts, Search all sends the query to each connected provider. Use Ctrl+Enter again to load the next page or retry a failed mailbox. Successful results stay visible while another account retries. The default page size is 50. Choose 10–500 in Preferences. Large pages use several smaller requests. Server search operators vary by provider.
 
 BloodMail remembers the last selected account. Automatic refresh starts off. When enabled it defaults to two minutes, with checks staggered across accounts at least 15 seconds apart. While the app is open, automatic refresh checks up to 50 unread inbox messages per account for notifications before the full refresh. The first check establishes a baseline. A failed refresh may leave a notified message unavailable in the reader.
 
@@ -86,6 +86,16 @@ In the attachment panel, Preview inline images lists matching image attachments 
 In Compose, Alt+S opens the sender and Reply-To fields. Ctrl+R there fetches Gmail aliases or JMAP sending identities. Replies use known identities for this mailbox to choose the receiving address and exclude your own addresses from Reply all. Review removes repeated recipients from To, Cc and Bcc in that order. Alt+Q toggles quoted history. Alt+G opens the draft assistant. Sharing sends the subject, typed body and chat to the chosen CLI. Review suggested edits before replacing the subject and body.
 
 In Accounts, choose the mailbox name for settings. Disconnect keeps the local cache. Google grant revocation may affect apps using the same OAuth project. HEY signs out the shared CLI. Google contacts require separate consent.
+
+## Signatures
+
+Press Alt+F in Compose to edit the sending account’s signature. Enter adds a line. Ctrl+O opens a local HTML or image file and Ctrl+S saves the signature. Imported formatting uses supported text styles and links. External image URLs and active content are discarded. Review the plain text alternative separately. Choose Omit from this message to leave the saved account preference unchanged. HEY uses plain text.
+
+## Invitation replies
+
+For eligible IMAP, Outlook, Graph and JMAP invitations, open Attachments and choose Respond by email. For a single invitation, Alt+R opens the review. Alt+1 selects Yes, Alt+2 selects Maybe and Alt+3 selects No. Check the organizer and the invited address. **Ctrl+Enter sends the response.** If delivery is unconfirmed, BloodMail blocks repeat submission. Check Sent before taking any further action.
+
+A connected Google primary calendar can be selected as the private copy destination for a mailbox. Saving the copy is a separate step after a confirmed reply. If that step fails, use the calendar-only action without sending another email. Cancellations can remove a saved copy without replying.
 
 ## Google Calendar
 

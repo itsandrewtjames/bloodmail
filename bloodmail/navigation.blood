@@ -125,6 +125,10 @@ fn prefs_file(s:State) -> str {
 }
 
 fn save_preferences(mut s: State) needs { std.sys.Fs } {
+    if !write_preferences(mut s) {s.notice="Settings could not be saved."}
+}
+
+fn write_preferences(mut s: State) -> bool needs { std.sys.Fs } {
     let data=std.json.encode(Preferences {
         headerDetails:s.header_details,
         contentDirection:s.direction.clone(),
@@ -145,12 +149,13 @@ fn save_preferences(mut s: State) needs { std.sys.Fs } {
         renderHeavy:s.render_heavy,
         autoSync:s.auto_sync
     })
-    try {std.sys.Fs.write_atomic(prefs_file(s),std.bytes.of_str(data))?} catch { _ => {s.notice="Settings could not be saved."} }
+    if data.len()>8388608 {return false}
+    try {std.sys.Fs.write_atomic(prefs_file(s),std.bytes.of_str(data))?;true} catch { _ => false }
 }
 
 fn load_preferences(mut s: State) needs { std.sys.Fs } {
     let prefs=try {
-        let file=std.sys.Fs.read_regular_bounded_nofollow(prefs_file(s),65536)?
+        let file=std.sys.Fs.read_regular_bounded_nofollow(prefs_file(s),8388608)?
         std.json.decode<Preferences>(file.to_str()?)?
     } catch { _ => return }
     if assistant_agent_valid(prefs.eventAgent) && prefs.eventAgent!="system" && assistant_model_valid(prefs.eventModel) {

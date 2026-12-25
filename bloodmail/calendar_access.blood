@@ -5,6 +5,7 @@ struct CalendarAccessState {
     client:ui.TextField=ui.TextField {}
     linked:Vec<str> = []
     disconnect:str=""
+    additional:str=""
     status:str=""
     expected:str=""
 }
@@ -15,10 +16,10 @@ struct CalendarAccessReceipt { accounts:Vec<str>,revoked:bool=false }
 @derive(std.Json)
 struct CalendarAccessRequest { email:str,client:str }
 
-enum CalendarAccessAction { Open, Email(ui.FieldChange), Client(ui.FieldChange), SignIn, Remove(str), Confirm, Cancel }
+enum CalendarAccessAction { Open, Email(ui.FieldChange), Client(ui.FieldChange), SignIn, Additional(str), Remove(str), Confirm, Cancel }
 
 fn calendar_access_panel(panel:str) -> bool {
-    panel=="Google Calendar" || panel=="Disconnect calendar?"
+    panel=="Google Calendar" || panel=="Disconnect calendar?" || panel=="Additional calendars?"
 }
 
 fn calendar_access(mut s:State,move action:CalendarAccessAction) needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Env} {
@@ -32,12 +33,27 @@ fn calendar_access(mut s:State,move action:CalendarAccessAction) needs {std.sys.
     }
     if !calendar_access_panel(s.panel) {return}
     if !s.job.is_empty() && s.job_account=="calendar" && s.job_op!="calendar-accounts" {return}
-    if action is .Cancel {s.panel="Google Calendar";s.access.disconnect="";return}
+    if action is .Cancel {s.panel="Google Calendar";s.access.disconnect="";s.access.additional="";return}
     if s.panel=="Google Calendar" {
         if action is .Email(c) {let _=s.access.email.apply_change(c);return}
         if action is .Client(c) {let _=s.access.client.apply_change(c);return}
     }
     if !s.job.is_empty() {s.access.status="Wait for the current operation.";return}
+    if s.panel=="Additional calendars?" {
+        if action is .Confirm && s.access.linked.contains(s.access.additional) {
+            if launch(mut s,"calendar-enable","calendar") {
+                s.access.expected=s.access.additional.clone()
+                s.access.status="Approve calendar list access in your browser."
+            } else {s.access.status="Could not request calendar list access."}
+        }
+        return
+    }
+    if action is .Additional(email) && s.access.linked.contains(email) {
+        s.access.additional=email.clone()
+        s.access.status=""
+        s.panel="Additional calendars?"
+        return
+    }
     if s.panel=="Disconnect calendar?" {
         if action is .Confirm && s.access.linked.contains(s.access.disconnect) {
             if launch(mut s,"calendar-logout","calendar") {s.access.expected=s.access.disconnect.clone();s.access.status="Disconnecting…"}
@@ -69,21 +85,31 @@ fn finish_calendar_access(mut s:State,ok:bool,ready:str) needs {std.sys.Fs} {
     } catch {_=>{s.access.status="Calendar access unconfirmed. Check your client and account.";s.notice=s.access.status.clone();return}}
     let email=s.access.expected.clone()
     let connected=s.job_op=="calendar-login"
+    let expanded=s.job_op=="calendar-enable"
     let disconnected=s.job_op=="calendar-logout"
-    if !ok || (connected && !accounts.accounts.contains(email)) || (disconnected && accounts.accounts.contains(email)) {
+    if !ok || ((connected || expanded) && !accounts.accounts.contains(email)) || (disconnected && accounts.accounts.contains(email)) {
         s.access.status=if connected {"Sign-in unconfirmed. Check the account and desktop client."} else {"Calendar access could not be verified. Reopen to check."}
     } else {
         s.access.linked=accounts.accounts.clone()
-        if s.panel=="Disconnect calendar?" {s.panel="Google Calendar"}
+        if s.panel=="Disconnect calendar?" || s.panel=="Additional calendars?" {s.panel="Google Calendar"}
+        s.access.additional=""
         s.access.disconnect=""
         if connected {s.access.client.set("");s.access.email.set("")}
-        s.access.status=if connected {"Calendar connected."} else if disconnected && !accounts.revoked {"Disconnected locally. Remove the grant in Google Account settings."} else if disconnected {"Calendar disconnected."} else {""}
+        s.access.status=if expanded {"Calendar list access enabled."} else if connected {"Calendar connected."} else if disconnected && !accounts.revoked {"Disconnected locally. Remove the grant in Google Account settings."} else if disconnected {"Calendar disconnected."} else {""}
     }
     s.notice=s.access.status.clone()
 }
 
 fn calendar_access_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
     if !s.access.status.is_empty() {v.text_box("status",s.access.status,.Fill,.Hug,hint)}
+    if s.panel=="Additional calendars?" {
+        v.text_box("scope","Allow BloodMail to read the calendar list for ${s.access.additional}? Google will ask you to approve access in your browser. This includes calendar names and sharing roles.",.Fill,.Hug,hint)
+        if s.job.is_empty() {
+            v.button_box("approve","Continue with Google",.Fill,.Hug,primary,.CalendarAccess(.Confirm))
+            v.button_box("cancel","Cancel",.Fill,.Hug,field,.CalendarAccess(.Cancel))
+        }
+        return
+    }
     if s.panel=="Disconnect calendar?" && !s.job.is_empty() {return}
     if s.panel=="Disconnect calendar?" {
         v.text_box("summary","Disconnect ${s.access.disconnect} from BloodMail? BloodMail will ask Google to revoke access. Other grants from the same OAuth project can be affected.",.Fill,.Hug,hint)
@@ -98,6 +124,7 @@ fn calendar_access_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.S
                 v.text_box("email",email,.Fill,.Hug,hint)
                 v.button_box("disconnect","Disconnect…",.Hug,.Hug,field,.CalendarAccess(.Remove(email.clone())))
             }
+            v.button_box("additional-${i}","Enable additional calendars…",.Fill,.Hug,field,.CalendarAccess(.Additional(email.clone())))
         }
         v.text_box("scope","Connect your primary calendar to review invitations and manage guests. Calendar access needs separate Google approval.",.Fill,.Hug,hint)
         v.text_box("address","Google account",.Fill,.Hug,hint)

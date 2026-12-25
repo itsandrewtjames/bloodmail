@@ -17,6 +17,22 @@ fn imap_move_change(change:Change) -> bool {
         (change.verb=="archive" || change.verb=="trash" || change.verb=="restore" || change.verb=="spam" || change.verb=="unspam")
 }
 
+fn remote_action_uncertain(change:Change) -> bool {
+    if !is_graph(change.account) && !is_jmap(change.account) {return false}
+    if change.id.is_empty() || change.id.len()>1024 || change.id.starts_with("-") {return false}
+    for i in 0..change.id.len() {if change.id.byte(i)<33 || change.id.byte(i)>126 {return false}}
+    change.verb=="read" || change.verb=="unread" || change.verb=="star" || change.verb=="unstar" ||
+        change.verb=="archive" || change.verb=="restore" || change.verb=="trash" || change.verb=="spam" || change.verb=="unspam"
+}
+
+fn unconfirmed_remote_actions(changes:Changes) -> Applied {
+    let uncertain=Vec.new<u64>()
+    for i in 0..changes.items.len() {
+        if remote_action_uncertain(changes.items[i]) {uncertain.push(i)}
+    }
+    Applied {indexes:[],uncertain:move uncertain}
+}
+
 fn valid_moved_id(id:str) -> bool {
     if id.is_empty() {return true}
     if id.len()>8192 {return false}
@@ -47,7 +63,7 @@ fn valid_applied(applied:Applied,changes:Changes) -> bool {
     let uncertain=Set.new<u64>()
     for i in applied.uncertain {
         if i>=changes.items.len() || indexes.contains(i) || !uncertain.insert(i) ||
-           !(imap_move_change(changes.items[i]) || hey_action_uncertain(changes.items[i])) {return false}
+           !(imap_move_change(changes.items[i]) || hey_action_uncertain(changes.items[i]) || remote_action_uncertain(changes.items[i])) {return false}
     }
     true
 }
@@ -116,7 +132,7 @@ fn reconcile_at(move incoming:Mailbox,move receipt:Applied,now:i64) -> BatchReco
     let mail=move incoming
     let applied=move receipt
     let changes=mail.batch.clone()
-    if !valid_applied(applied,changes) {applied=Applied {indexes:[]}}
+    if !valid_applied(applied,changes) {applied=unconfirmed_remote_actions(changes)}
     let undo=Changes {}
     let total=changes.items.len()
     let count=0u64
@@ -189,20 +205,21 @@ fn finish_changes(mut s:State,ready:str,ok:bool,now:i64) needs {std.sys.Fs} {
     let applied=if ok {try {
         let data=std.sys.Fs.read_regular_bounded_nofollow(ready,4194304)?
         std.json.decode<Applied>(data.to_str()?)?
-    } catch { _ => Applied {indexes:[]} }} else {Applied {indexes:[]}}
+    } catch { _ => unconfirmed_remote_actions(s.mail.batch) }} else {unconfirmed_remote_actions(s.mail.batch)}
     let before=s.mail.clone()
     let result=reconcile_at(move s.mail,move applied,now)
     s.mail=result.mail
     s.undo=.None
     if before.batch.automatic {
         persist_open_read(mut s,before)
-        if result.count!=result.total {s.notice="Could not mark all opened messages read."}
+        if result.stale {s.notice="Refresh affected folders to confirm the read status."}
+        else if result.count!=result.total {s.notice="Could not mark all opened messages read."}
         return
     }
     if persist(mut s,before) {
         let spam= !before.batch.items.is_empty()
         for change in before.batch.items {if change.verb!="spam" {spam=false}}
-        s.notice=if result.stale {"Confirmed ${result.count} of ${result.total}. Refresh affected folders to reconcile moved messages."}
+        s.notice=if result.stale {"Confirmed ${result.count} of ${result.total}. Refresh affected folders to reconcile unconfirmed changes."}
             else if spam && result.count==result.total {spam_completion(before.batch)}
             else if result.count==result.total {"Updated ${result.count} on server"} else {"Confirmed ${result.count} of ${result.total}. Refresh before retrying."}
     }
@@ -274,6 +291,37 @@ test "IMAP reconciliation preserves refusals and removes uncertain or unmapped m
     assert unmapped.stale && unmapped.mail.messages.len()==3
     let invalid=reconcile_batch(move mail,move Applied {indexes:[99]})
     assert !invalid.stale && invalid.mail.messages.len()==4
+}
+
+test "Graph and JMAP unconfirmed actions require refresh without undo or cross-account removal" {
+    let a=Letter {account:"graph:0123456789abcdef",id:"shared",sender:"Ada",subject:"Test",body:"Test"}
+    let b=Letter {account:"jmap:0123456789abcdef",..a.clone()}
+    let c=Letter {id:"confirmed",..a.clone()}
+    let refused=Letter {id:"refused",..b.clone()}
+    let changes=Changes {items:[
+        Change {account:a.account.clone(),id:a.id.clone(),verb:"star",inverse:"unstar"},
+        Change {account:b.account.clone(),id:b.id.clone(),verb:"trash",inverse:"restore"},
+        Change {account:c.account.clone(),id:c.id.clone(),verb:"read",inverse:"unread"},
+        Change {account:refused.account.clone(),id:refused.id.clone(),verb:"archive"}
+    ]}
+    assert valid_applied(Applied {indexes:[2],uncertain:[0,1]},changes)
+    assert !valid_applied(Applied {indexes:[0],uncertain:[0]},changes)
+    assert !valid_applied(Applied {indexes:[],uncertain:[0,0]},changes)
+    assert !remote_action_uncertain(Change {account:"gmail:ada@example.test",id:"shared",verb:"star"})
+    assert !remote_action_uncertain(Change {account:"graph:bad",id:"shared",verb:"star"})
+    assert !remote_action_uncertain(Change {account:"graph",id:"--help",verb:"star"})
+    assert !remote_action_uncertain(Change {account:"jmap",id:"shared",verb:"unarchive"})
+    let mail=Mailbox {messages:[a.clone(),b.clone(),c.clone(),refused.clone()],batch:changes.clone()}
+    let result=reconcile_at(move mail,move Applied {indexes:[2],uncertain:[0,1]},100)
+    assert result.count==1 && result.total==4 && result.stale
+    assert result.mail.messages.len()==2 && result.mail.messages[0].id=="confirmed"
+    assert !result.mail.messages[0].unread && result.mail.messages[1].id=="refused"
+    assert result.mail.reverse.items.len()==1 && result.mail.reverse.items[0].id=="confirmed"
+    let failed=unconfirmed_remote_actions(changes)
+    assert failed.indexes.is_empty() && failed.uncertain.len()==4
+    let incomplete=Mailbox {messages:[a,b,c,refused],batch:changes}
+    let lost=reconcile_at(move incomplete,move Applied {indexes:[99]},100)
+    assert lost.stale && lost.mail.messages.is_empty() && lost.mail.reverse.items.is_empty()
 }
 
 test "IMAP junk filing and restoration require destination identifiers" {

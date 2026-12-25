@@ -135,17 +135,23 @@ fn finish_mail_rsvp(mut s:State,path:str,ok:bool) needs {std.sys.Env,std.sys.Pro
     } catch {_=>false})
     let answer=review.request.answer
     let saved=confirmed && mail_rsvp_record(review,answer)
-    s.notice=if saved {"RSVP sent · ${answer}"} else if confirmed {"Reply sent. Could not save the confirmation."} else {"Reply unconfirmed. Check Sent before retrying."}
+    s.notice=if saved {"RSVP sent · ${answer}"} else if confirmed {"Reply sent. Could not save the confirmation."} else {"Reply unconfirmed. Check Sent. Repeat sending is blocked."}
     if !mail_rsvp_current(s,review) {return}
     s.attachments.responseIndex=.Some(review.index)
     s.attachments.responseNote=s.notice.clone()
-    if saved {mail_rsvp_copy(mut s,review,answer)}
+    if saved && !review.target.is_empty() {
+        mail_rsvp_copy(mut s,review,answer)
+        if !s.inviteSave.token.is_empty() {s.inviteSave.replyNotice=s.notice.clone()}
+        s.attachments.responseNote="${s.notice} · ${s.attachments.responseNote}"
+    }
 }
 
 fn mail_rsvp_view(reply:MailRsvp,mut v:ui.View<Msg>,text:ui.StyleId,hint:ui.StyleId,button:ui.StyleId,active:ui.StyleId) {
     let r=reply.request
     let cancelled=lower(r.invite.method)=="cancel" || lower(r.invite.status)=="cancelled"
-    let destination=if reply.target.starts_with("gcal:") {reply.target[5..].clone()} else {""}
+    let destination=if google_calendar_target(reply.target) is .Some((account,calendar)) {
+        if calendar=="primary" {account} else {"${calendar} · ${account}"}
+    } else {""}
     if cancelled {
         v.text_box("cancelled","The organizer cancelled this event. No reply will be sent.",.Fill,.Hug,text)
     } else {

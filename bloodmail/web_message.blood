@@ -1,0 +1,37 @@
+namespace bloodmail
+
+fn web_topic_number(id:str) -> bool {
+    if id.is_empty() || id.len()>32 {return false}
+    for i in 0..id.len() {if id.byte(i)<48 || id.byte(i)>57 {return false}}
+    true
+}
+
+fn web_message(m:Letter) -> str {
+    if m.id.is_empty() || m.id.len()>1024 || m.id.starts_with("local-") {return ""}
+    for i in 0..m.id.len() {if m.id.byte(i)<33 || m.id.byte(i)==127 {return ""}}
+    if m.account.starts_with("gmail:") && m.account.contains("@") {
+        return "https://mail.google.com/mail/u/0/#all/${url_segment(m.id)}"
+    }
+    if m.account=="hey" {
+        let parts=m.id.split(":")
+        if parts.len()==2 && web_topic_number(parts[0]) && web_topic_number(parts[1]) {
+            return "https://app.hey.com/topics/${parts[1]}"
+        }
+    }
+    ""
+}
+
+test "web message links use only supported provider origins and encoded message IDs" {
+    let m=Letter {account:"gmail:ada@example.test",id:"18c2",sender:"",subject:"",body:""}
+    assert web_message(m)=="https://mail.google.com/mail/u/0/#all/18c2"
+    assert web_message(Letter {id:"a/b#?@%",..m.clone()})=="https://mail.google.com/mail/u/0/#all/a%2Fb%23%3F%40%25"
+    assert web_message(Letter {id:"世界",..m.clone()})=="https://mail.google.com/mail/u/0/#all/%E4%B8%96%E7%95%8C"
+    assert web_message(Letter {account:"hey",id:"123:456",..m.clone()})=="https://app.hey.com/topics/456"
+    for id in ["","local-1","abc\n", "a b"] {assert web_message(Letter {id:id.clone(),..m.clone()}).is_empty()}
+    for id in ["draft:456","123:",":456","123:456/other","123:456:789","123:456#other"] {
+        assert web_message(Letter {account:"hey",id:id.clone(),..m.clone()}).is_empty()
+    }
+    for account in ["Local","imap","outlook","graph","jmap","gmail:"] {
+        assert web_message(Letter {account:account.clone(),..m.clone()}).is_empty()
+    }
+}

@@ -15,6 +15,20 @@ fn visit(mut s: State, path: str) needs { std.sys.Fs } {
         return
     }
     let kind = try {let st=std.sys.Fs.lstat(path)?; st.mode / 4096} catch { _ => 0 }
+    if kind==8 && s.panel=="Import signature" {
+        let .Some(rich)=read_signature(path) else {
+            s.picker.error="Choose a PNG, JPEG, GIF or WebP up to 512 KiB or readable HTML up to 256 KiB."
+            return
+        }
+        let lines=Vec.new<str>()
+        for block in styled_blocks(rich.html,false) {lines.push(block.text.clone())}
+        signature_lines(mut s,std.text.join(lines,"\n"))
+        s.edit_rich=move rich
+        s.signature_note="Review the imported signature. External images and active content are excluded."
+        s.picker.error=""
+        s.panel="Formatting"
+        return
+    }
     if kind==8 {
         if !s.picker.files.contains(path) { s.picker.files.push(path.clone()); s.dirty=true }
         s.picker.error=""
@@ -44,12 +58,15 @@ fn picker_view(s: State, mut v: ui.View<Msg>, btn: ui.StyleId, field: ui.StyleId
         v.text_field("path","Absolute path",s.picker.path,ui.FieldSpec {style:field},{move c => Msg.FilePath(move c)})
         v.button_box("go","Open",.Hug,.Hug,btn,.Visit(s.picker.path.value.clone()))
     }
-    v.scroll("selected",ui.Box {w:.Fill,h:.Fixed {pt:76.0},gap:4.0}) {mut v =>
+    if s.panel=="Import signature" {
+        v.text_box("help","Select HTML, PNG, JPEG, GIF or WebP. The file will be copied into this account’s signature.",.Fill,.Hug,hint)
+    } else {v.scroll("selected",ui.Box {w:.Fill,h:.Fixed {pt:76.0},gap:4.0}) {mut v =>
         if s.picker.files.is_empty() {v.text_box("note","Select a file below or enter its full path.",.Fill,.Hug,hint)}
         for i in 0..s.picker.files.len() {
             let path=s.picker.files[i]
             v.button_box("file-${i}","Remove    ${forward_display_path(path)}",.Fill,.Hug,field,.Detach(i))
         }
+    }
     }
     v.scroll("files-${s.picker.base}",ui.Box {w:.Fill,h:.Fill,gap:4.0}) {mut v =>
         for i in 0..s.picker.entries.len() {

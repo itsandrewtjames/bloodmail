@@ -1,0 +1,85 @@
+namespace bloodmail
+
+struct RecipientToken {
+    text: str = ""
+    label: str = ""
+    invalid: bool = false
+}
+
+struct RecipientTokens {
+    done: Vec<RecipientToken> = []
+    pending: str = ""
+}
+
+fn recipient_token(text: str) -> RecipientToken {
+    let raw=text.trim().clone()
+    let label=raw.clone()
+    let angles=raw.split("<")
+    if angles.len()==2 && angles[1].ends_with(">") {
+        let name=angles[0].trim().clone()
+        if name.is_empty() {label=angles[1][0..angles[1].len()-1].trim().clone()}
+        else {
+            label=name.clone()
+            if label.starts_with("\"") && label.ends_with("\"") && label.len()>=2 {label=label[1..label.len()-1].clone()}
+            label=label.replace("\\\"","\"").replace("\\\\","\\")
+        }
+    }
+    RecipientToken {text:raw.clone(),label,invalid:compose_address(raw) is .None}
+}
+
+fn recipient_tokens(text: str) -> RecipientTokens {
+    let result=RecipientTokens {}
+    let start=0u64
+    let quoted=false
+    let angled=false
+    let escaped=false
+    for i in 0..text.len() {
+        let c=text.byte(i)
+        if escaped {escaped=false;continue}
+        if quoted && c==92 {escaped=true;continue}
+        if c==34 {quoted= !quoted}
+        else if !quoted && c==60 {angled=true}
+        else if !quoted && c==62 {angled=false}
+        if !quoted && !angled && (c==44 || c==59) {
+            let part=text[start..i].trim().clone()
+            if !part.is_empty() {result.done.push(recipient_token(part))}
+            start=i+1
+        }
+    }
+    result.pending=text[start..].trim_start().clone()
+    result
+}
+
+fn recipient_tokens_join(tokens: RecipientTokens) -> str {
+    let parts=Vec.new<str>()
+    for token in tokens.done {parts.push(token.text.clone())}
+    let head=std.text.join(parts,", ")
+    if head.is_empty() {return tokens.pending.clone()}
+    "${head}, ${tokens.pending}"
+}
+
+fn recipient_tokens_commit(text: str) -> str {
+    let tokens=recipient_tokens(text)
+    let pending=tokens.pending.trim().clone()
+    if !pending.is_empty() {tokens.done.push(recipient_token(pending))}
+    tokens.pending=""
+    recipient_tokens_join(tokens)
+}
+
+fn recipient_tokens_remove(text: str, index: u64) -> str {
+    let tokens=recipient_tokens(text)
+    let kept=Vec.new<RecipientToken>()
+    for i in 0..tokens.done.len() {if i!=index {kept.push(tokens.done[i].clone())}}
+    tokens.done=move kept
+    recipient_tokens_join(tokens)
+}
+
+test "recipient chips preserve quoted separators and unfinished input" {
+    let tokens=recipient_tokens("\"Last, First\" <a@example.test>; b@example.test, c")
+    assert tokens.done.len()==2 && tokens.done[0].label=="Last, First" && !tokens.done[0].invalid
+    assert tokens.pending=="c"
+    assert recipient_tokens_remove("a@example.test, invalid, unfinished",0)=="invalid, unfinished"
+    assert recipient_tokens_commit("a@example.test; invalid")=="a@example.test, invalid, "
+    assert recipient_tokens("\"incomplete, name").done.is_empty()
+    assert recipient_tokens("invalid,").done[0].invalid
+}

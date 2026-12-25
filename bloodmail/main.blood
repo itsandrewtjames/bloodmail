@@ -1,7 +1,7 @@
 namespace bloodmail
 
 enum Msg {
-    CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), ReviewAssistantEvent(u64), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), LinkStep(i64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), PreviewRow(u64), DraftChoice(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
+    SignatureBreak(u64), SignatureImport, SignaturePlain, Recipient(RecipientMsg), CalendarDavEdit(u64,ui.FieldChange), InlineLink(str,u64), CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), ReviewAssistantEvent(u64), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), LinkStep(i64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), PreviewRow(u64), DraftChoice(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
     Paragraph(u64,u64,ui.FieldChange), HeaderDetails, CopyHeader(str,str), RenderHeavy, ExpandBody(str), CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Interval(i64), PageSize(i64), Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), GoogleReminderEdit(ui.FieldChange), OAuthPortEdit(ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str), CalendarDrag(CalendarDragInput), CalendarSlotDrag(CalendarSlotInput)
 }
 
@@ -9,6 +9,7 @@ struct State {
     forward_files:ForwardFiles = ForwardFiles {}
     body_quote:str = ""
     include_quote:bool = false
+    inline_review:bool=false
     link_from:str=""
     link_index:u64=0
     links:Vec<str> = []
@@ -96,6 +97,10 @@ struct State {
     styles: Vec<str> = []
     signatures: Vec<Signature> = []
     signature: str = ""
+    signature_rich:ImportedSignature=ImportedSignature {}
+    edit_rich:ImportedSignature=ImportedSignature {}
+    signature_note:str=""
+    signature_previews:Vec<SignaturePreview> = []
     signature_fields: Vec<ui.TextField> = []
     lines: Vec<ui.TextField> = []
     fields: Vec<ui.TextField> = []
@@ -121,6 +126,8 @@ struct State {
     next_check: i64 = 0
     job_account: str = ""
     job: str = ""
+    recipient_editors:RecipientEditors=RecipientEditors {}
+    calendarDav:CalendarDavSetupState=CalendarDavSetupState {}
     access:CalendarAccessState = CalendarAccessState {}
     group:RefreshGroup = RefreshGroup {}
     job_op: str = ""
@@ -166,7 +173,10 @@ fn persist(mut s: State, old: Mailbox) -> bool needs { std.sys.Fs } {
         refresh(mut s)
         return false
     }
+    let prior=s.rows.clone()
+    let cursor=s.selected
     refresh(mut s)
+    s.selected=surviving_cursor(old,prior,cursor,s.mail,s.rows)
     if focus is .Some(i) && i<old.messages.len() && i<s.mail.messages.len() && s.selected<s.rows.len() {
         if merge_key(old.messages[i])==merge_key(s.mail.messages[i]) && reader_member(s.mail.messages[s.rows[s.selected]],s.mail.messages[i]) {
             s.focused_member=.Some(i)
@@ -193,11 +203,11 @@ fn compose(mut s: State, kind: str) {
     s.refs=""
     s.source = s.account.clone()
     if s.source.is_empty() && !s.accounts.is_empty() { s.source = s.accounts[0].clone() }
-    s.signature=signature_for(s)
+    signature_load(mut s)
     if kind != "Compose" && !s.rows.is_empty() {
         let m = s.mail.messages[reader_index(s)]
         s.source = m.account.clone()
-        s.signature=signature_for(s)
+        signature_load(mut s)
         if m.folder == "Drafts" {
             if !m.sendToken.is_empty() {s.notice="Message is queued for delivery.";return}
             if !s.detached && m.id==s.window_id {s.notice="This draft is open in another window.";return}
@@ -218,6 +228,7 @@ fn compose(mut s: State, kind: str) {
             s.fields[0].set(m.recipient)
             s.fields[1].set(m.subject)
             s.signature=m.signature.clone()
+            s.signature_rich=m.signatureRich.clone()
             s.body_quote=m.bodyQuote.clone()
             s.include_quote=m.includeQuote
             body_set(mut s,editable_body(m))
@@ -240,14 +251,16 @@ fn compose(mut s: State, kind: str) {
         }
     }
     s.notice = ""
+    recipient_chips_load(mut s)
     s.panel = "Compose"
 }
+
 
 fn draft_message(s: State) -> Letter needs { std.sys.Clock } {
     let stamp = std.time.wall_ns()
     Letter { id: if s.draft.is_empty() { "local-${stamp}" } else { s.draft.clone() },
         sender:"Me", fromAddress:s.sender.alias.clone(),replyTo:s.sender.reply.value.trim().clone(), account:s.source.clone(), recipient:s.fields[0].value.clone(),
-        subject:s.fields[1].value.clone(), body:message_text(s),bodyQuote:s.body_quote.clone(),includeQuote:s.include_quote,html:message_html(s),signature:s.signature.clone(),paragraphStyles:s.styles.clone(),
+        subject:s.fields[1].value.clone(), body:message_text(s),bodyQuote:s.body_quote.clone(),includeQuote:s.include_quote,html:message_html(s),signature:s.signature.clone(),signatureRich:s.signature_rich.clone(),paragraphStyles:s.styles.clone(),
         cc:s.fields[3].value.clone(), bcc:s.fields[4].value.clone(),
         draftId:s.provider_draft.clone(), localEdits:true,localFiles:s.picker.files.clone(),inReplyTo:s.parent.clone(),references:s.refs.clone(),date:"Draft", folder:"Drafts", unread:false, thread:s.reply_thread.clone() }
 }
@@ -362,6 +375,10 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
     let changes=Changes {}
     let focused_star=op=="Star" && s.reading && s.checked.is_empty()
     let selection=menu_selection(s)
+    if op=="Spam" && !selection.allSpam && !selection.spam {
+        s.notice="Spam reporting isn’t supported by every selected mailbox."
+        return
+    }
     if focused_star {selection.allStarred=display_flags(s.mail.batch,before.messages[reader_index(s)]).starred}
     let verb=match op {
         "Star" => if selection.allStarred {"unstar"} else {"star"}
@@ -422,6 +439,8 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
     match msg {
+        .Recipient(action) => {cmds=recipient_chips_handle(mut s,move action,move cmds)}
+        .CalendarDavEdit(i,c) => {calendar_dav_setup_edit(mut s,i,c)}
         .CalendarAccess(action) => {
             let opening=action is .Open
             calendar_access(mut s,move action)
@@ -431,7 +450,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if appearance_modes().contains(mode) {
                 s.appearance=mode.clone()
                 s.theme_due=0
-                refresh_appearance(mut s)
+                signature_preview_tick(mut s)
+            refresh_appearance(mut s)
                 save_preferences(mut s)
             }
         }
@@ -452,12 +472,13 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Folder(action) => folder_action(mut s,action)
         .About(action) => about_action(mut s,action)
         .Tick => {
+            signature_preview_tick(mut s)
             refresh_appearance(mut s)
             let now = std.time.wall_ns() / 1000000000
             checkpoint_draft(mut s)
             poll_outbox(mut s,now)
             poll_job(mut s,now)
-            if !s.detached {google_calendar_tick(mut s);calendar_reminder_tick(mut s);google_invite_save_tick(mut s)}
+            if !s.detached {calendar_dav_setup_tick(mut s);google_calendar_tick(mut s);calendar_reminder_tick(mut s);google_invite_save_tick(mut s)}
             flush_open_reads(mut s)
             poll_assistant(mut s)
             poll_event_scan(mut s)
@@ -497,9 +518,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 s.account=if i==0 {""} else {s.accounts[i-1].clone()}
                 remember_account(mut s)
                 if !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
-                s.selected=0
                 s.online=false
-                refresh(mut s)
+                reload_rows(mut s)
             }
         }
         .OnlineSearch => begin_search(mut s)
@@ -512,7 +532,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 else if open_suite(url) {s.panel=""} else {s.notice="Cannot open the web mailbox."}
             }
         }
+        .InlineLink(source,offset) => {review_inline(mut s,source,offset)}
         .Links(idx) => {
+            s.inline_review=false
             if idx<s.mail.messages.len() {
                 s.link_index=0
                 s.link_from=merge_key(s.mail.messages[idx])
@@ -533,9 +555,32 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .ToggleQuote => {s.include_quote= !s.include_quote;s.dirty=true}
         .Format => edit_format(mut s)
         .Style(name) => {if s.range.first!=s.range.last {for i in s.range.first..s.range.last+1 {s.styles[i]=name.clone()}} else {s.styles[s.line]=name.clone()};s.dirty=true;s.panel="Compose"}
-        .SignatureEdit(i,c) => {let _=s.signature_fields[i].apply_change(c)}
+        .SignatureEdit(i,c) => {
+            if i<s.signature_fields.len() && s.panel=="Formatting" {
+                if c.operation is .Paste && (c.text.contains("\n") || c.text.contains("\r")) {
+                    let next=signature_insert(mut s,i,c.selection,c.text)
+                    cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("signature-lines").child("sig-${next}"))
+                } else {let _=s.signature_fields[i].apply_change(c)}
+            }
+        }
+        .SignatureBreak(i) => {
+            if i<s.signature_fields.len() && s.panel=="Formatting" {
+                let sel=s.signature_fields[i].selection
+                let next=signature_insert(mut s,i,sel,"\n")
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("signature-lines").child("sig-${next}"))
+            }
+        }
+        .SignaturePlain => {signature_preview_release(mut s);s.edit_rich=ImportedSignature {};s.signature_note=""}
+        .SignatureImport => {
+            if s.panel=="Formatting" && s.source!="hey" {
+                signature_preview_release(mut s)
+                s.panel="Import signature"
+                visit(mut s,std.sys.Env.var("HOME") ?? "/")
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("location").child("path"))
+            }
+        }
         .SignatureSave => set_signature(mut s)
-        .SignatureSkip => {s.signature="";s.dirty=true;s.panel="Compose"}
+        .SignatureSkip => {s.signature="";s.signature_rich=ImportedSignature {};s.dirty=true;s.panel="Compose"}
         .DefaultMail(action) => {
             if !s.accounts.contains("Demo") {
                 s.panel="Mail defaults"
@@ -596,7 +641,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .Member(delta) => member(mut s,delta)
         .Suggest(delta) => {if !s.suggestions.is_empty() {s.suggestion=std.num.clamp(s.suggestion.to_i64()+delta,0i64,s.suggestions.len().to_i64()-1).to_u64()}}
-        .Complete(i) => complete_recipient(mut s,i)
+        .Complete(i) => {complete_recipient(mut s,i);recipient_chips_after_completion(mut s)}
         .ReadScroll(delta) => {
             if s.panel.is_empty() && !s.searching && !s.rows.is_empty() {
                 let key=ui.key("window").child("base").child("content").child("reader").child("message-${reader_index(s)}")
@@ -713,7 +758,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 if account == s.source { next = "" }
             }
             if next.is_empty() { for account in s.accounts { if can_send(account) { next=account.clone(); break } } }
-            if !next.is_empty() && next!=s.source { s.source=move next; s.sender=SenderChoice {}; s.signature=signature_for(s); s.reply_thread=""; s.parent=""; s.refs=""; s.dirty=true }
+            if !next.is_empty() && next!=s.source { s.source=move next; s.sender=SenderChoice {}; signature_load(mut s); s.reply_thread=""; s.parent=""; s.refs=""; s.dirty=true }
         }
         .HourHeight(d) => {
             s.hour_height=if d==0 {56} else {std.num.clamp(s.hour_height+d,28i64,132i64)}
@@ -765,8 +810,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             s.folder = box.clone()
             clear_query(mut s)
             s.reading = false
-            s.selected = 0
-            refresh(mut s)
+            reload_rows(mut s)
         }
         .Account => {
             s.pages=ServerPages {}
@@ -779,8 +823,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             s.account = move next
             remember_account(mut s)
             if !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
-            s.selected = 0
-            refresh(mut s)
+            reload_rows(mut s)
         }
         .Search => {
             s.reading=false
@@ -793,8 +836,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if s.query.value==old {return move cmds}
             s.online=false
             s.pages=ServerPages {}
-            s.selected = 0
-            refresh(mut s)
+            reload_rows(mut s)
         }
         .OAuthPortEdit(c) => {let _=s.oauth_port.apply_change(c)}
         .Act(op) => {
@@ -835,7 +877,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if s.panel=="Review suggestion" {s.panel="Assistant"}
             else if s.panel=="Assistant" {close_assistant(mut s)}
             else if s.panel=="Google Calendar" {s.panel="Accounts"}
-            else if s.panel=="Disconnect calendar?" {calendar_access(mut s,.Cancel)}
+            else if s.panel=="Disconnect calendar?" || s.panel=="Additional calendars?" {calendar_access(mut s,.Cancel)}
             else if s.panel=="Disconnect mailbox?" {s.panel="Mailbox settings"}
             else if s.panel=="Confirm move" {s.panel=if s.moving.account.starts_with("gmail:") {"Gmail labels"} else {"Move message"}}
             else if s.panel=="Move message" {s.panel="Server actions"}
@@ -846,7 +888,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             else if s.panel=="Calendar settings" || s.panel=="Calendar reminders" {month_option(mut s,"settings-back")}
             else if s.panel=="Image preview" {preview_close(mut s)}
             else if s.panel=="Review unsubscribe" {s.panel="Unsubscribe"}
-            else if s.panel=="Open link?" {s.panel="Links"}
+            else if s.panel=="Open link?" {s.panel=if s.inline_review {""} else {"Links"}}
+            else if s.panel=="Import signature" {s.panel="Formatting"}
             else if s.panel=="Forward files" {s.panel="Compose"}
             else if s.panel=="Contacts" {close_contacts(mut s)}
             else if s.panel=="Confirm RSVP" { s.panel="Event" }
@@ -864,9 +907,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 }
             }
             else if !s.panel.is_empty() { s.panel = "" }
-            else if s.searching {clear_query(mut s);refresh(mut s)}
+            else if s.searching {clear_query(mut s);reload_rows(mut s)}
             else if !s.checked.is_empty() {s.checked=[];s.anchor=.None}
-            else if !s.reading && !s.query.value.is_empty() {clear_query(mut s);refresh(mut s)}
+            else if !s.reading && !s.query.value.is_empty() {clear_query(mut s);reload_rows(mut s)}
             else { s.reading = false; s.notice = "" }
         }
         .Discard => { clear_recovery(mut s); s.panel=""; s.notice="Changes discarded" }
@@ -934,6 +977,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 s.fields[0].set(recipients.to)
                 s.fields[3].set(recipients.cc)
                 s.fields[4].set(recipients.bcc)
+                recipient_chips_load(mut s)
                 s.panel="Confirm"
             } else {s.notice="Enter a To address and check each recipient in To, Cc and Bcc."}
         }

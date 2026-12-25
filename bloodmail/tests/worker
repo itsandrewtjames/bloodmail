@@ -87,16 +87,27 @@ printf 'subject:Project review' >"$dir/job-10.request"
 jq -e '.messages[0].id=="msg-7"' "$dir/job-10.ready"
 cat >"$tmp/run-linux" <<'MOCK'
 #!/bin/bash
+printf '%s\n' "$*" >>"$XDG_DATA_HOME/actions"
 case "$*" in
-    "gmail --account reader@example.test unarchive id"|"jmap action star good") exit 0 ;;
+    "gmail --account reader@example.test unarchive id") exit 0 ;;
+    "jmap action star good") echo '{"applied":true}' ;;
     "graph action star bad") exit 6 ;;
+    "jmap:0123456789abcdef action trash lost") exit 6 ;;
+    "graph:0123456789abcdef action read broken") exit 4 ;;
+    "jmap action archive malformed") echo '{}';;
+    "graph action unarchive invalid") exit 2 ;;
     "graph draft-send g~1"|"jmap draft-send j~2") jq -e '.body=="Reviewed" and (.draftId|not)' ;;
     *) exit 2 ;;
 esac
 MOCK
-echo '{"items":[{"account":"gmail:reader@example.test","id":"id","verb":"unarchive"},{"account":"graph","id":"bad","verb":"star"},{"account":"jmap","id":"good","verb":"star"}]}' >"$dir/job-11.request"
+echo '{"items":[{"account":"gmail:reader@example.test","id":"id","verb":"unarchive"},{"account":"graph","id":"bad","verb":"star"},{"account":"jmap","id":"good","verb":"star"},{"account":"jmap:0123456789abcdef","id":"lost","verb":"trash"},{"account":"graph:0123456789abcdef","id":"broken","verb":"read"},{"account":"jmap","id":"malformed","verb":"archive"},{"account":"graph","id":"invalid","verb":"unarchive"}]}' >"$dir/job-11.request"
 "$tmp/worker" 11 batch graph
-jq -e '.indexes==[0,2]' "$dir/job-11.ready"
+jq -e '.indexes==[0,2] and .uncertain==[1,3,4,5] and .moves==[]' "$dir/job-11.ready"
+[[ $(wc -l <"$XDG_DATA_HOME/actions") == 6 ]]
+[[ $(grep -cx 'graph action star bad' "$XDG_DATA_HOME/actions") == 1 ]]
+[[ $(grep -cx 'jmap:0123456789abcdef action trash lost' "$XDG_DATA_HOME/actions") == 1 ]]
+[[ $(grep -cx 'graph:0123456789abcdef action read broken' "$XDG_DATA_HOME/actions") == 1 ]]
+[[ $(grep -cx 'jmap action archive malformed' "$XDG_DATA_HOME/actions") == 1 ]]
 echo '{"body":"Reviewed","draftId":"g~1"}' >"$dir/job-12.queued"
 "$tmp/worker" 12 queue graph 0
 test -s "$dir/job-12.ready"

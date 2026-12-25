@@ -46,7 +46,11 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:91},plain,.Sidebar)
         for i in 0..10u64 {v.key(.Char {ch:48+i.to_u32()},ui.Mods {opt:true},.Switch(i))}
     }
-    if s.panel=="Attach files" { v.key(.Enter,plain,.Visit(s.picker.path.value.clone())) }
+    if s.panel=="Attach files" || s.panel=="Import signature" { v.key(.Enter,plain,.Visit(s.picker.path.value.clone())) }
+    if s.panel=="Formatting" {
+        v.key(.Char {ch:111},ui.Mods {cmd:true},.SignatureImport)
+        v.key(.Char {ch:115},ui.Mods {cmd:true},.SignatureSave)
+    }
     if s.panel=="Save draft?" {
         v.key(.Tab,plain,.DraftChoice((s.draft_choice+1)%3))
         v.key(.Tab,ui.Mods {shift:true},.DraftChoice((s.draft_choice+2)%3))
@@ -62,11 +66,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:115},ui.Mods {opt:true},.SenderAction(.Show))
         v.key(.Char {ch:102},ui.Mods {opt:true},.Format)
         if !s.detached {v.key(.Char {ch:100},ui.Mods {opt:true},.DetachWindow)}
-        if !s.suggestions.is_empty() {
-            v.key(.Enter,plain,.Complete(s.suggestion))
-            v.key(.Down,plain,.Suggest(1))
-            v.key(.Up,plain,.Suggest(-1))
-        } else {v.key(.Enter,plain,.Line(0))}
+        v.key(.Enter,plain,.Line(0))
         v.key(.Enter,ui.Mods {shift:true},.Line(0))
         v.key(.Char {ch:106},ui.Mods {cmd:true},.Line(-2))
         v.key(.Up,ui.Mods {opt:true},.Line(-1))
@@ -129,7 +129,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:111},plain,.Act("Connect Outlook"))
     }
     if s.panel=="Google Calendar" {v.key(.Enter,ui.Mods {cmd:true},.CalendarAccess(.SignIn))}
-    if s.panel=="Disconnect calendar?" {v.key(.Enter,ui.Mods {cmd:true},.CalendarAccess(.Confirm))}
+    if s.panel=="Disconnect calendar?" || s.panel=="Additional calendars?" {v.key(.Enter,ui.Mods {cmd:true},.CalendarAccess(.Confirm))}
     if s.panel=="Notification settings" {v.key(.Space,plain,.Act("Toggle notifications"))}
     if s.panel=="Connect IMAP" && !s.setup.disconnect {v.key(.Char {ch:115},ui.Mods {opt:true},.ProfileAction("suggest"))}
     if (s.panel=="Connect IMAP" || s.panel=="Connect JMAP") && !s.setup.disconnect {v.key(.Enter,ui.Mods {cmd:true},.ProfileAction("setup"))}
@@ -444,7 +444,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                             v.button_box("show-large","Show formatting anyway",.Hug,.Hug,btn,.ExpandBody(merge_key(item)))
                         }
                         if !item.html.is_empty() && s.body_mode!="Plain text" && !deferred {
-                            formatted_body_width_direction(mut v,item.html,p,s.zoom,reader_width,s.body_mode=="Original",s.direction)
+                            formatted_body_width_direction(mut v,item.html,p,s.zoom,reader_width,s.body_mode=="Original",s.direction,merge_key(item))
                         } else {
                             let plain=reader_plain_text(item.body)
                             let lines=plain.lines()
@@ -488,7 +488,9 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
     let bg = v.style(ui.Style {bg:.Some(p.surface),border:.Some(p.border),border_w:1.0,radius:14.0,pad:ui.Insets.all(inset),blocks_input:true})
     let calendar=s.panel=="Month"
     let width=if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {940.0f32} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
-    let height=if s.panel=="Message actions" {if s.checked.len()>1 {320.0f32} else {480.0f32}} else if s.panel=="Image preview" || s.panel=="Remote images" {760.0f32} else if calendar && s.month.mode=="month" {740.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {155.0f32} else {530.0f32}
+    let height=if s.panel=="Open link?" {
+        if s.url.len()>250 {440.0f32} else if s.url.starts_with("mailto:") {338.0f32} else if v.width()<520.0 {320.0f32} else {248.0f32}
+    } else if s.panel=="Message actions" {if s.checked.len()>1 {320.0f32} else {480.0f32}} else if s.panel=="Image preview" || s.panel=="Remote images" {760.0f32} else if calendar && s.month.mode=="month" {740.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {155.0f32} else {530.0f32}
     let pad = if s.detached && s.panel=="Compose" {ui.Insets.all(0.0)} else {ui.Insets.xy(panel_margin(v.width(),width),panel_margin(v.height(),height))}
     v.stack("shade",ui.Box {w:.Fill,h:.Fill,style:overlay}) { mut v =>
         v.describe_dialog()
@@ -511,10 +513,8 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         }
                     }
                     else { v.text_box("sender",if can_send(s.source) {"From    ${account_title(s,s.source)}"} else {"Offline draft"},.Fill,.Hug,hint) }
-                    let titles=["To","Subject","Message","Cc","Bcc"]
-                    for i in [0u64,1u64] {
-                        v.text_field("field-${i}",titles[i],s.fields[i],ui.FieldSpec {style:field},{ move change => Msg.Edit(i,move change) })
-                    }
+                    recipient_chips_view(s,mut v,0,field,btn,hint)
+                    v.text_field("field-1","Subject",s.fields[1],ui.FieldSpec {style:field},{move change => Msg.Edit(1,move change)})
                     if !s.suggestions.is_empty() {
                         v.scroll("suggestions",ui.Box {w:.Fill,h:.Fixed {pt:66.0},gap:2.0}) {mut v =>
                             for i in 0..s.suggestions.len() {
@@ -543,10 +543,11 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     if !s.body_quote.is_empty() {
                         v.button_box("quote",if s.include_quote {"Original included   ·   Remove"} else {"Include original message"},.Fill,.Hug,field,.ToggleQuote)
                     }
-                    if !s.signature.is_empty() {v.text_box("signature",clipped(s.signature.replace("\n"," · "),55),.Fill,.Hug,hint)}
-                    v.row("copies",ui.Box {w:.Fill,gap:8.0}) {mut v =>
-                        for i in [3u64,4u64] {v.text_field("field-${i}",titles[i],s.fields[i],ui.FieldSpec {style:field},{move c => Msg.Edit(i,move c)})}
+                    if !s.signature.is_empty() || !s.signature_rich.html.is_empty() {
+                        let label=if s.signature.is_empty() {"Image signature"} else {clipped(s.signature.replace("\n"," · "),55)}
+                        v.text_box("signature",label,.Fill,.Hug,hint)
                     }
+                    for i in [3u64,4u64] {recipient_chips_view(s,mut v,i,field,btn,hint)}
                     if !s.forward_files.identity.is_empty() {
                         v.button_box("forward-files","Load original attachments…",.Fill,.Hug,btn,.ForwardFiles(.Open))
                     }
@@ -569,7 +570,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     }
                 } else if s.panel=="Sender" {senders_view(s,mut v,field,btn,primary,hint)
                 } else if s.panel=="Formatting" {format_view(s,mut v,field,btn,primary,hint)
-                } else if s.panel=="Attach files" {
+                } else if s.panel=="Attach files" || s.panel=="Import signature" {
                     picker_view(s,mut v,btn,field,hint)
                 } else if s.panel=="New Gmail label" {new_label_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Gmail labels" {labels_view(s,mut v,hint,field)
@@ -710,10 +711,12 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         if !s.rows.is_empty() {v.button_box("mark-loaded","Mark these read",.Fill,.Hug,field,.Act("Mark these read"))}
                         let names = ["Compose","Reply","Reply all","Forward","Archive","Star","Trash","Read","Unread","Snooze","Spam","Inbox","Undo","Assistant","Server actions"]
                         let hints = ["C","R","A","F","E","S","D","Shift I","Shift U","1h","","","Z","","M"]
+                        let chosen=menu_selection(s)
                         for i in 0..names.len() {
+                            if names[i]=="Spam" && (chosen.count==0 || (!chosen.allSpam && !chosen.spam)) {continue}
                             if !s.rows.is_empty() && s.mail.messages[s.rows[s.selected]].account=="hey" && (names[i]=="Star" || names[i]=="Archive") {continue}
                             let action=if names[i]=="Spam" {
-                                if !s.rows.is_empty() && s.mail.messages[s.rows[s.selected]].folder=="Spam" {"Move to Inbox"} else {"Move to Spam"}
+                                if chosen.allSpam {"Move to Inbox"} else {"Move to Spam"}
                             } else {names[i].clone()}
                             v.button_box("action-${i}","${action}     ${hints[i]}",.Fill,.Hug,field,.Act(names[i].clone()))
                         }

@@ -220,9 +220,9 @@ fn invite_lookup_match(page: Page, invite: InviteImport) -> Option<Event> {
     found
 }
 
-fn invite_instance(store: Store, master: Event, invite: InviteImport) -> Option<Event> needs {std.sys.Process} {
+fn invite_instance(store: Store, master: Event, invite: InviteImport, base:str) -> Option<Event> needs {std.sys.Process} {
     if !safe_id(master.id) || invite.scope!="occurrence" {return .None}
-    let url="https://www.googleapis.com/calendar/v3/calendars/primary/events/${escape(master.id)}/instances?showDeleted=true&maxResults=2500&originalStart=${escape(invite.originalStart)}"
+    let url="${base}/${escape(master.id)}/instances?showDeleted=true&maxResults=2500&originalStart=${escape(invite.originalStart)}"
     let .Some(raw)=http_ok("GET",url,store.access_token,"",false,"") else {return .None}
     let page=try {std.json.decode<Page>(raw)?} catch { _ => return .None }
     if !page.nextPageToken.is_empty() {return .None}
@@ -248,11 +248,11 @@ fn invite_owned(event: Event, invite: InviteImport) -> bool {
         !event.extendedProperties.private.bloodmailSequence.is_empty()
 }
 
-fn import_invitation(store: Store, invite: InviteImport) -> JobResult needs {std.sys.Process} {
+fn import_invitation(store: Store, invite: InviteImport, calendar:str="") -> JobResult needs {std.sys.Process} {
     if !invite_valid(invite) || !safe_email(store.email) || lower(store.email)==lower(invite.organizer) {
         return JobResult {error:"Invalid invitation or destination."}
     }
-    let base="https://www.googleapis.com/calendar/v3/calendars/primary/events"
+    let .Some(base)=calendar_base(calendar) else {return JobResult {error:"Invalid destination calendar."}}
     let url="${base}?iCalUID=${escape(invite.uid)}&showHiddenInvitations=true&showDeleted=false&maxResults=2500"
     let .Some(raw)=http_ok("GET",url,store.access_token,"",false,"") else {
         return JobResult {error:"Cannot check the destination calendar. No changes were made."}
@@ -285,7 +285,7 @@ fn import_invitation(store: Store, invite: InviteImport) -> JobResult needs {std
             return JobResult {error:"Save the invitation series before saving an occurrence."}
         }
         if master.visibility!="private" {return JobResult {error:"The invitation series is no longer private. No changes were made."}}
-        let .Some(instance)=invite_instance(store,master,invite) else {
+        let .Some(instance)=invite_instance(store,master,invite,base) else {
             return JobResult {error:"The exact calendar occurrence could not be identified. No changes were made."}
         }
         let sequence=instance.extendedProperties.private.bloodmailSequence

@@ -179,7 +179,7 @@ fn encoded_body(body: str) -> str {
     encoded_binary(std.bytes.of_str(normal))
 }
 
-fn compose_body(outgoing: Outgoing, boundary: str) -> str {
+fn compose_body(outgoing: Outgoing, boundary: str, images: Vec<InlinePart>) -> str {
     let body = ""
     let calendar = outgoing.calendar
     if !outgoing.htmlBody.is_empty() || calendar.is_some() {
@@ -190,8 +190,19 @@ fn compose_body(outgoing: Outgoing, boundary: str) -> str {
     body.push(encoded_body(outgoing.body))
     if outgoing.body.is_empty() { body.push("\r\n") }
     if !outgoing.htmlBody.is_empty() {
-        body.push("--${boundary}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+        body.push("--${boundary}\r\n")
+        let related = "${boundary}_related"
+        if !images.is_empty() {
+            body.push("Content-Type: multipart/related; boundary=\"${related}\"\r\n\r\n--${related}\r\n")
+        }
+        body.push("Content-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
         body.push(encoded_body(outgoing.htmlBody))
+        if outgoing.htmlBody.is_empty() { body.push("\r\n") }
+        for image in images {
+            body.push("--${related}\r\nContent-Type: ${image.mime}\r\nContent-ID: <${image.cid}>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+            body.push(encoded_binary(image.bytes))
+        }
+        if !outgoing.inlineImages.is_empty() { body.push("--${related}--\r\n") }
     }
     if calendar is .Some(part) {
         body.push("--${boundary}\r\nContent-Type: text/calendar; charset=UTF-8; method=REPLY\r\nContent-Transfer-Encoding: base64\r\n\r\n")
@@ -203,6 +214,8 @@ fn compose_body(outgoing: Outgoing, boundary: str) -> str {
 
 fn compose(outgoing: Outgoing, sender: str, to: Vec<str>, cc: Vec<str>, files: Vec<OutgoingFile>) -> Option<str>
     needs { std.sys.Clock, std.sys.Random } {
+    let .Some(images) = inline_parts(outgoing.inlineImages.clone(), outgoing.htmlBody.clone()) else { return .None }
+    if outgoing.calendar.is_some() && !images.is_empty() { return .None }
     let random = try { std.rand.below(1000000000)? } catch { _ => return .None }
     let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
     let date = std.time.format_civil(std.time.utc(stamp), "%a, %d %b %Y %H:%M:%S +0000")
@@ -218,12 +231,12 @@ fn compose(outgoing: Outgoing, sender: str, to: Vec<str>, cc: Vec<str>, files: V
     message.push("MIME-Version: 1.0\r\n")
     let alternative = "=_bloodmail_alt_${stamp.ns}_${random}"
     if files.is_empty() {
-        message.push(compose_body(outgoing, alternative))
+        message.push(compose_body(outgoing, alternative, images))
     } else {
         let boundary = "=_bloodmail_${stamp.ns}_${random}"
         message.push("Content-Type: multipart/mixed; boundary=\"${boundary}\"\r\n\r\n")
         message.push("--${boundary}\r\n")
-        message.push(compose_body(outgoing, alternative))
+        message.push(compose_body(outgoing, alternative, images))
         for file in files {
             message.push("--${boundary}\r\nContent-Type: ${file_content_type(file.name)}\r\n")
             message.push("Content-Disposition: attachment; ${filename_parameters(file.name)}\r\n")

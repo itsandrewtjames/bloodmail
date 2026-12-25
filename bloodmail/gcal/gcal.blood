@@ -9,7 +9,8 @@ struct Client { client_id: str, client_secret: str }
 @derive(std.Json)
 struct Store {
     client_id: str = "", client_secret: str = "", access_token: str = "",
-    refresh_token: str = "", expires_at: i64 = 0, email: str = "", keyring: bool = false, disabled: bool = false
+    refresh_token: str = "", expires_at: i64 = 0, email: str = "", keyring: bool = false, disabled: bool = false,
+    calendar_list: bool = false
 }
 
 @derive(std.Json)
@@ -358,7 +359,8 @@ fn safe_email(s: str) -> bool {
 struct HttpResult {status:i64,body:str}
 
 fn http(method: str, url: str, bearer: str, body: str, form: bool, etag: str) -> Option<HttpResult> needs {std.sys.Process} {
-    if !(url.starts_with("https://www.googleapis.com/calendar/v3/calendars/primary/events") ||
+    if !(url.starts_with("https://www.googleapis.com/calendar/v3/calendars/") ||
+        url.starts_with("https://www.googleapis.com/calendar/v3/users/me/calendarList?") ||
         url=="https://openidconnect.googleapis.com/v1/userinfo" ||
         url=="https://oauth2.googleapis.com/token" || url=="https://oauth2.googleapis.com/revoke") {return .None}
     if (!bearer.is_empty() && !safe_token(bearer)) || body.starts_with("@") {return .None}
@@ -405,7 +407,7 @@ fn scope_has(scopes: str, scope: str) -> bool {
     false
 }
 
-fn authorize(store: Store, expected: str) -> Option<Store> needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
+fn authorize(store: Store, expected: str, discovery:bool=false) -> Option<Store> needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
     if !safe_email(expected) || !safe_token(store.client_id) || !safe_token(store.client_secret) {return .None}
     let a=try {std.rand.below(10000000000000000000u64)?} catch { _ => return .None }
     let b=try {std.rand.below(10000000000000000000u64)?} catch { _ => return .None }
@@ -421,6 +423,7 @@ fn authorize(store: Store, expected: str) -> Option<Store> needs { MailSocket, s
         defer MailSocket.close(listener.fd)
         redirect="http://127.0.0.1:${listener.port}/"
         let scope="openid email https://www.googleapis.com/auth/calendar.events"
+        if discovery {scope.push(" https://www.googleapis.com/auth/calendar.calendarlist.readonly")}
         let url="https://accounts.google.com/o/oauth2/v2/auth?client_id=${escape(store.client_id)}&redirect_uri=${escape(redirect)}&response_type=code&scope=${escape(scope)}&access_type=offline&prompt=consent&state=${state}&code_challenge=${challenge}&code_challenge_method=S256&login_hint=${escape(expected)}"
         std.sys.Stdio.eprintln("Open this URL to connect Google Calendar.\n${url}")
         let cmd=std.sys.command("xdg-open")
@@ -435,11 +438,12 @@ fn authorize(store: Store, expected: str) -> Option<Store> needs { MailSocket, s
     let .Some(token)=token_request(body) else {return .None}
     let .Some(refresh)=token.refresh_token else {return .None}
     if !safe_token(token.access_token) || !safe_token(refresh) || token.expires_in<=0 || token.expires_in>86400 ||
-        !scope_has(token.scope,"https://www.googleapis.com/auth/calendar.events") {return .None}
+        !scope_has(token.scope,"https://www.googleapis.com/auth/calendar.events") ||
+        (discovery && !scope_has(token.scope,"https://www.googleapis.com/auth/calendar.calendarlist.readonly")) {return .None}
     let .Some(raw)=http_ok("GET","https://openidconnect.googleapis.com/v1/userinfo",token.access_token,"",false,"") else {return .None}
     let profile=try {std.json.decode<Profile>(raw)?} catch { _ => return .None }
     if !profile.email_verified || !safe_email(profile.email) || lower(profile.email)!=lower(expected) {return .None}
-    .Some(Store {access_token:token.access_token,refresh_token:refresh,expires_at:now()+token.expires_in,email:lower(profile.email),..store.clone()})
+    .Some(Store {access_token:token.access_token,refresh_token:refresh,expires_at:now()+token.expires_in,email:lower(profile.email),calendar_list:discovery,..store.clone()})
 }
 
 fn active_store(dir: str, email: str) -> Option<Store> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
@@ -459,7 +463,7 @@ fn active_store(dir: str, email: str) -> Option<Store> needs {std.sys.Fs,std.sys
 }
 
 @derive(std.Json)
-struct Accounts {accounts:Vec<str>=[]}
+struct Accounts {accounts:Vec<str>=[],discovery:Vec<str>=[]}
 
 fn accounts(dir: str) -> Accounts needs {std.sys.Fs} {
     let out=Accounts {}
@@ -469,7 +473,10 @@ fn accounts(dir: str) -> Accounts needs {std.sys.Fs} {
         if name.starts_with("account-") && name.ends_with(".json") && name.len()>13 {
             let email=name[8..name.len()-5]
             if safe_email(email) && read_store(dir,account_path(dir,email)) is .Some(disk) &&
-                !disk.disabled && lower(disk.email)==lower(email) {out.accounts.push(email.clone())}
+                !disk.disabled && lower(disk.email)==lower(email) {
+                out.accounts.push(email.clone())
+                if disk.calendar_list {out.discovery.push(email.clone())}
+            }
         }
     }
     out
@@ -542,6 +549,75 @@ struct Event {
 
 @derive(std.Json)
 struct Page {items:Vec<Event>=[],nextPageToken:str="",defaultReminders:Vec<PopupReminder>=[]}
+
+@derive(std.Json)
+struct RemoteCalendar {
+    id:str="",summary:str="",accessRole:str="",primary:bool=false,deleted:bool=false,hidden:bool=false,selected:bool=true
+}
+
+@derive(std.Json)
+struct CalendarListPage {items:Vec<RemoteCalendar>=[],nextPageToken:str=""}
+
+@derive(std.Json)
+struct CalendarSourceInfo {account:str,id:str,name:str,writable:bool,primary:bool,selected:bool=true}
+
+@derive(std.Json)
+struct CalendarSourceCache {sources:Vec<CalendarSourceInfo>=[]}
+
+fn safe_calendar_id(id: str) -> bool {
+    if id.is_empty() || id.len()>512 || id=="." || id==".." {return false}
+    for i in 0..id.len() {
+        let c=id.byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) ||
+            c==45 || c==46 || c==64 || c==95 || c==43) {return false}
+    }
+    true
+}
+
+fn calendar_base(id: str) -> Option<str> {
+    let value=if id.is_empty() {"primary"} else {id.clone()}
+    if !safe_calendar_id(value) {return .None}
+    .Some("https://www.googleapis.com/calendar/v3/calendars/${escape(value)}/events")
+}
+
+fn calendar_sources(store: Store) -> Option<Vec<CalendarSourceInfo>> needs {std.sys.Process} {
+    let out=Vec.new<CalendarSourceInfo>()
+    if !store.calendar_list {
+        out.push(CalendarSourceInfo {account:store.email.clone(),id:"primary",name:store.email.clone(),writable:true,primary:true})
+        return .Some(out)
+    }
+    let seen=Set.new<str>()
+    let token=""
+    for _ in 0..20 {
+        let url="https://www.googleapis.com/calendar/v3/users/me/calendarList?showHidden=true&showDeleted=false&maxResults=250"
+        if !token.is_empty() {url.push("&pageToken=${escape(token)}")}
+        let .Some(raw)=http_ok("GET",url,store.access_token,"",false,"") else {return .None}
+        let page=try {std.json.decode<CalendarListPage>(raw)?} catch { _ => return .None }
+        for item in page.items {
+            if item.deleted || item.accessRole=="freeBusyReader" {continue}
+            if !safe_calendar_id(item.id) || (item.accessRole!="owner" && item.accessRole!="writer" && item.accessRole!="reader") ||
+                !seen.insert(item.id.clone()) {return .None}
+            let id=if item.primary {"primary"} else {item.id.clone()}
+            out.push(CalendarSourceInfo {account:store.email.clone(),id,name:if item.summary.is_empty() {item.id.clone()} else {item.summary.clone()},
+                writable:item.accessRole=="owner" || item.accessRole=="writer",primary:item.primary,selected:item.selected && !item.hidden})
+            if out.len()>2500 {return .None}
+        }
+        if page.nextPageToken.is_empty() {return .Some(out)}
+        if page.nextPageToken==token {return .None}
+        token=page.nextPageToken.clone()
+    }
+    .None
+}
+
+fn writable_calendar(store: Store, id: str) -> Option<CalendarSourceInfo> needs {std.sys.Process} {
+    if id.is_empty() || id=="primary" {
+        return .Some(CalendarSourceInfo {account:store.email.clone(),id:"primary",name:store.email.clone(),writable:true,primary:true})
+    }
+    if !store.calendar_list || !safe_calendar_id(id) {return .None}
+    let .Some(sources)=calendar_sources(store) else {return .None}
+    for source in sources {if !source.primary && source.id==id && source.writable {return .Some(source.clone())}}
+    .None
+}
 
 @derive(std.Json)
 struct CalendarGuest {
@@ -719,22 +795,35 @@ fn event_row(e: Event, email: str) -> Option<CalendarRow> {
         endMs:if all {.None} else {stamp(e.end.dateTime)},reminderMode,reminderMinutes})
 }
 
-fn get_event(store: Store, id: str) -> Option<Event> needs {std.sys.Process} {
+fn calendar_row(e: Event, source: CalendarSourceInfo) -> Option<CalendarRow> {
+    let .Some(row)=event_row(e,source.account) else {return .None}
+    if source.primary {return .Some(row)}
+    row.sourceId="gcal:${escape(lower(source.account))}:${escape(e.id)}:${escape(e.etag)}:${escape(source.id)}"
+    row.calendar="${source.name} · ${source.account}"
+    if !source.writable {
+        row.canEdit=false;row.canReply=false;row.canManageGuests=false;row.canDelete=false
+    }
+    .Some(row)
+}
+
+fn get_event(store: Store, id: str, calendar: str="") -> Option<Event> needs {std.sys.Process} {
     if !safe_id(id) {return .None}
-    let .Some(raw)=http_ok("GET","https://www.googleapis.com/calendar/v3/calendars/primary/events/${escape(id)}",store.access_token,"",false,"") else {return .None}
+    let .Some(base)=calendar_base(calendar) else {return .None}
+    let .Some(raw)=http_ok("GET","${base}/${escape(id)}",store.access_token,"",false,"") else {return .None}
     let e=try {std.json.decode<Event>(raw)?} catch { _ => return .None }
     if e.id!=id {return .None}
     .Some(e)
 }
 
-fn list_events(store: Store, first: str, last: str) -> Option<Vec<CalendarRow>> needs {std.sys.Process} {
+fn list_events(store: Store, first: str, last: str, source: CalendarSourceInfo) -> Option<Vec<CalendarRow>> needs {std.sys.Process} {
     let a=try {std.time.parse_date(first)?} catch { _ => return .None }
     let b=try {std.time.parse_date(last)?} catch { _ => return .None }
     let span=std.time.days_from_civil(b)-std.time.days_from_civil(a)
     if span<0 || span>366 {return .None}
     let min=std.time.format_date(std.time.add_days(a,-1))
     let max=std.time.format_date(std.time.add_days(b,2))
-    let base="https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&showDeleted=false&maxResults=2500&timeMin=${escape("${min}T00:00:00Z")}&timeMax=${escape("${max}T00:00:00Z")}"
+    let .Some(endpoint)=calendar_base(source.id) else {return .None}
+    let base="${endpoint}?singleEvents=true&showDeleted=false&maxResults=2500&timeMin=${escape("${min}T00:00:00Z")}&timeMax=${escape("${max}T00:00:00Z")}"
     let rows=Vec.new<CalendarRow>()
     let token=""
     for _ in 0..20 {
@@ -743,7 +832,7 @@ fn list_events(store: Store, first: str, last: str) -> Option<Vec<CalendarRow>> 
         let .Some(raw)=http_ok("GET",url,store.access_token,"",false,"") else {return .None}
         let page=try {std.json.decode<Page>(raw)?} catch { _ => return .None }
         for e in page.items {
-            let .Some(row)=event_row(e,store.email) else {continue}
+            let .Some(row)=calendar_row(e,source) else {continue}
             row.reminderLeads=reminder_leads(e,page.defaultReminders,store.email)
             let end=if row.endDate.is_empty() {row.date.clone()} else {row.endDate.clone()}
             if row.date<=last && end>=first {rows.push(row)}
@@ -770,6 +859,7 @@ struct ReminderSetting {mode:str,minutes:i64=0}
 @derive(std.Json)
 struct Job {
     operation:str, account:str="", eventId:str="", etag:str="", uid:str="", organizer:str="",
+    calendarId:str="",
     guests:Vec<str>=[], notify:Option<bool>=.None, answer:str="", from:str="", to:str="",
     details:Option<EventDetails>=.None,updateGuests:bool=true,recurrence:Option<Recurrence>=.None,
     reminder:Option<ReminderSetting>=.None,invitation:Option<InviteImport>=.None
@@ -794,7 +884,7 @@ struct ReminderRecord {
 struct ReminderLedger {records:Vec<ReminderRecord>=[]}
 
 @derive(std.Json)
-struct ReminderCache {fetched:i64=0,from:str="",to:str="",accounts:Vec<str>=[],rows:Vec<CalendarRow>=[],complete:bool=true}
+struct ReminderCache {fetched:i64=0,from:str="",to:str="",accounts:Vec<str>=[],discovery:Vec<str>=[],rows:Vec<CalendarRow>=[],complete:bool=true}
 
 fn guest_json(g: Guest) -> str {
     let body="{\"email\":${std.json.encode(g.email)},\"optional\":${g.optional},\"resource\":${g.resource},\"additionalGuests\":${g.additionalGuests}"
@@ -1060,12 +1150,13 @@ fn create_payload(job: Job) -> Option<str> needs {std.sys.Process,std.sys.Env,st
     .Some("{${std.text.join(fields,",")}}")
 }
 
-fn create_event(store: Store, job: Job) -> JobResult needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
+fn create_event(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
     let .Some(notify)=job.notify else {return JobResult {error:"Choose whether to notify guests."}}
     let .Some(body)=create_payload(job) else {
         return JobResult {error:"Check event details and guests. Ambiguous local times cannot be used."}
     }
-    let url="https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=${if notify {"all"} else {"none"}}"
+    let .Some(base)=calendar_base(source.id) else {return JobResult {error:"Invalid calendar."}}
+    let url="${base}?sendUpdates=${if notify {"all"} else {"none"}}"
     let .Some(result)=http("POST",url,store.access_token,body,false,"") else {
         return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}
     }
@@ -1098,11 +1189,12 @@ fn create_event(store: Store, job: Job) -> JobResult needs {std.sys.Process,std.
     JobResult {ok:true}
 }
 
-fn mutation(store: Store, job: Job) -> JobResult needs {std.sys.Process} {
+fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult needs {std.sys.Process} {
     if !safe_id(job.eventId) || !safe_etag(job.etag) || !safe_uid(job.uid) || !safe_email(job.organizer) {
         return JobResult {error:"Invalid event identity."}
     }
-    let .Some(e)=get_event(store,job.eventId) else {return JobResult {error:"Event unavailable. Refresh the calendar."}}
+    let .Some(base)=calendar_base(source.id) else {return JobResult {error:"Invalid calendar."}}
+    let .Some(e)=get_event(store,job.eventId,source.id) else {return JobResult {error:"Event unavailable. Refresh the calendar."}}
     if e.etag!=job.etag || e.iCalUID!=job.uid || lower(e.organizer.email)!=lower(job.organizer) {
         return JobResult {error:"Event changed. Refresh before editing."}
     }
@@ -1110,10 +1202,10 @@ fn mutation(store: Store, job: Job) -> JobResult needs {std.sys.Process} {
         if !can_delete(e) || e.recurringEventId.is_empty() || !safe_id(e.recurringEventId) {
             return JobResult {error:"The series is unavailable."}
         }
-        let .Some(master)=get_event(store,e.recurringEventId) else {return JobResult {error:"The series is unavailable."}}
+        let .Some(master)=get_event(store,e.recurringEventId,source.id) else {return JobResult {error:"The series is unavailable."}}
         if master.iCalUID!=e.iCalUID || lower(master.organizer.email)!=lower(e.organizer.email) ||
             master.recurrence.is_empty() || !can_delete(master) {return JobResult {error:"The series identity changed."}}
-        let .Some(row)=event_row(master,store.email) else {return JobResult {error:"The series is unavailable."}}
+        let .Some(row)=calendar_row(master,source) else {return JobResult {error:"The series is unavailable."}}
         return JobResult {ok:true,rows:[row]}
     }
     if job.operation=="delete" {
@@ -1122,7 +1214,7 @@ fn mutation(store: Store, job: Job) -> JobResult needs {std.sys.Process} {
         if !notify && !(e.organizer.r#self || lower(e.organizer.email)==lower(store.email)) {
             return JobResult {error:"Only the organizer can suppress cancellation notices."}
         }
-        let url="https://www.googleapis.com/calendar/v3/calendars/primary/events/${escape(job.eventId)}?sendUpdates=${if notify {"all"} else {"none"}}"
+        let url="${base}/${escape(job.eventId)}?sendUpdates=${if notify {"all"} else {"none"}}"
         let .Some(result)=http("DELETE",url,store.access_token,"",false,job.etag) else {
             return JobResult {error:"Deletion unconfirmed. Check the calendar before retrying."}
         }
@@ -1162,7 +1254,7 @@ fn mutation(store: Store, job: Job) -> JobResult needs {std.sys.Process} {
         body="{\"attendeesOmitted\":true,\"attendees\":[{\"email\":${std.json.encode(guest.email)},\"responseStatus\":${std.json.encode(response)}}]}"
         notify=true
     } else {return JobResult {error:"Unsupported operation."}}
-    let url="https://www.googleapis.com/calendar/v3/calendars/primary/events/${escape(job.eventId)}?sendUpdates=${if notify {"all"} else {"none"}}"
+    let url="${base}/${escape(job.eventId)}?sendUpdates=${if notify {"all"} else {"none"}}"
     let .Some(result)=http("PATCH",url,store.access_token,body,false,job.etag) else {
         return JobResult {error:"Change unconfirmed. Refresh before trying again."}
     }
@@ -1187,7 +1279,7 @@ fn mutation(store: Store, job: Job) -> JobResult needs {std.sys.Process} {
             }
         }
         if job.details is .Some(details) {
-            let .Some(row)=event_row(saved,store.email) else {return JobResult {error:"Change unconfirmed. Refresh before trying again."}}
+            let .Some(row)=calendar_row(saved,source) else {return JobResult {error:"Change unconfirmed. Refresh before trying again."}}
             if row.title!=details.title || row.date!=details.date || row.time!=details.time ||
                 row.endTime!=details.endTime || row.endDate!=details.endDate ||
                 row.location!=details.location || row.description!=details.description {
@@ -1247,11 +1339,12 @@ fn same_accounts(a: Vec<str>, b: Vec<str>) -> bool {
 
 fn reminder_cache(dir: str, first: str, last: str, linked: Vec<str>) -> Option<ReminderCache> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
     let .Some(path)=app_path("google-reminder-events.json") else {return .None}
+    let discovery=accounts(dir).discovery
     if read_private_text(path,16777216) is .Some(raw) {
         let parsed:Option<ReminderCache>=try {.Some(std.json.decode<ReminderCache>(raw)?)} catch { _ => .None }
         if parsed is .Some(cache) {
             if cache.from==first && cache.to==last && cache.fetched<=now() && now()-cache.fetched<300 &&
-                same_accounts(cache.accounts,linked) {return .Some(cache)}
+                same_accounts(cache.accounts,linked) && same_accounts(cache.discovery,discovery) {return .Some(cache)}
         }
     }
     let rows=Vec.new<CalendarRow>()
@@ -1264,7 +1357,14 @@ fn reminder_cache(dir: str, first: str, last: str, linked: Vec<str>) -> Option<R
             std.sys.Fs.close_quiet(move fd)
         }
         let .Some(access)=store else {continue}
-        let .Some(items)=list_events(access,first,last) else {continue}
+        let .Some(sources)=calendar_sources(access) else {continue}
+        let items=Vec.new<CalendarRow>()
+        let complete=true
+        for source in sources {
+            let .Some(page)=list_events(access,first,last,source) else {complete=false;break}
+            for row in page {items.push(row.clone())}
+        }
+        if !complete {continue}
         completed+=1
         for borrowed in items {
             let item=borrowed.clone()
@@ -1290,7 +1390,7 @@ fn reminder_cache(dir: str, first: str, last: str, linked: Vec<str>) -> Option<R
         }
     }
     if completed==0 {return .None}
-    let cache=ReminderCache {fetched:now(),from:first.clone(),to:last.clone(),accounts:linked.clone(),rows,complete:completed==linked.len()}
+    let cache=ReminderCache {fetched:now(),from:first.clone(),to:last.clone(),accounts:linked.clone(),discovery,rows,complete:completed==linked.len()}
     if !cache.complete {return .Some(cache)}
     let raw=std.json.encode(cache)
     if raw.len()>16777216 || !write_private_json(path,raw) {return .None}
@@ -1339,10 +1439,11 @@ fn reminder_dispatch(cache: ReminderCache, prefs: ReminderPreferences, millis: i
     let sent=0u64
     for row in cache.rows {
         let parts=row.sourceId.split(":")
-        if parts.len()!=4 || parts[0]!="gcal" {continue}
+        if (parts.len()!=4 && parts.len()!=5) || parts[0]!="gcal" {continue}
         let .Some(id)=unescape(parts[1]) else {continue}
         if !safe_email(id) || !cache.accounts.contains(lower(id)) {continue}
-        if prefs.reminderDisabled.contains("gcal:${lower(id)}") {continue}
+        let source=if parts.len()==5 {"gcal:${lower(id)}:${parts[4]}"} else {"gcal:${lower(id)}"}
+        if prefs.reminderDisabled.contains(source) {continue}
         let .Some(start)=row.startMs else {continue}
         let .Some(end)=row.endMs else {continue}
         if end<=millis || end<=start {continue}
@@ -1389,7 +1490,8 @@ fn remind(dir: str) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock
     if !prefs.reminders {return JobResult {ok:true}}
     let setting=std.sys.Env.var("BLOODMAIL_NOTIFICATIONS") ?? ""
     if setting=="0" || setting=="false" || setting=="off" {return JobResult {ok:true}}
-    let linked=accounts(dir).accounts
+    let status=accounts(dir)
+    let linked=status.accounts
     if linked.is_empty() {return JobResult {ok:true}}
     let stamp=std.time.Timestamp {ns:std.time.wall_ns()}
     let today=try {std.time.local(stamp)?} catch { _ => std.time.utc(stamp) }
@@ -1397,7 +1499,8 @@ fn remind(dir: str) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock
     let last=std.time.format_date(std.time.add_days(today.date,30))
     let .Some(cache)=reminder_cache(dir,first,last,linked) else {return JobResult {error:"Google reminders could not refresh."}}
     let .Some(fresh)=reminder_preferences() else {return JobResult {error:"Reminder settings unavailable."}}
-    if !fresh.reminders || !same_accounts(cache.accounts,accounts(dir).accounts) {return JobResult {ok:true}}
+    let current=accounts(dir)
+    if !fresh.reminders || !same_accounts(cache.accounts,current.accounts) || !same_accounts(cache.discovery,current.discovery) {return JobResult {ok:true}}
     if !reminder_dispatch(cache,fresh,std.time.wall_ns()/1000000) {return JobResult {error:"Google reminder delivery is busy or unavailable."}}
     if !cache.complete {return JobResult {error:"Some Google calendars could not refresh reminders."}}
     JobResult {ok:true}
@@ -1407,22 +1510,32 @@ fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,st
     if job.operation=="remind" {return remind(dir)}
     if job.operation=="sync" {
         let rows=Vec.new<CalendarRow>()
+        let all=Vec.new<CalendarSourceInfo>()
         for email in accounts(dir).accounts {
             let .Some(store)=active_store(dir,email) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
-            let .Some(items)=list_events(store,job.from,job.to) else {return JobResult {error:"Cannot refresh Google Calendar."}}
-            for item in items {rows.push(item.clone())}
+            let .Some(sources)=calendar_sources(store) else {return JobResult {error:"Cannot discover Google calendars. Check calendar access."}}
+            for source in sources {
+                let .Some(items)=list_events(store,job.from,job.to,source) else {return JobResult {error:"Cannot refresh Google Calendar."}}
+                all.push(source.clone())
+                for item in items {rows.push(item.clone())}
+                if rows.len()>20000 || all.len()>2500 {return JobResult {error:"Too many Google calendar events."}}
+            }
         }
+        let .Some(path)=app_path("gcal-calendars.json") else {return JobResult {error:"Calendar source cache is unavailable."}}
+        if !write_private_json(path,std.json.encode(CalendarSourceCache {sources:all})) {return JobResult {error:"Cannot save Google calendar sources."}}
         return JobResult {ok:true,rows}
     }
     if job.operation=="import-invite" {
         let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
+        let .Some(source)=writable_calendar(store,job.calendarId) else {return JobResult {error:"The destination calendar is unavailable or read-only."}}
         let .Some(invitation)=job.invitation else {return JobResult {error:"Invalid invitation."}}
-        return import_invitation(store,invitation)
+        return import_invitation(store,invitation,source.id)
     }
     if job.operation=="create" || job.operation=="patch" || job.operation=="respond" || job.operation=="delete" || job.operation=="series" {
         let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
-        if job.operation=="create" {return create_event(store,job)}
-        return mutation(store,job)
+        let .Some(source)=writable_calendar(store,job.calendarId) else {return JobResult {error:"The calendar is unavailable or read-only."}}
+        if job.operation=="create" {return create_event(store,job,source)}
+        return mutation(store,job,source)
     }
     JobResult {error:"Unsupported operation."}
 }
@@ -1473,10 +1586,13 @@ fn main_run(args: Vec<str>) -> u8 needs {MailSocket,std.sys.Fs,std.sys.Process,s
         std.sys.Stdio.eprintln("Google Calendar client setup failed. Check the private client file and linked accounts.")
         return 1
     }
-    if args.len()==2 && args[0]=="login" {
+    if args.len()==2 && (args[0]=="login" || args[0]=="enable-calendars") {
         let .Some(disk)=load(dir) else {return 1}
         let .Some(client)=unlock(store_path(dir),disk) else {return 1}
-        let .Some(account)=authorize(client,args[1]) else {
+        let previously=if safe_email(args[1]) && read_store(dir,account_path(dir,args[1])) is .Some(old) {
+            !old.disabled && old.calendar_list
+        } else {false}
+        let .Some(account)=authorize(client,args[1],args[0]=="enable-calendars" || previously) else {
             std.sys.Stdio.eprintln("Google Calendar authorization failed or was canceled.")
             return 1
         }
@@ -1488,7 +1604,7 @@ fn main_run(args: Vec<str>) -> u8 needs {MailSocket,std.sys.Fs,std.sys.Process,s
         if print_json(std.json.encode(out)) {return 0}
         return 1
     }
-    std.sys.Stdio.eprintln("Usage: bloodmail-gcal setup CLIENT.json | login EMAIL | logout EMAIL | accounts | job TOKEN")
+    std.sys.Stdio.eprintln("Usage: bloodmail-gcal setup CLIENT.json | login EMAIL | enable-calendars EMAIL | logout EMAIL | accounts | job TOKEN")
     2
 }
 

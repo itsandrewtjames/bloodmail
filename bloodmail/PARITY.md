@@ -33,6 +33,10 @@ The next full run passed 140 native app tests, 22 IMAP tests, 31 CLI tests, 24 G
 
 The following isolated run passed 151 app tests, 24 IMAP integration tests, 31 CLI tests, five native calendar tests and 12 simulated Google Calendar tests. The 95 desktop captures include header details and paginated search. Capture alone does not establish visual correctness. Arabic glyph fallback and month dialog sizing still needed fixes during manual review.
 
+The integration for `6e959e3` passed 169 native app tests, 25 IMAP model tests, 26 IMAP integration tests, 35 CLI tests, 28 Gmail transport tests and 20 provider tests. The desktop run produced 105 captures. The Graph attachment fixture was updated to include item attachments and the affected suites were rerun.
+
+The integration for `61bb22f` passed 176 native app tests, 27 IMAP model tests, 26 IMAP integration tests, 35 CLI tests, 28 Gmail transport tests, eight calendar model tests and 23 simulated Google Calendar tests. There were 111 desktop captures. Installation was rerun with the repository license included in the temporary checkout. One unconfirmed RSVP check failed on timing and passed on rerun. A follow-up version waits for the simulated attachment and reply jobs to finish. Both confirmed and uncertain responses passed with that change. No invitation or email was sent to a live service.
+
 ## UI review
 
 | Before | After | Why |

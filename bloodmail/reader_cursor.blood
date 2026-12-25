@@ -73,3 +73,53 @@ fn persist_open_read(mut s:State,before:Mailbox) needs {std.sys.Fs} {
     }
     s.conversation_state=conversation_flags(s.mail)
 }
+
+// Mailbox switches and filters replace the list without replacing its messages.
+fn reload_rows(mut s:State) {
+    let previous:Option<Letter>=if s.selected<s.rows.len() && s.rows[s.selected]<s.mail.messages.len() {
+        .Some(s.mail.messages[s.rows[s.selected]].clone())
+    } else {.None}
+    s.reading=false
+    refresh(mut s)
+    if previous is .Some(m) {restore_sync_cursor(mut s,m,"")}
+    else {s.selected=0;s.scroll_y=0.0}
+}
+
+fn cursor_key(m:Letter) -> str {
+    if threaded(m) {return "thread:${m.account.len()}:${m.account}${m.thread}"}
+    "message:${merge_key(m)}"
+}
+
+// Multiple removals above the cursor change its numeric position. Prefer the
+// first surviving row at or below it in the old order, then look backwards.
+fn surviving_cursor(old:Mailbox,prior:Vec<u64>,cursor:u64,mail:Mailbox,rows:Vec<u64>) -> u64 {
+    if cursor>=prior.len() || rows.is_empty() {return 0}
+    if cursor<rows.len() && prior[cursor]<old.messages.len() &&
+        related(old.messages[prior[cursor]],mail.messages[rows[cursor]]) {return cursor}
+    let positions=std.Map.new<str,u64>()
+    for i in 0..rows.len() {positions.insert(cursor_key(mail.messages[rows[i]]),i)}
+    for step in 0..prior.len() {
+        let i=if step<prior.len()-cursor {cursor+step} else {prior.len()-1-step}
+        if prior[i]>=old.messages.len() {continue}
+        if positions.get_cloned(cursor_key(old.messages[prior[i]])) is .Some(pos) {return pos}
+    }
+    0
+}
+
+test "cursor follows surviving neighbours across batch removals and filters" {
+    let mail=Mailbox {}
+    for id in ["a","b","c","d","e"] {
+        mail.messages.push(Letter {id:id.clone(),account:"Demo",sender:"",subject:if id=="c" || id=="e" {"target"} else {"other"},body:"",folder:"Inbox"})
+    }
+    let prior:Vec<u64>=[0,1,2,3,4]
+    assert surviving_cursor(mail,prior,2,mail,[0,3,4])==1
+    assert surviving_cursor(mail,prior,4,mail,[0,1,3])==2
+    assert surviving_cursor(mail,prior,3,mail,[1,3,4])==1
+    let s=State {theme:dark_palette(),path:"",mail:mail.clone(),rows:prior.clone(),selected:4,reading:true}
+    s.query.set("target")
+    reload_rows(mut s)
+    assert !s.reading && s.rows.len()==2 && s.rows[s.selected]==4
+    clear_query(mut s)
+    reload_rows(mut s)
+    assert s.rows[s.selected]==4
+}

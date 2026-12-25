@@ -104,7 +104,7 @@ fn month_field(mut s: State, index: u64, value: str) {
     s.month.fields[index].set(value.clone())
 }
 
-fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env } {
+fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.sys.Fs } {
     calendar_google_reminder_form_reset(mut s)
     s.month.fields=[]
     s.month.baseline=[]
@@ -401,7 +401,9 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                             for i in 0..s.month.rows.len() {
                                 let e=s.month.rows[i]
                                 if e.date!=key {continue}
-                                v.button_box("event-${i}",clipped(e.title,chipLimit),.Fill,.Fixed {pt:20.0},if s.month.cursor==.Some(i) {selected} else {busy},.Event(i))
+                                let tone=calendar_source_tone(s.month.prefs,calendar_source_id(e),s.theme)
+                                let chip_style=v.style(ui.Style {text_align:.Some(.Center),bg:.Some(s.theme.bg),color:.Some(tone),radius:5.0,font:ui.Font {size_pt:13.0}})
+                                v.button_box("event-${i}",clipped(e.title,chipLimit),.Fill,.Fixed {pt:20.0},if s.month.cursor==.Some(i) {selected} else {chip_style},.Event(i))
                                 if calendar_drag_allowed(e) {
                                     v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
                                         let (offset,over)=calendar_month_target(ev,d,w,chip,heights)
@@ -426,7 +428,9 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 if !month_contains_day(e,day) {continue}
                 found=true
                 let time=if e.allDay {"All day"} else {e.time.clone()}
-                v.button_box("event-${i}","${time}    ${e.title}",.Fill,.Hug,if s.month.cursor==.Some(i) {active} else {field},.Event(i))
+                let tone=calendar_source_tone(s.month.prefs,calendar_source_id(e),s.theme)
+                let event_style=v.style(ui.Style {bg:.Some(s.theme.surface),color:.Some(tone),text_align:.Some(.Left),radius:7.0,pad:ui.Insets.xy(12.0,7.0),font:ui.Font {size_pt:14.0}})
+                v.button_box("event-${i}","${time}    ${e.title}",.Fill,.Hug,if s.month.cursor==.Some(i) {active} else {event_style},.Event(i))
             }
             if !found && s.month.error.is_empty() {v.text("empty","No events scheduled",text)}
         }

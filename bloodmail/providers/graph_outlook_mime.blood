@@ -86,6 +86,7 @@ fn calendar_reply_mime(input: SendInput, sender: str) -> Option<str> needs { std
 
 fn outlook_graph_mime(input: SendInput, auth: GraphAuth, files: Vec<Attachment>) -> Option<str>
     needs { std.sys.Clock, std.sys.Random } {
+    let .Some(images) = inline_parts(input.inlineImages.clone(), input.htmlBody.clone()) else { return .None }
     if !auth.outlook || !valid_address(auth.account) ||
         (!input.fromAddress.is_empty() && std.text.ascii_lower_str(input.fromAddress) != auth.account) ||
         !outlook_header_text(input.subject, 8192) || !outlook_header_text(input.inReplyTo, 960) ||
@@ -111,7 +112,14 @@ fn outlook_graph_mime(input: SendInput, auth: GraphAuth, files: Vec<Attachment>)
         body.push("--${alt}\r\n")
         body.push(outlook_text_part("plain", input.body))
         body.push("--${alt}\r\n")
+        let related = "=_bloodmail_related_${stamp.ns}_${random}"
+        if !images.is_empty() { body.push("Content-Type: multipart/related; boundary=\"${related}\"\r\n\r\n--${related}\r\n") }
         body.push(outlook_text_part("html", input.htmlBody))
+        for image in images {
+            body.push("--${related}\r\nContent-Type: ${image.mime}\r\nContent-ID: <${image.cid}>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+            body.push(outlook_binary(image.bytes))
+        }
+        if !input.inlineImages.is_empty() { body.push("--${related}--\r\n") }
         body.push("--${alt}--\r\n")
     }
     if files.is_empty() {

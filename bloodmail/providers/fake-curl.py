@@ -71,7 +71,7 @@ elif "/me/messages/draft1" in url:
             path.write_text(json.dumps(state))
             result = {"id":"a" + str(len(state["attachments"]))}
         else:
-            result = {"value":[dict(a, id="a" + str(i), isInline=False) for i, a in enumerate(state.get("attachments", []))]}
+            result = {"value":[dict(a, id="a" + str(i), isInline=a.get("isInline", False)) for i, a in enumerate(state.get("attachments", []))]}
     elif method == "PATCH":
         if 'If-Match: ' + state["@odata.etag"] not in headers or (root / "draft-conflict").exists():
             sys.stdout.write("{}\n412")

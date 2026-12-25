@@ -1,6 +1,7 @@
 namespace bloodmail
 
 struct GoogleInviteSaveState {
+    replyNotice:str=""
     token:str="",mailbox:str="",identity:str="",target:str="",started:i64=0
 }
 
@@ -12,7 +13,7 @@ struct GoogleInviteImport {
 }
 
 @derive(std.Json)
-struct GoogleInviteImportJob {operation:str,account:str,invitation:GoogleInviteImport}
+struct GoogleInviteImportJob {operation:str,account:str,invitation:GoogleInviteImport,calendarId:str=""}
 
 @derive(std.Json)
 struct GoogleInviteImportResult {ok:bool=false,status:str="",error:str=""}
@@ -152,14 +153,14 @@ fn google_invite_save_start(mut s: State, event: AttachmentEvent, mailbox: str, 
         s.attachments.account!=mailbox || s.attachments.identity!=identity ||
         !s.accounts.contains(mailbox) || !target.starts_with("gcal:") ||
         calendar_invitation_target_read(mailbox)!=.Some(target.clone()) {return false}
-    let account=lower(target[5..])
+    let .Some((account,calendarId))=google_calendar_target(target) else {return false}
     if !contact_email_valid(account) || !google_calendar_accounts().contains(account) {return false}
     let .Some(invitation)=google_invite_import(event,mailbox,invitedAddress,answer) else {return false}
     let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
     if !root.starts_with("/") {return false}
     let token="${std.time.wall_ns()}"
     let .Some(path)=google_calendar_job_path(token,"request") else {return false}
-    let job=GoogleInviteImportJob {operation:"import-invite",account,invitation}
+    let job=GoogleInviteImportJob {operation:"import-invite",account,calendarId,invitation}
     if !google_calendar_write(path,std.json.encode(job)) {return false}
     let cmd=std.sys.command("setsid")
     let script="exec \"$1\" job \"$2\" </dev/null >/dev/null 2>&1"
@@ -190,6 +191,7 @@ fn google_invite_save_tick(mut s: State) needs {std.sys.Env,std.sys.Fs,std.sys.P
             _=>"Calendar save unconfirmed. Check Google Calendar before retrying."
         }
     }
+    if !state.replyNotice.is_empty() {note="${state.replyNotice} · ${note}"}
     if s.attachments.account==state.mailbox && s.attachments.identity==state.identity {
         s.attachments.responseNote=note.clone()
     }

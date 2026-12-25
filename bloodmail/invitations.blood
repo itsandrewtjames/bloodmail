@@ -171,10 +171,11 @@ fn invite_find(event: AttachmentEvent, account: str) -> Option<MonthEvent> needs
     } else {invite_instant(event.start,event.timezone)}
     let rows=Vec.new<MonthEvent>()
     let accounts=google_calendar_accounts()
+    let catalog=google_calendar_catalog(accounts)
     if calendar_call(["events","list","--from",std.time.format_date(std.time.add_days(date,-1)),
         "--to",std.time.format_date(std.time.add_days(date,1))]) is .Some(raw) {
         let legacy=try {std.json.decode<Vec<MonthEvent>>(raw)?} catch { _ => [] }
-        for row in legacy {if !google_calendar_replaces(row,accounts) {rows.push(row.clone())}}
+        for row in legacy {if !google_calendar_replaces_catalog(row.sourceId,accounts,catalog) {rows.push(row.clone())}}
     }
     if google_calendar_read_cache() is .Some(cache) {
         for row in cache.rows {

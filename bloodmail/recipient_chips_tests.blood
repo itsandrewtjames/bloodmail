@@ -1,0 +1,55 @@
+namespace bloodmail
+
+test "recipient chips keep committed and pending fields independent and validate every field" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},source:"work"}
+    for _ in 0..5u64 {s.fields.push(ui.TextField {})}
+    s.fields[0].set("\"Last, First\" <first@example.test>")
+    s.fields[3].set("copy@example.test")
+    recipient_chips_load(mut s)
+    assert s.fields[0].value=="\"Last, First\" <first@example.test>"
+    assert s.recipient_editors.done[0].len()==1 && s.recipient_editors.done[1].len()==1
+    let cmds=ui.Cmds.new<Msg>()
+    let change=ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"bad; next"}
+    cmds=recipient_chips_handle(mut s,.Edit(0,change),move cmds)
+    assert s.fields[0].value=="\"Last, First\" <first@example.test>, bad, next"
+    assert s.recipient_editors.done[0].len()==2 && s.recipient_editors.done[0][1].invalid
+    assert s.recipient_editors.inputs[0].value=="next"
+    assert compose_recipients(s) is .None
+    cmds=recipient_chips_handle(mut s,.Commit(0),move cmds)
+    assert s.recipient_editors.done[0].len()==3 && s.recipient_editors.inputs[0].value.is_empty()
+    cmds=recipient_chips_handle(mut s,.Remove(0,1),move cmds)
+    cmds=recipient_chips_handle(mut s,.Backspace(0),move cmds)
+    assert s.fields[0].value=="\"Last, First\" <first@example.test>"
+    assert s.fields[3].value=="copy@example.test" && s.fields[4].value.is_empty()
+    let private_change=ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"invalid"}
+    cmds=recipient_chips_handle(mut s,.Edit(4,private_change),move cmds)
+    assert s.fields[4].value=="invalid" && compose_recipients(s) is .None
+    cmds=recipient_chips_handle(mut s,.Commit(4),move cmds)
+    assert s.recipient_editors.done[2][0].invalid
+    cmds=recipient_chips_handle(mut s,.Remove(4,0),move cmds)
+    assert compose_recipients(s) is .Some(_)
+}
+
+test "recipient completion and reload use the active account and clear stale editors" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},source:"work",contacts:ContactsState {entries:[
+        ContactEntry {account:"work",name:"Ada",email:"ada@example.test"},
+        ContactEntry {account:"personal",name:"Adam",email:"adam@private.test"}
+    ]}}
+    for _ in 0..5u64 {s.fields.push(ui.TextField {})}
+    recipient_chips_load(mut s)
+    let cmds=ui.Cmds.new<Msg>()
+    let change=ui.FieldChange {operation:.Type,selection:ui.FieldSelection {},text:"ad"}
+    cmds=recipient_chips_handle(mut s,.Edit(3,change),move cmds)
+    assert s.suggestions.len()==1 && s.suggestions[0]=="ada@example.test"
+    cmds=recipient_chips_handle(mut s,.Choose(3,0),move cmds)
+    assert s.fields[3].value=="ada@example.test" && s.recipient_editors.done[1].len()==1
+    assert s.recipient_editors.inputs[1].value.is_empty() && s.suggestions.is_empty()
+    s.fields[0].set("new@example.test")
+    s.fields[3].set("")
+    s.fields[4].set("private@example.test")
+    recipient_chips_load(mut s)
+    assert s.recipient_editors.done[0][0].text=="new@example.test"
+    assert s.recipient_editors.done[1].is_empty()
+    assert s.recipient_editors.done[2][0].text=="private@example.test"
+    assert s.fields[4].value=="private@example.test"
+}

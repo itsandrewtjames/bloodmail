@@ -1,14 +1,14 @@
 namespace bloodmail
 
 @derive(std.Json)
-struct Envelope { fromAddress:str="", replyTo:str="", htmlBody:str = "", recipient: str, subject: str, body: str, cc: str, bcc: str, threadId: str = "", inReplyTo: str = "", references: str = "", draftId: str = "", attachments: Vec<str> = [] }
+struct Envelope { inlineImages:Vec<SignatureImage> = [], fromAddress:str="", replyTo:str="", htmlBody:str = "", recipient: str, subject: str, body: str, cc: str, bcc: str, threadId: str = "", inReplyTo: str = "", references: str = "", draftId: str = "", attachments: Vec<str> = [] }
 
 fn cloud_drafts(source:str) -> bool {
     can_send(source)
 }
 
 fn envelope(m:Letter) -> str {
-    std.json.encode(Envelope {fromAddress:m.fromAddress.clone(),replyTo:m.replyTo.clone(),htmlBody:m.html.clone(),draftId:m.draftId.clone(),recipient:m.recipient.clone(),subject:m.subject.clone(),body:m.body.clone(),cc:m.cc.clone(),bcc:m.bcc.clone(),threadId:m.thread.clone(),inReplyTo:m.inReplyTo.clone(),references:m.references.clone(),attachments:m.localFiles.clone()})
+    std.json.encode(Envelope {inlineImages:m.signatureRich.images.clone(),fromAddress:m.fromAddress.clone(),replyTo:m.replyTo.clone(),htmlBody:m.html.clone(),draftId:m.draftId.clone(),recipient:m.recipient.clone(),subject:m.subject.clone(),body:m.body.clone(),cc:m.cc.clone(),bcc:m.bcc.clone(),threadId:m.thread.clone(),inReplyTo:m.inReplyTo.clone(),references:m.references.clone(),attachments:m.localFiles.clone()})
 }
 
 fn can_send(source: str) -> bool {
@@ -17,14 +17,14 @@ fn can_send(source: str) -> bool {
 
 fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     if s.offline.contains(account) && op!="setup" && op!="login" && op!="logout" {return false}
-    let calendar=account=="calendar" && (op=="calendar-login" || op=="calendar-logout" || op=="calendar-accounts")
+    let calendar=account=="calendar" && (op=="calendar-enable" || op=="calendar-login" || op=="calendar-logout" || op=="calendar-accounts")
     if !s.job.is_empty() || (!calendar && !can_send(account) && !(op=="check-release" && account=="application") && !(op=="login" && account=="gmail")) { return false }
     let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
     let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
     let token = "${std.time.wall_ns()}"
     let path = "${dir}/job-${token}"
     if calendar && op!="calendar-accounts" {
-        let data=CalendarAccessRequest {email:if op=="calendar-logout" {s.access.disconnect.clone()} else {lower(s.access.email.value.trim())},
+        let data=CalendarAccessRequest {email:if op=="calendar-enable" {s.access.additional.clone()} else if op=="calendar-logout" {s.access.disconnect.clone()} else {lower(s.access.email.value.trim())},
             client:if op=="calendar-login" {s.access.client.value.trim().clone()} else {""}}
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(data)))?} catch {_=>return false}
     }
@@ -163,7 +163,7 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     let failed = "${s.job}.failed"
     let ok = try { std.sys.Fs.exists(ready)? } catch { _ => false }
     let bad = try { std.sys.Fs.exists(failed)? } catch { _ => false }
-    let device=s.job_op=="calendar-login" || s.job_op=="login" || s.job_op=="graph-login"
+    let device=s.job_op=="calendar-enable" || s.job_op=="calendar-login" || s.job_op=="login" || s.job_op=="graph-login"
     if !ok && !bad && now - s.job_start < (if device {1000} else if s.job_op=="batch" {3600} else {240}) {
         if device {check_device_code(mut s)}
         return

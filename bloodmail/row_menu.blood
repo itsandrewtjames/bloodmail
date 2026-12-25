@@ -3,7 +3,7 @@ namespace bloodmail
 struct MenuSelection {
     count:u64=0, allUnread:bool=true, allStarred:bool=true, allTrash:bool=true,
     allArchive:bool=true,allSpam:bool=true,archive:bool=true,star:bool=true,
-    offline:bool=false,drafts:bool=false
+    offline:bool=false,drafts:bool=false,spam:bool=true
 }
 
 fn menu_selection(s:State) -> MenuSelection {
@@ -18,6 +18,7 @@ fn menu_selection(s:State) -> MenuSelection {
         if !flags.unread {out.allUnread=false}
         if !flags.starred {out.allStarred=false}
         if m.folder!="Trash" {out.allTrash=false}
+        if !can_report_spam(s,m.account) {out.spam=false}
         if m.folder!="Spam" {out.allSpam=false}
         if m.folder!="Archive" {out.allArchive=false}
         if m.folder=="Drafts" {out.drafts=true}
@@ -51,7 +52,7 @@ fn row_menu(s:State,mut v:ui.View<Msg>,field:ui.StyleId,hint:ui.StyleId) {
                 v.button_box("move","Move to…    V",.Fill,.Hug,field,.Act("Move to"))
             }
             v.button_box("trash",if selection.allTrash {"Restore    D"} else {"Move to trash    D"},.Fill,.Hug,field,.Act("Trash"))
-            if !selection.allSpam {v.button_box("spam","Move to Spam",.Fill,.Hug,field,.Act("Spam"))}
+            if selection.spam || selection.allSpam {v.button_box("spam",if selection.allSpam {"Move to Inbox"} else {"Move to Spam"},.Fill,.Hug,field,.Act("Spam"))}
             if selection.allUnread {v.button_box("read","Mark as read    Shift I",.Fill,.Hug,field,.Act("Read"))}
             else {v.button_box("unread","Mark as unread    Shift U",.Fill,.Hug,field,.Act("Unread"))}
             if selection.star {
@@ -96,4 +97,14 @@ fn row_menu_keys(s:State,mut v:ui.View<Msg>) {
     v.key(.Char {ch:100},plain,.Act("Trash"))
     for ch in [105u32,73u32] {v.key(.Char {ch},ui.Mods {shift:true},.Act("Read"))}
     for ch in [117u32,85u32] {v.key(.Char {ch},ui.Mods {shift:true},.Act("Unread"))}
+}
+
+test "one unsupported mailbox prevents a partial spam report" {
+    let m=Letter {id:"1",account:"jmap",sender:"",subject:"",body:"",folder:"Inbox"}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[m.clone(),Letter {account:"graph",..m.clone()}]},rows:[0,1],selected:1}
+    assert menu_selection(s).spam
+    s.checked=[0,1]
+    assert !menu_selection(s).spam
+    s.profile_names=[ProfileName {id:"jmap",title:"Mailbox",learnsJunk:true}]
+    assert menu_selection(s).spam
 }

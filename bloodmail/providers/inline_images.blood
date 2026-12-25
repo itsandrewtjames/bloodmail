@@ -1,0 +1,66 @@
+namespace bloodmail_provider
+
+@derive(std.Json)
+struct InlineImage { cid: str, mimeType: str, data: str }
+
+struct InlinePart { cid: str, mime: str, bytes: Vec<u8> }
+
+fn inline_cid(cid: str) -> bool {
+    if cid.is_empty() || cid.len() > 128 || cid.starts_with("-") { return false }
+    let ats = 0u64
+    for i in 0..cid.len() {
+        let c = cid.byte(i)
+        if c == 64 { ats += 1 }
+        else if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95) { return false }
+    }
+    ats == 1 && !cid.starts_with("@") && !cid.ends_with("@")
+}
+
+fn inline_raster(mime: str, bytes: Vec<u8>) -> bool {
+    if mime == "image/png" {
+        return bytes.len() >= 8 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71 &&
+            bytes[4] == 13 && bytes[5] == 10 && bytes[6] == 26 && bytes[7] == 10
+    }
+    if mime == "image/jpeg" { return bytes.len() >= 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255 }
+    if mime == "image/gif" {
+        return bytes.len() >= 6 && bytes[0] == 71 && bytes[1] == 73 && bytes[2] == 70 && bytes[3] == 56 &&
+            (bytes[4] == 55 || bytes[4] == 57) && bytes[5] == 97
+    }
+    if mime == "image/webp" {
+        return bytes.len() >= 16 && bytes[0] == 82 && bytes[1] == 73 && bytes[2] == 70 && bytes[3] == 70 &&
+            bytes[8] == 87 && bytes[9] == 69 && bytes[10] == 66 && bytes[11] == 80
+    }
+    false
+}
+
+fn inline_parts(images: Vec<InlineImage>, html: str) -> Option<Vec<InlinePart>> {
+    if images.len() > 8 || (!images.is_empty() && html.is_empty()) { return .None }
+    let parts = Vec.new<InlinePart>()
+    let ids = Set.new<str>()
+    for image in images {
+        if !inline_cid(image.cid) || !ids.insert(image.cid.clone()) || image.data.is_empty() || image.data.len() > 699052 ||
+            !html.contains("src=\"cid:${image.cid}\"") { return .None }
+        let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(image.data), .Standard)? } catch { _ => return .None }
+        if bytes.len() > 524288 || std.enc.base64_str(bytes, .Standard) != image.data || !inline_raster(image.mimeType, bytes) { return .None }
+        parts.push(InlinePart { cid: image.cid.clone(), mime: image.mimeType.clone(), bytes })
+    }
+    let sections = html.split("src=\"cid:")
+    for i in 1..sections.len() {
+        let section = sections[i]
+        let end = try { section.find("\"")? } catch { _ => return .None }
+        if !ids.contains(section[0..end].clone()) { return .None }
+    }
+    .Some(parts)
+}
+
+test "inline images require bounded canonical raster data and matching unique CIDs" {
+    let image = InlineImage {cid:"sig1@bloodmail",mimeType:"image/png",data:"iVBORw0KGgo="}
+    let html = "<img src=\"cid:sig1@bloodmail\">"
+    assert inline_parts([image.clone()],html).is_some()
+    assert inline_parts([image.clone(),image.clone()],html).is_none()
+    assert inline_parts([image.clone()],"<p>Missing</p>").is_none()
+    assert inline_parts([],html).is_none()
+    assert inline_parts([InlineImage {mimeType:"image/jpeg",..image.clone()}],html).is_none()
+    assert inline_parts([InlineImage {data:"iVBORw0KGgo",..image.clone()}],html).is_none()
+    assert !inline_cid("bad\r\n@bloodmail") && !inline_cid("x@@bloodmail")
+}
