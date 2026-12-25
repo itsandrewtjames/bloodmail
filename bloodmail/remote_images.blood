@@ -7,6 +7,8 @@ struct RemoteImageEntry {
     cache: str = ""
     width: u64 = 0
     height: u64 = 0
+    natural_width: u64 = 0
+    natural_height: u64 = 0
     done: bool = false
 }
 
@@ -30,7 +32,7 @@ struct RemoteImageState {
 struct RemoteImageRequest { urls: Vec<str> }
 
 @derive(std.Json)
-struct RemoteImageDimensions { width: u64 = 0, height: u64 = 0 }
+struct RemoteImageDimensions { width: u64 = 0, height: u64 = 0, naturalWidth: u64 = 0, naturalHeight: u64 = 0 }
 
 enum RemoteImageMsg { LoadAll, Export(bool), Attachment(bool), Inline(u64), Select(u64), Load, Zoom(i64), Close }
 
@@ -347,6 +349,8 @@ fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.P
             s.remote_images.entries[i].cache = cache
             s.remote_images.entries[i].width = dims.width
             s.remote_images.entries[i].height = dims.height
+            s.remote_images.entries[i].natural_width=if dims.naturalWidth>0 && dims.naturalWidth<=16384 {dims.naturalWidth} else {dims.width}
+            s.remote_images.entries[i].natural_height=if dims.naturalHeight>0 && dims.naturalHeight<=16384 {dims.naturalHeight} else {dims.height}
             if s.remote_images.selected == i { remote_images_show(mut s) }
         } else { remote_images_remove(cache) }
         s.remote_images.entries[i].done = true

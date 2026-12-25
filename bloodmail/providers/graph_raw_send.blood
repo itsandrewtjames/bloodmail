@@ -1,0 +1,112 @@
+namespace bloodmail_provider
+
+@derive(std.Json)
+struct GraphRawSend { accountId:str, raw:str }
+
+fn graph_raw_mime(raw:str) -> Option<str> {
+    if raw.is_empty() || raw.len()>16777216 {return .None}
+    for i in 0..raw.len() {
+        let c=raw.byte(i)
+        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==45 || c==95) {return .None}
+    }
+    let padded=raw.replace("-","+").replace("_","/")
+    while padded.len()%4!=0 {padded.push("=")}
+    let bytes=try {std.enc.base64_decode_vec(std.bytes.of_str(padded),.Standard)?} catch {_=>return .None}
+    if ms_base64url(bytes.view_of())!=raw {return .None}
+    let message=try {bytes.to_str()?.clone()} catch {_=>return .None}
+    if message.contains("\0") || !message.contains("\r\n\r\n") {return .None}
+    .Some(message)
+}
+
+fn graph_raw_address(value:str) -> Option<str> {
+    let addr=value.clone()
+    if value.contains("<") {
+        let parts=value.split("<")
+        if parts.len()!=2 || !parts[1].ends_with(">") {return .None}
+        addr=parts[1][0..parts[1].len()-1].clone()
+    }
+    if !valid_address(addr) || addr.contains("<") || addr.contains(">") || addr.contains(":") ||
+        addr.split("@").len()!=2 {return .None}
+    .Some(ascii_lower(addr))
+}
+
+// The submitted From must identify exactly the signed-in mailbox. Unfolding
+// is deliberately limited to a single header and rejects ambiguous addresses.
+fn graph_raw_from(message:str) -> Option<str> {
+    let end=try {message.find("\r\n\r\n")?} catch {_=>return .None}
+    if end>65536 {return .None}
+    let headers=message[0..end].clone()
+    let field=""
+    let from=""
+    let sender=""
+    let seen_from=false
+    let seen_sender=false
+    for line in headers.split("\r\n") {
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if field=="from" || field=="sender" {return .None}
+            if field.is_empty() {return .None}
+            continue
+        }
+        let at=try {line.find(":")?} catch {_=>return .None}
+        let key=ascii_lower(line[0..at].clone())
+        if key.is_empty() {return .None}
+        for i in 0..key.len() {
+            let c=key.byte(i)
+            if !((c>=97 && c<=122) || (c>=48 && c<=57) || c==45) {return .None}
+        }
+        let value=line[(at+1)..].trim()
+        if !outlook_header_text(value,65536) {return .None}
+        field=key
+        if key=="from" {
+            if seen_from {return .None}
+            seen_from=true
+            from=value
+        } else if key=="sender" {
+            if seen_sender {return .None}
+            seen_sender=true
+            sender=value
+        }
+    }
+    let .Some(identity)=graph_raw_address(from) else {return .None}
+    if seen_sender && graph_raw_address(sender)!=.Some(identity.clone()) {return .None}
+    .Some(identity)
+}
+
+fn graph_raw_send(kind:str) -> u8 needs {std.sys.Stdio,std.sys.Env,std.sys.Process} {
+    let input=try {std.sys.Stdio.read_all_bytes(16781312)?.to_str()?} catch {_=>return 2}
+    let req=try {std.json.decode<GraphRawSend>(input)?} catch {_=>return 2}
+    let .Some(message)=graph_raw_mime(req.raw) else {return 2}
+    let .Some(sender)=graph_raw_from(message) else {return 2}
+    let .Some(auth)=if kind=="outlook" {outlook_auth()} else {graph_auth()} else {return 4}
+    if sender!=auth.account {return 4}
+    let public=if kind=="outlook" {"outlook:${auth.account}"} else {"m365:${auth.account}"}
+    if ascii_lower(req.accountId)!=public {return 4}
+    if kind=="outlook" && (std.sys.Env.var("BLOODMAIL_OUTLOOK_WORK")!=.Some("1") ||
+        std.sys.Env.var("BLOODMAIL_OUTLOOK_GRAPH")!=.Some("1")) {return 4}
+    let auth=auth.clone()
+    auth.graph_consent=kind=="outlook"
+    let .Some(token)=microsoft_refresh(auth) else {return 4}
+    if !graph_identity_matches(token,sender) {return 4}
+    // The fixed Graph endpoint receives the exact validated MIME. Any
+    // unconfirmed response is terminal and callers must inspect Sent Items.
+    if outlook_graph_submit(token,message) {return emit("{\"sent\":true}")}
+    std.sys.Stdio.eprintln("Send unconfirmed. Check Sent Items before retrying.")
+    6
+}
+
+test "Graph raw MIME validates sender and rejects ambiguous headers" {
+    assert graph_raw_from("From: Example <a@example.invalid>\r\nTo: b@example.invalid\r\n\r\nHello")==.Some("a@example.invalid")
+    assert graph_raw_from("From: a@example.invalid\r\nFrom: b@example.invalid\r\n\r\nHello").is_none()
+    assert graph_raw_from("From: a@example.invalid\r\nSender: b@example.invalid\r\n\r\nHello").is_none()
+    assert graph_raw_from("From: a@example.invalid, b@example.invalid\r\n\r\nHello").is_none()
+    assert graph_raw_from("From: a@example.invalid\r\n <b@example.invalid>\r\n\r\nHello").is_none()
+}
+
+test "Graph raw MIME accepts only canonical unpadded base64url" {
+    let message="From: a@example.invalid\r\nTo: b@example.invalid\r\n\r\nHello"
+    let encoded=ms_base64url(std.bytes.of_str(message))
+    assert graph_raw_mime(encoded)==.Some(message)
+    assert graph_raw_mime("${encoded}=").is_none()
+    assert graph_raw_mime("bad!").is_none()
+    assert graph_raw_mime("").is_none()
+}

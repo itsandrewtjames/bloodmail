@@ -2,6 +2,8 @@ namespace bloodmail
 
 struct ReaderThumbnail {
     part: AttachmentPart
+    natural_width: u64 = 0
+    natural_height: u64 = 0
     cache: str = ""
     full_cache: str = ""
     full_width: u64 = 0
@@ -29,6 +31,8 @@ struct ReaderThumbnailResult {
     index: u64
     width: u64 = 0
     height: u64 = 0
+    naturalWidth: u64 = 0
+    naturalHeight: u64 = 0
 }
 
 @derive(std.Json)
@@ -77,6 +81,8 @@ fn reader_preview_cached(s:State, part:AttachmentPart) -> PreviewEntry {
             out.cache=entry.full_cache.clone()
             out.width=entry.full_width
             out.height=entry.full_height
+            out.natural_width=entry.natural_width
+            out.natural_height=entry.natural_height
             out.retained=true
             break
         }
@@ -200,7 +206,9 @@ fn poll_reader_preview(mut s: State) needs {std.sys.Fs,std.sys.Clock,std.sys.Env
             for item in result.entries {
                 if item.index>=256 || item.index!=s.reader_preview.entries.len() || !reader_picture(item.part) {continue}
                 let cache=if item.width>0 && item.height>0 && item.width<=384 && item.height<=384 {"${job}.thumb-${item.index}"} else {""}
-                s.reader_preview.entries.push(ReaderThumbnail {part:item.part.clone(),cache,width:item.width,height:item.height})
+                let natural_width=if item.naturalWidth>0 && item.naturalWidth<=16384 {item.naturalWidth} else {item.width}
+                let natural_height=if item.naturalHeight>0 && item.naturalHeight<=16384 {item.naturalHeight} else {item.height}
+                s.reader_preview.entries.push(ReaderThumbnail {part:item.part.clone(),cache,width:item.width,height:item.height,natural_width,natural_height})
             }
             if s.reader_preview.entries.is_empty() {s.reader_preview.failed=true}
         } else {s.reader_preview.failed=true}
@@ -282,6 +290,10 @@ fn reader_preview_accept(mut s: State) needs {std.sys.Fs,ui.WindowHost} {
                     s.reader_preview.entries[i].full_height=image.height
                     s.preview.entries[p].retained=true
                     retained+=1
+                }
+                if image.natural_width>0 && image.natural_height>0 {
+                    s.reader_preview.entries[i].natural_width=image.natural_width
+                    s.reader_preview.entries[i].natural_height=image.natural_height
                 }
                 reader_thumbnail_upload(mut s,i,image.cache,image.width,image.height)
                 break
@@ -379,11 +391,12 @@ test "viewed previews are retained only for the same account, message and part" 
         s.reader_preview.account="graph:one"
         s.reader_preview.identity="msg"
         reader_preview_record(mut s,s.attachments.items)
-        s.preview=PreviewState {active:true,entries:[PreviewEntry {part:part.clone(),cache:"/synthetic/preview.rgba",width:2,height:3}]}
+        s.preview=PreviewState {active:true,entries:[PreviewEntry {part:part.clone(),cache:"/synthetic/preview.rgba",width:2,height:3,natural_width:2000,natural_height:3000}]}
         reader_preview_accept(mut s)
         assert s.preview.entries[0].retained
         let cached=reader_preview_cached(s,part)
         assert cached.retained && cached.cache=="/synthetic/preview.rgba" && cached.width==2 && cached.height==3
+        assert cached.natural_width==2000 && cached.natural_height==3000
         assert !reader_preview_cached(s,AttachmentPart {name:"other.png",..part.clone()}).retained
         s.attachments.identity="other"
         assert !reader_preview_cached(s,part).retained

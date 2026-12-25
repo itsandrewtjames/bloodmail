@@ -1,0 +1,303 @@
+namespace bloodmail_provider
+
+const M35_SELECT:str="id,parentFolderId,conversationId,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,flag,isDraft,bodyPreview"
+const M35_BASE:str="https://graph.microsoft.com/v1.0/me"
+const M35_PREFER:str="IdType=\"ImmutableId\""
+
+fn m35p_id(s:str) -> bool {
+    if s.len()<8 || s.len()>156 {return false}
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==45 || c==95 || c==61) {return false}
+    }
+    true
+}
+
+fn m35p_error(status:u64) -> str {
+    if status==404 {"m365_message_not_found"} else if status==401 {"m365_auth_failed"}
+    else if status==403 {"m365_access_denied"} else if status==429 {"m365_throttled"}
+    else if status==413 {"m365_message_too_large"} else if status==400 {"m365_invalid_request"}
+    else if status>=500 {"m365_server_error"} else {"m365_invalid_response"}
+}
+
+fn m35p_call(method:str,url:str,token:str,body:str) -> Option<HttpResult> needs {std.sys.Env,std.sys.Process} {
+    if !url.starts_with("${M35_BASE}/") {return .None}
+    transport(method,url,token,body,M35_PREFER,false,"","")
+}
+
+fn m35p_roles(token:str) -> Option<str> needs {std.sys.Env,std.sys.Process} {
+    let rows:Vec<str>=[]
+    for role in ["inbox","sentitems","drafts","deleteditems","junkemail","archive"] {
+        let .Some(res)=m35p_call("GET","${M35_BASE}/mailFolders/${role}?$$select=id,totalItemCount,unreadItemCount",token,"") else {return .None}
+        if res.status==404 {rows.push("null");continue}
+        if res.status<200 || res.status>=300 {return .None}
+        let value=cr_parse(res.body)
+        if !m35p_id(cr_str(value,"id")) {return .None}
+        rows.push(value.encode())
+    }
+    if rows[0]=="null" {return .None}
+    .Some("[${std.text.join(rows,",")}]")
+}
+
+fn m35p_mime(token:str,id:str) -> Option<str> needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    if !m35p_id(id) {return .None}
+    let temp=try {std.fs_ops.TempFile.create("bloodmail-m365")?} catch {_=>return .None}
+    let response=transport_to("GET","${M35_BASE}/messages/${graph_escape(id)}/$$value",token,"",M35_PREFER,false,"","",temp.path())
+    let out:Option<str>=.None
+    if response is .Some(r) {
+        if r.status>=200 && r.status<300 {
+            let value=try {Option<std.bytes.Bytes>.Some(std.sys.Fs.read_regular_bounded_nofollow(temp.path(),25165824)?)} catch {_=>.None}
+            if value is .Some(data) {
+                let bytes=data.into_vec()
+                if !bytes.is_empty() {out=.Some(std.enc.base64_str(bytes.view_of(),.Standard).replace("+","-").replace("/","_").replace("=",""))}
+            }
+        }
+    }
+    temp.remove()
+    out
+}
+
+fn m35p_header(token:str,id:str) -> Option<std.json.Value> needs {std.sys.Env,std.sys.Process} {
+    if !m35p_id(id) {return .None}
+    let .Some(r)=m35p_call("GET","${M35_BASE}/messages/${graph_escape(id)}?$$select=${M35_SELECT}",token,"") else {return .None}
+    if r.status<200 || r.status>=300 {return .None}
+    let data=cr_parse(r.body)
+    if !data.is_object() || cr_str(data,"id")!=id {return .None}
+    .Some(data)
+}
+
+fn m35p_page(token:str,p:std.json.Value) -> Option<str> needs {std.sys.Env,std.sys.Process} {
+    let query=cr_str(p,"query")
+    let limit=cr_get(p,"limit").as_u64() ?? 0
+    if limit<1 || limit>100 {return .None}
+    let base=""
+    let url=""
+    if query.starts_with("role:") {
+        let words=query[5..].split_whitespace()
+        if words.is_empty() {return .None}
+        let role=if words[0]=="sent" {"sentitems"} else if words[0]=="trash" {"deleteditems"}
+            else if words[0]=="junk" {"junkemail"} else {words[0].clone()}
+        if !cr_in(role,"inbox|sentitems|drafts|archive|junkemail|deleteditems") {return .None}
+        base="${M35_BASE}/mailFolders/${role}/messages"
+        url="${base}?$$top=${limit}&$$select=${M35_SELECT}&$$orderby=receivedDateTime%20desc"
+        let filters:Vec<str>=[]
+        for i in 1..words.len() {
+            if words[i]=="unseen" {filters.push("isRead%20eq%20false")}
+            else if words[i]=="flagged" {filters.push("flag/flagStatus%20eq%20%27flagged%27")}
+            else {return .None}
+        }
+        if !filters.is_empty() {url.push("&$$filter=${std.text.join(filters,"%20and%20")}")}
+    } else if query.starts_with("text:") {
+        let text=query[5..].trim()
+        if text.is_empty() || !cr_text(text,4096) {return .None}
+        base="${M35_BASE}/messages"
+        let term="\"${text.replace("\""," ").replace("\\"," ")}\""
+        url="${base}?$$search=${graph_escape(term)}&$$top=${limit}&$$select=${M35_SELECT}"
+    } else {return .None}
+    let cursor=cr_str(p,"pageToken")
+    if !cursor.is_empty() {
+        let .Some(next)=graph_next("{\"@odata.nextLink\":${std.json.encode(cursor)}}",base) else {return .None}
+        if next=="invalid" {return .None}
+        url=next
+    }
+    let .Some(r)=m35p_call("GET",url,token,"") else {return .None}
+    if r.status<200 || r.status>=300 {return .None}
+    let data=cr_parse(r.body)
+    if !cr_get(data,"value").is_array() {return .None}
+    let next=cr_str(data,"@odata.nextLink")
+    if !next.is_empty() {
+        let .Some(safe)=graph_next(r.body,base) else {return .None}
+        if safe=="invalid" {return .None}
+    }
+    .Some(data.encode())
+}
+
+fn m35p_apply(token:str,method:str,p:std.json.Value,roles:str) -> Option<str> needs {std.sys.Env,std.sys.Process} {
+    let folders=cr_parse(roles)
+    let read=Option<bool>.None
+    let flag=Option<bool>.None
+    let dest=""
+    if method=="m365.trash" {dest="deleteditems"}
+    else if method=="m365.untrash" {dest="inbox"}
+    else if method=="m365.modify" {
+        for add in [true,false] {
+            let labels=cr_get(p,if add {"addLabelIds"} else {"removeLabelIds"})
+            if labels is .List {items} {
+                for i in 0..items.len() {
+                    let label=items[i].as_str() ?? ""
+                    if label=="UNREAD" {read=.Some(!add)}
+                    else if label=="STARRED" {flag=.Some(add)}
+                    else if label=="INBOX" {dest=if add {"inbox"} else {"archive"}}
+                    else {return .Some("{\"succeeded\":[],\"failed\":${cr_get(p,"ids").encode()},\"error\":\"invalid_params\"}")}
+                }
+            }
+        }
+    } else {return .None}
+    let folder=if dest=="inbox" {0} else if dest=="deleteditems" {3} else {5}
+    let .List {items:entries}=folders else {return .None}
+    let target=if dest.is_empty() {""} else {cr_str(entries[folder].clone(),"id")}
+    let good:Vec<str>=[];let bad:Vec<str>=[];let error=""
+    if cr_get(p,"ids") is .List {items} {
+        for index in 0..items.len() {
+            let id=items[index].as_str() ?? ""
+            let issue=if !m35p_id(id) {"invalid_params"} else if !dest.is_empty() && target.is_empty() {"m365_folder_unavailable"} else {""}
+            if !issue.is_empty() {bad.push(std.json.encode(id));if error.is_empty() {error=issue};continue}
+            let url="${M35_BASE}/messages/${graph_escape(id)}"
+            let fields:Vec<str>=[]
+            if read is .Some(b) {fields.push("\"isRead\":${b}")}
+            if flag is .Some(b) {fields.push("\"flag\":{\"flagStatus\":\"${if b {"flagged"} else {"notFlagged"}}\"}")}
+            let ok=true
+            if !fields.is_empty() {
+                let r=m35p_call("PATCH",url,token,"{${std.text.join(fields,",")}}")
+                if r is .Some(res) {if res.status<200 || res.status>=300 {ok=false}} else {ok=false}
+            }
+            if ok && !dest.is_empty() {
+                let r=m35p_call("POST","${url}/move",token,"{\"destinationId\":${std.json.encode(target)}}")
+                if r is .Some(res) {if res.status<200 || res.status>=300 {ok=false}} else {ok=false}
+            }
+            if ok {good.push(std.json.encode(id))}
+            else {bad.push(std.json.encode(id));if error.is_empty() {error="m365_server_error"}}
+        }
+    }
+    .Some("{\"succeeded\":[${std.text.join(good,",")}],\"failed\":[${std.text.join(bad,",")}],\"error\":${if error.is_empty() {"null"} else {std.json.encode(error)}}}")
+}
+
+fn m35p_create(token:str,raw:str,reply:str) -> Option<str> needs {std.sys.Env,std.sys.Process} {
+    if raw.is_empty() || raw.len()>33554432 || raw.len()%4==1 || (!reply.is_empty() && !m35p_id(reply)) {return .None}
+    let padded=raw.replace("-","+").replace("_","/")
+    while padded.len()%4!=0 {padded.push("=")}
+    let bytes=try {std.enc.base64_decode_vec(std.bytes.of_str(padded),.Standard)?} catch {_=>return .None}
+    if bytes.len()>25165824 || std.enc.base64_str(bytes.view_of(),.Standard).replace("+","-").replace("/","_").replace("=","")!=raw {return .None}
+    let url=if reply.is_empty() {"${M35_BASE}/messages"} else {"${M35_BASE}/messages/${graph_escape(reply)}/createReply"}
+    let encoded=std.enc.base64_str(bytes.view_of(),.Standard)
+    let config="url = ${std.json.encode(url)}\nrequest = \"POST\"\nsilent\nmax-time = 120\nwrite-out = \"\\n%{http_code}\"\nheader = ${std.json.encode("Authorization: Bearer ${token}")}\nheader = \"Content-Type: text/plain\"\nheader = \"Prefer: IdType=\\\"ImmutableId\\\"\"\ndata-binary = ${std.json.encode(encoded)}\n"
+    let cmd=std.sys.command("curl")
+    let environment:Vec<str>=[]
+    for key in ["PATH","CURL_CA_BUNDLE","SSL_CERT_FILE","HTTPS_PROXY","HTTP_PROXY","NO_PROXY","https_proxy","http_proxy","no_proxy"] {
+        if std.sys.Env.var(key) is .Some(value) {environment.push("${key}=${value}")}
+    }
+    cmd.env=.Some(environment)
+    for arg in ["-q","--globoff","--proto","=https","--config","-"] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,125000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return .None}
+    let wrote=try {child.write_all(std.bytes.of_str(config))?;true} catch {_=>false}
+    child.close_stdin()
+    let result=try {child.close()?} catch {_=>return .None}
+    if !wrote || result.timed_out || !(result.status is .Code {code:0}) || !result.stdout.ends_with("\n201") {return .None}
+    let body=result.stdout[0..result.stdout.len()-4].clone()
+    if !cr_parse(body).is_object() {return .None}
+    .Some(body)
+}
+
+fn m35p_message(raw:str) -> Option<str> {
+    if raw.is_empty() || raw.len()>33554432 || raw.len()%4==1 {return .None}
+    let padded=raw.replace("-","+").replace("_","/")
+    while padded.len()%4!=0 {padded.push("=")}
+    let bytes=try {std.enc.base64_decode_vec(std.bytes.of_str(padded),.Standard)?} catch {_=>return .None}
+    if bytes.len()>25165824 || std.enc.base64_str(bytes.view_of(),.Standard).replace("+","-").replace("/","_").replace("=","")!=raw {return .None}
+    let message=try {bytes.to_str()?.clone()} catch {_=>return .None}
+    if message.contains("\0") || !message.contains("\r\n\r\n") {return .None}
+    .Some(message)
+}
+
+fn m35_provider(kind:str) -> u8 needs {std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Fs} {
+    let bytes=try {std.sys.Stdio.read_all_bytes(33558528)?} catch {_=>return 1}
+    let raw=try {bytes.to_str()?} catch {_=>return 1}
+    let env=cr_parse(raw)
+    let method=cr_str(env,"method")
+    let p=cr_get(env,"params")
+    if !cr_in(method,"m365.verify|m365.list|m365.messages|m365.read|m365.attachment|m365.modify|m365.trash|m365.untrash|m365.deleteDraft|m365.saveDraft|m365.createReply|m365.signOut|m365.send") {
+        return cr_fail("invalid_params","validation")
+    }
+    let supplied=cr_str(env,"accessToken")
+    let token=""
+    let account=""
+    if !supplied.is_empty() {
+        let identity=cr_str(p,"accountId")
+        if kind!="graph" || !identity.starts_with("m365:") || !valid_address(identity[5..].clone()) ||
+            !safe_token(supplied) || cr_in(method,"m365.signOut") {return cr_fail("auth_account_missing","authentication")}
+        account=identity[5..].clone()
+        token=supplied
+    } else {
+        let auth=if kind=="graph" {graph_auth()} else {outlook_auth()}
+        let .Some(config)=auth else {return cr_fail("auth_account_missing","authentication")}
+        account=config.account.clone()
+        let expected=if kind=="graph" {"m365:${config.account}"} else {"outlook:${config.account}"}
+        if cr_str(p,"accountId")!=expected {return cr_fail("auth_account_missing","authentication")}
+        if method=="m365.signOut" {
+            if ascii_lower(cr_str(p,"clientId"))!=config.client {return cr_fail("auth_account_missing","authentication")}
+            if !microsoft_clear(config) {return cr_fail("m365_auth_failed","authentication")}
+            return cr_ok("{\"signedOut\":true}")
+        }
+        if kind=="outlook" {config.graph_consent=true}
+        let .Some(access)=microsoft_refresh(config) else {return cr_fail("m365_auth_failed","authentication")}
+        token=access
+    }
+    if !graph_identity_matches(token,account) {return cr_fail("m365_auth_failed","authentication")}
+    if method=="m365.send" {
+        let .Some(message)=m35p_message(cr_str(p,"raw")) else {return cr_fail("invalid_params","validation")}
+        if graph_raw_from(message)!=.Some(account.clone()) {return cr_fail("m365_send_not_attempted","validation")}
+        if !outlook_graph_submit(token,message) {return cr_fail("m365_send_failed","request")}
+        return cr_ok("{\"sent\":true,\"warning\":\"\"}")
+    }
+    if method=="m365.saveDraft" || method=="m365.createReply" {
+        let reply=if method=="m365.createReply" {cr_str(p,"id")} else {""}
+        let .Some(saved)=m35p_create(token,cr_str(p,"raw"),reply) else {return cr_fail("m365_draft_unconfirmed","request")}
+        let old=cr_str(p,"draftId")
+        let warning=""
+        if !old.is_empty() {
+            let removed=false
+            if m35p_id(old) && old!=cr_str(cr_parse(saved),"id") {
+                if m35p_roles(token) is .Some(folders) {
+                    if cr_parse(folders) is .List {items} {
+                        let drafts=cr_str(items[2].clone(),"id")
+                        if m35p_header(token,old) is .Some(header) {
+                            if (cr_get(header,"isDraft").as_bool() ?? false) && !drafts.is_empty() && cr_str(header,"parentFolderId")==drafts {
+                                if m35p_call("DELETE","${M35_BASE}/messages/${graph_escape(old)}",token,"") is .Some(res) {
+                                    removed=res.status>=200 && res.status<300
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !removed {warning="The updated draft was saved, but the old copy could not be removed"}
+        }
+        return cr_ok("{\"saved\":true,\"warning\":${std.json.encode(warning)},\"id\":${std.json.encode(cr_str(cr_parse(saved),"id"))}}")
+    }
+    let .Some(roles)=m35p_roles(token) else {return cr_fail("m365_folder_unavailable","request")}
+    if method=="m365.verify" {return cr_ok("{\"roles\":${roles}}")}
+    if method=="m365.list" {
+        let .Some(page)=m35p_page(token,p) else {return cr_fail("m365_invalid_response","request")}
+        return cr_ok("{\"roles\":${roles},\"page\":${page}}")
+    }
+    if cr_in(method,"m365.modify|m365.trash|m365.untrash") {
+        let .Some(result)=m35p_apply(token,method,p,roles) else {return cr_fail("invalid_params","validation")}
+        return cr_ok(result)
+    }
+    if method=="m365.deleteDraft" {
+        let id=cr_str(p,"id")
+        let .Some(header)=m35p_header(token,id) else {return cr_fail("m365_message_not_found","request")}
+        let folders=cr_parse(roles)
+        let .List {items}=folders else {return cr_fail("m365_invalid_response","request")}
+        if !((cr_get(header,"isDraft").as_bool() ?? false) && cr_str(header,"parentFolderId")==cr_str(items[2].clone(),"id")) {
+            return cr_fail("m365_not_a_draft","validation")
+        }
+        let .Some(r)=m35p_call("DELETE","${M35_BASE}/messages/${graph_escape(id)}",token,"") else {return cr_fail("m365_invalid_response","request")}
+        if r.status<200 || r.status>=300 {return cr_fail(m35p_error(r.status),"request")}
+        return cr_ok("{}")
+    }
+    let ids:Vec<str>=[]
+    let full=method!="m365.messages" || (cr_get(p,"full").as_bool() ?? false)
+    if method=="m365.messages" {
+        if cr_get(p,"ids") is .List {items} {for i in 0..items.len() {ids.push(items[i].as_str() ?? "")}}
+    } else {ids.push(if method=="m365.attachment" {cr_str(p,"messageId")} else {cr_str(p,"id")})}
+    let rows:Vec<str>=[];let failed:Vec<str>=[]
+    for id in ids {
+        let .Some(header)=m35p_header(token,id) else {failed.push(std.json.encode(id));continue}
+        let raw_mime=if full {m35p_mime(token,id)} else {Option<str>.Some("")}
+        let .Some(mime)=raw_mime else {failed.push(std.json.encode(id));continue}
+        rows.push("{\"header\":${header.encode()},\"raw\":${std.json.encode(mime)}}")
+    }
+    cr_ok("{\"roles\":${roles},\"rows\":[${std.text.join(rows,",")}],\"failed\":[${std.text.join(failed,",")}]}")
+}

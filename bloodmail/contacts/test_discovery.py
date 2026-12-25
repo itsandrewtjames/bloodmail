@@ -35,6 +35,7 @@ class DiscoveryTests(unittest.TestCase):
         self.data = self.base / "data"
         self.data.mkdir(mode=0o700)
         self.env = mock.patch.dict(os.environ, {"HOME": str(self.home), "BLOODMAIL_DIR": str(self.data),
+                                                "XDG_CACHE_HOME": str(self.base / "cache"),
                                                 "XDG_CONFIG_HOME": str(self.base / "config")})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -44,6 +45,15 @@ class DiscoveryTests(unittest.TestCase):
         with sqlite3.connect(path) as db:
             db.execute("CREATE TABLE properties (card TEXT, name TEXT, value TEXT)")
             db.executemany("INSERT INTO properties VALUES (?, ?, ?)", values)
+
+    def test_address_book_consent_excludes_message_caches(self):
+        cache = self.base / "cache/bloodmail-rpc-v1"
+        cache.mkdir(parents=True)
+        row = dict(replyTo=dict(email="sender@example.org", display="Sender"))
+        (cache/"store-test.json").write_text(json.dumps(dict(queries=dict(inbox=dict(summaries=[row])))))
+        self.assertEqual(discover.main(["scan", "imap"])["contacts"], [])
+        self.assertEqual(discover.main(["suggest"]), [dict(email="sender@example.org", name="Sender")])
+        self.assertEqual(discover.main(["read", "imap"])["contacts"], [])
 
     def test_explicit_scan_is_readonly_scoped_and_removable(self):
         root = self.home / ".thunderbird"

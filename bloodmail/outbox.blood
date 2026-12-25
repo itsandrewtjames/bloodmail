@@ -19,6 +19,16 @@ fn outbox_token(value:str) -> bool {
     true
 }
 
+// Tokens are fixed-width wall-clock nanoseconds, so compare them as digits.
+fn outbox_later(candidate:str,previous:str) -> bool {
+    if !outbox_token(candidate) {return false}
+    if !outbox_token(previous) {return true}
+    for i in 0..19 {
+        if candidate.byte(i)!=previous.byte(i) {return candidate.byte(i)>previous.byte(i)}
+    }
+    false
+}
+
 fn queue_delivery(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
     let issue=hey_delivery_problem(s,false)
     if !issue.is_empty() {s.notice=issue;s.panel="Compose";return}
@@ -97,7 +107,14 @@ fn poll_outbox(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env} {
         let ready=try {std.sys.Fs.exists("${path}.ready")?} catch { _ => false }
         let failed=try {std.sys.Fs.exists("${path}.failed")?} catch { _ => false }
         if !ready && !failed && now<m.sendDue+240 {
-            if s.pending.is_none() {s.pending=.Some(m.clone())}
+            let choose=true
+            if s.pending is .Some(previous) {
+                let previousPath="${dir}/job-${previous.sendToken}"
+                let previousQueued=try {std.sys.Fs.exists("${previousPath}.queued")?} catch {_=>false}
+                let queued=try {std.sys.Fs.exists("${path}.queued")?} catch {_=>false}
+                choose=if queued!=previousQueued {queued} else {outbox_later(m.sendToken,previous.sendToken)}
+            }
+            if choose {s.pending=.Some(m.clone())}
             continue
         }
         if before.is_none() {before=.Some(s.mail.clone())}
@@ -144,6 +161,10 @@ test "outbox limits and cache token checks" {
     assert undo_seconds(-4)==0 && undo_seconds(17)==17 && undo_seconds(90)==60
     assert outbox_token("1798000000000000000")
     assert !outbox_token("../../1234567890000") && !outbox_token("")
+    assert outbox_later("1798000000000000001","1798000000000000000")
+    assert !outbox_later("1798000000000000000","1798000000000000001")
+    assert !outbox_later("1798000000000000001","1798000000000000001")
+    assert !outbox_later("../bad","1798000000000000001")
 }
 
 test "a missing or malformed delivery result cannot count as a sent message" {

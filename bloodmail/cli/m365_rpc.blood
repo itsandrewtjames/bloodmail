@@ -1,0 +1,181 @@
+namespace mailcli
+
+fn rpc_m365_methods() -> Vec<str> {
+    ["m365.signInBegin","m365.signInPoll","m365.browserBegin","m365.signOut","m365.verify","m365.list",
+     "m365.messages","m365.read","m365.attachment","m365.modify","m365.trash","m365.untrash",
+     "m365.send","m365.saveDraft","m365.createReply","m365.deleteDraft","m365.sendAs","m365.invalidate","m365.cancel"]
+}
+
+fn m35_guid(s:str) -> bool {
+    if s.len()!=36 {return false}
+    for i in 0..36 {
+        let c=s.byte(i)
+        if i==8 || i==13 || i==18 || i==23 {if c!=45 {return false}}
+        else if !((c>=48 && c<=57) || (c>=65 && c<=70) || (c>=97 && c<=102)) {return false}
+    }
+    true
+}
+
+fn m35_ids(p:std.json.Value,max:u64) -> Option<Vec<str>> {
+    let list=q_get(p,"ids")
+    if !list.is_array() || list.len()==0 || list.len()>max {return .None}
+    let ids:Vec<str>=[]
+    for value in q_rows(list) {
+        let .Some(id)=value.as_str() else {return .None}
+        if m35_decode_id(id).is_none() {return .None}
+        if !ids.contains(id) {ids.push(id)}
+    }
+    .Some(ids)
+}
+
+fn m35_query(raw:str) -> Option<str> {
+    if raw.len()>4160 || !safe_arg(raw,4160) {return .None}
+    let s=raw.trim()
+    if lower(s).starts_with("text:") {
+        let text=s[5..].trim()
+        if text.is_empty() || text.len()>4096 {return .None}
+        for c in ["\"","\\","(",")",":","<",">","=","~","*","«","»","“","”","„","‟"] {text=text.replace(c," ")}
+        let words:Vec<str>=[]
+        for word in text.split_whitespace() {
+            let at=0u64
+            while at<word.len() && (word.byte(at)==43 || word.byte(at)==45) {at+=1}
+            if at==word.len() {continue}
+            let term=word[at..].clone()
+            words.push(if term=="AND" || term=="OR" || term=="NOT" {lower(term)} else {term})
+        }
+        if words.is_empty() {return .None}
+        return .Some("text:${std.text.join(words," ")}")
+    }
+    if !lower(s).starts_with("role:") {return .None}
+    if s.len()>5 && (s.byte(5)==32 || s.byte(5)==9) {return .None}
+    let words=s[5..].split_whitespace()
+    if words.is_empty() {return .None}
+    let role=lower(words[0])
+    if !cal_rpc_in(role,"inbox|sent|drafts|archive|junk|trash") {return .None}
+    let unseen=false;let flagged=false
+    for i in 1..words.len() {
+        let word=lower(words[i])
+        if word=="unseen" && !unseen {unseen=true}
+        else if word=="flagged" && !flagged {flagged=true}
+        else {return .None}
+    }
+    .Some("role:${role}${if unseen {" unseen"} else {""}}${if flagged {" flagged"} else {""}}")
+}
+
+fn m35_labels(p:std.json.Value,key:str) -> Option<Vec<str>> {
+    let v=q_get(p,key)
+    if v is .Null {return .Some([])}
+    if !v.is_array() || v.len()>32 {return .None}
+    let out:Vec<str>=[]
+    for row in q_rows(v) {
+        let .Some(s)=row.as_str() else {return .None}
+        if s.is_empty() || !safe_arg(s,64) {return .None}
+        out.push(s)
+    }
+    .Some(out)
+}
+
+fn m35_validate(method:str,p:std.json.Value) -> str {
+    let keys:Vec<str>=if method=="m365.signInBegin" {["accountId","address","clientId"]}
+        else if method=="m365.browserBegin" {["accountId","address","clientId","port"]}
+        else if method=="m365.signInPoll" {["requestId"]}
+        else if method=="m365.signOut" {["accountId","clientId"]}
+        else if method=="m365.verify" {["accountId","requestToken"]}
+        else if method=="m365.list" {["accountId","query","limit","pageToken","requestToken"]}
+        else if method=="m365.messages" {["accountId","ids","full","requestToken"]}
+        else if method=="m365.read" {["accountId","id","full"]}
+        else if method=="m365.attachment" {["accountId","messageId","attachmentId"]}
+        else if method=="m365.modify" {["accountId","ids","addLabelIds","removeLabelIds"]}
+        else if method=="m365.trash" || method=="m365.untrash" {["accountId","ids"]}
+        else if method=="m365.send" {["accountId","raw"]}
+        else if method=="m365.saveDraft" {["accountId","raw","draftId"]}
+        else if method=="m365.createReply" {["accountId","id","raw"]}
+        else if method=="m365.deleteDraft" {["accountId","id"]}
+        else if method=="m365.cancel" {["accountId","requestToken"]}
+        else {["accountId"]}
+    if !cal_rpc_fields(p,keys) {return "invalid_params"}
+    if method=="m365.signInPoll" {
+        let id=q_str(q_get(p,"requestId"))
+        if id.len()!=32 || !std.enc.is_lower_hex(id) {return "invalid_params"}
+        return ""
+    }
+    let account=q_str(q_get(p,"accountId"))
+    if !m35_account(account) {return "invalid_params"}
+    if cal_rpc_in(method,"m365.signInBegin|m365.browserBegin|m365.signOut") {
+        if !m35_guid(q_str(q_get(p,"clientId"))) {return "invalid_params"}
+        if method!="m365.signOut" && lower(q_str(q_get(p,"address")))!=account[5..].clone() {return "invalid_params"}
+        if method=="m365.browserBegin" {
+            let port=q_get(p,"port").as_u64() ?? 0
+            if port<1024 || port>65535 {return "invalid_params"}
+        }
+    }
+    if q_has(p,"requestToken") && !(q_get(p,"requestToken") is .Null) {
+        let token=q_str(q_get(p,"requestToken"))
+        if token.is_empty() || !safe_arg(token,128) {return "invalid_params"}
+    }
+    if method=="m365.cancel" && (q_str(q_get(p,"requestToken")).is_empty() || !q_has(p,"requestToken")) {return "invalid_params"}
+    if method=="m365.list" {
+        if m35_query(q_str(q_get(p,"query"))).is_none() {return "invalid_params"}
+        let limit=q_get(p,"limit").as_u64() ?? 0
+        if limit<1 || limit>100 {return "invalid_params"}
+        if q_has(p,"pageToken") && !(q_get(p,"pageToken") is .Null) {
+            if q_get(p,"pageToken").as_str().is_none() {return "invalid_params"}
+            let token=q_str(q_get(p,"pageToken"))
+            if !token.is_empty() && m35_cursor(token,m35_query(q_str(q_get(p,"query"))) ?? "").is_none() {return "invalid_params"}
+        }
+    }
+    if method=="m365.messages" && (m35_ids(p,100).is_none() || q_get(p,"full").as_bool().is_none()) {return "invalid_params"}
+    if method=="m365.read" && (m35_decode_id(q_str(q_get(p,"id"))).is_none() || q_get(p,"full").as_bool()!=.Some(true)) {return "invalid_params"}
+    if method=="m365.attachment" {
+        if m35_decode_id(q_str(q_get(p,"messageId"))).is_none() {return "invalid_params"}
+        let part=q_str(q_get(p,"attachmentId"))
+        if !part.starts_with("part:") || part.len()>64 {return "invalid_params"}
+        let segments=part[5..].clone()
+        if !segments.is_empty() {
+            for segment in segments.split(".") {if segment.is_empty() || !chrono_digits(segment) {return "invalid_params"}}
+        }
+    }
+    if cal_rpc_in(method,"m365.modify|m365.trash|m365.untrash") && m35_ids(p,1000).is_none() {return "invalid_params"}
+    if method=="m365.modify" {
+        let .Some(add)=m35_labels(p,"addLabelIds") else {return "invalid_params"}
+        let .Some(remove)=m35_labels(p,"removeLabelIds") else {return "invalid_params"}
+        if add.is_empty() && remove.is_empty() {return "invalid_params"}
+        for label in add {if remove.contains(label) && cal_rpc_in(label,"UNREAD|STARRED|INBOX") {return "invalid_params"}}
+    }
+    if cal_rpc_in(method,"m365.read|m365.createReply|m365.deleteDraft") && m35_decode_id(q_str(q_get(p,"id"))).is_none() {return "invalid_params"}
+    if method=="m365.saveDraft" && q_has(p,"draftId") && !(q_get(p,"draftId") is .Null) {
+        if q_get(p,"draftId").as_str().is_none() {return "invalid_params"}
+        let id=q_str(q_get(p,"draftId"))
+        if !id.is_empty() && m35_decode_id(id).is_none() {return "invalid_params"}
+    }
+    if cal_rpc_in(method,"m365.send|m365.saveDraft|m365.createReply") {
+        let issue=m35_raw(q_str(q_get(p,"raw")))
+        if !issue.is_empty() {return issue}
+    }
+    ""
+}
+
+fn rpc_m365(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let .Some(p)=rpc_parse(params) else {return RpcResult {error:"invalid_params"}}
+    let issue=m35_validate(method,p)
+    if !issue.is_empty() {return RpcResult {error:issue}}
+    let account=q_str(q_get(p,"accountId"))
+    if method=="m365.sendAs" {
+        return RpcResult {result:"[{\"email\":${std.json.encode(account[5..].clone())},\"displayName\":\"\",\"isPrimary\":true,\"isDefault\":true}]"}
+    }
+    if method=="m365.invalidate" {return RpcResult {result:"{\"invalidated\":true}"}}
+    if method=="m365.modify" {
+        let unsupported=false
+        for key in ["addLabelIds","removeLabelIds"] {
+            for label in m35_labels(p,key) ?? [] {
+                if !cal_rpc_in(label,"UNREAD|STARRED|INBOX") {unsupported=true}
+            }
+        }
+        if unsupported {
+            let ids:Vec<std.json.Value>=[]
+            for id in m35_ids(p,1000) ?? [] {ids.push(q_s(id))}
+            return RpcResult {result:"{\"succeededIds\":[],\"failedIds\":${q_array(ids).encode()},\"error\":\"invalid_params\"}"}
+        }
+    }
+    return m35_bridge(method,p)
+}

@@ -106,6 +106,41 @@ def executable(path, source):
 
 
 class RemoteCliTest(unittest.TestCase):
+    def test_persistent_watch(self):
+        import select
+        proc = subprocess.Popen([self.cli_bin, "serve"], env=self.env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        def receive():
+            self.assertTrue(select.select([proc.stdout],[],[],10)[0], "server timed out")
+            line = proc.stdout.readline()
+            self.assertTrue(line, "server unexpectedly closed")
+            return json.loads(line)
+        def call(method, **params):
+            params["accountId"] = "me@example.org"
+            request=dict(id=1,jsonrpc="2.0",method="mail."+method,params=params)
+            proc.stdin.write((json.dumps(request)+"\n").encode())
+            return receive()
+        try:
+            self.assertEqual(call("watch",query="",intervalSec=1)["error"]["code"],-32602)
+            first=call("watch",query="",intervalSec=30,pageSize=1)["result"]
+            self.assertEqual(first["checkedAt"],0)
+            update=receive()
+            self.assertEqual(update["method"],"mail.updated")
+            self.assertEqual(update["params"]["error"],"")
+            self.assertEqual(len(update["params"]["messages"]),1)
+            self.assertEqual(call("snapshot")["result"],update["params"])
+            self.assertTrue(call("check")["result"]["checking"])
+            self.assertGreater(receive()["params"]["sequence"],update["params"]["sequence"])
+            self.assertTrue(call("unwatch")["result"]["unwatched"])
+            self.assertEqual(call("snapshot")["error"]["message"],"mail_watch_unknown")
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertEqual(proc.returncode,0)
+        self.assertFalse(list(self.root.rglob("watch-*.active")))
+
     @classmethod
     def setUpClass(cls):
         cls.build = tempfile.TemporaryDirectory()

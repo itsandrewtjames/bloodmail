@@ -1,0 +1,227 @@
+namespace mailcli
+
+// The compatibility credential is isolated from native desktop profiles.
+// Its client ID and refresh token are held together in the keyring.
+struct M35Grant {client:str,refresh:str,tenant:str="",signed_out:bool=false}
+
+fn m35_key(account:str) -> std.json.Value {
+    q_object(["kind","accountId","clientId"],[q_s("outlook-refresh-token"),q_s(account),q_s("m365-rpc")])
+}
+
+fn m35_grant(account:str) -> Option<M35Grant> needs {std.sys.Process} {
+    let found=credentials_rpc("credentials.get",m35_key(account).encode())
+    if !found.error.is_empty() {return .None}
+    let entry=q_parse(found.result)
+    if !q_bool(q_get(entry,"found")) {return .None}
+    let grant=q_parse(q_str(q_get(entry,"secret")).trim())
+    let client=q_str(q_get(grant,"clientId"))
+    let refresh=q_str(q_get(grant,"refreshToken"))
+    let tenant=q_str(q_get(grant,"tenant"))
+    if q_bool(q_get(grant,"signedOut")) && m35_guid(client) {return .Some(M35Grant {client,refresh:"",signed_out:true})}
+    if !m35_guid(client) || refresh.is_empty() || !safe_arg(refresh,16384) || refresh.contains(" ") ||
+        (tenant!="organizations" && tenant!=m35_authority(account[5..].clone())) {return .Some(M35Grant {client:"",refresh:""})}
+    .Some(M35Grant {client,refresh,tenant})
+}
+
+fn m35_save_grant(account:str,client:str,refresh:str,tenant:str) -> bool needs {std.sys.Process} {
+    if !m35_guid(client) || refresh.is_empty() || refresh.len()>16384 || !safe_arg(refresh,16384) || refresh.contains(" ") {return false}
+    let secret=q_object(["clientId","refreshToken","tenant"],[q_s(client),q_s(refresh),q_s(tenant)]).encode()
+    let saved=credentials_rpc("credentials.put",q_put(m35_key(account),"secret",q_s(secret)).encode())
+    saved.error.is_empty() && q_bool(q_get(q_parse(saved.result),"stored"))
+}
+
+fn m35_scope() -> str {
+    "openid profile email offline_access https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/User.Read"
+}
+
+fn m35_scopes_ok(scope:str) -> bool {
+    if scope.is_empty() {return true}
+    for required in ["mail.readwrite","mail.send","calendars.readwrite"] {
+        let present=false
+        for item in lower(scope).split(" ") {
+            if item==required || item=="https://graph.microsoft.com/${required}" {present=true}
+        }
+        if !present {return false}
+    }
+    true
+}
+
+fn m35_authority(address:str) -> str {
+    let parts=address.split("@")
+    if parts.len()==2 && parts[1].len()<=253 && parts[1].contains(".") {parts[1].clone()} else {"organizations"}
+}
+
+fn m35_form(tenant:str,body:str,endpoint:str) -> RpcResult needs {std.sys.Process} {
+    auth_form(q_object(["provider","tenant","endpoint","body"],[q_s("outlook"),q_s(tenant),q_s(endpoint),q_s(body)]))
+}
+
+fn m35_unknown_tenant(reply:std.json.Value) -> bool {
+    if q_str(q_get(reply,"error"))=="invalid_tenant" {return true}
+    for code in q_rows(q_get(reply,"error_codes")) {
+        if q_num(code)==90002 || q_num(code)==900023 {return true}
+    }
+    false
+}
+
+fn m35_form_reply(response:RpcResult) -> (u64,std.json.Value) {
+    if !response.error.is_empty() {return (0u64,.Null)}
+    let envelope=q_parse(response.result)
+    (q_num(q_get(envelope,"status")),q_parse(q_str(q_get(envelope,"body"))))
+}
+
+fn m35_access(account:str,grant:M35Grant) -> Option<str> needs {std.sys.Process} {
+    if grant.signed_out || grant.client.is_empty() || grant.refresh.is_empty() {return .None}
+    let tenant=grant.tenant.clone()
+    let body="client_id=${ao_encode(grant.client)}&grant_type=refresh_token&refresh_token=${ao_encode(grant.refresh)}&scope=${ao_encode(m35_scope())}"
+    let (status,reply)=m35_form_reply(m35_form(tenant,body,"token"))
+    let access=q_str(q_get(reply,"access_token"))
+    if status!=200 || access.is_empty() || !safe_arg(access,16384) || access.contains(" ") || !m35_scopes_ok(q_str(q_get(reply,"scope"))) {return .None}
+    let rotated=q_str(q_get(reply,"refresh_token"))
+    if !rotated.is_empty() && rotated!=grant.refresh && !m35_save_grant(account,grant.client,rotated,tenant) {return .None}
+    .Some(access)
+}
+
+fn m35_save_login(f:AuthFlow,reply:std.json.Value) -> std.json.Value needs {std.sys.Process} {
+    let failed=q_parse("{\"state\":\"failed\",\"error\":\"m365_auth_failed\"}")
+    let access=q_str(q_get(reply,"access_token"))
+    let refresh=q_str(q_get(reply,"refresh_token"))
+    if access.is_empty() || refresh.is_empty() || !safe_arg(access,16384) || access.contains(" ") {return failed}
+    if !m35_scopes_ok(q_str(q_get(reply,"scope"))) {return q_parse("{\"state\":\"failed\",\"error\":\"m365_consent_required\"}")}
+    let info=ao_http("https://graph.microsoft.com/v1.0/me?$$select=mail,userPrincipalName","",access)
+    let (status,profile)=m35_form_reply(info)
+    let mail=lower(q_str(q_get(profile,"mail")))
+    let principal=lower(q_str(q_get(profile,"userPrincipalName")))
+    let address=f.account[5..].clone()
+    if status!=200 || (mail!=address && principal!=address) {return q_parse("{\"state\":\"failed\",\"error\":\"m365_wrong_account\"}")}
+    if !m35_save_grant(f.account,f.client,refresh,f.tenant) {return failed}
+    q_parse("{\"state\":\"signedIn\"}")
+}
+
+fn m35_browser_finish(f:AuthFlow) -> std.json.Value needs {std.sys.Process} {
+    let redirect="http://127.0.0.1:${f.port}/oauth2callback"
+    let body="client_id=${ao_encode(f.client)}&code=${ao_encode(f.code)}&code_verifier=${ao_encode(f.verifier)}&grant_type=authorization_code&redirect_uri=${ao_encode(redirect)}"
+    let (status,reply)=m35_form_reply(m35_form(f.tenant,body,"token"))
+    if status!=200 {return q_parse("{\"state\":\"failed\",\"error\":\"m365_auth_failed\"}")}
+    m35_save_login(f,reply)
+}
+
+fn m35_device_poll(mut f:AuthFlow,now:u64) -> std.json.Value needs {std.sys.Process} {
+    if now<f.next_poll {return q_parse("{\"state\":\"pending\"}")}
+    f.next_poll=now+f.interval*1000
+    let body="client_id=${ao_encode(f.client)}&grant_type=${ao_encode("urn:ietf:params:oauth:grant-type:device_code")}&device_code=${ao_encode(f.device)}"
+    let (status,reply)=m35_form_reply(m35_form(f.tenant,body,"token"))
+    if status==200 {return m35_save_login(f,reply)}
+    let code=q_str(q_get(reply,"error"))
+    if status==0 || status==429 || status>=500 || code=="authorization_pending" {return q_parse("{\"state\":\"pending\"}")}
+    if code=="slow_down" {if f.interval<55 {f.interval+=5};f.next_poll=now+f.interval*1000;return q_parse("{\"state\":\"pending\"}")}
+    if code=="expired_token" || code=="code_expired" {return q_parse("{\"state\":\"expired\"}")}
+    if code=="authorization_declined" || code=="access_denied" {return q_parse("{\"state\":\"declined\"}")}
+    q_parse("{\"state\":\"failed\",\"error\":\"m365_auth_failed\"}")
+}
+
+fn m35_device_uri(uri:str) -> bool {
+    if uri.len()>256 || !uri.starts_with("https://") || uri.contains("#") || uri.contains("\\") {return false}
+    let tail=uri[8..].clone()
+    let end=try {tail.find("/")?} catch {_=>tail.len()}
+    let host=lower(tail[0..end].clone())
+    if !cal_rpc_in(host,"microsoft.com|www.microsoft.com|login.microsoft.com|login.microsoftonline.com") {return false}
+    safe_arg(uri,256) && !uri.contains(" ")
+}
+
+fn m35_begin(mut session:RpcSession,method:str,p:std.json.Value) -> RpcResult needs {OAuthSocket,std.sys.Clock,std.sys.Random,std.sys.Process} {
+    if !session.serving {return RpcResult {error:"auth_session_required"}}
+    let now=q_now()
+    let active:Vec<AuthFlow>=[]
+    for f in session.flows {
+        if now>=f.deadline {ao_close(f)} else {active.push(f.clone())}
+    }
+    session.flows=move active
+    if session.flows.len()>=4 {return RpcResult {error:"auth_too_many_flows"}}
+    let .Some(random)=ao_random() else {return RpcResult {error:"auth_random_failed"}}
+    let id=digest(std.bytes.of_str(random))[0..32].clone()
+    let account=q_str(q_get(p,"accountId"))
+    let client=lower(q_str(q_get(p,"clientId")))
+    let address=account[5..].clone()
+    let tenant=m35_authority(address)
+    if method=="m365.signInBegin" {
+        let body="client_id=${ao_encode(client)}&scope=${ao_encode(m35_scope())}"
+        let (status,reply)=m35_form_reply(m35_form(tenant,body,"device"))
+        if status!=200 && tenant!="organizations" && m35_unknown_tenant(reply) {
+            tenant="organizations"
+            let fallback=m35_form_reply(m35_form(tenant,body,"device"))
+            status=fallback.0
+            reply=fallback.1
+        }
+        if status!=200 {return RpcResult {error:"m365_auth_failed"}}
+        let device=q_str(q_get(reply,"device_code"))
+        let code=q_str(q_get(reply,"user_code"))
+        let uri=q_str(q_get(reply,"verification_uri"))
+        if device.is_empty() || !safe_arg(device,16384) || device.contains(" ") || code.len()<4 || code.len()>32 || !m35_device_uri(uri) {return RpcResult {error:"m365_invalid_response"}}
+        for i in 0..code.len() {
+            let c=code.byte(i)
+            if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==45) {return RpcResult {error:"m365_invalid_response"}}
+        }
+        let life=q_num(q_get(reply,"expires_in"))
+        if life<60 {life=60};if life>1800 {life=1800}
+        let interval=q_num(q_get(reply,"interval"))
+        if interval<1 {interval=5};if interval>60 {interval=60}
+        session.flows.push(AuthFlow {id:id.clone(),client,secret:"",state:"",verifier:"",port:0,deadline:now+life*1000,fd:-1,
+            provider:"m365",account,tenant,device,interval,next_poll:now+interval*1000})
+        return RpcResult {result:q_object(["requestId","userCode","verificationUri","expiresIn","interval"],
+            [q_s(id),q_s(code),q_s(uri),q_n(life),q_n(interval)]).encode()}
+    }
+    let port=q_num(q_get(p,"port"))
+    let .Some(state)=ao_random() else {return RpcResult {error:"auth_random_failed"}}
+    let .Some(verifier)=ao_random() else {return RpcResult {error:"auth_random_failed"}}
+    let listener=auth_listen(port)
+    let .Some(sock)=listener else {return RpcResult {error:"m365_port_unavailable"}}
+    let challenge=ao_b64(std.crypto.sha256(std.bytes.of_str(verifier)))
+    let redirect="http://127.0.0.1:${port}/oauth2callback"
+    let url="https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize?client_id=${ao_encode(client)}&response_type=code&response_mode=query&redirect_uri=${ao_encode(redirect)}&scope=${ao_encode(m35_scope())}&state=${state}&code_challenge=${challenge}&code_challenge_method=S256&login_hint=${ao_encode(address)}&prompt=select_account"
+    session.flows.push(AuthFlow {id:id.clone(),client,secret:"",state,verifier,port,deadline:now+180000,fd:sock.fd,provider:"m365",account,tenant})
+    RpcResult {result:q_object(["requestId","url","expiresIn"],[q_s(id),q_s(url),q_n(180)]).encode()}
+}
+
+fn m35_poll(mut session:RpcSession,id:str) -> RpcResult needs {OAuthSocket,std.sys.Clock,std.sys.Process} {
+    let kept:Vec<AuthFlow>=[]
+    let answer=q_parse("{\"state\":\"expired\"}")
+    let now=q_now()
+    for item in session.flows {
+        let f=item.clone()
+        if f.provider!="m365" || f.id!=id {kept.push(f);continue}
+        if now>=f.deadline {ao_close(f);continue}
+        if !f.done.is_empty() {answer=q_parse(f.done.clone());kept.push(f);continue}
+        let outcome=std.json.Value.Null
+        if !f.device.is_empty() {outcome=m35_device_poll(mut f,now)}
+        else {
+            ao_pump(mut f,now)
+            if f.denied {outcome=q_parse("{\"state\":\"declined\"}")}
+            else if !f.code.is_empty() {outcome=m35_browser_finish(f)}
+            else if f.fd>=0 {outcome=q_parse("{\"state\":\"pending\"}")}
+            else {outcome=q_parse("{\"state\":\"expired\"}")}
+        }
+        answer=outcome.clone()
+        if q_str(q_get(outcome,"state"))=="pending" {kept.push(f)}
+        else {f.done=outcome.encode();f.deadline=now+300000;f.device="";f.code="";f.verifier="";kept.push(f)}
+    }
+    session.flows=move kept
+    RpcResult {result:answer.encode()}
+}
+
+fn rpc_m365_session(mut session:RpcSession,method:str,params:str) -> RpcResult
+    needs {OAuthSocket,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let .Some(p)=rpc_parse(params) else {return RpcResult {error:"invalid_params"}}
+    let issue=m35_validate(method,p)
+    if !issue.is_empty() {return RpcResult {error:issue}}
+    if method=="m365.signInBegin" || method=="m365.browserBegin" {return m35_begin(mut session,method,p)}
+    if method=="m365.signInPoll" {return m35_poll(mut session,q_str(q_get(p,"requestId")))}
+    if method=="m365.signOut" {
+        let kept:Vec<AuthFlow>=[]
+        for f in session.flows {
+            if f.provider=="m365" && f.account==q_str(q_get(p,"accountId")) && f.client==lower(q_str(q_get(p,"clientId"))) {ao_close(f)}
+            else {kept.push(f.clone())}
+        }
+        session.flows=move kept
+    }
+    rpc_m365(method,params)
+}

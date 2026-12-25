@@ -88,7 +88,7 @@ fn unsubscribe_address(host: str) -> Option<str> needs { std.sys.Env, std.sys.Pr
     if selected.is_empty() { .None } else { .Some(selected) }
 }
 
-fn unsubscribe_post() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+fn unsubscribe_post(status_only:bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let bytes = try { std.sys.Stdio.read_all_bytes(8192)? } catch { _ => return 2 }
     let url = try { bytes.to_str()?.clone() } catch { _ => return 2 }
     let .Some(host) = unsubscribe_host(url) else { return 2 }
@@ -111,6 +111,7 @@ fn unsubscribe_post() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio 
         for i in 0..3 { if out.stdout.byte(i) < 48 || out.stdout.byte(i) > 57 { status_ok = false } }
     }
     if wrote && !out.timed_out && (out.status is .Code {code:0}) && status_ok {
+        if status_only {return emit("{\"status\":${out.stdout}}")}
         return emit("{\"accepted\":true}")
     }
     std.sys.Stdio.eprintln("Unsubscribe unconfirmed. Check with the sender before retrying.")

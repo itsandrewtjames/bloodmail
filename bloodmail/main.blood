@@ -2,7 +2,7 @@ namespace bloodmail
 
 enum Msg {
     EdgeBack(ui.DragEvent,f32),
-    ComposeFocus(u64), ComposeBody, ComposeTraverse(u64,bool), ComposeControl(str),
+    ComposeFocus(u64), SubjectText(str,u64), FocusHeader(u64), ComposeBody, ComposeTraverse(u64,bool), ComposeControl(str),
     ReaderInline(str,u64,u64,ui.FieldChange),
     RowFolderConfirm, RowSwipeHold(u64,u64),
     RowMenuAt(u64,f32,f32),
@@ -642,8 +642,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 check_compose(mut s)
                 if !editing && s.panel=="Compose" {
                     let dialog=ui.key("window").child("shade").child("center").child("dialog")
-                    if !hey_thread_reply(s) && s.fields[0].value.is_empty() {cmds.focus(dialog.child("field-0"))}
-                    else if s.fields[1].value.is_empty() {cmds.focus(dialog.child("field-1"))}
+                    if !hey_thread_reply(s) && s.fields[0].value.is_empty() {cmds.focus(compose_input_id(dialog,0))}
+                    else if s.fields[1].value.is_empty() {cmds.focus(compose_input_id(dialog,1))}
                     else {cmds.focus(dialog.child("body").child("line-0"))}
                 }
                 if !s.accounts.contains("Demo") {poll_notifications(mut s)}
@@ -1019,6 +1019,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 cmds=recipient_chips_handle(mut s,.Traverse(field,reverse),move cmds)
             } else {keyboard_compose_traverse(mut s,field,reverse,mut cmds)}
         }
+        .FocusHeader(field) => {
+            if s.panel=="Compose" {
+                let dialog=ui.key("window").child("shade").child("center").child("dialog")
+                cmds.focus(compose_input_id(dialog,field))
+            }
+        }
         .ComposeBody => {
             if s.panel=="Compose" && !s.lines.is_empty() {
                 keyboard_compose_remember(mut s,5)
@@ -1098,7 +1104,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 if s.panel=="Review draft copy" {draft_plain_confirm(mut s)}
                 if s.panel=="Compose" {
                     let dialog=ui.key("window").child("shade").child("center").child("dialog")
-                    if s.fields[0].value.is_empty() {cmds.focus(dialog.child("field-0"))}
+                    if s.fields[0].value.is_empty() {cmds.focus(compose_input_id(dialog,0))}
                     else {cmds.focus(dialog.child("body").child("line-0"))}
                 }
                 return move cmds
@@ -1136,8 +1142,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
             if s.panel == "Compose" {
                 let dialog=ui.key("window").child("shade").child("center").child("dialog")
-                if !hey_thread_reply(s) && s.draft.is_empty() && s.fields[0].value.is_empty() {cmds.focus(dialog.child("field-0"))}
-                else if s.draft.is_empty() && s.fields[1].value.is_empty() {cmds.focus(dialog.child("field-1"))}
+                if !hey_thread_reply(s) && s.draft.is_empty() && s.fields[0].value.is_empty() {cmds.focus(compose_input_id(dialog,0))}
+                else if s.draft.is_empty() && s.fields[1].value.is_empty() {cmds.focus(compose_input_id(dialog,1))}
                 else {cmds.focus(dialog.child("body").child("line-0"))}
             }
         }
@@ -1247,6 +1253,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Line(delta) => {
             change_line(mut s,delta)
             cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("body").child("line-${s.line}"))
+        }
+        .SubjectText(text,ns) => {
+            // Focus restoration can leave the toolkit with an older caret. Use the
+            // editor's selection for typed text, as the recipient fields do.
+            let change=ui.FieldChange {operation:.Type,selection:s.fields[1].selection,text,time_ns:ns}
+            return on(mut s,.Edit(1,move change),move cmds)
         }
         .Edit(i,c) => { if i < s.fields.len() { let prior=s.fields[i].value.clone(); let _ = s.fields[i].apply_change(c); if prior!=s.fields[i].value {
                 s.dirty=true

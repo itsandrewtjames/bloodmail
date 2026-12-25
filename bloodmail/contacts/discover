@@ -70,7 +70,7 @@ def profiles(root):
     return sorted(result, key=str)[:128]
 
 
-def scan(home):
+def scan(home, *, include_cache=False):
     people = {}
     def collect(display, email):
         if not isinstance(email, str):
@@ -81,7 +81,8 @@ def scan(home):
         key = email.lower()
         display = "".join(c for c in (display if isinstance(display, str) else "")
                           if ord(c) >= 32 and ord(c) != 127).strip()[:128]
-        if key not in people and len(people) < local.MAX_CONTACTS:
+        if ((key not in people and len(people) < local.MAX_CONTACTS) or
+                (key in people and display and not people[key]["name"])):
             people[key] = {"name": display, "email": email}
 
     for name in (".thunderbird", ".betterbird"):
@@ -107,41 +108,93 @@ def scan(home):
                                 collect(display, email)
                 except (OSError, sqlite3.Error, ValueError):
                     continue
+    # Only contacts.suggest asks for recent correspondents. The address
+    # book consent dialog covers address files and never imports mail caches.
+    if include_cache:
+        cache = Path(os.environ.get("XDG_CACHE_HOME", ""))
+        if not cache.is_absolute():
+            cache = home / ".cache"
+        harvested = 0
+        for directory, prefix in (("bloodmail-rpc-v1", "store-"), ("omamail", "account-")):
+            for file in children(cache / directory):
+                if harvested >= 2000:
+                    break
+                if not file.name.startswith(prefix) or file.suffix != ".json":
+                    continue
+                try:
+                    fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(fd, "rb") as f:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+                            continue
+                        store = json.loads(f.read(16 * 1024 * 1024 + 1))
+                    if not isinstance(store, dict) or not isinstance(store.get("queries"), dict):
+                        continue
+                    for page in store["queries"].values():
+                        if not isinstance(page, dict):
+                            continue
+                        rows = page.get("summaries") or page.get("messages")
+                        if not isinstance(rows, list):
+                            continue
+                        for row in rows:
+                            if not isinstance(row, dict):
+                                continue
+                            recipients = [row.get("from"), row.get("replyTo")]
+                            for field in ("to", "cc"):
+                                values = row.get(field)
+                                if isinstance(values, list) and len(values) <= 5:
+                                    recipients.extend(values)
+                            for person in recipients:
+                                if harvested >= 2000:
+                                    break
+                                if isinstance(person, dict) and isinstance(person.get("email"), str):
+                                    collect(person.get("name") or person.get("display"), person["email"])
+                                    harvested += 1
+                except (OSError, ValueError, UnicodeError, TypeError, RecursionError):
+                    continue
     config = Path(os.environ.get("XDG_CONFIG_HOME", ""))
     if not config.is_absolute():
         config = home / ".config"
-    for filename in ("contacts.json", "contacts.vcf"):
-        try:
-            fd = os.open(config / "omamail" / filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as f:
-                info = os.fstat(f.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
+    for source in ("bloodmail", "omamail"):
+        for filename in ("contacts.json", "contacts.vcf"):
+            try:
+                fd = os.open(config / source / filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as f:
+                    info = os.fstat(f.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
+                        continue
+                    raw = f.read(16 * 1024 * 1024 + 1)
+                if len(raw) > 16 * 1024 * 1024:
                     continue
-                raw = f.read(16 * 1024 * 1024 + 1)
-            if len(raw) > 16 * 1024 * 1024:
+                if filename.endswith(".vcf"):
+                    for person in local.vcard(raw.decode("utf-8")):
+                        collect(person.get("name"), person.get("email"))
+                else:
+                    data = json.loads(raw)
+                    if isinstance(data, dict) and isinstance(data.get("contacts"), list):
+                        data = data["contacts"]
+                    if isinstance(data, list):
+                        for person in data:
+                            if isinstance(person, dict):
+                                collect(person.get("name"), person.get("email"))
+                    elif isinstance(data, dict):
+                        for key, value in data.items():
+                            if isinstance(value, str):
+                                if local.clean_email(key):
+                                    collect(value, key)
+                                else:
+                                    collect(key, value)
+            except (OSError, ValueError, UnicodeError, TypeError):
                 continue
-            if filename.endswith(".vcf"):
-                for person in local.vcard(raw.decode("utf-8")):
-                    collect(person.get("name"), person.get("email"))
-            else:
-                data = json.loads(raw)
-                if isinstance(data, list):
-                    for person in data:
-                        if isinstance(person, dict):
-                            collect(person.get("name"), person.get("email"))
-                elif isinstance(data, dict):
-                    for key, value in data.items():
-                        if isinstance(value, str):
-                            if local.clean_email(key):
-                                collect(value, key)
-                            else:
-                                collect(key, value)
-        except (OSError, ValueError, UnicodeError, TypeError):
-            continue
     return sorted(people.values(), key=lambda p: (p["name"] or p["email"]).lower())
 
 
 def main(args):
+    if args == ["suggest"]:
+        home = Path(os.environ.get("HOME", ""))
+        if not home.is_absolute():
+            raise local.Failure("contacts_cache_unavailable")
+        return scan(home, include_cache=True)
     if len(args) != 2 or args[0] not in ("read", "scan", "forget"):
         raise local.Failure("contacts_invalid_account")
     operation, account = args[0], account_key(args[1])

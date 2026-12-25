@@ -1,6 +1,6 @@
 namespace mailcli
 
-struct RpcSession {reader:McReaderStore=McReaderStore {},serving:bool=false,gmailJobs:Vec<GmailJob>=[],query:QueryState=QueryState {},sequence:u64=0,slots:Vec<RpcUpload>=[]}
+struct RpcSession {changes:ChangeEvents=ChangeEvents {},pending:Vec<PendingRead>=[],cancelled:Vec<CancelledRead>=[],flows:Vec<AuthFlow>=[],watchSeq:u64=0,watches:Vec<MailWatch>=[],reader:McReaderStore=McReaderStore {},serving:bool=false,gmailJobs:Vec<GmailJob>=[],query:QueryState=QueryState {},sequence:u64=0,slots:Vec<RpcUpload>=[]}
 
 @derive(std.Json)
 struct BackendInfo {
@@ -25,8 +25,14 @@ fn storage_methods() -> Vec<str> {
 }
 
 fn rpc_methods() -> Vec<str> {
-    let names:Vec<str>=["reader.open","reader.render","reader.cancel","contacts.google","contacts.dav","system.info","system.quit","auth.builtinClient","credentials.get","credentials.put","credentials.delete","accounts.read","accounts.save","account.identities","account.conversation","accounts.list","providers.list","providers.snapshot","providers.resolve","attachment.read","attachment.image","attachment.store","attachment.forget","attachment.storeUpload","message.parse","message.direction","message.compose","message.signatureImport","message.signatureInline","message.composeText","message.prepare","message.render","message.prepareCached","message.summarize","message.summaries","compose.recoveryRead","compose.recoverySave","cache.bodyPutUpload","upload.begin","upload.append","upload.discard","request.upload","message.parseUpload","mail.list","mail.read","mail.act","mail.send"]
+    let names:Vec<str>=["reader.open","reader.render","reader.cancel","public.image","public.unsubscribe","contacts.suggest","contacts.google","contacts.dav","system.info","system.quit","auth.builtinClient","credentials.get","credentials.put","credentials.delete","accounts.read","accounts.save","account.identities","account.conversation","accounts.list","providers.list","providers.snapshot","providers.resolve","attachment.read","attachment.image","attachment.store","attachment.forget","attachment.storeUpload","message.parse","message.direction","message.compose","message.signatureImport","message.signatureInline","message.composeText","message.prepare","message.render","message.prepareCached","message.summarize","message.summaries","compose.recoveryRead","compose.recoverySave","cache.bodyPutUpload","upload.begin","upload.append","upload.discard","request.upload","message.parseUpload","mail.list","mail.read","mail.act","mail.send"]
     for name in storage_methods() {names.push(name.clone())}
+    for name in rpc_m365_methods() {names.push(name.clone())}
+    for name in rpc_imap_methods() {names.push(name.clone())}
+    for name in rpc_jmap_methods() {names.push(name.clone())}
+    for name in rpc_hey_methods() {names.push(name.clone())}
+    for name in auth_methods() {names.push(name.clone())}
+    for name in watch_methods() {names.push(name.clone())}
     for name in outbox_methods() {names.push(name.clone())}
     for name in gmail_methods() {names.push(name.clone())}
     for name in rpc_calendar_methods() {names.push(name.clone())}
@@ -43,7 +49,11 @@ fn rpc_task(method:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sy
     if !rpc_params_valid(method,raw) {return cli_error(true,"invalid_params")}
     let p=try {std.json.decode<MailArgs>(raw)?} catch {_=>return cli_error(true,"invalid_params")}
     let args:Vec<str>=["--json","--omamail"]
-    if !p.account.is_empty() {args.push("--account");args.push(p.account.clone())}
+    if !p.account.is_empty() {
+        args.push("--account")
+        let profile=rpc_profile(p.account)
+        if profile is .Some(a) {args.push(a.id.clone())} else {args.push(p.account.clone())}
+    }
     if method=="accounts.list" {args.push("accounts");args.push("list")}
     else if method=="mail.list" {
         for a in ["list","--mailbox",p.mailbox.clone(),"--limit","${p.limit}","--query",p.query.clone(),"--page-token",p.pageToken.clone()] {args.push(a.clone())}
@@ -75,8 +85,9 @@ fn rpc_task(method:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sy
     run(mut options)
 }
 
-fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs {OAuthSocket,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
     if method.starts_with("attachment.") && method!="attachment.storeUpload" {return rpc_attachment(method,params)}
+    if method=="public.image" || method=="public.unsubscribe" || method=="contacts.suggest" {return rpc_public(method,params)}
     if method=="contacts.google" || method=="contacts.dav" {return rpc_contacts(method,params)}
     if storage_methods().contains(method) {return rpc_cache(method,params)}
     if method=="compose.recoveryRead" || method=="compose.recoverySave" {return rpc_recovery(method,params)}
@@ -92,7 +103,25 @@ fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs
     }
     if method=="account.identities" {return rpc_identities(params)}
     if method=="account.conversation" {return rpc_conversation(params)}
-    if outbox_methods().contains(method) {return ob_locked(method,q_parse(params),"",RpcResult {})}
+    if method=="imap.cancel" || method=="m365.cancel" || method=="jmap.cancel" {return ar_cancel(mut session,method,q_parse(params))}
+    if rpc_m365_methods().contains(method) {return rpc_m365_session(mut session,method,params)}
+    if rpc_imap_methods().contains(method) {return rpc_imap(method,params)}
+    if rpc_jmap_methods().contains(method) {return rpc_jmap(method,params)}
+    if rpc_hey_methods().contains(method) {return rpc_hey(method,params)}
+    if auth_methods().contains(method) {return rpc_auth(mut session,method,params)}
+    if watch_methods().contains(method) {return rpc_watch(mut session,method,params)}
+    if outbox_methods().contains(method) {
+        let request=q_parse(params)
+        let outcome=ob_locked(method,request,"",RpcResult {})
+        if session.serving && outcome.error.is_empty() {
+            let result=q_parse(outcome.result)
+            if method!="outbox.snapshot" {outbox_observe(mut session.changes,q_get(result,"snapshot"),true)}
+            else if q_str(q_get(request,"sendId")).is_empty() && !q_true_field(request,"includePayloads") {
+                outbox_observe(mut session.changes,result,false)
+            }
+        }
+        return move outcome
+    }
     if gmail_methods().contains(method) {return gmail_rpc(mut session,method,params)}
     if rpc_calendar_methods().contains(method) {return rpc_calendar(method,params)}
     if rpc_agent_methods().contains(method) {return rpc_agent(method,params)}

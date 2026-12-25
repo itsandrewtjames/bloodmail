@@ -137,6 +137,33 @@ struct InlinePicture {
     image:ui.ImageId
     width:u64
     height:u64
+    display_width:u64=0
+    display_height:u64=0
+}
+
+fn inline_dimension(tag:str,name:str) -> u64 {
+    let value=(remote_image_attr(tag,name) ?? "").trim().clone()
+    if value.is_empty() || value.len()>5 {return 0}
+    for i in 0..value.len() {if value.byte(i)<48 || value.byte(i)>57 {return 0}}
+    let n=try {std.num.parse_u64(value)?} catch {_=>return 0}
+    if n>4096 {0} else {n}
+}
+
+fn inline_picture_sized(picture:InlinePicture,tag:str) -> InlinePicture {
+    InlinePicture {remote:picture.remote,id:picture.id.clone(),index:picture.index,image:picture.image,
+        width:picture.width,height:picture.height,display_width:inline_dimension(tag,"width"),
+        display_height:inline_dimension(tag,"height")}
+}
+
+fn inline_picture_box(pic:InlinePicture,column:f32) -> ui.Size {
+    if pic.width==0 || pic.height==0 || column<=0.0 {return ui.Size {w:0.0,h:0.0}}
+    let ratio=pic.width.to_f32()/pic.height.to_f32()
+    let w=if pic.display_width>0 {pic.display_width.to_f32()}
+        else if pic.display_height>0 {pic.display_height.to_f32()*ratio} else {pic.width.to_f32()}
+    let h=if pic.display_width>0 && pic.display_height>0 {pic.display_height.to_f32()}
+        else {w/ratio}
+    let scale=std.num.min(1.0f32,std.num.min(column/w,16384.0f32/h))
+    ui.Size {w:w*scale,h:h*scale}
 }
 
 // Rendering only consumes already decoded images for the active account and message.
@@ -146,7 +173,9 @@ fn approved_pictures(s:State,m:Letter) -> Vec<InlinePicture> {
         for i in 0..s.remote_images.entries.len() {
             let entry=s.remote_images.entries[i]
             if entry.inline.is_none() {continue}
-            out.push(InlinePicture {remote:true,id:entry.url.clone(),index:i,image:entry.inline,width:entry.width,height:entry.height})
+            let width=if entry.natural_width>0 {entry.natural_width} else {entry.width}
+            let height=if entry.natural_height>0 {entry.natural_height} else {entry.height}
+            out.push(InlinePicture {remote:true,id:entry.url.clone(),index:i,image:entry.inline,width,height})
         }
     }
     if !reader_preview_matches(s,m) || s.reader_preview.entries.is_empty() {return out}
@@ -155,15 +184,17 @@ fn approved_pictures(s:State,m:Letter) -> Vec<InlinePicture> {
     for i in inline_image_indices(m,parts) {
         let item=s.reader_preview.entries[i]
         if item.image.is_none() || item.width==0 || item.height==0 {continue}
-        out.push(InlinePicture {id:item.part.contentId.clone(),index:i,image:item.image,width:item.width,height:item.height})
+        let width=if item.natural_width>0 {item.natural_width} else {item.width}
+        let height=if item.natural_height>0 {item.natural_height} else {item.height}
+        out.push(InlinePicture {id:item.part.contentId.clone(),index:i,image:item.image,width,height})
     }
     out
 }
 
 fn inline_picture(mut v:ui.View<Msg>,pic:InlinePicture,width:f32,index:u64) {
-    let scale=std.num.min(1.0f32,width/pic.width.to_f32())
-    let w=pic.width.to_f32()*scale
-    let h=pic.height.to_f32()*scale
+    let box=inline_picture_box(pic,width)
+    let w=box.w
+    let h=box.h
     let tile=v.open_col("inline-${index}",ui.Box {w:.Fixed {pt:w},h:.Fixed {pt:h}})
     if pic.remote {v.on_click(.RemoteImages(.Inline(pic.index)))}
     else {v.on_click(.Preview(.ReaderOpen(pic.index)))}
@@ -196,4 +227,28 @@ test "remote pixels are scoped to the message account and approved URLs, distinc
     assert approved_pictures(s,Letter {account:"graph",..m.clone()}).is_empty()
     assert approved_pictures(s,Letter {id:"b",..m.clone()}).is_empty()
     assert approved_pictures(s,Letter {html:"<img src='https://other.example.org/new'>",..m.clone()}).is_empty()
+}
+
+test "Reader image boxes use sender dimensions and fit the column without losing proportions" {
+    let pic=InlinePicture {id:"large",index:0,image:ui.ImageId {raw:1},width:1600,height:800}
+    let natural=inline_picture_box(pic,600.0)
+    assert natural.w==600.0 && natural.h==300.0
+    let sized=inline_picture_sized(pic.clone(),"img src='cid:large' width='120' height='90'")
+    let box=inline_picture_box(sized,600.0)
+    assert box.w==120.0 && box.h==90.0
+    let proportional=inline_picture_box(inline_picture_sized(pic.clone(),"img width='300'"),600.0)
+    assert proportional.w==300.0 && proportional.h==150.0
+    let by_height=inline_picture_box(inline_picture_sized(pic.clone(),"img height='100'"),600.0)
+    assert by_height.w==200.0 && by_height.h==100.0
+    let invalid=inline_picture_box(inline_picture_sized(pic.clone(),"img width='99999' height='50px'"),600.0)
+    assert invalid.w==600.0 && invalid.h==300.0
+    let html="<img src='cid:large' width='100'><img src='cid:large' width='200'>"
+    let blocks=parse_reader_blocks(html,true,false,[pic])
+    assert blocks.len()==2
+    assert blocks[0].picture.is_some() && blocks[1].picture.is_some()
+    if blocks[0].picture is .Some(a) && blocks[1].picture is .Some(b) {
+        let first=inline_picture_box(a,600.0)
+        let second=inline_picture_box(b,600.0)
+        assert first.w==100.0 && first.h==50.0 && second.w==200.0 && second.h==100.0
+    }
 }

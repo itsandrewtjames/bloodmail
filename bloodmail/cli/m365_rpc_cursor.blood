@@ -1,0 +1,63 @@
+namespace mailcli
+
+fn m35_next(link:str,query:str) -> bool {
+    let base="https://graph.microsoft.com/v1.0/me"
+    if query.starts_with("role:") {
+        let words=query[5..].split_whitespace()
+        if words.is_empty() {return false}
+        let role=if words[0]=="sent" {"sentitems"} else if words[0]=="trash" {"deleteditems"}
+            else if words[0]=="junk" {"junkemail"} else {words[0].clone()}
+        base.push("/mailFolders/${role}/messages")
+    } else if query.starts_with("text:") {base.push("/messages")} else {return false}
+    if !link.starts_with("${base}?") || link.len()>8192 || link.contains("#") || link.contains("\\") {return false}
+    for i in 0..link.len() {if link.byte(i)<=32 || link.byte(i)==127 {return false}}
+    true
+}
+
+fn m35_cursor(token:str,query:str) -> Option<std.json.Value> {
+    if token.is_empty() || token.len()>16384 {return .None}
+    let .Some(bytes)=url_bytes(token) else {return .None}
+    if std.enc.base64_str(bytes.view_of(),.Standard).replace("+","-").replace("/","_").replace("=","")!=token {return .None}
+    let raw=try {bytes.to_str()?.clone()} catch {_=>return .None}
+    let value=rpc_parse(raw) ?? .Null
+    if q_str(q_get(value,"q"))!=query || !q_get(value,"e").as_u64().is_some() {return .None}
+    let count=q_num(q_get(value,"e"))
+    let limit=q_num(q_get(value,"l"))
+    if count>10000000 || limit<1 || limit>100 || !m35_next(q_str(q_get(value,"n")),query) {.None} else {.Some(value)}
+}
+
+fn m35_list_project(p:std.json.Value,page:std.json.Value,roles:std.json.Value) -> RpcResult {
+    let values=q_rows(q_get(page,"value"))
+    if !q_get(page,"value").is_array() || values.len()>100 {return RpcResult {error:"m365_invalid_response"}}
+    let ids:Vec<std.json.Value>=[];let rows:Vec<std.json.Value>=[]
+    let folders=q_rows(roles)
+    let query=q_str(q_get(p,"query"))
+    let canonical=m35_query(query) ?? ""
+    let skip=canonical.starts_with("text:")
+    for m in values {
+        let parent=q_str(q_get(m,"parentFolderId"))
+        if skip && !parent.is_empty() && (parent==q_str(q_get(folders[3],"id")) || parent==q_str(q_get(folders[4],"id"))) {continue}
+        if m35_row(m,roles) is .Some(row) {ids.push(q_get(row,"id"));rows.push(row)}
+    }
+    let next=q_str(q_get(page,"@odata.nextLink"))
+    let estimate=ids.len()+if next.is_empty() {0u64} else {1u64}
+    let prior=q_str(q_get(p,"pageToken"))
+    let cursor=m35_cursor(prior,canonical)
+    if cursor is .Some(value) {estimate=q_num(q_get(value,"e"))}
+    else if canonical.starts_with("role:") && !canonical.contains("flagged") {
+        let role=canonical[5..].clone().split(" ")[0].clone()
+        let idx=if role=="inbox" {0} else if role=="sent" {1} else if role=="drafts" {2} else if role=="trash" {3} else if role=="junk" {4} else {5}
+        let count=q_num(q_get(folders[idx],if canonical.contains("unseen") {"unreadItemCount"} else {"totalItemCount"}))
+        if count>estimate {estimate=count}
+    }
+    if estimate>10000000 {estimate=10000000}
+    let token=""
+    if !next.is_empty() {
+        if !m35_next(next,canonical) {return RpcResult {error:"m365_invalid_response"}}
+        let size=if cursor is .Some(value) {q_num(q_get(value,"l"))} else {q_num(q_get(p,"limit"))}
+        let data="{\"q\":${std.json.encode(canonical)},\"e\":${estimate},\"l\":${size},\"n\":${std.json.encode(next)}}"
+        token=std.enc.base64_str(std.bytes.of_str(data),.Standard).replace("+","-").replace("/","_").replace("=","")
+        if token.len()>16384 {return RpcResult {error:"m365_invalid_response"}}
+    }
+    RpcResult {result:"{\"page\":{\"ids\":${q_array(ids).encode()},\"nextPageToken\":${std.json.encode(token)},\"estimate\":${estimate}},\"rows\":${q_array(rows).encode()}}"}
+}

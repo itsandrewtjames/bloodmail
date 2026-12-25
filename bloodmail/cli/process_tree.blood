@@ -1,0 +1,54 @@
+namespace mailcli
+
+fn rpc_process_tree() -> str {
+    r##"fds = []
+def command(p):
+    with open('/proc/%d/cmdline' % p, 'rb') as f:
+        return f.read().rstrip(b'\0').split(b'\0')
+def parent(p):
+    with open('/proc/%d/status' % p) as f:
+        return next(int(line.split()[1]) for line in f if line.startswith('PPid:'))
+def children(p):
+    result = set()
+    for task in os.listdir('/proc/%d/task' % p):
+        try:
+            with open('/proc/%d/task/%s/children' % (p, task)) as f:
+                result.update(map(int, f.read().split()))
+        except FileNotFoundError:
+            pass
+    return result
+def wait_stopped(p):
+    for _ in range(100):
+        with open('/proc/%d/status' % p) as f:
+            state = next(line.split()[1] for line in f if line.startswith('State:'))
+        if state in ('T', 't', 'Z'):
+            return
+        time.sleep(.01)
+    raise TimeoutError()
+def freeze(p, expected_parent=None):
+    fd = os.pidfd_open(p)
+    try:
+        if expected_parent is None:
+            if command(p) != expected:
+                os.close(fd)
+                return False
+        elif parent(p) != expected_parent:
+            os.close(fd)
+            return False
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        fds.append(fd)
+        wait_stopped(p)
+        for child in children(p):
+            try:
+                freeze(child, p)
+            except ProcessLookupError:
+                pass
+            except FileNotFoundError:
+                pass
+        return True
+    except BaseException:
+        if fd not in fds:
+            os.close(fd)
+        raise
+"##
+}

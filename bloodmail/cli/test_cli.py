@@ -228,6 +228,12 @@ class MailCliTest(unittest.TestCase):
         rows = self.data("list", "--account", "imap", "--mailbox", "drafts")["messages"]
         self.assertEqual([row["id"] for row in rows], ["local-1", "queued", "edited", "remote", "unknown"])
 
+    def test_direction_matches_ui(self):
+        source = Path(__file__).resolve().parent
+        ui = (source.parent / "text_direction.blood").read_text().split('\ntest "', 1)[0]
+        cli = (source / "direction.blood").read_text()
+        self.assertEqual(cli.strip(), ui.replace("namespace bloodmail", "namespace mailcli", 1).strip())
+
     def test_timestamp_parser_matches_ui(self):
         source = Path(__file__).resolve().parent
         ui = (source.parent / "chronology.blood").read_text()

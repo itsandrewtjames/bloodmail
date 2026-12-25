@@ -1,0 +1,61 @@
+namespace mailcli
+
+fn m35_encode_id(graph:str) -> Option<str> {
+    if graph.len()<8 || graph.len()>156 {return .None}
+    let alphabet="abcdefghijklmnopqrstuvwxyz234567"
+    let out=""
+    let acc=0u64;let bits=0u64
+    for i in 0..graph.len() {
+        let c=graph.byte(i)
+        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==45 || c==95 || c==61) {return .None}
+        acc=(acc<<8)|c.to_u64()
+        bits+=8
+        while bits>=5 {
+            bits-=5
+            let n=(acc>>bits)&31
+            out.push(alphabet[n..n+1])
+        }
+        acc=acc & ((1u64<<bits)-1)
+    }
+    if bits>0 {
+        let n=(acc<<(5-bits))&31
+        out.push(alphabet[n..n+1])
+    }
+    .Some(out)
+}
+
+fn m35_decode_id(id:str) -> Option<str> {
+    if id.len()<13 || id.len()>250 {return .None}
+    let alphabet="abcdefghijklmnopqrstuvwxyz234567"
+    let bytes=std.bytes.Bytes.new()
+    let acc=0u64;let bits=0u64
+    for i in 0..id.len() {
+        let val=32u64
+        for j in 0..32 {if alphabet.byte(j)==id.byte(i) {val=j;break}}
+        if val==32 {return .None}
+        acc=(acc<<5)|val
+        bits+=5
+        if bits>=8 {
+            bits-=8
+            bytes.push_byte(((acc>>bits)&255).to_u8())
+            acc=acc & ((1u64<<bits)-1)
+        }
+    }
+    let graph=try {bytes.to_str()?.clone()} catch {_=>return .None}
+    if m35_encode_id(graph)!=.Some(id.clone()) {return .None}
+    .Some(graph)
+}
+
+fn m35_account(s:str) -> bool {
+    s.starts_with("m365:") && s.len()<=320 && s==lower(s) && email_valid(s[5..s.len()].clone())
+}
+
+fn m35_raw(raw:str) -> str {
+    if raw.len()>33554432 {return "m365_message_too_large"}
+    let .Some(bytes)=url_bytes(raw) else {return "invalid_params"}
+    if bytes.len()==0 {return "invalid_params"}
+    if bytes.len()>25165824 {return "m365_message_too_large"}
+    let encoded=std.enc.base64_str(bytes.view_of(),.Standard).replace("+","-").replace("/","_").replace("=","")
+    if encoded!=raw {return "invalid_params"}
+    ""
+}

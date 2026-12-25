@@ -13,18 +13,22 @@ The reference is `core/src/cli/{mod,mail,output,call}.rs` and the mail contracts
 | Account selection | Omamail mode uses the active registered account when available. Explicit caches and standalone fixtures retain cache-based selection. |
 | Reads and search | Omamail mode queries registered providers through a read-only bridge. Native mode and explicit caches retain local reads. Provider reads project plain text and attachment metadata into the reader envelope. Rich HTML formatting and link extraction remain limited. |
 | Send | The native worker enforces its provider-specific limits and sender checks. Preview and execution read their inputs separately. |
-| Backend calls | Use `serve` for newline-delimited JSON-RPC or `call METHOD` with parameters on stdin. Read `system.info` for the implemented subset of API v11. Unknown methods fail explicitly. A matching API version alone does not imply complete coverage. |
+| Backend calls | Use `serve` for newline-delimited JSON-RPC or `call METHOD` with parameters on stdin. Read `system.info` for the registered API v11 methods. Unknown methods fail explicitly. A matching API version alone does not imply complete coverage. |
 
-The CLI timestamp parser is copied from the UI parser because the CLI builds as a separate Blood package. `test_timestamp_parser_matches_ui` detects drift. Timezone-free values are interpreted as UTC for ordering.
+The CLI builds as a separate Blood package. `test_timestamp_parser_matches_ui` and `test_direction_matches_ui` check its copies of the timestamp and text direction code against the UI. Timezone-free values are interpreted as UTC for ordering.
 
 Run `python3 cli/test_cli.py`, `python3 cli/test_worker_batch.py`, `python3 cli/test_remote.py`, and `python3 imap/test-remote-read` with the Blood toolchain and the documented local build dependencies. The tests use synthetic caches, workers, provider endpoints, and loopback IMAP fixtures.
 
 ## Backend validation
 
-Run `python3 cli/test_contract.py` after building the CLI and IMAP parser. This uses the fork's own `core/backend-api.json` with an isolated home, synthetic registry, fake keyring and local parser. The first integrated run covered 43 of 97 reference cases. The test count covers individual examples, including errors, and does not measure method completeness.
+After building the CLI and IMAP parser, run `python3 cli/test_contract.py`. It compares the entire `system.info` inventory against the fork's `core/backend-api.json` and executes the reference cases in a temporary home with a synthetic registry and fake keyring. All 207 names match. All 97 examples passed, including 61 expected errors. The examples exercise 49 distinct methods. An inventory match and these examples leave other inputs and provider behavior unverified.
 
-The RPC cache and credentials have separate namespaces from desktop login secrets. The reader uses a conservative HTML subset. Contact refresh uses an existing Google grant or a matching IMAP server. Remote writes through mail commands still require the native worker's account and cache checks. Use trusted local input only. Direct backend methods can read private files and change account data.
+## Persistent connections
 
-The next isolated checkpoint exposed 114 distinct methods and exercised 83 upstream cases. It added Gmail resource calls and ordered ticket settlements, draft recovery, a private delayed-send ledger, session reader keys, MIME composition, calendar bridges, account projections and assistant jobs. A queued receipt confirms admission only. Delayed sends from this checkpoint can deliver through Gmail. Other providers require their own RPC send adapters. Interrupted attempts become unknown and are never retried automatically.
+Use `bloodmail cli serve` with trusted local input. Each line contains a JSON-RPC frame. Match responses by ID and route notifications separately. An individual read with a request token can finish after a later frame. Cancellation stops the supervised process for eligible IMAP, JMAP and Microsoft 365 reads. Batched calls and writes run serially. Gmail settlements drain after each frame. A queued receipt confirms admission only.
 
-The server processes frames serially. Cancellation can suppress later work but cannot interrupt a provider process already running within a frame. Gmail settlements drain after each frame. Reader styling, provider coverage, concurrent requests and delivery notifications still need independent verification. The RPC account registry is private and revision-checked. Editing it does not create provider credentials or change desktop defaults.
+The server watches registered accounts for revision changes. `accounts.changed` carries only the new revision. `mail.updated` reports watched mailbox changes. A session that submits a delayed send or requests its account snapshot can receive `outbox.changed` summaries. Message payloads and worker leases stay private. Interrupted sends with an uncertain outcome need review before retrying. The synthetic event and cancellation checks live in `test_change_events.py`, `test_read_async.py` and `test_remote.py`.
+
+## Boundaries
+
+Direct backend methods can access private files and change account data. The revision-checked RPC account registry and credentials use separate storage from desktop login. Saving the registry does not provision credentials or change desktop defaults. The reader supports a conservative HTML subset. Provider tests use synthetic endpoints, fixtures and loopback peers. They do not confirm production grants, delivery, push timing, or every provider limit.

@@ -39,7 +39,7 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 
 The native account picker filters by account name or address. Use `Up` and `Down`, or `Ctrl+K` / `Ctrl+P` and `Ctrl+J` / `Ctrl+N`, to move through matches. `Enter` selects and `Escape` closes. `Alt+0` opens the tenth account. Use the picker for additional accounts.
 
-The reader’s Select text action opens a plain-text selection view. Use the mouse or arrow keys to select, `Ctrl+A` to select the displayed text, and `Ctrl+C` to copy. Copy all includes text beyond the selection view’s 65,536-byte or 2,048-line limit. Rich messages retain their formatting and links in the normal reader.
+Drag across formatted text or paragraphs in the reader and press `Ctrl+C` to copy. The reader’s Select text action opens a plain-text selection view. Use the mouse or arrow keys to select, `Ctrl+A` to select the displayed text, and `Ctrl+C` to copy. Copy all includes text beyond the selection view’s 65,536-byte or 2,048-line limit. Rich messages retain their formatting and links in the normal reader.
 
 ## Compose and editors
 
@@ -88,7 +88,7 @@ The agenda shows today through the next six days. Its day, week, month, create, 
 | Shortcut sheet | The native guide is maintained separately from the key handlers. Upstream generates its sheet and status hints from one binding table. |
 | Calendar agenda | Move through seven-day periods with H and L. T returns to today. |
 | Overlay navigation | Native dialogs close one layer at a time. Help supports arrows, J/K, Page Up/Down, Space, Shift+Space and Home/End. Compose returns to the previously focused field after Preferences. Broader upstream navigation history remains open. |
-| Reader selection | Upstream selects text directly in the formatted body. Native selection uses a separate plain-text view. |
+| Reader selection | Both support selecting formatted text directly. BloodMail also offers a plain-text view for keyboard selection and copying a long message. |
 | Platform input | Linux Alt chords and IME composition use the Blood UI input patch. Automated input tests cover routing and composition suppression. Physical IME behavior depends on the desktop input method. |
 
 Native keyboard routing has focused tests in `keyboard.blood`, `account_picker.blood` and `contacts.blood`. The synthetic screen tests exercise contact selection, local discovery and removal alongside the regression runner.

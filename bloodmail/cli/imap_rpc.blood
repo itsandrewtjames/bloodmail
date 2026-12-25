@@ -1,0 +1,157 @@
+namespace mailcli
+
+fn rpc_imap_methods() -> Vec<str> {
+    ["imap.request","imap.append","imap.check","imap.folders","imap.list","imap.listContinue",
+     "imap.messages","imap.count","imap.cancel","imap.attachment","imap.modify","imap.trash",
+     "imap.untrash","imap.createFolder","imap.renameFolder","imap.deleteFolder","imap.saveDraft",
+     "imap.deleteDraft","imap.send","smtp.send","outlook.graphSend","outlook.connectionCheck"]
+}
+
+fn ir_digits(s:str) -> bool {
+    if s.is_empty() || s.len()>10 {return false}
+    for i in 0..s.len() {if s.byte(i)<48 || s.byte(i)>57 {return false}}
+    let n=try {std.num.parse_u64(s)?} catch {_=>0}
+    n>0 && n<=4294967295
+}
+
+// A UID is scoped to both its mailbox and its UIDVALIDITY generation.
+fn ir_id(s:str) -> str {
+    let at=try {s.find(":")?} catch {_=>return "invalid_params"}
+    let folder=s[(at+1)..].clone()
+    if folder.is_empty() || !safe_arg(folder,4096) {return "invalid_params"}
+    let parts=s[0..at].clone().split(".")
+    if parts.len()==1 && ir_digits(parts[0]) {return "imap_message_expired"}
+    if parts.len()!=2 || !ir_digits(parts[0]) || !ir_digits(parts[1]) {return "invalid_params"}
+    ""
+}
+
+fn ir_cursor(s:str) -> bool {
+    if s.is_empty() || s.len()>32768 {return false}
+    let .Some(bytes)=mc_base64_strict(s) else {return false}
+    let raw=try {bytes.to_str()?.clone()} catch {_=>return false}
+    let v=rpc_parse(raw) ?? .Null
+    let after=q_get(v,"after")
+    q_num(q_get(v,"version"))==1 && q_num(q_get(after,"uid"))>0 &&
+        q_num(q_get(after,"uid"))<=4294967295 && q_num(q_get(after,"validity"))>0 &&
+        q_num(q_get(after,"validity"))<=4294967295 && !q_str(q_get(after,"folder")).is_empty() &&
+        q_get(v,"binding") is .List && q_get(v,"snapshot") is .Str
+}
+
+fn ir_validate(method:str,p:std.json.Value) -> str {
+    if !p.is_object() {return "invalid_params"}
+    if q_has(p,"requestToken") && !(q_get(p,"requestToken") is .Null) {
+        if !(q_get(p,"requestToken") is .Str) {return "invalid_params"}
+        let token=q_str(q_get(p,"requestToken"))
+        if token.is_empty() || !safe_arg(token,128) {return "invalid_params"}
+    }
+    if method=="outlook.connectionCheck" {
+        let id=q_str(q_get(p,"accountId"))
+        if p.len()!=1 || !id.starts_with("outlook:") || id.len()>1024 || !safe_arg(id,1024) {return "invalid_params"}
+        return ""
+    }
+    if method=="imap.messages" {
+        let ids=q_get(p,"ids")
+        if !(ids is .List) || ids.len()>500 {return "invalid_params"}
+        for item in q_rows(ids) {
+            if !(item is .Str) {return "invalid_params"}
+            let code=ir_id(q_str(item))
+            if !code.is_empty() {return code}
+        }
+    }
+    if method=="imap.attachment" || method=="imap.deleteDraft" {
+        let key=if method=="imap.attachment" {"messageId"} else {"id"}
+        let code=ir_id(q_str(q_get(p,key)))
+        if !code.is_empty() {return code}
+        if method=="imap.attachment" && !(q_get(p,"attachmentId") is .Str) {return "invalid_params"}
+    }
+    if method=="imap.modify" || method=="imap.trash" || method=="imap.untrash" {
+        let ids=q_get(p,"ids")
+        if !(ids is .List) || ids.len()>500 {return "invalid_params"}
+        for item in q_rows(ids) {
+            let code=ir_id(q_str(item))
+            if !code.is_empty() {return code}
+        }
+    }
+    if method=="imap.list" || method=="imap.listContinue" {
+        let query=q_str(q_get(p,"query"))
+        if !safe_arg(query,32768) {return "invalid_params"}
+        let page=q_str(q_get(p,"pageToken"))
+        let continuation=q_str(q_get(p,"continuation"))
+        if !page.is_empty() {
+            if query.starts_with("search:") {
+                if !ir_cursor(page) {return "invalid_params"}
+            } else {
+                let parts=page.split(".")
+                if parts.len()!=2 || !ir_digits(parts[0]) {return "invalid_params"}
+                for i in 0..parts[1].len() {if parts[1].byte(i)<48 || parts[1].byte(i)>57 {return "invalid_params"}}
+                if parts[1].is_empty() {return "invalid_params"}
+            }
+        }
+        if !continuation.is_empty() && query.starts_with("search:") {
+            if !safe_arg(continuation,128) {return "invalid_params"}
+            // Search snapshots use a 24-byte nonce in unpadded base64url.
+            if continuation.len()!=32 {return "imap_search_expired"}
+        }
+        if !continuation.is_empty() && !query.starts_with("search:") {return "imap_search_expired"}
+    }
+    if q_has(p,"accountId") {
+        let id=q_str(q_get(p,"accountId"))
+        if !(id.starts_with("imap:") || id.starts_with("outlook:")) || !safe_arg(id,1024) {return "invalid_params"}
+    } else if !(q_get(p,"settings") is .Object) || !(q_get(p,"credential") is .Str) {
+        return "invalid_params"
+    }
+    ""
+}
+
+fn ir_unavailable(method:str) -> str {
+    if method=="imap.send" || method=="smtp.send" || method=="outlook.graphSend" {return "smtp_delivery_unknown"}
+    if method=="imap.append" || method=="imap.saveDraft" {return "imap_append_unconfirmed"}
+    if cal_rpc_in(method,"imap.request|imap.modify|imap.trash|imap.untrash|imap.createFolder|imap.renameFolder|imap.deleteFolder|imap.deleteDraft") {
+        return "imap_mutation_unconfirmed"
+    }
+    "imap_unavailable"
+}
+
+fn ir_registered(id:str) -> Option<str> needs {std.sys.Fs,std.sys.Env} {
+    let .Some(a)=rpc_profile(id) else {return .None}
+    if a.provider!="imap" && a.provider!="outlook" {return .None}
+    let .Some(path)=default_cache() else {return .None}
+    let dir=try {std.path.parent(path)?} catch {_=>return .None}
+    if private_metadata(std.path.join(dir,"${a.id}.profile"),16384).is_none() {return .None}
+    .Some(a.id.clone())
+}
+
+fn rpc_imap(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let .Some(p)=rpc_parse(params) else {return RpcResult {error:"invalid_params"}}
+    let code=ir_validate(method,p)
+    if !code.is_empty() {return RpcResult {error:code}}
+    let id=q_str(q_get(p,"accountId"))
+    let native=if id.is_empty() {""} else {ir_registered(id) ?? ""}
+    if method=="outlook.connectionCheck" && native.is_empty() {
+        return RpcResult {result:"{\"mail\":false,\"graph\":false,\"calendar\":false}"}
+    }
+    if !id.is_empty() && native.is_empty() {return RpcResult {error:"auth_account_missing"}}
+    if method=="outlook.connectionCheck" && !native.starts_with("outlook") {return RpcResult {error:"invalid_params"}}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return RpcResult {error:"imap_unavailable"}}
+    if !root.starts_with("/") || root=="/" || root.contains("/../") {return RpcResult {error:"imap_unavailable"}}
+    let cmd=std.sys.command("/usr/bin/python3")
+    std.sys.arg(mut cmd,"${root}/cli/imap_rpc_worker.py")
+    std.sys.arg(mut cmd,method.clone())
+    std.sys.arg(mut cmd,native.clone())
+    std.sys.timeout(mut cmd,360000000000u64)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return RpcResult {error:"imap_unavailable"}}
+    let wrote=try {child.write_all(std.bytes.of_str(params))?;true} catch {_=>false}
+    child.close_stdin()
+    let reply=try {child.close()?} catch {_=>return RpcResult {error:ir_unavailable(method)}}
+    if !wrote || reply.timed_out || !(reply.status is .Code {code:0}) || reply.stdout.len()>67108864 {
+        return RpcResult {error:ir_unavailable(method)}
+    }
+    let raw=try {std.bytes.to_str(reply.stdout)?.trim()} catch {_=>return RpcResult {error:ir_unavailable(method)}}
+    let .Some(data)=rpc_parse(raw) else {return RpcResult {error:ir_unavailable(method)}}
+    if q_bool(q_get(data,"ok")) {return RpcResult {result:q_get(data,"result").encode()}}
+    let error=q_str(q_get(data,"error"))
+    if cal_rpc_in(error,"invalid_params|imap_message_expired|imap_search_expired|imap_message_missing|imap_attachment_missing|imap_command_failed|imap_mutation_unconfirmed|imap_append_unconfirmed|mail_connection_failed|smtp_connection_failed|smtp_send_failed|smtp_delivery_unknown|message_too_large|invalid_message|invalid_message_encoding|auth_account_missing|outlook_send_failed|imap_unavailable|imap_invalid_response") {
+        return RpcResult {error}
+    }
+    RpcResult {error:"imap_unavailable"}
+}

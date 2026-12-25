@@ -2,7 +2,14 @@ namespace bloodmail_provider
 
 fn hey_environment() -> Vec<str> needs { std.sys.Env } {
     let environment = Vec.new<str>()
-    for key in ["PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+    let path=std.sys.Env.var("PATH") ?? ""
+    let home=std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") {
+        if !path.is_empty() {path.push(":")}
+        path.push("${home}/.local/bin")
+    }
+    environment.push("PATH=${path}")
+    for key in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
         if std.sys.Env.var(key) is .Some(value) { environment.push(std.text.join([key.clone(), "=", value], "")) }
     }
     environment

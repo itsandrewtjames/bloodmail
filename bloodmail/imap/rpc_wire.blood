@@ -1,0 +1,171 @@
+namespace bloodmail_imap
+
+@derive(std.Json)
+struct RpcWireRequest {
+    folder:str="", validity:u64=0, writable:bool=false, commands:Vec<str>=[],
+    body:str="", flags:str=""
+}
+
+fn rpc_wire_error(code:str) -> u8 needs {std.sys.Stdio} {
+    output("{\"error\":${std.json.encode(code)}}\n")
+    1
+}
+
+fn rpc_wire_allowed(command:str) -> bool {
+    if command.is_empty() || command.len()>65536 || !no_controls(command) {return false}
+    let name=std.text.ascii_upper_str(command)
+    if name.contains("BODY[") || name=="EXPUNGE" {return false}
+    if name.starts_with("UID FETCH ") {
+        for word in name.replace("("," ").replace(")"," ").split(" ") {
+            if word=="BODY" || word=="RFC822" || word=="RFC822.TEXT" {return false}
+        }
+    }
+    for prefix in ["CAPABILITY","LIST ","UID SEARCH ","UID FETCH ","UID STORE ","UID COPY ",
+        "UID MOVE ","UID EXPUNGE ","STATUS ","CREATE ","RENAME ","DELETE ","NOOP"] {
+        if name.starts_with(prefix) {return true}
+    }
+    false
+}
+
+fn rpc_selected_validity(lines:Vec<str>) -> u64 {
+    let result=0u64
+    for line in lines {
+        let value=lower(line)
+        if !value.starts_with("* ok [uidvalidity ") {continue}
+        let end=from_position(line,"]",18)
+        if end==line.len() {return 0}
+        let n=decimal(line[18..end].clone()) ?? 0
+        if n==0 || n>4294967295 || (result!=0 && result!=n) {return 0}
+        result=n
+    }
+    result
+}
+
+// Preserve protocol literals as bytes. A status line's free text can end in
+// braces, so only data responses may announce a literal.
+fn rpc_wire_response(handle:i64) -> Option<(Vec<u8>,str)> needs {Transport} {
+    let out=std.bytes.Bytes.new()
+    let buf=[0u8;65536]
+    for _ in 0..100000 {
+        let n=Transport.line(handle,mut buf)
+        if n<=0 || out.len()+n.to_u64()>33554432 {return .None}
+        let line=std.text.from_utf8_lossy(buf[0..n.to_u64()]).trim()
+        if line.starts_with("B001 ") {
+            if !line.starts_with("B001 OK") && !line.starts_with("B001 NO") && !line.starts_with("B001 BAD") {return .None}
+            return .Some((out.into_vec(),line))
+        }
+        if line.starts_with("* BYE") || line.starts_with("+") {return .None}
+        out.push_bytes(buf[0..n.to_u64()])
+        if line.starts_with("* OK") || line.starts_with("* NO") || line.starts_with("* BAD") {continue}
+        if literal_size(line) is .Some(size) {
+            if out.len()+size>33554432 {return .None}
+            let .Some(data)=read_bounded_literal(handle,size,33554432-out.len()) else {return .None}
+            out.push_bytes(data)
+        }
+    }
+    .None
+}
+
+fn rpc_wire_mutation(command:str) -> bool {
+    let name=std.text.ascii_upper_str(command)
+    for prefix in ["UID STORE ","UID COPY ","UID MOVE ","UID EXPUNGE ","CREATE ","RENAME ","DELETE "] {
+        if name.starts_with(prefix) {return true}
+    }
+    false
+}
+
+fn rpc_wire_command() -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
+    let raw=try {std.sys.Stdio.read_all_bytes(45000000)?.to_str()?} catch {_=>return rpc_wire_error("invalid_params")}
+    let p=try {std.json.decode<RpcWireRequest>(raw)?} catch {_=>return rpc_wire_error("invalid_params")}
+    if p.commands.len()>512 || p.validity>4294967295 || !no_controls(p.folder) ||
+        (!p.body.is_empty() && (!p.commands.is_empty() || p.folder.is_empty() ||
+        (p.flags!="seen" && p.flags!="draft"))) {return rpc_wire_error("invalid_params")}
+    let uid=false
+    for cmd in p.commands {
+        if !rpc_wire_allowed(cmd) {return rpc_wire_error("invalid_params")}
+        if std.text.ascii_upper_str(cmd).starts_with("UID ") {uid=true}
+    }
+    if uid && (p.folder.is_empty() || p.validity==0) {return rpc_wire_error("invalid_params")}
+    let body:Option<Vec<u8>>=if p.body.is_empty() {.None} else {base64_bytes(p.body)}
+    if !p.body.is_empty() && body.is_none() {return rpc_wire_error("invalid_params")}
+    let handle=imap_from_settings()
+    if handle==0 {return rpc_wire_error("mail_connection_failed")}
+    defer Transport.close(handle)
+    let validity=0u64
+    if !p.folder.is_empty() && p.body.is_empty() {
+        let .Some(folder)=quoted_imap(p.folder) else {return rpc_wire_error("invalid_params")}
+        let mode=if p.writable {"SELECT"} else {"EXAMINE"}
+        let .Some(lines)=imap_request(handle,"${mode} ${folder}") else {return rpc_wire_error("imap_command_failed")}
+        if p.writable {
+            for line in lines {if lower(line).contains("[read-only]") {return rpc_wire_error("imap_command_failed")}}
+        }
+        validity=rpc_selected_validity(lines)
+        if validity==0 || (p.validity!=0 && validity!=p.validity) {return rpc_wire_error("imap_message_expired")}
+    }
+    let output_bytes=std.bytes.Bytes.new()
+    let completion=""
+    if body is .Some(bytes) {
+        let .Some(folder)=quoted_imap(p.folder) else {return rpc_wire_error("invalid_params")}
+        let flag=if p.flags=="seen" {"\\Seen"} else {"\\Draft"}
+        if !write_wire(handle,"B001 APPEND ${folder} (${flag}) {${bytes.len()}}\r\n") {return rpc_wire_error("imap_command_failed")}
+        let .Some(prompt)=read_line(handle) else {return rpc_wire_error("imap_command_failed")}
+        if !prompt.starts_with("+") {return rpc_wire_error("imap_command_failed")}
+        if Transport.write(handle,bytes)!=1 || !write_wire(handle,"\r\n") {return rpc_wire_error("imap_append_unconfirmed")}
+        let .Some((_,done))=rpc_wire_response(handle) else {return rpc_wire_error("imap_append_unconfirmed")}
+        if !done.starts_with("B001 OK") {return rpc_wire_error("imap_command_failed")}
+        completion=done
+    } else {
+        let mutated=false
+        for cmd in p.commands {
+            let changes=rpc_wire_mutation(cmd)
+            if !write_wire(handle,"B001 ${cmd}\r\n") {
+                return rpc_wire_error(if mutated || changes {"imap_mutation_unconfirmed"} else {"imap_command_failed"})
+            }
+            let .Some((data,done))=rpc_wire_response(handle) else {
+                return rpc_wire_error(if mutated || changes {"imap_mutation_unconfirmed"} else {"imap_command_failed"})
+            }
+            if !done.starts_with("B001 OK") {
+                return rpc_wire_error(if mutated {"imap_mutation_unconfirmed"} else {"imap_command_failed"})
+            }
+            mutated=mutated || changes
+            if output_bytes.len()+data.len()>33554432 {
+                return rpc_wire_error(if mutated {"imap_mutation_unconfirmed"} else {"mail_response_too_large"})
+            }
+            output_bytes.push_bytes(data)
+            completion=done
+        }
+    }
+    let data=std.enc.base64_str(output_bytes.view_of(),.Standard)
+    output("{\"data\":${std.json.encode(data)},\"completion\":${std.json.encode(completion)},\"validity\":${validity}}\n")
+    0
+}
+
+@derive(std.Json)
+struct RpcSmtpRequest { from:str, recipients:Vec<str>, body:str }
+
+fn rpc_smtp_command() -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
+    let input=try {std.sys.Stdio.read_all_bytes(45000000)?.to_str()?} catch {_=>return rpc_wire_error("invalid_params")}
+    let p=try {std.json.decode<RpcSmtpRequest>(input)?} catch {_=>return rpc_wire_error("invalid_params")}
+    if !address_valid(p.from) || p.recipients.is_empty() || p.recipients.len()>500 {return rpc_wire_error("invalid_params")}
+    for addr in p.recipients {if !address_valid(addr) {return rpc_wire_error("invalid_params")}}
+    let .Some(bytes)=base64_bytes(p.body) else {return rpc_wire_error("invalid_params")}
+    if bytes.len()>33554432 {return rpc_wire_error("message_too_large")}
+    let message=try {bytes.to_str()?.clone()} catch {_=>return rpc_wire_error("invalid_params")}
+    if message.contains("\0") {return rpc_wire_error("invalid_params")}
+    let handle=smtp_connect(setting("BLOODMAIL_SMTP_HOST",""),port_setting("BLOODMAIL_SMTP_PORT",587),
+        setting("BLOODMAIL_SMTP_USER",""),setting("BLOODMAIL_SMTP_PASSWORD",""))
+    if handle==0 {return rpc_wire_error("smtp_connection_failed")}
+    defer Transport.close(handle)
+    if !smtp_request(handle,"MAIL FROM:<${p.from}>","250") {return rpc_wire_error("smtp_send_failed")}
+    for addr in p.recipients {
+        if !smtp_request(handle,"RCPT TO:<${addr}>","250") {return rpc_wire_error("smtp_send_failed")}
+    }
+    if !smtp_request(handle,"DATA","354") {return rpc_wire_error("smtp_send_failed")}
+    let normal=message.replace("\r\n","\n")
+    if normal.contains("\r") {return rpc_wire_error("invalid_params")}
+    let data=smtp_data(normal.replace("\n","\r\n"))
+    if !data.ends_with("\r\n") {data.push("\r\n")}
+    if !write_wire(handle,"${data}.\r\n") || !smtp_response(handle,"250") {return rpc_wire_error("smtp_delivery_unknown")}
+    output("{\"sent\":true}\n")
+    0
+}

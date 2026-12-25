@@ -1,0 +1,146 @@
+namespace mailcli
+
+fn hr_token(token:str) -> bool {
+    if token.len()!=32 {return false}
+    for i in 0..token.len() {
+        let b=token.byte(i)
+        if !((b>=48 && b<=57) || (b>=97 && b<=102)) {return false}
+    }
+    true
+}
+fn hr_login_base() -> Option<str> needs {std.sys.Fs,std.sys.Env} {
+    let base=std.sys.Env.var("BLOODMAIL_DIR") ?? job_directory() ?? ""
+    if !base.starts_with("/") || base=="/" || base.contains("/../") || base.ends_with("/..") || !rpc_cache_dir(base) {return .None}
+    .Some(base)
+}
+fn hr_login_process(base:str,token:str,pid:u64,start:bool,kill:bool) -> Option<u64> needs {std.sys.Env,std.sys.Process,std.sys.Fs} {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
+    if !root.starts_with("/") || root=="/" || root.contains("/../") || !hr_token(token) {return .None}
+    let worker="${root}/providers/bloodmail-provider.bin"
+    let cmd=std.sys.command("/usr/bin/python3")
+    let script=if start {
+        "import subprocess,sys; p=subprocess.Popen([sys.argv[1],'hey','login-worker',sys.argv[2]],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True,close_fds=True); print(p.pid)"
+    } else {hr_login_control_script()}
+    let env:Vec<str> = ["BLOODMAIL_DIR=${base}"]
+    for key in ["PATH","HOME","XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","LD_LIBRARY_PATH"] {
+        if std.sys.Env.var(key) is .Some(value) {env.push("${key}=${value}")}
+    }
+    cmd.env=.Some(env)
+    for arg in ["-I","-c",script,worker,token.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    if !start {
+        if pid<2 || pid>2147483647 {return .None}
+        std.sys.arg(mut cmd,"${pid}")
+        std.sys.arg(mut cmd,if kill {"kill"} else {"check"})
+    }
+    std.sys.timeout(mut cmd,5000000000)
+    let reply=try {std.sys.Process.run(cmd)?} catch {_=>return .None}
+    if reply.timed_out || !(reply.status is .Code {code:0}) {return .None}
+    try {.Some(std.num.parse_u64(reply.stdout.trim())?)} catch {_=>.None}
+}
+
+// The native runner starts the official CLI in its own process group. Freeze
+// and stop only descendants of the verified worker, using pidfds against reuse.
+fn hr_login_control_script() -> str {
+    std.text.join([r##"import os, signal, sys, time
+pid = int(sys.argv[3])
+expected = [os.fsencode(sys.argv[1]), b'hey', b'login-worker', os.fsencode(sys.argv[2])]
+"##,rpc_process_tree(),r##"try:
+    if sys.argv[4] == 'check':
+        print(int(command(pid) == expected))
+    elif not freeze(pid):
+        print(0)
+    else:
+        for fd in reversed(fds):
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                signal.pidfd_send_signal(fd, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        time.sleep(.2)
+        for fd in reversed(fds):
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        print(1)
+except (FileNotFoundError, ProcessLookupError):
+    print(0)
+except BaseException:
+    sys.exit(1)
+finally:
+    for fd in reversed(fds):
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+        os.close(fd)
+"##],"")
+}
+fn hr_login_locked(method:str,base:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Random} {
+    let state_path=std.path.join(base,"hey-login-current.json")
+    let state=q_parse(rpc_cache_read(state_path,4096) ?? "{}")
+    let token=q_str(q_get(state,"token"))
+    let pid=q_num(q_get(state,"pid"))
+    let valid=hr_token(token)
+    let result_path=if valid {std.path.join(base,"hey-login-${token}.result")} else {""}
+    let result=if valid {rpc_cache_read(result_path,32) ?? ""} else {""}
+    if method=="hey.loginCancel" {
+        if valid && result.is_empty() {
+            let status=hr_login_process(base,token,pid,false,true)
+            if status is .None {return RpcResult {error:"hey_login_cancel_unconfirmed"}}
+        }
+        if valid {remove_file(result_path)}
+        remove_file(state_path)
+        return RpcResult {result:"{\"running\":false}"}
+    }
+    if valid {
+        if !result.is_empty() {
+            remove_file(result_path);remove_file(state_path)
+            if result=="ok" {return RpcResult {result:"{\"running\":false,\"ok\":true}"}}
+            return RpcResult {error:"hey_login_failed"}
+        }
+        if (hr_login_process(base,token,pid,false,false) ?? 0)==1 {
+            return RpcResult {result:"{\"running\":true}"}
+        }
+        remove_file(state_path)
+        return RpcResult {error:"hey_login_failed"}
+    }
+    if method!="hey.loginStart" {return RpcResult {result:"{\"running\":false}"}}
+    let bytes=try {std.sys.Random.bytes(16)?} catch {_=>return RpcResult {error:"hey_unavailable"}}
+    let id=""
+    for b in bytes {std.text.push_hex_u64(mut id,b.to_u64(),2)}
+    let .Some(started_pid)=hr_login_process(base,id,0,true,false) else {return RpcResult {error:"hey_unavailable"}}
+    if started_pid<2 || started_pid>2147483647 {return RpcResult {error:"hey_unavailable"}}
+    if !rpc_cache_write(state_path,"{\"token\":${std.json.encode(id)},\"pid\":${started_pid}}") {
+        let _=hr_login_process(base,id,started_pid,false,true)
+        return RpcResult {error:"hey_login_start_unconfirmed"}
+    }
+    RpcResult {result:"{\"running\":true}"}
+}
+fn hr_probe() -> RpcResult needs {std.sys.Env,std.sys.Process} {
+    let cmd=std.sys.command("/usr/bin/python3")
+    let script="import os,json; paths=os.environ.get('PATH','').split(os.pathsep)+[os.path.expanduser('~/.local/bin')]; print(json.dumps(next((os.path.join(p,'hey') for p in paths if os.path.isabs(p) and os.path.isfile(os.path.join(p,'hey')) and os.access(os.path.join(p,'hey'),os.X_OK)),'')))"
+    std.sys.arg(mut cmd,"-I");std.sys.arg(mut cmd,"-c");std.sys.arg(mut cmd,script)
+    std.sys.timeout(mut cmd,5000000000)
+    let reply=try {std.sys.Process.run(cmd)?} catch {_=>return RpcResult {error:"hey_unavailable"}}
+    if reply.timed_out || !(reply.status is .Code {code:0}) {return RpcResult {error:"hey_unavailable"}}
+    let program=q_str(q_parse(reply.stdout.trim()))
+    RpcResult {result:"{\"program\":${std.json.encode(program)}}"}
+}
+fn hr_login(method:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    if method=="hey.probe" {return hr_probe()}
+    if method=="hey.logout" {
+        let cancelled=hr_login("hey.loginCancel")
+        if !cancelled.error.is_empty() {return cancelled}
+        return hr_bridge("rpc-logout","",hr_account() ?? "")
+    }
+    let .Some(base)=hr_login_base() else {return RpcResult {error:"hey_unavailable"}}
+    let path=std.path.join(base,"hey-login.lock")
+    if rpc_cache_kind(path)>1 {return RpcResult {error:"hey_unavailable"}}
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNoFollow,384u32)?} catch {_=>return RpcResult {error:"hey_unavailable"}}
+    let locked=try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?;true} catch {_=>false}
+    if !locked {std.sys.Fs.close_quiet(move fd);return RpcResult {error:"hey_login_busy"}}
+    let result=hr_login_locked(method,base)
+    std.sys.Fs.close_quiet(move fd)
+    result
+}

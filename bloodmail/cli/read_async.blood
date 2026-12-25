@@ -1,0 +1,180 @@
+namespace mailcli
+
+// Token-bearing reads run outside the framing loop. Only read-only methods
+// qualify. Never interrupt an operation that may already have changed mail.
+struct PendingRead {id:str,key:str,path:str,provider:str,deadline:u64,cancelled:bool=false}
+struct CancelledRead {key:str,until:u64}
+
+fn ar_allowed(method:str) -> bool {
+    let names:Vec<str>=["imap.folders","imap.list","imap.listContinue","imap.messages","imap.count","imap.attachment","imap.check",
+        "m365.verify","m365.list","m365.messages","jmap.verify","jmap.profile","jmap.session","jmap.list","jmap.messages",
+        "jmap.read","jmap.attachment","jmap.labels","jmap.labelCounts","jmap.watch","jmap.sendAs"]
+    names.contains(method)
+}
+
+fn ar_key(provider:str,p:std.json.Value) -> str {
+    let jmap=provider=="jmap"
+    let account=if jmap {""} else {q_str(q_get(p,"accountId"))}
+    let token=q_str(q_get(p,if jmap {"requestId"} else {"requestToken"}))
+    if token.is_empty() || !safe_arg(token,if jmap {256} else {128}) || !safe_arg(account,1024) {return ""}
+    "${provider}:${account.len()}:${account}:${token}"
+}
+
+fn ar_expire(mut session:RpcSession,now:u64) {
+    let kept:Vec<CancelledRead>=[]
+    for item in session.cancelled {if item.until>now {kept.push(item.clone())}}
+    session.cancelled=move kept
+}
+
+fn ar_cancel(mut session:RpcSession,method:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Clock} {
+    let provider=method.split(".")[0].clone()
+    let key=ar_key(provider,p)
+    if key.is_empty() || (provider=="m365" && !m35_validate(method,p).is_empty()) {return RpcResult {error:"invalid_params"}}
+    if provider=="imap" {
+        let now=q_now()
+        ar_expire(mut session,now)
+        for item in session.cancelled {if item.key==key {return RpcResult {result:"{\"cancelled\":true}"}}}
+        if session.cancelled.len()>=1024 {return RpcResult {error:"too_many_requests"}}
+        session.cancelled.push(CancelledRead {key:key.clone(),until:now+60000})
+    }
+    let found=false
+    for i in 0..session.pending.len() {
+        if session.pending[i].key!=key || session.pending[i].cancelled {continue}
+        found=true
+        session.pending[i].cancelled=true
+        remove_file("${session.pending[i].path}.active")
+    }
+    RpcResult {result:if found || provider!="m365" {"{\"cancelled\":true}"} else {"{\"cancelled\":false}"}}
+}
+
+fn ar_remove(path:str) needs {std.sys.Fs} {
+    remove_file("${path}.active")
+    remove_file("${path}.ready")
+}
+
+fn ar_launch(path:str,method:str,params:str) -> bool needs {std.sys.Fs,std.sys.Process} {
+    // The descriptor pipe is the only channel for request parameters. The
+    // helper supervises just its own process and cannot target an arbitrary PID.
+    let program=std.text.join([rpc_process_tree(),r##"
+import os,sys,time,subprocess,signal
+base,method=sys.argv[1:]
+owner_pid=os.getppid()
+exe=os.readlink('/proc/%d/exe'%owner_pid)
+data=sys.stdin.buffer.read(1048577)
+if os.fork(): os._exit(0)
+os.setsid()
+null=os.open(os.devnull,os.O_RDWR)
+for fd in (0,1,2):os.dup2(null,fd)
+os.umask(0o077)
+active=base+'.active'
+pending=base+'.partial'
+ready=base+'.ready'
+def live():
+    return os.path.isfile(active) and os.path.isdir('/proc/%d'%owner_pid)
+try:
+    if not live():os._exit(0)
+    with open(pending,'xb') as output:
+        child=subprocess.Popen([exe,'call',method,'--json'],stdin=subprocess.PIPE,
+            stdout=output,stderr=subprocess.DEVNULL,start_new_session=True)
+        until=time.monotonic()+180
+        while True:
+            try:
+                child.communicate(data,timeout=0.05)
+                break
+            except subprocess.TimeoutExpired:
+                data=None
+                if not live() or time.monotonic()>=until:
+                    # The native provider may establish its own process group.
+                    # The direct child has not been reaped, so its PID is pinned.
+                    try:
+                        freeze(child.pid,os.getpid())
+                    finally:
+                        for fd in reversed(fds):
+                            try: signal.pidfd_send_signal(fd,signal.SIGKILL)
+                            except ProcessLookupError: pass
+                            os.close(fd)
+                        child.kill()
+                    child.wait()
+                    output.truncate(0)
+                    break
+    if live():
+        os.replace(pending,ready)
+finally:
+    for f in ([pending] if live() else [pending,ready,active]):
+        try:os.unlink(f)
+        except FileNotFoundError:pass
+"##],"")
+    if !rpc_cache_write("${path}.active","1") {return false}
+    let cmd=std.sys.command("/usr/bin/python3")
+    for arg in ["-I","-c",program.clone(),path.clone(),method.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,5000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return false}
+    let wrote=try {child.write_all(std.bytes.of_str(params))?;true} catch {_=>false}
+    child.close_stdin()
+    let result=try {child.close()?} catch {_=>return false}
+    wrote && !result.timed_out && result.status is .Code {code:0}
+}
+
+fn ar_begin(mut session:RpcSession,value:std.json.Value) -> Option<RpcReply> needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Process} {
+    let .Some(req)=rpc_request(value) else {return .None}
+    if !ar_allowed(req.method) {return .None}
+    let .Some(id)=req.id else {return .None}
+    let p=q_parse(req.params)
+    let provider=req.method.split(".")[0].clone()
+    let token=if provider=="jmap" {"requestId"} else {"requestToken"}
+    if !q_has(p,token) || q_get(p,token).is_null() {return .None}
+    let key=ar_key(provider,p)
+    let bad=RpcReply {body:rpc_error(id,-32602,"Invalid params")}
+    if key.is_empty() {return .Some(bad)}
+    let now=q_now()
+    ar_expire(mut session,now)
+    for prior in session.cancelled {
+        if prior.key==key {return .Some(RpcReply {body:rpc_error(id,-32000,"request_cancelled")})}
+    }
+    if session.pending.len()>=64 {return .Some(RpcReply {body:rpc_error(id,-32000,"too_many_requests")})}
+    for item in session.pending {
+        if item.key==key && !item.cancelled && provider!="imap" {
+            if provider=="jmap" {return .Some(RpcReply {body:rpc_error(id,-32000,"jmap_request_limit")})}
+            return .Some(bad)
+        }
+    }
+    let fail=RpcReply {body:rpc_error(id,-32000,"worker_failed")}
+    let .Some(root)=rpc_cache_root() else {return .Some(fail)}
+    let .Some(nonce)=q_agent_new_id() else {return .Some(fail)}
+    let path="${root}/read-${nonce}"
+    if !ar_launch(path,req.method,req.params) {ar_remove(path);return .Some(fail)}
+    session.pending.push(PendingRead {id,key,path,provider,deadline:now+185000})
+    .Some(RpcReply {})
+}
+
+fn ar_collect(mut session:RpcSession,eof:bool) -> bool needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock} {
+    while !session.pending.is_empty() {
+        let now=q_now()
+        let kept:Vec<PendingRead>=[]
+        for item in session.pending {
+            let ready="${item.path}.ready"
+            if !item.cancelled && now<item.deadline && rpc_cache_kind(ready)==0 {kept.push(item.clone());continue}
+            let response=if item.cancelled {""} else {rpc_cache_read(ready,RPC_RESPONSE) ?? ""}
+            ar_remove(item.path)
+            let result=q_parse(response)
+            let body=""
+            if q_true_field(result,"ok") && q_has(result,"result") {
+                body="{\"jsonrpc\":\"2.0\",\"id\":${item.id},\"result\":${q_get(result,"result").encode()}}"
+            } else {
+                let code=q_str(q_get(q_get(result,"error"),"code"))
+                if item.cancelled {code=if item.provider=="imap" {"request_cancelled"} else {"${item.provider}_cancelled"}}
+                if code.is_empty() {code="worker_failed"}
+                body=if code=="invalid_params" {rpc_error(item.id,-32602,"Invalid params")} else {rpc_error(item.id,-32000,code)}
+            }
+            if body.len()>RPC_RESPONSE {body=rpc_error(item.id,-32001,"Response too large")}
+            session.sequence+=1
+            if !rpc_write_reply(body,session.sequence+2000000000) {return false}
+        }
+        session.pending=move kept
+        if !eof || session.pending.is_empty() {break}
+        std.time.sleep(std.time.millis(40))
+    }
+    true
+}
+
+// Shared by the HEY login and cancellable provider-read supervisors.

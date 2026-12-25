@@ -12,6 +12,10 @@ import unittest
 STUB = r'''
 namespace mailcli
 struct RpcSession {serving:bool=false,  calls:u64=0 }
+fn ar_begin(mut session:RpcSession,value:std.json.Value) -> Option<RpcReply> {.None}
+fn ar_collect(mut session:RpcSession,eof:bool) -> bool {true}
+fn rpc_idle(mut session:RpcSession) -> bool {true}
+fn rpc_cleanup(session:RpcSession) {}
 fn rpc_drain(mut session:RpcSession) -> bool {true}
 fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult {
     if method=="echo" {return RpcResult {result:params.clone()}}
@@ -26,7 +30,7 @@ fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult {
     RpcResult {error:"unknown_method"}
 }
 pub fn main() -> u8 {
-    provide {std.sys.Host} {
+    provide {std.sys.Host,OAuthSocket} {
         let args=std.os.args()
         if args.len()>0 && args[0]=="serve" {return rpc_serve(mut RpcSession {})}
         rpc_call(mut RpcSession {},if args.len()>0 {args[0]} else {"echo"},true)
@@ -42,9 +46,8 @@ class RpcTransportTest(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         root = Path(cls.temp.name)
         shutil.copy2(Path(__file__).with_name("rpc.blood"), root / "rpc.blood")
-        (root / "package.blood").write_text(
-            'Package {name:"rpc_fixture", version:"0.1.0", entry:"mailcli.main", toolchain:"0.0.19"}\n'
-        )
+        for name in ("package.blood","auth_socket.blood"):
+            shutil.copy2(Path(__file__).with_name(name), root / name)
         (root / "stub.blood").write_text(STUB)
         subprocess.run(["blood", "build", "mailcli.main", "-o", "rpc-fixture"], cwd=root,
                        check=True, capture_output=True)

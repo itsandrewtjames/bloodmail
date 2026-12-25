@@ -1,0 +1,185 @@
+namespace mailcli
+
+fn m35_flat(raw:str,max:u64) -> str {
+    let out=""
+    let i=0u64
+    while i<raw.len() && i<max {
+        let end=i+1
+        while end<raw.len() && !raw.is_char_boundary(end) {end+=1}
+        if end>max {break}
+        let c=raw.byte(i)
+        if c<32 || c==127 {out.push(" ")} else {out.push(raw[i..end])}
+        i=end
+    }
+    out.trim().clone()
+}
+
+fn m35_mailbox(p:std.json.Value) -> str {
+    let addr=m35_flat(q_str(q_get(q_get(p,"emailAddress"),"address")),320)
+    let name=m35_flat(q_str(q_get(q_get(p,"emailAddress"),"name")),256)
+    let valid=cal_rpc_email(addr) && !addr.contains("<") && !addr.contains(">") && !addr.contains(",") && !addr.contains(";") && !addr.contains("\"")
+    if !valid {return ""}
+    if name.is_empty() || lower(name)==lower(addr) {return addr}
+    let word=std.enc.base64_str(std.bytes.of_str(name),.Standard)
+    "=?UTF-8?B?${word}?= <${addr}>"
+}
+
+fn m35_mailboxes(v:std.json.Value) -> str {
+    let out:Vec<str>=[]
+    let length=0u64
+    for row in q_rows(v) {
+        let item=m35_mailbox(row)
+        if item.is_empty() {continue}
+        if length+item.len()+2>998 {break}
+        length+=item.len()+2
+        out.push(item)
+    }
+    std.text.join(out,", ")
+}
+
+fn m35_headers(m:std.json.Value) -> std.json.Value {
+    let rows:Vec<std.json.Value>=[]
+    let subject=m35_flat(q_str(q_get(m,"subject")),998)
+    let subject=if subject.contains("=?") {"=?UTF-8?B?${std.enc.base64_str(std.bytes.of_str(subject),.Standard)}?="} else {subject}
+    let date=q_str(q_get(m,"sentDateTime"))
+    let date=if date.is_empty() {q_str(q_get(m,"receivedDateTime"))} else {date}
+    let date=if chronological_stamp(date).is_some() {m35_flat(date,64)} else {""}
+    let msgid=m35_flat(q_str(q_get(m,"internetMessageId")),998).replace("<","").replace(">","")
+    let msgid=if msgid.is_empty() || msgid.contains(" ") {""} else {"<${msgid}>"}
+    for key in ["From","To","Cc","Subject","Date","Message-ID"] {
+        let val=if key=="From" {m35_mailbox(q_get(m,"from"))}
+            else if key=="To" {m35_mailboxes(q_get(m,"toRecipients"))}
+            else if key=="Cc" {m35_mailboxes(q_get(m,"ccRecipients"))}
+            else if key=="Subject" {subject.clone()}
+            else if key=="Date" {date.clone()} else {msgid.clone()}
+        if !val.is_empty() {rows.push(q_parse("{\"name\":${std.json.encode(key)},\"value\":${std.json.encode(val)}}"))}
+    }
+    q_array(rows)
+}
+
+fn m35_resource(m:std.json.Value,roles:std.json.Value,payload:std.json.Value,size:u64) -> Option<std.json.Value> {
+    let .Some(id)=m35_encode_id(q_str(q_get(m,"id"))) else {return .None}
+    let labels:Vec<std.json.Value>=[]
+    if q_get(m,"isRead").as_bool()==.Some(false) {labels.push(q_s("UNREAD"))}
+    if q_str(q_get(q_get(m,"flag"),"flagStatus"))=="flagged" {labels.push(q_s("STARRED"))}
+    let parent=q_str(q_get(m,"parentFolderId"))
+    let folders=q_rows(roles)
+    if folders.len()!=6 {return .None}
+    if q_bool(q_get(m,"isDraft")) || (!parent.is_empty() && parent==q_str(q_get(folders[2],"id"))) {labels.push(q_s("DRAFT"))}
+    for pair in [("INBOX",0u64),("SENT",1u64),("TRASH",3u64),("SPAM",4u64)] {
+        let fid=q_str(q_get(folders[pair.1],"id"))
+        if !parent.is_empty() && parent==fid {labels.push(q_s(pair.0.clone()))}
+    }
+    let date=q_str(q_get(m,"receivedDateTime"))
+    let date=if date.is_empty() {q_str(q_get(m,"sentDateTime"))} else {date}
+    let ms=if chronological_stamp(date) is .Some(stamp) {
+        if stamp.seconds>0 && stamp.seconds<9223372036i64 {"${stamp.seconds*1000+stamp.nanos/1000000}"} else {""}
+    } else {""}
+    let snippet=m35_flat(q_str(q_get(m,"bodyPreview")),800).replace("&#","& #").replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+    let resource=q_parse("{\"id\":${std.json.encode(id)},\"threadId\":${std.json.encode(id)},\"labelIds\":${q_array(labels).encode()},\"internalDate\":${std.json.encode(ms)},\"sizeEstimate\":${size},\"snippet\":${std.json.encode(snippet)},\"payload\":${payload.encode()}}")
+    let conversation=q_str(q_get(m,"conversationId"))
+    if !conversation.is_empty() && safe_arg(conversation,998) {return .Some(q_put(resource,"providerConversationId",q_s(conversation)))}
+    .Some(resource)
+}
+
+fn m35_row(m:std.json.Value,roles:std.json.Value) -> Option<std.json.Value> {
+    let payload=q_parse("{\"partId\":\"\",\"mimeType\":\"text/plain\",\"filename\":\"\",\"headers\":${m35_headers(m).encode()},\"body\":{\"size\":0},\"parts\":[]}")
+    m35_resource(m,roles,payload,0)
+}
+
+fn m35_mime(raw:str) -> Option<std.json.Value> needs {std.sys.Env,std.sys.Process} {
+    let .Some(bytes)=url_bytes(raw) else {return .None}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
+    if !root.starts_with("/") || root=="/" {return .None}
+    let cmd=std.sys.command("${root}/imap/bloodmail-imap")
+    std.sys.arg(mut cmd,"parse-message-m365")
+    std.sys.timeout(mut cmd,60000000000u64)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return .None}
+    let wrote=try {child.write_all(bytes.view_of())?;true} catch {_=>false}
+    child.close_stdin()
+    let result=try {child.close()?} catch {_=>return .None}
+    if !wrote || result.timed_out || !(result.status is .Code {code:0}) || result.stdout.len()>67108864 {return .None}
+    let payload=q_parse(result.stdout.trim())
+    if !payload.is_object() {return .None}
+    .Some(payload)
+}
+
+fn m35_part(part:std.json.Value,id:str,depth:u64,mut budget:u64) -> Option<str> {
+    if depth>32 || budget==0 {return .None}
+    budget-=1
+    let body=q_get(part,"body")
+    if q_str(q_get(body,"attachmentId"))==id && q_has(body,"data") {return q_get(body,"data").as_str()}
+    for child in q_rows(q_get(part,"parts")) {
+        if m35_part(child,id,depth+1,mut budget) is .Some(data) {return .Some(data)}
+    }
+    .None
+}
+
+fn m35_project(method:str,p:std.json.Value,result:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let roles=q_get(result,"roles")
+    let folders=q_rows(roles)
+    if method=="m365.send" {return RpcResult {result:"{\"sent\":true,\"warning\":\"\"}"}}
+    if method=="m365.signOut" {return RpcResult {result:"{\"signedOut\":true}"}}
+    if folders.len()!=6 && cal_rpc_in(method,"m365.verify|m365.list|m365.messages|m365.read|m365.attachment") {return RpcResult {error:"m365_invalid_response"}}
+    if method=="m365.verify" {
+        let names:Vec<str>=["inbox","sent","drafts","trash","junk","archive"]
+        let fields:Vec<std.json.Value>=[]
+        for folder in folders {
+            if folder is .Null {fields.push(.Null)}
+            else {fields.push(q_parse("{\"total\":${q_num(q_get(folder,"totalItemCount"))},\"unread\":${q_num(q_get(folder,"unreadItemCount"))}}"))}
+        }
+        let role_obj=q_object(names,fields)
+        let refusals=q_parse("{}")
+        if folders[1] is .Null {refusals=q_put(refusals,"send",q_s("No Sent folder was found in this mailbox"))}
+        if folders[5] is .Null {refusals=q_put(refusals,"archive",q_s("No Archive folder was found in this mailbox"))}
+        let account=q_str(q_get(p,"accountId"))
+        return RpcResult {result:"{\"ok\":true,\"email\":${std.json.encode(account[5..].clone())},\"displayName\":\"\",\"roles\":${role_obj.encode()},\"refusals\":${refusals.encode()}}"}
+    }
+    if method=="m365.list" {return m35_list_project(p,q_get(result,"page"),roles)}
+    let rows=q_rows(q_get(result,"rows"))
+    if method=="m365.messages" || method=="m365.read" || method=="m365.attachment" {
+        let full=method!="m365.messages" || q_bool(q_get(p,"full"))
+        let out:Vec<std.json.Value>=[]
+        let failed=q_rows(q_get(result,"failed")).len()>0
+        for row in rows {
+            let header=q_get(row,"header")
+            let payload:Option<std.json.Value>=if full {m35_mime(q_str(q_get(row,"raw")))} else {.None}
+            if full && payload.is_none() {failed=true;continue}
+            let resource=if payload is .Some(body) {
+                let bytes=url_bytes(q_str(q_get(row,"raw"))) ?? []
+                m35_resource(header,roles,body,bytes.len())
+            } else {m35_row(header,roles)}
+            if resource is .Some(message) {out.push(message)} else {failed=true}
+        }
+        if method=="m365.attachment" {
+            if out.is_empty() {return RpcResult {error:"m365_message_not_found"}}
+            let budget=4096u64
+            let .Some(data)=m35_part(q_get(out[0],"payload"),q_str(q_get(p,"attachmentId")),0,mut budget) else {
+                return RpcResult {error:"m365_attachment_not_found"}
+            }
+            return RpcResult {result:"{\"data\":${std.json.encode(data)}}"}
+        }
+        if method=="m365.read" {
+            if out.len()!=1 {return RpcResult {error:"m365_message_not_found"}}
+            return RpcResult {result:out[0].encode()}
+        }
+        return RpcResult {result:"{\"messages\":${q_array(out).encode()},\"warning\":${if failed {"\"partial\""} else {"null"}},\"continuation\":null}"}
+    }
+    if method=="m365.modify" || method=="m365.trash" || method=="m365.untrash" {
+        let good:Vec<std.json.Value>=[];let bad:Vec<std.json.Value>=[]
+        for item in q_rows(q_get(result,"succeeded")) {
+            if m35_encode_id(q_str(item)) is .Some(id) {good.push(q_s(id))}
+        }
+        for item in q_rows(q_get(result,"failed")) {
+            if m35_encode_id(q_str(item)) is .Some(id) {bad.push(q_s(id))}
+        }
+        return RpcResult {result:"{\"succeededIds\":${q_array(good).encode()},\"failedIds\":${q_array(bad).encode()},\"error\":${q_get(result,"error").encode()}}"}
+    }
+    if method=="m365.saveDraft" || method=="m365.createReply" {
+        let id=q_str(q_get(result,"id"))
+        let encoded=if id.is_empty() {""} else {m35_encode_id(id) ?? ""}
+        return RpcResult {result:"{\"saved\":true,\"warning\":${q_get(result,"warning").encode()},\"id\":${std.json.encode(encoded)}}"}
+    }
+    if method=="m365.deleteDraft" {return RpcResult {result:"{}"}}
+    RpcResult {error:"m365_invalid_response"}
+}

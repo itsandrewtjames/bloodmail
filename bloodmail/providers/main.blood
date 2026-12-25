@@ -39,9 +39,16 @@ fn encode_messages(messages: Messages) -> str {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, MsSocket } {
         let args = std.os.args()
-        if args.len() == 1 && args[0] == "unsubscribe" { return unsubscribe_post() }
+        if args.len()==2 && args[0]=="jmap" && args[1]=="rpc-transport" {return jmap_rpc_transport()}
+        if args.len()==2 && (args[0]=="graph" || args[0]=="outlook") && args[1]=="m365-rpc" {return m35_provider(args[0])}
+        if args.len()==2 && (args[0]=="graph" || args[0]=="outlook") && args[1]=="raw-send" {
+            return graph_raw_send(args[0])
+        }
+        if args.len() == 1 && args[0] == "unsubscribe" { return unsubscribe_post(false) }
+        if args.len() == 1 && args[0] == "unsubscribe-status" { return unsubscribe_post(true) }
         if args.len() == 2 && args[0] == "public-image" { return public_image(args[1]) }
         if args.len() == 2 && args[0] == "hey" && args[1] == "profile" { return hey_profile() }
+        if args.len()==3 && args[0]=="hey" && args[1]=="login-worker" {return hey_rpc_login_worker(args[2])}
         if args.len()==2 && args[1]=="watch-inbox" && (args[0]=="graph" || args[0]=="jmap" || args[0]=="hey") {
             if args[0]=="hey" && !hey_account_matches() {return failed()}
             let result=if args[0]=="graph" {graph_watch_inbox()} else if args[0]=="jmap" {jmap_watch_inbox()} else {hey_watch_inbox()}
@@ -58,6 +65,9 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("The active HEY account does not match this mailbox. Sign in to the configured account.")
             return 4
         }
+        if args.len()==2 && args[0]=="hey" && args[1]=="rpc-read" {return hey_rpc_read()}
+        if args.len()==2 && args[0]=="hey" && args[1]=="rpc-act" {return hey_rpc_act()}
+        if args.len()==2 && args[0]=="hey" && args[1]=="rpc-logout" {return hey_rpc_logout()}
         if args.len()==3 && args[1]=="get-message" && (args[0]=="graph" || args[0]=="jmap" || args[0]=="hey") {
             return read_message_command(args[0],args[2])
         }

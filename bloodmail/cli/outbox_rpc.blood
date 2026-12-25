@@ -189,7 +189,7 @@ fn ob_tick(root:str,mut db:OutboxDb,key:str,finish:bool,answer:RpcResult) -> Rpc
                     if v.as_str() is .Some(s) && safe_arg(s,1024) {visible=q_put(visible,name,v)}
                 }
                 if q_true_field(receipt,"draftRemoved") {visible=q_put(visible,"draftRemoved",q_b(true))}
-                if q_has(receipt,"warning") {visible=q_put(visible,"warning",q_s("Sent, but a follow-up operation failed"))}
+                if !q_str(q_get(receipt,"warning")).is_empty() {visible=q_put(visible,"warning",q_s("Sent, but a follow-up operation failed"))}
                 next=q_put(next,"result",visible)
             } else {
                 let refused=answer.error=="outbox_send_refused"
@@ -227,7 +227,48 @@ fn ob_locked(method:str,p:std.json.Value,key:str,answer:RpcResult) -> RpcResult 
     ob_request(root,mut db,method,p)
 }
 
-fn ob_send(row:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
+fn ob_refused(error:str) -> bool {
+    cal_rpc_in(error,"invalid_params|outbox_invalid_provider|outbox_account_unavailable|outbox_invalid_payload|gmail_signed_out|gmail_unauthorized|gmail_forbidden|jmap_submission_failed|mail_auth_failed|smtp_command_failed|smtp_send_failed|smtp_connection_failed|outbox_send_refused|m365_send_rejected|m365_send_not_attempted|m365_message_too_large")
+}
+
+// A successful process exit alone does not confirm a provider submission.
+fn ob_confirmed(provider:str,receipt:std.json.Value) -> bool {
+    if !receipt.is_object() {return false}
+    if provider=="gmail" {
+        let id=q_str(q_get(receipt,"id"))
+        return resource_id(id,256)
+    }
+    if provider=="jmap" {
+        return q_get(receipt,"data").is_object() && q_get(receipt,"state").is_object()
+    }
+    if provider=="hey" {return q_bool(q_get(receipt,"ok"))}
+    if provider=="imap" || provider=="outlook" || provider=="m365" {return q_bool(q_get(receipt,"sent"))}
+    false
+}
+
+fn ob_hey_send(email:str,raw:str,thread:str) -> RpcResult needs {std.sys.Env,std.sys.Process} {
+    let refused=RpcResult {error:"outbox_send_refused"}
+    let unknown=RpcResult {error:"outbox_delivery_unknown"}
+    if !email_valid(email) || (!thread.is_empty() && !hr_id(thread,false) && !hr_number(thread)) {return refused.clone()}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return refused.clone()}
+    if !root.starts_with("/") || root=="/" || root.contains("/../") {return refused.clone()}
+    let cmd=std.sys.command("/usr/bin/python3")
+    for arg in ["-I","${root}/cli/outbox_hey.py"] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,120000000000u64)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return refused.clone()}
+    let input=q_object(["account","raw","threadId"],[q_s(email),q_s(raw),q_s(thread)]).encode()
+    let wrote=try {child.write_all(std.bytes.of_str(input))?;true} catch {_=>false}
+    child.close_stdin()
+    let reply=try {child.close()?} catch {_=>return unknown.clone()}
+    if !wrote || reply.timed_out || !(reply.status is .Code {code:0}) {return unknown.clone()}
+    let value=rpc_parse(reply.stdout.trim()) ?? .Null
+    let status=q_str(q_get(value,"status"))
+    if status=="sent" {return RpcResult {result:"{\"ok\":true}"}}
+    if status=="refused" {return refused.clone()}
+    unknown
+}
+
+fn ob_send(row:std.json.Value) -> RpcResult needs {OAuthSocket,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
     let refused=RpcResult {error:"outbox_send_refused"}
     let account=q_str(q_get(row,"accountId"))
     let provider=q_str(q_get(row,"provider"))
@@ -236,26 +277,40 @@ fn ob_send(row:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sy
     let method=if provider=="imap" || provider=="outlook" {"imap.send"} else {"${provider}.send"}
     if !rpc_methods().contains(method) {return refused.clone()}
     let payload=q_get(row,"payload")
+    for key in ["raw","threadId","draftId","sendId"] {
+        if q_has(payload,key) && !(q_get(payload,key) is .Str) {return refused.clone()}
+    }
+    // Parked MIME owns attachment bytes. Never reopen paths supplied by a
+    // caller or silently omit attachments that were not embedded in it.
+    if q_has(payload,"attachments") {
+        let files=q_get(payload,"attachments")
+        if !files.is_array() || files.len()!=0 {return refused.clone()}
+    }
     let draft=q_str(q_get(payload,"draftId"))
     let raw=q_str(q_get(payload,"raw"))
-    if !safe_arg(draft,1024) || raw.is_empty() || mc_base64_strict(raw).is_none() {return refused.clone()}
+    if !safe_arg(draft,1024) || raw.is_empty() || mc_base64_strict(raw).is_none() || (provider=="hey" && !draft.is_empty()) {return refused.clone()}
+    if provider=="hey" {
+        return ob_hey_send(profile.email,raw,q_str(q_get(payload,"threadId")))
+    }
     let params=q_object(["accountId","raw"],[q_s(account),q_s(raw)])
     if (provider=="gmail" || provider=="jmap" || provider=="hey") && !q_str(q_get(payload,"threadId")).is_empty() {
         params=q_put(params,"threadId",q_get(payload,"threadId"))
     }
-    if provider=="jmap" && !draft.is_empty() {params=q_put(params,"draftId",q_s(draft))}
+    // The queued RPC does not carry the reviewed provider revision. Sending
+    // the immutable MIME is safe, but destroying the source draft is not.
     let session=RpcSession {}
     let result=rpc_dispatch(mut session,method,params.encode())
-    if result.error=="invalid_params" {return refused.clone()}
-    if !result.error.is_empty() || draft.is_empty() || provider=="jmap" {return move result}
-    let receipt=q_parse(result.result)
-    let cleanup=if provider=="outlook" {"imap.deleteDraft"} else {"${provider}.deleteDraft"}
-    let deleted=rpc_dispatch(mut session,cleanup,q_object(["accountId","id"],[q_s(account),q_s(draft)]).encode())
-    if deleted.error.is_empty() {return RpcResult {result:q_put(receipt,"draftRemoved",q_b(true)).encode()}}
+    if !result.error.is_empty() {
+        return if ob_refused(result.error) {refused.clone()} else {RpcResult {error:"outbox_delivery_unknown"}}
+    }
+    let receipt=rpc_parse(result.result) ?? .Null
+    if !ob_confirmed(provider,receipt) {return RpcResult {error:"outbox_delivery_unknown"}}
+    if provider=="jmap" {receipt=q_get(receipt,"data")}
+    if draft.is_empty() {return RpcResult {result:receipt.encode()}}
     RpcResult {result:q_put(receipt,"warning",q_s("Original draft retained")).encode()}
 }
 
-fn ob_worker(key:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
+fn ob_worker(key:str) -> u8 needs {OAuthSocket,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
     if !q_agent_id(key) {return 2}
     let .Some(root)=ob_dir() else {return 1}
     if !ob_running(root,key) {return 1}
@@ -264,10 +319,7 @@ fn ob_worker(key:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sy
         if !step.error.is_empty() {return 1}
         if step.result=="done" {break}
         if step.result=="wait" {
-            let cmd=std.sys.command("/usr/bin/sleep")
-            std.sys.arg(mut cmd,"0.25")
-            let waited=try {std.sys.Process.run(cmd)?} catch {_=>return 1}
-            if !(waited.status is .Code {code:0}) {return 1}
+            std.time.sleep(std.time.millis(250))
             continue
         }
         let answer=ob_send(q_parse(step.result))

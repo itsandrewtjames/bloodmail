@@ -1,0 +1,132 @@
+namespace mailcli
+
+struct MailWatch {
+    account:str,query:str,interval:u64,size:u64,snapshot:str,
+    next:u64=0,key:str="",started:u64=0
+}
+fn watch_methods() -> Vec<str> {["mail.watch","mail.unwatch","mail.check","mail.snapshot"]}
+
+fn watch_clear(key:str) needs {std.sys.Fs} {
+    if !key.is_empty() {
+        ar_remove(key)
+    }
+}
+
+fn rpc_cleanup(session:RpcSession) needs {OAuthSocket,std.sys.Fs} {
+    for item in session.pending {ar_remove(item.path)}
+    for f in session.flows {ao_close(f)}
+    for w in session.watches {watch_clear(w.key)}
+}
+
+fn rpc_watch(mut session:RpcSession,method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env} {
+    let p=q_parse(params)
+    let account=q_str(q_get(p,"accountId"))
+    let invalid=RpcResult {error:"invalid_params"}
+    let adding=method=="mail.watch"
+    let allowed:Vec<str>=if adding {["accountId","query","intervalSec","pageSize"]} else {["accountId"]}
+    if !rpc_only(p,allowed) || account.trim().is_empty() || !safe_arg(account,8192) {return invalid.clone()}
+    let query=q_str(q_get(p,"query"))
+    let interval=q_num(q_get(p,"intervalSec"))
+    let size=if q_has(p,"pageSize") {q_num(q_get(p,"pageSize"))} else {25u64}
+    if adding {
+        if interval<30 || interval>3600 || size<1 || size>100 || q_get(p,"query").as_str().is_none() || !safe_arg(query,8192) {return invalid.clone()}
+        if rpc_profile(account).is_none() {return RpcResult {error:"mail_account_unknown"}}
+    }
+    let kept:Vec<MailWatch>=[]
+    for i in 0..session.watches.len() {
+        let w=session.watches[i].clone()
+        if w.account!=account {kept.push(w.clone());continue}
+        if method=="mail.snapshot" || (adding && w.query==query && w.interval==interval && w.size==size) {return RpcResult {result:w.snapshot.clone()}}
+        if method=="mail.check" {session.watches[i].next=0;return RpcResult {result:"{\"checking\":true}"}}
+        watch_clear(w.key)
+    }
+    if method=="mail.unwatch" {session.watches=move kept;return RpcResult {result:"{\"unwatched\":true}"}}
+    if !adding {return RpcResult {error:"mail_watch_unknown"}}
+    if kept.len()>=32 {return RpcResult {error:"mail_watch_limit"}}
+    let snapshot=q_object(["accountId","sequence","estimate","messages","checkedAt","error"],
+        [q_s(account),q_n(session.watchSeq),q_n(0),q_parse("[]"),q_n(0),q_s("")]).encode()
+    kept.push(MailWatch {account,query,interval,size,snapshot:snapshot.clone()})
+    session.watches=move kept
+    RpcResult {result:move snapshot}
+}
+
+fn watch_start(w:MailWatch) -> str needs {std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Process} {
+    let .Some(dir)=rpc_cache_root() else {return ""}
+    let .Some(token)=q_agent_new_id() else {return ""}
+    let key="${dir}/watch-${token}"
+    let req=q_object(["account","query","limit"],[q_s(w.account),q_s(w.query),q_n(w.size)])
+    if !ar_launch(key,"mail.list",req.encode()) {ar_remove(key);return ""}
+    move key
+}
+
+fn watch_tick(mut session:RpcSession) -> u64 needs {std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let now=q_now()
+    let wait=3600000u64
+    for i in 0..session.watches.len() {
+        let w=session.watches[i].clone()
+        if w.key.is_empty() && w.next>now {wait=std.num.min(wait,w.next-now);continue}
+        if w.key.is_empty() {
+            w.started=now
+            w.key=watch_start(w)
+            session.watches[i]=w.clone()
+        }
+        let ready="${w.key}.ready"
+        if !w.key.is_empty() && rpc_cache_kind(ready)==0 && now<w.started+375000 {
+            wait=std.num.min(wait,100u64)
+            continue
+        }
+        let raw=if w.key.is_empty() {""} else {rpc_cache_read(ready,33554432) ?? ""}
+        watch_clear(w.key)
+        let envelope=q_parse(raw)
+        let data=q_get(envelope,"result")
+        let snapshot=q_parse(w.snapshot)
+        session.watchSeq+=1
+        snapshot=q_put(snapshot,"sequence",q_n(session.watchSeq))
+        snapshot=q_put(snapshot,"checkedAt",q_n(now))
+        let messages=q_get(data,"messages")
+        let error=q_str(q_get(q_get(envelope,"error"),"code"))
+        if !messages.is_array() || q_str(q_get(data,"accountId"))!=w.account {
+            if error.is_empty() {error="mail_provider_unavailable"}
+        } else {
+            let estimate=q_get(data,"estimate")
+            snapshot=q_put(snapshot,"messages",messages.clone())
+            snapshot=q_put(snapshot,"estimate",estimate.clone())
+            snapshot=q_put(snapshot,"fingerprint",q_s(digest(std.bytes.of_str(q_array([estimate,messages]).encode()))))
+        }
+        w.snapshot=q_put(snapshot,"error",q_s(error)).encode()
+        w.next=now+w.interval*1000
+        w.key=""
+        session.watches[i]=w.clone()
+        if !rpc_write_reply("{\"jsonrpc\":\"2.0\",\"method\":\"mail.updated\",\"params\":${w.snapshot}}",session.watchSeq+1000000000) {return 0}
+        wait=std.num.min(wait,w.interval*1000)
+    }
+    wait
+}
+
+fn rpc_idle(mut session:RpcSession) -> bool needs {OAuthSocket,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let poller=try {std.sys.Poll.open()?} catch {_=>return false}
+    let ok=try {std.sys.Poll.register(mut poller,0,std.sys.Token {raw:1},std.sys.Interest.of(.Readable))?;true} catch {_=>false}
+    if !ok {
+        // epoll cannot register a regular file supplied as stdin.
+        try {std.sys.Poll.close(mut poller)?} catch {_=>return false}
+        return true
+    }
+    while ok {
+        let now=q_now()
+        if !registry_check(mut session.changes,now) || !outbox_check(mut session.changes,now) {ok=false;break}
+        let delay=std.num.min(watch_tick(mut session),if session.changes.checkAt>now {session.changes.checkAt-now} else {1u64})
+        if !session.changes.active.is_empty() {delay=std.num.min(delay,400u64)}
+        if !ar_collect(mut session,false) {ok=false;break}
+        if !session.pending.is_empty() {delay=std.num.min(delay,40u64)}
+        for i in 0..session.flows.len() {
+            ao_pump(mut session.flows[i],q_now())
+            if session.flows[i].fd>=0 {delay=std.num.min(delay,80u64)}
+        }
+        if delay==0 {ok=false;break}
+        let events:Vec<std.sys.PollEvent>=[]
+        let count=try {std.sys.Poll.wait(mut poller,mut events,.Some(delay*1000000))?} catch {_=>{ok=false;break}}
+        if count>0 {break}
+    }
+    try {std.sys.Poll.close(mut poller)?} catch {_=>return false}
+    ok
+}

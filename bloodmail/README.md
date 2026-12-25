@@ -151,6 +151,10 @@ After SMTP accepts a message, BloodMail tries to save a copy to the IMAP Sent fo
 
 In the calendar grid, U can undo an eligible local event edit. A change to a reminder, recurrence or remote event does not offer this undo.
 
+## Local backend
+
+Run `bloodmail cli serve` for a persistent JSON-RPC connection or `printf '{}\n' | bloodmail cli call system.info --json` for the method inventory. Use trusted input. Direct backend calls can read files, update accounts, and send mail. See [CLI behavior, tests and limits](cli/PARITY.md).
+
 ## Validate
 
 Run `./tests/regression /tmp/bloodmail-screens`. Tests require a working headless Sway EGL backend, grim, wtype, OpenSSL and Python. The suite uses synthetic messages, mock programs and loopback peers. It runs native tests in the staged renderer build. Running the root package tests directly skips the required native compiler flags.

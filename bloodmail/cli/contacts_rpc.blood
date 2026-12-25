@@ -5,11 +5,13 @@ namespace mailcli
 fn rpc_profile(id:str) -> Option<Account> needs {std.sys.Fs,std.sys.Env} {
     let .Some(path)=default_cache() else {return .None}
     let .Some(registry)=cli_accounts(Cache {messages:[]},path) else {return .None}
-    let .Some(key)=resolve_registered_account(registry,id) else {return .None}
+    let matchId:Option<Account>=.None
     for a in registry.accounts {
-        if a.id==key && !a.pending && lower(account_public_id(a))==lower(id) {return .Some(a.clone())}
+        if a.pending || lower(account_public_id(a))!=lower(id) {continue}
+        if matchId.is_some() {return .None}
+        matchId=.Some(a.clone())
     }
-    .None
+    move matchId
 }
 
 fn rpc_contacts(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {

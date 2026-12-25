@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run selected upstream backend-api.json contracts against isolated BloodMail."""
+"""Run all upstream backend-api.json contracts against isolated BloodMail."""
 import json
 import os
 from pathlib import Path
@@ -10,9 +10,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = json.loads((ROOT.parent / "core/backend-api.json").read_text())["contractCases"]
-METHODS = {"outbox.enqueue","calendar.request","calendar.discover","calendar.attendance","calendar.saveInvitation","calendar.reminders","calendar.verify","agent.jobsProjection","agent.jobStart","agent.jobsList","agent.jobShow","agent.providerStatus","gmail.batchModify","gmail.trash","message.prepareCached","message.render","attachment.image","contacts.google","contacts.dav","message.summarize","message.prepare","credentials.get","credentials.put","credentials.delete","auth.builtinClient","providers.resolve", "providers.snapshot", "system.info", "message.parse",
-           "compose.recoveryRead", "compose.recoverySave", "cache.calendarRead",
-           "mail.act", "mail.list", "mail.read", "mail.send"}
 
 
 def at(result, path):
@@ -31,6 +28,17 @@ def private(path, data):
 
 
 class BackendContract(unittest.TestCase):
+    def test_method_inventory(self):
+        upstream=json.loads((ROOT.parent / "core/backend-api.json").read_text())
+        info=self.request("system.info",{})["result"]
+        self.assertEqual(info["apiVersion"],upstream["apiVersion"])
+        self.assertCountEqual(info["methods"],upstream["methods"])
+
+    def test_reject_untrusted_event_fields(self):
+        p=dict(accountId="a",jobs=[dict(kind="events",accountId="a",id="x",
+               messageId="m",state="done",events=[dict(title="Dinner",startMs=1,shell="invalid")])])
+        self.assertEqual(self.request("agent.jobsProjection",p)["error"]["message"],"agent_invalid_jobs")
+
     def seed_history(self):
         # Ten private, completed turns in one conversation for the upstream
         # transcript paging and watched-job cases. No agent process is started.
@@ -48,7 +56,7 @@ class BackendContract(unittest.TestCase):
             private(path / "turn-1.ready",dict(answer=f"answer-{i}"))
             parent = key
 
-    def test_keyring_roundtrip(self):
+    def fake_keyring(self):
         # No session bus or system helper. Verify the only secret channel is stdin.
         tool = self.home / "secret-tool"
         tool.write_text("""#!/usr/bin/python3
@@ -72,6 +80,9 @@ else:
 """)
         tool.chmod(0o700)
         self.env["PATH"] = str(self.home)
+
+    def test_keyring_roundtrip(self):
+        self.fake_keyring()
         key = dict(kind="google-refresh-token",accountId="test@example.org",clientId="private")
         secret = "synthetic token\nwith whitespace "
         def run(op, **changes):
@@ -112,6 +123,12 @@ else:
                            capture_output=True,timeout=12)
         self.assertEqual(r.returncode,0,r.stderr)
         replies = [json.loads(line) for line in r.stdout.splitlines()]
+        if method.startswith("outbox."):
+            for event in replies[1:]:
+                self.assertEqual(event["method"],"outbox.changed")
+                self.assertNotIn("payload",json.dumps(event))
+                self.assertNotIn("lease",json.dumps(event))
+            replies = replies[:1]
         if method in ("gmail.trash","gmail.batchModify"):
             self.assertEqual(len(replies),2,replies)
             self.assertEqual(replies[1]["method"],"gmail.settled")
@@ -124,7 +141,7 @@ else:
     def test_reference(self):
         revision = None
         total = 0
-        cases = [case for case in CASES if case["method"] in METHODS]
+        cases = CASES
         # Empty-home mail contracts are run before adding the synthetic registry.
         for seeded in (False, True):
             if seeded:

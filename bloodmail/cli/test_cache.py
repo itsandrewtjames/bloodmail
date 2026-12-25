@@ -13,13 +13,17 @@ import unittest
 STUB = r'''
 namespace mailcli
 struct RpcSession {serving:bool=false}
+fn ar_begin(mut session:RpcSession,value:std.json.Value) -> Option<RpcReply> {.None}
+fn ar_collect(mut session:RpcSession,eof:bool) -> bool {true}
+fn rpc_idle(mut session:RpcSession) -> bool {true}
+fn rpc_cleanup(session:RpcSession) {}
 fn rpc_drain(mut session:RpcSession) -> bool {true}
 fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random} {
     if method.starts_with("cache.") {return rpc_cache(method,params)}
     RpcResult {error:"unknown_method"}
 }
 pub fn main() -> u8 {
-    provide {std.sys.Host} {
+    provide {std.sys.Host,OAuthSocket} {
         let args=std.os.args()
         if args.len()>0 && args[0]=="serve" {return rpc_serve(mut RpcSession {})}
         rpc_call(mut RpcSession {},if args.len()>0 {args[0]} else {""},true)
@@ -37,9 +41,8 @@ class CacheTest(unittest.TestCase):
         for source in Path(__file__).parent.glob("rpc*.blood"):
             shutil.copy2(source, root / source.name)
         shutil.copy2(Path(__file__).with_name("direction.blood"), root / "direction.blood")
-        (root / "package.blood").write_text(
-            'Package {name:"cache_fixture", version:"0.1.0", entry:"mailcli.main", toolchain:"0.0.19"}\n'
-        )
+        for name in ("package.blood","auth_socket.blood"):
+            shutil.copy2(Path(__file__).with_name(name), root / name)
         (root / "stub.blood").write_text(STUB)
         subprocess.run(["blood", "build", "mailcli.main", "-o", "fixture"], cwd=root,
                        check=True, capture_output=True)

@@ -673,6 +673,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         v.button_box("retry","Retry",.Hug,.Hug,primary,.RetryDraftFiles)
                     }
                 } else if s.panel=="Compose" {
+                    let entry=v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),pad:ui.Insets.xy(5.0,7.0),font:ui.Font {size_pt:14.0}})
                     if !hey_thread_reply(s) && (supports_reply_to(s.source) || (s.accounts.len()>1 && s.provider_draft.is_empty())) {
                         v.row("from",ui.Box {w:.Fill,gap:8.0,align:.Center}) {mut v =>
                             v.text("label","From",hint)
@@ -686,12 +687,18 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         v.text_box("topic",s.fields[1].value,.Fill,.Hug,head)
                         v.text_box("destination","Reply to the original HEY conversation · Topic ${s.reply_thread}",.Fill,.Hug,hint)
                     } else {
-                        recipient_chips_view(s,mut v,0,field,btn,hint)
-                        v.text_field("field-1","Subject",s.fields[1],ui.FieldSpec {style:field},{move change => Msg.Edit(1,move change)})
-                        v.on_input({move ev => match move ev.kind {
-                            .Focus => .Send(Msg.ComposeFocus(1))
-                            _ => .Pass
-                        }})
+                        recipient_chips_view(s,mut v,0,entry,btn,hint)
+                        let header=compose_header_box(s,mut v,1)
+                        v.row("header-1",header) {mut v =>
+                            compose_header_label(s,mut v,1,"Subject")
+                            v.text_field("field-1","",s.fields[1],ui.FieldSpec {style:entry},{move change => Msg.Edit(1,move change)})
+                            v.describe(0u8,"Subject")
+                            v.on_input({move ev => match move ev.kind {
+                                .Text {text} => if ev.mods.opt || ev.mods.cmd || ev.mods.ctrl {.Pass} else {.Send(Msg.SubjectText(move text,ev.time_ns))}
+                                .Focus => .Send(Msg.ComposeFocus(1))
+                                _ => .Pass
+                            }})
+                        }
                     }
                     if !s.suggestions.is_empty() {
                         v.scroll("suggestions",ui.Box {w:.Fill,h:.Fixed {pt:66.0},gap:2.0}) {mut v =>
@@ -700,7 +707,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                             }
                         }
                     }
-                    let paper=v.style(ui.Style {bg:.Some(p.bg),radius:7.0,pad:ui.Insets.xy(10.0,7.0)})
+                    let paper=v.style(ui.Style {bg:.Some(p.bg),border:.Some(if s.compose_focus>=5 {p.accent} else {p.bg}),border_w:1.0,radius:7.0,pad:ui.Insets.xy(10.0,7.0)})
                     let line=v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),font:ui.Font {size_pt:15.0},text_align:.Some(.Left)})
                     let heading=ink(mut v,p.text,17.0,true)
                     let bold=ink(mut v,p.text,15.0,true)
@@ -725,7 +732,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         let label=if s.signature.is_empty() {"Image signature"} else {clipped(s.signature.replace("\n"," · "),55)}
                         v.text_box("signature",label,.Fill,.Hug,hint)
                     }
-                    if !hey_thread_reply(s) {for i in [3u64,4u64] {recipient_chips_view(s,mut v,i,field,btn,hint)}}
+                    if !hey_thread_reply(s) {for i in [3u64,4u64] {recipient_chips_view(s,mut v,i,entry,btn,hint)}}
                     if s.forward_files.origin.is_some() {
                         forward_progress(s,mut v,hint,field)
                     } else if !s.forward_files.identity.is_empty() {

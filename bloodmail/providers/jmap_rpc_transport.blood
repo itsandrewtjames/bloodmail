@@ -1,0 +1,78 @@
+namespace bloodmail_provider
+
+@derive(std.Json)
+struct JmapRpcCredential { scheme:str, username:str, secret:str }
+
+@derive(std.Json)
+struct JmapRpcTransport {
+    verb:str, url:str, credential:JmapRpcCredential, body:str=""
+}
+
+fn jrt_clean(s:str) -> bool {
+    if s.len()>65536 {return false}
+    for i in 0..s.len() {if s.byte(i)<32 || s.byte(i)==127 {return false}}
+    true
+}
+
+fn jrt_auth(cred:JmapRpcCredential) -> Option<str> {
+    if !jrt_clean(cred.username) || !jrt_clean(cred.secret) {return .None}
+    if cred.scheme=="none" && cred.username.is_empty() && cred.secret.is_empty() {return .Some("")}
+    if cred.secret.is_empty() {return .None}
+    if cred.scheme=="basic" && !cred.username.contains(":") {
+        let bytes=std.bytes.of_str("${cred.username}:${cred.secret}")
+        return .Some("Basic ${std.enc.base64_str(bytes.view_of(),.Standard)}")
+    }
+    if cred.scheme=="bearer" {return .Some("Bearer ${cred.secret}")}
+    .None
+}
+
+fn jmap_rpc_transport() -> u8 needs {std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Fs,std.os.Libc} {
+    let input=try {std.sys.Stdio.read_all_bytes(45000000)?.to_str()?} catch {_=>return 2}
+    let req=try {std.json.decode<JmapRpcTransport>(input)?} catch {_=>return 2}
+    if origin(req.url).is_none() || (req.verb!="session" && req.verb!="call" && req.verb!="download" && req.verb!="upload" && req.verb!="stream") {return 2}
+    let .Some(auth)=jrt_auth(req.credential) else {return 2}
+    if !auth.is_empty() && !safe_token(auth.replace("Basic ","").replace("Bearer ","")) {return 2}
+    if req.body.len()>44739244 {return 2}
+    if req.verb!="call" && req.verb!="upload" && !req.body.is_empty() {return 2}
+    let out=try {std.fs_ops.TempFile.create("bloodmail-jmap-rpc")?} catch {_=>return 1}
+    let body=try {std.fs_ops.TempFile.create("bloodmail-jmap-upload")?} catch {_=>{out.remove();return 1}}
+    let ok=jrt_execute(req,auth,out.path(),body.path(),body)
+    out.remove()
+    body.remove()
+    ok
+}
+
+fn jrt_execute(req:JmapRpcTransport,auth:str,out_path:str,body_path:str,body_file:std.fs_ops.TempFile) -> u8 needs {std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Fs,std.os.Libc} {
+    let config=std.text.join(["url = ",std.json.encode(req.url),"\n",if req.verb=="call" || req.verb=="upload" {"request = \"POST\"\n"} else {"request = \"GET\"\n"},
+        "silent\nmax-time = 25\nmax-filesize = 33554432\noutput = ",std.json.encode(out_path),
+        "\nwrite-out = \"\\n%{http_code}\\n%{redirect_url}\"\n"],"")
+    if !auth.is_empty() {config.push("header = ${std.json.encode(std.text.join(["Authorization: ",auth.clone()],""))}\n")}
+    config.push(if req.verb=="stream" {"header = \"Accept: text/event-stream\"\n"} else if req.verb=="upload" {"header = \"Content-Type: message/rfc822\"\n"} else {"header = \"Accept: application/json\"\n"})
+    if req.verb=="call" || req.verb=="upload" {
+        let decoded=try {std.enc.base64_decode_vec(std.bytes.of_str(req.body),.Standard)?} catch {_=>return 2}
+        if decoded.len()>33554432 {return 2}
+        if !(try {body_file.write_all(decoded)?;true} catch {_=>false}) {return 1}
+        if req.verb=="call" {config.push("header = \"Content-Type: application/json; charset=utf-8\"\n")}
+        config.push("data-binary = ${std.json.encode(std.text.join(["@",body_path.clone()],""))}\n")
+    }
+    let cmd=std.sys.command("curl")
+    let env=Vec.new<str>()
+    for key in ["PATH","CURL_CA_BUNDLE","SSL_CERT_FILE","SSL_CERT_DIR"] {
+        if std.sys.Env.var(key) is .Some(value) {env.push("${key}=${value}")}
+    }
+    cmd.env=.Some(env)
+    for arg in ["-q","--globoff","--proto","=https","--noproxy","*","--config","-"] {std.sys.arg(mut cmd,arg)}
+    std.sys.timeout(mut cmd,30000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return 1}
+    let wrote=try {child.write_all(std.bytes.of_str(config))?;true} catch {_=>false}
+    child.close_stdin()
+    let reply=try {child.close()?} catch {_=>return 1}
+    if !wrote || reply.timed_out || !(reply.status is .Code {code:0}) {return 1}
+    let meta=try {std.bytes.to_str(reply.stdout)?.clone()} catch {_=>return 1}
+    let lines=meta.split("\n")
+    if lines.len()!=3 || !lines[0].is_empty() || lines[1].len()!=3 {return 1}
+    let status=try {std.num.parse_u64(lines[1])?} catch {_=>return 1}
+    let bytes=try {std.sys.Fs.read_regular_bounded_nofollow(out_path,33554432)?} catch {_=>return 1}
+    let encoded=std.enc.base64_str(bytes.view_of(),.Standard)
+    emit(std.text.join(["{\"status\":",std.json.encode(status),",\"redirect\":",std.json.encode(lines[2]),",\"body\":",std.json.encode(encoded),"}"],""))
+}

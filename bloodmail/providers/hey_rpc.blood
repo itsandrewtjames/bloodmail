@@ -1,0 +1,167 @@
+namespace bloodmail_provider
+
+fn hp_get(v:std.json.Value,key:str) -> std.json.Value {
+    try {v.get(key)?} catch {_=>.Null}
+}
+fn hp_text(v:std.json.Value,key:str) -> str {hp_get(v,key).as_str() ?? ""}
+fn hp_safe(s:str,max:u64) -> bool {
+    if s.len()>max {return false}
+    for i in 0..s.len() {if s.byte(i)<32 || s.byte(i)==127 {return false}}
+    true
+}
+fn hp_read_command(method:str,p:std.json.Value) -> Option<Vec<str>> {
+    let args:Vec<str> = []
+    if method=="hey.status" {return .Some(["auth","status","--json"])}
+    if method=="hey.profile" || method=="hey.sendAs" {return .Some(["accounts","list","--json"])}
+    if method=="hey.labels" {return .Some(["labels","--json","--all"])}
+    if method=="hey.read" {
+        let id=hp_text(p,"id")
+        let parts=id.split(":")
+        if parts.len()!=2 || !hey_number(parts[1]) {return .None}
+        if parts[0]=="draft" {return .Some(["draft","show",parts[1].clone(),"--json"])}
+        if !hey_number(parts[0]) {return .None}
+        return .Some(["threads",parts[1].clone(),"--json"])
+    }
+    if method!="hey.list" {return .None}
+    let query=hp_text(p,"query").trim().clone()
+    let cursor=hp_text(p,"cursor")
+    if !hp_safe(query,8192) || !hp_safe(cursor,8192) || cursor.starts_with("-") {return .None}
+    let unseen=false
+    if query=="drafts:" {args=["draft","list","--json"]}
+    else if query.starts_with("label:") {
+        let label=query[6..].trim().clone()
+        if !hey_number(label) {return .None}
+        args=["label",label,"--json"]
+    } else if query.starts_with("search:") {
+        let search=query[7..].trim().clone()
+        if search.starts_with("-") {return .None}
+        args=["search",search,"--json"]
+    } else {
+        let box=if query.starts_with("box:") {query[4..].clone()} else {"imbox"}
+        let words=box.split(" ")
+        let name=std.text.ascii_lower_str(words[0].clone())
+        for word in words {if std.text.ascii_lower_str(word.clone())=="unseen" {unseen=true}}
+        if name=="trash" {args=["search","--in","trash","--json"]}
+        else {
+            let valid=false
+            for b in ["imbox","feedbox","asidebox","laterbox","trailbox","bubblebox"] {if name==b {valid=true}}
+            args=["box",if valid {name} else {"imbox"},"--json"]
+            if unseen {args.push("--limit");args.push("100")}
+        }
+    }
+    if !cursor.is_empty() {args.push("--page");args.push(cursor.clone())}
+    .Some(args)
+}
+fn hey_rpc_read() -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let raw=try {std.sys.Stdio.read_all_bytes(65537)?} catch {_=>return 2}
+    if raw.len()>65536 {return 2}
+    let p=try {std.json.Value.parse(raw.to_str()?)?} catch {_=>return 2}
+    let method=hp_text(p,"method")
+    let params=hp_get(p,"params")
+    if !params.is_object() || !p.is_object() || p.len()!=2 {return 2}
+    let .Some(args)=hp_read_command(method,params) else {return 2}
+    if method=="hey.read" && !hp_text(params,"id").starts_with("draft:") {
+        return hey_rpc_thread(args[1].clone())
+    }
+    let .Some(reply)=hey_read(args) else {return 1}
+    emit(reply)
+}
+// Negotiate optional read flags only when the CLI explicitly rejects them.
+fn hey_rpc_thread(topic:str) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let flags:Vec<str> = ["--html","--allow-partial"]
+    for _ in 0..3 {
+        let cmd=std.sys.command("hey")
+        cmd.env=.Some(hey_environment())
+        std.sys.timeout(mut cmd,20000000000)
+        for arg in ["threads",topic.clone(),"--json"] {std.sys.arg(mut cmd,arg.clone())}
+        for flag in flags {std.sys.arg(mut cmd,flag.clone())}
+        let output=try {std.sys.run_bytes(cmd,16777216)?} catch {_=>return 1}
+        if output.timed_out || output.truncated {return 1}
+        let raw=try {std.bytes.to_str(output.stdout)?.clone()} catch {_=>return 1}
+        if output.status is .Code {code:0} {
+            let start=std.text.ascii_lower_str(raw.trim().clone())
+            if start.starts_with("<!doctype html") || start.starts_with("<html") {
+                return emit("{\"ok\":true,\"html\":${std.json.encode(raw)}}")
+            }
+            let value=try {std.json.Value.parse(raw)?} catch {_=>return 1}
+            if (hp_get(value,"ok").as_bool() ?? false) {return emit(raw)}
+            return 1
+        }
+        let diagnostic=std.text.from_utf8_lossy(output.stderr.view_of())
+        let dropped=""
+        for flag in flags {
+            if raw.contains("unknown flag: ${flag}") || diagnostic.contains("unknown flag: ${flag}") {
+                dropped=flag.clone()
+                break
+            }
+        }
+        if dropped.is_empty() {return 1}
+        let keep:Vec<str> = []
+        for flag in flags {if flag!=dropped {keep.push(flag.clone())}}
+        flags=move keep
+    }
+    1
+}
+fn hey_rpc_act() -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let raw=try {std.sys.Stdio.read_all_bytes(1048577)?} catch {_=>return 2}
+    if raw.len()>1048576 {return 2}
+    let p=try {std.json.Value.parse(raw.to_str()?)?} catch {_=>return 2}
+    let verb=hp_text(p,"verb")
+    let command=match verb {
+        "markRead" | "seen" => "seen"
+        "markUnread" | "unseen" => "unseen"
+        "trash" => "trash"
+        "spam" => "spam"
+        "untrash" => "move"
+        _ => ""
+    }
+    let ids=hp_get(p,"ids")
+    if p.len()!=2 || command.is_empty() || !(ids is .List {items}) {return 2}
+    let .List {items}=ids else {return 2}
+    if items.len()==0 || items.len()>1000 {return 2}
+    let args:Vec<str>=[command]
+    let seen=Set.new<str>()
+    for i in 0..items.len() {
+        let id=items[i].as_str() ?? ""
+        let parts=id.split(":")
+        if parts.len()!=2 || !hey_number(parts[0]) || !hey_number(parts[1]) {return 2}
+        if seen.insert(parts[0].clone()) {args.push(parts[0].clone())}
+    }
+    if verb=="untrash" {args.push("--to");args.push("imbox")}
+    args.push("--json")
+    let .Some(_)=hey_read(args) else {return 6}
+    emit("{\"ok\":true}")
+}
+fn hp_login_dir() -> Option<str> needs {std.sys.Env,std.sys.Fs} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !dir.starts_with("/") || dir=="/" || dir.contains("/../") || dir.ends_with("/..") {return .None}
+    let valid=try {let st=std.sys.Fs.lstat(dir)?;st.kind==.Dir && (st.mode & 63u16)==0u16} catch {_=>false}
+    if valid {.Some(dir)} else {.None}
+}
+fn hp_token(token:str) -> bool {
+    if token.len()!=32 {return false}
+    for i in 0..token.len() {
+        let b=token.byte(i)
+        if !((b>=48 && b<=57) || (b>=97 && b<=102)) {return false}
+    }
+    true
+}
+fn hey_rpc_login_worker(token:str) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    if !hp_token(token) {return 2}
+    let .Some(dir)=hp_login_dir() else {return 2}
+    let cmd=std.sys.command("hey")
+    cmd.env=.Some(hey_environment())
+    std.sys.arg(mut cmd,"auth");std.sys.arg(mut cmd,"login")
+    std.sys.timeout(mut cmd,180000000000)
+    let ok=try {let reply=std.sys.run_bytes(cmd,1048576)?;!reply.timed_out && reply.status is .Code {code:0}} catch {_=>false}
+    let path=std.path.join(dir,"hey-login-${token}.result")
+    let file=try {std.sys.AtomicFile.create(path,384u32)?} catch {_=>return 1}
+    try {file.write_all(std.bytes.of_str(if ok {"ok"} else {"failed"}))?} catch {_=>{file.abort();return 1}}
+    try {file.commit()?;0} catch {_=>1}
+}
+fn hey_rpc_logout() -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let cmd=std.sys.command("hey");cmd.env=.Some(hey_environment())
+    std.sys.arg(mut cmd,"auth");std.sys.arg(mut cmd,"logout");std.sys.timeout(mut cmd,20000000000)
+    let ok=try {let reply=std.sys.run_bytes(cmd,1048576)?;!reply.timed_out && reply.status is .Code {code:0}} catch {_=>false}
+    if ok {emit("{\"ok\":true}")} else {1}
+}

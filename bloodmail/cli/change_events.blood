@@ -1,0 +1,71 @@
+namespace mailcli
+
+// Keep the last revision only. The registry may contain private client data.
+struct ActiveDispatch {account:str,hash:str}
+struct ChangeEvents {
+    revision:str=""
+    checkAt:u64=0
+    snapshots:Vec<str>=[]
+    active:Vec<ActiveDispatch>=[]
+    nextOutbox:u64=0
+}
+
+fn registry_check(mut state:ChangeEvents,now:u64) -> bool needs {std.sys.Fs,std.sys.Env,std.sys.Stdio} {
+    if now<state.checkAt {return true}
+    state.checkAt=now+2000
+    let .Some(path)=default_cache() else {return true}
+    let dir=try {std.path.parent(path)?} catch {_=>return true}
+    let file=std.path.join(dir,"rpc-accounts.json")
+    let raw=if rpc_cache_kind(file)==0 {""} else {
+        let .Some(text)=rpc_cache_read(file,1048576) else {return true}
+        text.clone()
+    }
+    let next=digest(std.bytes.of_str(raw))
+    if state.revision==next {return true}
+    if !raw.is_empty() {
+        let reg=q_parse(raw)
+        if q_num(q_get(reg,"version"))!=1 || !q_get(reg,"accounts").is_array() {return true}
+    }
+    let changed=!state.revision.is_empty()
+    state.revision=next.clone()
+    !changed || rpc_write("{\"jsonrpc\":\"2.0\",\"method\":\"accounts.changed\",\"params\":{\"revision\":\"${next}\"}}")
+}
+
+fn outbox_observe(mut state:ChangeEvents,snapshot:std.json.Value,emit:bool) {
+    let account=q_str(q_get(snapshot,"accountId"))
+    if account.is_empty() {return}
+    let key=digest(std.bytes.of_str(q_get(snapshot,"entries").encode()))
+    let active=false
+    for row in q_rows(q_get(snapshot,"entries")) {
+        let status=q_str(q_get(row,"state"))
+        if status=="queued" || status=="sending" {active=true;break}
+    }
+    for i in 0..state.active.len() {
+        if state.active[i].account!=account {continue}
+        if emit && state.active[i].hash!=key {state.snapshots.push(snapshot.encode())}
+        state.active[i].hash=key.clone()
+        if !active {let _=state.active.remove(i) ?? ActiveDispatch {account:"",hash:""}}
+        return
+    }
+    if emit {state.snapshots.push(snapshot.encode())}
+    if active {state.active.push(ActiveDispatch {account:account.clone(),hash:key.clone()})}
+}
+
+fn outbox_check(mut state:ChangeEvents,now:u64) -> bool needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    if now>=state.nextOutbox && !state.active.is_empty() {
+        state.nextOutbox=now+400
+        let accounts=state.active.clone()
+        for entry in accounts {
+            let params=q_object(["accountId"],[q_s(entry.account)])
+            let read=ob_locked("outbox.snapshot",params,"",RpcResult {})
+            if !read.error.is_empty() {continue}
+            let snapshot=q_parse(read.result)
+            outbox_observe(mut state,snapshot,true)
+        }
+    }
+    for snapshot in state.snapshots {
+        if !rpc_write("{\"jsonrpc\":\"2.0\",\"method\":\"outbox.changed\",\"params\":${snapshot}}") {return false}
+    }
+    state.snapshots.clear()
+    true
+}

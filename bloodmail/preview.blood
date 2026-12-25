@@ -5,6 +5,8 @@ struct PreviewEntry {
     cache: str = ""
     width: u64 = 0
     height: u64 = 0
+    natural_width: u64 = 0
+    natural_height: u64 = 0
     retained: bool = false
 }
 
@@ -26,7 +28,7 @@ struct PreviewState {
 struct PreviewRequest { attachment: AttachmentPart }
 
 @derive(std.Json)
-struct PreviewDimensions { width: u64 = 0, height: u64 = 0 }
+struct PreviewDimensions { width: u64 = 0, height: u64 = 0, naturalWidth: u64 = 0, naturalHeight: u64 = 0 }
 
 enum PreviewMsg { Open(u64), ReaderInspect(u64), ReaderOpen(u64), ReaderRetry, Load, Step(i64), Zoom(i64), Download, OpenDesktop, Close }
 
@@ -77,6 +79,8 @@ fn preview_discard_invalid(mut s:State) needs {std.sys.Fs} {
     s.preview.entries[index].cache=""
     s.preview.entries[index].width=0
     s.preview.entries[index].height=0
+    s.preview.entries[index].natural_width=0
+    s.preview.entries[index].natural_height=0
     s.preview.entries[index].retained=false
 }
 
@@ -275,6 +279,8 @@ fn poll_preview(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
         s.preview.entries[index].cache=cache
         s.preview.entries[index].width=dims.width
         s.preview.entries[index].height=dims.height
+        s.preview.entries[index].natural_width=if dims.naturalWidth>0 && dims.naturalWidth<=16384 {dims.naturalWidth} else {dims.width}
+        s.preview.entries[index].natural_height=if dims.naturalHeight>0 && dims.naturalHeight<=16384 {dims.naturalHeight} else {dims.height}
         if s.preview.selected==index {s.preview.notice="";preview_show(mut s)}
     } else {
         preview_remove(cache)

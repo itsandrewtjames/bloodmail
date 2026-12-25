@@ -1,0 +1,384 @@
+namespace mailcli
+
+fn rpc_hey_methods() -> Vec<str> {
+    ["hey.probe","hey.status","hey.profile","hey.sendAs","hey.labels","hey.list","hey.read",
+     "hey.loginStart","hey.loginPoll","hey.loginCancel","hey.logout","hey.act","hey.send","hey.saveDraft"]
+}
+
+fn hr_number(s:str) -> bool {
+    if s.is_empty() || s.len()>32 {return false}
+    for i in 0..s.len() {if s.byte(i)<48 || s.byte(i)>57 {return false}}
+    true
+}
+fn hr_id(s:str,allow_draft:bool) -> bool {
+    let parts=s.split(":")
+    parts.len()==2 && hr_number(parts[1]) && (hr_number(parts[0]) || (allow_draft && parts[0]=="draft"))
+}
+fn hr_keys(p:std.json.Value,allowed:Vec<str>) -> bool {
+    let .Object {keys,values}=p else {return false}
+    let seen=Set.new<str>()
+    for i in 0..keys.len() {
+        let key=keys[i].clone()
+        if !seen.insert(key.clone()) {return false}
+        let found=false
+        for name in allowed {if name==key {found=true}}
+        if !found {return false}
+    }
+    true
+}
+fn hr_str_valid(p:std.json.Value,key:str) -> bool {
+    if !q_has(p,key) {return true}
+    let .Some(value)=q_get(p,key).as_str() else {return false}
+    safe_arg(value,8192)
+}
+fn hr_validate(method:str,p:std.json.Value) -> bool {
+    let allowed:Vec<str>=match method {
+        "hey.probe" | "hey.status" | "hey.profile" | "hey.sendAs" | "hey.labels" |
+        "hey.loginStart" | "hey.loginPoll" | "hey.loginCancel" | "hey.logout" => []
+        "hey.list" => ["query","pageSize","pageToken"]
+        "hey.read" => ["id"]
+        "hey.act" => ["verb","ids"]
+        "hey.send" | "hey.saveDraft" => ["to","cc","bcc","subject","body","replyTo","draftId","attachments"]
+        _ => ["__unknown__"]
+    }
+    if !hr_keys(p,allowed) {return false}
+    for key in ["query","pageToken","id","verb","to","cc","bcc","subject","replyTo","draftId"] {
+        if !hr_str_valid(p,key) {return false}
+    }
+    if method=="hey.list" {
+        let size=q_get(p,"pageSize")
+        if q_has(p,"pageSize") && (!size.is_number() || q_num(size)<1 || q_num(size)>100) {return false}
+        let query=q_str(q_get(p,"query")).trim().clone()
+        if query.starts_with("label:") && !hr_number(query[6..].trim()) {return false}
+        if query.starts_with("search:") && query[7..].trim().starts_with("-") {return false}
+        let token=q_str(q_get(p,"pageToken"))
+        if !token.is_empty() {
+            let parts=token.split("|")
+            if parts.len()!=2 || parts[0].len()>9 || parts[0].is_empty() || parts[1].starts_with("-") {return false}
+            for i in 0..parts[0].len() {if parts[0].byte(i)<48 || parts[0].byte(i)>57 {return false}}
+        }
+    }
+    if method=="hey.read" && !hr_id(q_str(q_get(p,"id")),true) {return false}
+    if method=="hey.act" {
+        let verb=q_str(q_get(p,"verb"))
+        if verb!="markRead" && verb!="seen" && verb!="markUnread" && verb!="unseen" &&
+            verb!="trash" && verb!="spam" && verb!="untrash" {return false}
+        let ids=q_get(p,"ids")
+        if !(ids is .List) || ids.len()==0 || ids.len()>1000 {return false}
+        for item in q_rows(ids) {if !hr_id(q_str(item),false) {return false}}
+    }
+    if method=="hey.send" || method=="hey.saveDraft" {
+        let .Some(body)=q_get(p,"body").as_str() else {return false}
+        if body.len()>16777216 || body.contains("\0") {return false}
+        let reply=q_str(q_get(p,"replyTo"))
+        let draft=q_str(q_get(p,"draftId"))
+        if !reply.is_empty() && (!hr_number(reply) || !draft.is_empty()) {return false}
+        if !draft.is_empty() {
+            let number=if draft.starts_with("draft:") {draft[6..].clone()} else {draft}
+            if method!="hey.saveDraft" || !hr_number(number) {return false}
+        }
+        if !reply.is_empty() {
+            for key in ["to","cc","bcc","subject"] {if !q_str(q_get(p,key)).is_empty() {return false}}
+        }
+        if q_has(p,"attachments") {
+            let files=q_get(p,"attachments")
+            if !(files is .List) || files.len()>32 {return false}
+            for file in q_rows(files) {
+                let path=if file is .Str {q_str(file)} else if hr_keys(file,["path"]) {q_str(q_get(file,"path"))} else {return false}
+                if !path.starts_with("/") || !safe_arg(path,4096) || path.contains("/../") || path.ends_with("/..") {return false}
+            }
+        }
+    }
+    true
+}
+
+// The saved HEY profile binds the official CLI's active identity at the bridge.
+fn hr_account() -> Option<str> needs {std.sys.Fs,std.sys.Env} {
+    hey_profile_account()
+}
+fn hr_bridge(command:str,payload:str,bound:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let failed=RpcResult {error:"hey_unavailable"}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return failed.clone()}
+    if !root.starts_with("/") || root=="/" || root.contains("/../") {return failed.clone()}
+    let cmd=std.sys.command("${root}/providers/bloodmail-provider")
+    std.sys.arg(mut cmd,"hey")
+    std.sys.arg(mut cmd,command.clone())
+    let env:Vec<str>=[]
+    for key in ["PATH","HOME","XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","BLOODMAIL_DIR","LD_LIBRARY_PATH"] {
+        if std.sys.Env.var(key) is .Some(value) {env.push("${key}=${value}")}
+    }
+    if !bound.is_empty() {env.push("BLOODMAIL_HEY_ACCOUNT=${bound}")}
+    cmd.env=.Some(env)
+    std.sys.timeout(mut cmd,90000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return failed.clone()}
+    let wrote=try {child.write_all(std.bytes.of_str(payload))?;true} catch {_=>false}
+    child.close_stdin()
+    let out=try {child.close()?} catch {_=>return failed.clone()}
+    if !wrote || out.timed_out || out.stdout.len()>16777216 || !(out.status is .Code {code:0}) {
+        return RpcResult {error:if command=="send" || command=="draft" || command=="rpc-act" {"hey_operation_unconfirmed"} else {"hey_unavailable"}}
+    }
+    RpcResult {result:out.stdout.trim().clone()}
+}
+fn hr_read(method:str,p:std.json.Value,bound:str,cursor:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let params=q_put(p,"cursor",q_s(cursor))
+    hr_bridge("rpc-read","{\"method\":${std.json.encode(method)},\"params\":${params.encode()}}",bound)
+}
+fn hr_value_text(v:std.json.Value) -> str {
+    if v is .Str {return q_str(v).trim().clone()}
+    if v.is_number() {return v.encode()}
+    ""
+}
+fn hr_field(v:std.json.Value,key:str) -> str {hr_value_text(q_get(v,key))}
+fn hr_address(v:std.json.Value) -> str {
+    let email=hr_field(v,"email_address")
+    let name=hr_field(v,"name")
+    if name.is_empty() {return email}
+    let escaped=name.replace("\\","\\\\").replace("\"","\\\"")
+    "\"${escaped}\" <${email}>"
+}
+fn hr_header(mut out:Vec<str>,name:str,value:str) {
+    if !value.is_empty() {out.push("{\"name\":${std.json.encode(name)},\"value\":${std.json.encode(value)}}")}
+}
+fn hr_resource(id:str,row:std.json.Value,body:str,draft:bool,search:bool,box:str) -> str {
+    let headers:Vec<str> = []
+    let creator=q_get(row,"creator")
+    if hr_field(creator,"email_address").is_empty() {
+        let contacts=q_rows(q_get(row,"contacts"))
+        if !contacts.is_empty() {creator=contacts[0].clone()}
+    }
+    let name=hr_field(row,"alternative_sender_name")
+    if !name.is_empty() {creator=q_put(creator,"name",q_s(name))}
+    hr_header(mut headers,"From",hr_address(creator))
+    let to:Vec<str> = []
+    for item in q_rows(q_get(row,"addressed_contacts")) {
+        let address=hr_address(item)
+        if !address.is_empty() {to.push(address)}
+    }
+    hr_header(mut headers,"To",std.text.join(to,", "))
+    if draft {
+        for pair in [["to","To"],["cc","Cc"],["bcc","Bcc"]] {
+            let values:Vec<str> = []
+            for item in q_rows(q_get(row,pair[0])) {values.push(hr_value_text(item))}
+            hr_header(mut headers,pair[1],std.text.join(values,", "))
+        }
+    }
+    let subject=if q_has(row,"subject") {hr_field(row,"subject")} else {hr_field(row,"name")}
+    hr_header(mut headers,"Subject",subject)
+    let date=hr_field(row,"active_at")
+    if date.is_empty() {date=hr_field(row,"updated_at")}
+    if date.is_empty() {date=hr_field(row,"created_at")}
+    hr_header(mut headers,"Date",date)
+    hr_header(mut headers,"Content-Type","text/plain; charset=utf-8")
+    let labels:Vec<str> = []
+    let unread=!draft && !search && !q_bool(q_get(row,"seen"))
+    if unread {labels.push("\"UNREAD\"")}
+    if box=="imbox" {labels.push("\"INBOX\"")}
+    if draft {labels.push("\"DRAFT\"")}
+    let topic=if draft {""} else {
+        let parts=id.split(":")
+        if parts.len()==2 {parts[1].clone()} else {""}
+    }
+    let stamp=""
+    if chronological_stamp(date) is .Some(t) {
+        let ms=t.seconds*1000+t.nanos/1000000
+        if ms>0 {stamp="${ms}"}
+    }
+    let b64=std.enc.base64_str(std.bytes.of_str(body),.Standard).replace("+","-").replace("/","_").replace("=","")
+    "{\"id\":${std.json.encode(id)},\"threadId\":${std.json.encode(topic)},\"thread\":{\"id\":${std.json.encode(topic)},\"count\":0,\"memberIds\":[],\"unread\":${unread},\"flagged\":false},\"labelIds\":[${std.text.join(labels,",")}],\"internalDate\":${std.json.encode(stamp)},\"sizeEstimate\":${body.len()},\"snippet\":${std.json.encode(hr_field(row,"summary"))},\"payload\":{\"mimeType\":\"text/plain\",\"headers\":[${std.text.join(headers,",")}],\"body\":{\"size\":${body.len()},\"data\":${std.json.encode(b64)}},\"parts\":[]}}"
+}
+fn hr_envelope(reply:RpcResult) -> std.json.Value {
+    if !reply.error.is_empty() {.Null} else {rpc_parse(reply.result) ?? .Null}
+}
+fn hr_error() -> RpcResult {RpcResult {error:"hey_invalid_response"}}
+fn hr_list(p:std.json.Value,bound:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let query=q_str(q_get(p,"query")).trim().clone()
+    let token=q_str(q_get(p,"pageToken"))
+    let offset=0u64
+    let cursor=""
+    if !token.is_empty() {
+        let parts=token.split("|")
+        offset=try {std.num.parse_u64(parts[0])?} catch {_=>return RpcResult {error:"invalid_params"}}
+        cursor=parts[1].clone()
+    }
+    let size=if q_has(p,"pageSize") {q_num(q_get(p,"pageSize"))} else {25u64}
+    let reply=hr_read("hey.list",q_put(q_put(p,"query",q_s(query)),"pageToken",.Null),bound,cursor)
+    if !reply.error.is_empty() {return reply}
+    let envelope=hr_envelope(reply)
+    let data=q_get(envelope,"data")
+    let rows=if data is .List {q_rows(data)} else {q_rows(q_get(data,"postings"))}
+    if !(data is .List) && !(q_get(data,"postings") is .List) {return hr_error()}
+    let draft=query=="drafts:"
+    let unseen=query.starts_with("box:") && query.split(" ").len()>1 && hr_unseen(query)
+    let search=data is .List && !draft
+    let resources:Vec<str> = []
+    let ids:Vec<str> = []
+    let total=0u64
+    for row in rows {
+        if unseen && (q_bool(q_get(row,"seen")) || search) {continue}
+        let posting=hr_field(row,"id")
+        if !hr_number(posting) {continue}
+        let topic=hr_field(row,"topic_id")
+        if !search && !draft {
+            let url=hr_field(row,"app_url")
+            let at=try {url.find("/topics/")?} catch {_=>url.len()}
+            if at==url.len() {continue}
+            let tail=url[at+8..].clone()
+            let n=0u64
+            while n<tail.len() && tail.byte(n)>=48 && tail.byte(n)<=57 {n+=1}
+            topic=tail[0..n].clone()
+        }
+        if !draft && !hr_number(topic) {continue}
+        let id=if draft {"draft:${posting}"} else {"${posting}:${topic}"}
+        let item=row.clone()
+        if search {
+            let messages=q_rows(q_get(row,"messages"))
+            let newest:std.json.Value=if messages.is_empty() {.Null} else {messages[messages.len()-1].clone()}
+            for key in ["creator","alternative_sender_name","summary","created_at"] {item=q_put(item,key,q_get(newest,key))}
+            item=q_put(item,"seen",q_b(true))
+        }
+        if total>=offset && total-offset<size {
+            let resource=hr_resource(id,item,"",draft,search,hr_field(data,"kind"))
+            resources.push(resource)
+            ids.push(std.json.encode(id))
+        }
+        total+=1
+    }
+    let next=""
+    if offset+size<total {next="${offset+size}|${cursor}"}
+    else if !unseen {
+        let next_cursor=if search && total>0 {
+            let n=if cursor.is_empty() {1u64} else {try {std.num.parse_u64(cursor)?} catch {_=>1u64}}
+            if n==18446744073709551615u64 {""} else {"${n+1}"}
+        } else if draft {hr_field(q_get(envelope,"meta"),"next_page")} else {hr_field(data,"next_page")}
+        if !next_cursor.is_empty() {next="0|${next_cursor}"}
+    }
+    RpcResult {result:"{\"ids\":[${std.text.join(ids,",")}],\"messages\":[${std.text.join(resources,",")}],\"threadIds\":[],\"nextPageToken\":${std.json.encode(next)},\"estimate\":${total}}"}
+}
+
+fn hr_unseen(query:str) -> bool {
+    if !query.starts_with("box:") {return false}
+    for word in query[4..].clone().split(" ") {
+        if std.text.ascii_lower_str(word.clone())=="unseen" {return true}
+    }
+    false
+}
+fn hr_read_message(p:std.json.Value,bound:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let id=q_str(q_get(p,"id"))
+    let reply=hr_read("hey.read",p,bound,"")
+    if !reply.error.is_empty() {return reply}
+    let envelope=hr_envelope(reply)
+    let html=q_str(q_get(envelope,"html"))
+    if !html.is_empty() && !id.starts_with("draft:") {
+        let message=q_parse(hr_resource(id,.Null,html,false,true,""))
+        let payload=q_get(message,"payload")
+        let headers=q_parse("[{\"name\":\"Content-Type\",\"value\":\"text/html; charset=utf-8\"}]")
+        let html_payload=q_put(q_put(payload,"mimeType",q_s("text/html")),"headers",headers)
+        return RpcResult {result:q_put(message,"payload",html_payload).encode()}
+    }
+    let data=q_get(envelope,"data")
+    let draft=id.starts_with("draft:")
+    if draft {
+        if !data.is_object() {return hr_error()}
+        return RpcResult {result:hr_resource(id,data,q_str(q_get(data,"body")),true,false,"")}
+    }
+    if !(data is .List) {return hr_error()}
+    let body=""
+    for row in q_rows(data) {
+        let text=hr_field(row,"body")
+        if !text.is_empty() {
+            if !body.is_empty() {body.push("\n\n───\n\n")}
+            body.push(text)
+        }
+    }
+    RpcResult {result:hr_resource(id,.Null,body,false,true,"")}
+}
+fn hr_labels(bound:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let reply=hr_read("hey.labels",q_parse("{}"),bound,"")
+    if !reply.error.is_empty() {return reply}
+    let data=q_get(hr_envelope(reply),"data")
+    if !(data is .List) {return hr_error()}
+    let out:Vec<str> = []
+    for row in q_rows(data) {
+        let id=hr_field(row,"id")
+        let name=hr_field(row,"name")
+        if id.is_empty() || name.is_empty() {continue}
+        out.push("{\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"rawName\":${std.json.encode(id)},\"system\":false,\"unread\":0,\"total\":0,\"threadsUnread\":0}")
+    }
+    RpcResult {result:"[${std.text.join(out,",")}]"}
+}
+fn hr_profile(method:str,bound:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let reply=hr_read(method,q_parse("{}"),bound,"")
+    if !reply.error.is_empty() {return reply}
+    let data=q_get(hr_envelope(reply),"data")
+    if !(data is .List) {return hr_error()}
+    let email=""
+    for row in q_rows(data) {
+        if hr_field(row,"id")=="all" {continue}
+        let value=hr_field(row,"email")
+        if !value.is_empty() {email=value;break}
+    }
+    if !email_valid(email) {return hr_error()}
+    let escaped=std.json.encode(email)
+    if method=="hey.sendAs" {
+        RpcResult {result:"[{\"email\":${escaped},\"displayName\":\"\",\"isPrimary\":true,\"isDefault\":true}]"}
+    } else {
+        RpcResult {result:"{\"email\":${escaped},\"messagesTotal\":0,\"threadsTotal\":0,\"historyId\":\"\"}"}
+    }
+}
+fn hr_compose(method:str,p:std.json.Value,bound:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let input=q_parse("{}")
+    for pair in [["to","recipient"],["cc","cc"],["bcc","bcc"],["subject","subject"],
+                 ["body","body"],["replyTo","threadId"],["draftId","draftId"]] {
+        if q_has(p,pair[0]) {input=q_put(input,pair[1],q_get(p,pair[0]))}
+    }
+    if q_has(p,"attachments") {
+        let paths:Vec<std.json.Value> = []
+        for file in q_rows(q_get(p,"attachments")) {
+            paths.push(if file is .Str {file.clone()} else {q_get(file,"path")})
+        }
+        input=q_put(input,"attachments",q_array(paths))
+    }
+    let reply=hr_bridge(if method=="hey.send" {"send"} else {"draft"},input.encode(),bound)
+    if !reply.error.is_empty() {return reply}
+    let receipt=hr_envelope(reply)
+    if method=="hey.send" {
+        if q_bool(q_get(receipt,"accepted")) {RpcResult {result:"{\"ok\":true}"}}
+        else {RpcResult {error:"hey_operation_unconfirmed"}}
+    } else {
+        let id=q_str(q_get(receipt,"id"))
+        if id.starts_with("draft:") && hr_number(id[6..]) {
+            RpcResult {result:"{\"id\":${std.json.encode(id)}}"}
+        } else {RpcResult {error:"hey_operation_unconfirmed"}}
+    }
+}
+fn rpc_hey(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let p=rpc_parse(params) ?? .Null
+    if !hr_validate(method,p) {return RpcResult {error:"invalid_params"}}
+    if method=="hey.probe" || method=="hey.loginStart" || method=="hey.loginPoll" || method=="hey.loginCancel" {
+        return hr_login(method)
+    }
+    let bound=hr_account() ?? ""
+    if bound.is_empty() && method!="hey.status" && method!="hey.profile" && method!="hey.sendAs" {
+        return RpcResult {error:"hey_account_missing"}
+    }
+    if method=="hey.logout" {return hr_login(method)}
+    if method=="hey.profile" || method=="hey.sendAs" {return hr_profile(method,bound)}
+    if method=="hey.labels" {return hr_labels(bound)}
+    if method=="hey.status" {
+        let reply=hr_read(method,p,bound,"")
+        if !reply.error.is_empty() {return reply}
+        let data=q_get(hr_envelope(reply),"data")
+        if !data.is_object() {return hr_error()}
+        let authenticated=q_bool(q_get(data,"authenticated")) && !q_bool(q_get(data,"expired"))
+        return RpcResult {result:"{\"authenticated\":${authenticated}}"}
+    }
+    if method=="hey.list" {return hr_list(p,bound)}
+    if method=="hey.read" {return hr_read_message(p,bound)}
+    if method=="hey.act" {
+        let reply=hr_bridge("rpc-act",p.encode(),bound)
+        if !reply.error.is_empty() {return reply}
+        return RpcResult {result:"{\"ok\":true}"}
+    }
+    if method=="hey.send" || method=="hey.saveDraft" {return hr_compose(method,p,bound)}
+    RpcResult {error:"unknown_method"}
+}

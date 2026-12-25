@@ -26,6 +26,15 @@ fn outlook_mail(auth:GraphAuth,access:str,args:Vec<str>,input:str) -> Option<str
         let result=try {std.sys.run_bytes(cmd,67108864)?} catch { _ => return .None }
         if result.truncated || result.timed_out {return .None}
         if !(result.status is .Code {code:0}) {
+            if args.len()==1 && (args[0]=="rpc-wire" || args[0]=="rpc-smtp") {
+                let raw=try {std.bytes.to_str(result.stdout)?.trim()} catch {_=>return .None}
+                if raw=="{\"error\":\"imap_message_expired\"}" || raw=="{\"error\":\"imap_command_failed\"}" ||
+                    raw=="{\"error\":\"imap_append_unconfirmed\"}" || raw=="{\"error\":\"mail_connection_failed\"}" ||
+                    raw=="{\"error\":\"smtp_connection_failed\"}" || raw=="{\"error\":\"smtp_send_failed\"}" ||
+                    raw=="{\"error\":\"smtp_delivery_unknown\"}" || raw=="{\"error\":\"invalid_params\"}" {
+                    return .Some(raw.clone())
+                }
+            }
             if args.len()==1 && args[0]=="verify-outlook" && (result.status is .Code {code:7}) {
                 let raw=try {std.bytes.to_str(result.stdout)?.trim()} catch {_=>return .None}
                 if raw=="{\"error\":\"outlook-imap-disabled\"}" {return .Some(raw.clone())}
@@ -51,6 +60,13 @@ fn outlook_mail(auth:GraphAuth,access:str,args:Vec<str>,input:str) -> Option<str
 
 fn outlook_cli(args:Vec<str>) -> u8 needs {MsSocket,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random,std.sys.Fs,std.os.Libc} {
     let .Some(auth)=outlook_auth() else {return 2}
+    if args.len()==2 && args[1]=="connection-probe" {return outlook_connection_probe(auth)}
+    if args.len()==2 && (args[1]=="rpc-wire" || args[1]=="rpc-smtp") {
+        let raw=try {std.sys.Stdio.read_all_bytes(45000000)?.to_str()?} catch {_=>return 2}
+        let .Some(access)=microsoft_refresh(auth) else {return 4}
+        let .Some(result)=outlook_mail(auth,access,[args[1].clone()],raw) else {return 4}
+        return emit(result)
+    }
     if args.len()==2 && args[1]=="login" {return microsoft_login(auth)}
     if args.len()==2 && args[1]=="browser-login" {return microsoft_browser_login(auth)}
     if args.len()==2 && args[1]=="logout" {

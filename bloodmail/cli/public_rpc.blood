@@ -1,0 +1,54 @@
+namespace mailcli
+
+fn rpc_public(method:str,params:str) -> RpcResult needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Random} {
+    let data=q_parse(params)
+    let contacts=method=="contacts.suggest"
+    let image=method=="public.image"
+    let url=q_str(q_get(data,"url"))
+    if !data.is_object() || (contacts && data.len()!=0) || (!contacts && (data.len()!=1 || !url.starts_with("https://") || !safe_arg(url,8191))) {
+        return RpcResult {error:"invalid_params"}
+    }
+    let failed=RpcResult {error:if image {"public_image_refused"} else if contacts {"contacts_unavailable"} else {"public_unsubscribe_failed"}}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return failed.clone()}
+    if !root.starts_with("/") {return failed.clone()}
+    if contacts {
+        let cmd=std.sys.command("${root}/contacts/discover")
+        std.sys.arg(mut cmd,"suggest")
+        std.sys.timeout(mut cmd,30000000000)
+        let result=try {std.sys.run_bytes(cmd,16777216)?} catch {_=>return failed.clone()}
+        if result.timed_out || result.truncated || !(result.status is .Code {code:0}) {return failed.clone()}
+        let raw=try {std.bytes.to_str(result.stdout)?.clone()} catch {_=>return failed.clone()}
+        if !q_parse(raw).is_array() {return failed.clone()}
+        return RpcResult {result:raw.trim().clone()}
+    }
+    // Use the native pinned-address transport. A URL is data on stdin only.
+    let cmd=std.sys.command("${root}/providers/bloodmail-provider.bin")
+    let path=""
+    if image {
+        let .Some(dir)=rpc_cache_root() else {return failed.clone()}
+        let .Some(key)=q_agent_new_id() else {return failed.clone()}
+        path="${dir}/preview-${key}"
+        std.sys.arg(mut cmd,"public-image")
+        std.sys.arg(mut cmd,path.clone())
+    } else {std.sys.arg(mut cmd,"unsubscribe-status")}
+    std.sys.timeout(mut cmd,30000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return failed.clone()}
+    let wrote=try {child.write_all(std.bytes.of_str(url))?;true} catch {_=>false}
+    child.close_stdin()
+    let result=try {child.close()?} catch {_=>{if image {remove_file(path)};return failed.clone()}}
+    if !wrote || result.timed_out || !(result.status is .Code {code:0}) {
+        if image {remove_file(path)}
+        return failed.clone()
+    }
+    let answer=q_parse(result.stdout)
+    if image {
+        let bytes=try {std.sys.Fs.read_regular_bounded_nofollow(path,5242880)?.into_vec()} catch {_=>{remove_file(path);return failed.clone()}}
+        remove_file(path)
+        let kind=q_str(q_get(answer,"kind"))
+        if kind.is_empty() || mc_raster(bytes.view_of())!="image/${kind}" {return failed.clone()}
+        return mc_image_result(bytes)
+    }
+    let status=q_num(q_get(answer,"status"))
+    if status<200 || status>=300 {return failed.clone()}
+    RpcResult {result:"{\"status\":${status}}"}
+}

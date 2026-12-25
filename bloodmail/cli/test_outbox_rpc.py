@@ -21,6 +21,9 @@ with (Path(os.environ['HOME'])/'requests').open('a') as f:
     f.write(json.dumps(req)+'\\n')
 if req.get('raw')=='bG9zdA':
     sys.exit(1)
+if req.get('raw')=='aW52YWxpZA':
+    print('{}')
+    sys.exit(0)
 print(json.dumps({'id':'ok','sensitive':'hidden'}))
 """)
         helper.chmod(0o700)
@@ -83,6 +86,32 @@ print(json.dumps({'id':'ok','sensitive':'hidden'}))
         got=self.op("snapshot")
         self.assertEqual([r["state"] for r in got["entries"]],["cancelled","unknown"])
         self.assertEqual(got["revision"],5)
+        self.assertFalse(self.log.exists())
+
+    def test_unconfirmed_receipt_never_removes_a_draft(self):
+        self.op("enqueue",provider="gmail",sendId="unconfirmed",delaySeconds=0,
+                payload=dict(raw="aW52YWxpZA",draftId="draft123"))
+        state=self.wait("unconfirmed","unknown")
+        self.assertNotIn("result",state)
+        saved=self.op("snapshot",sendId="unconfirmed",includePayloads=True)["entries"][0]
+        self.assertEqual(saved["payload"]["draftId"],"draft123")
+        self.assertEqual(len(self.log.read_text().splitlines()),1)
+
+    def test_confirmed_send_retains_unversioned_draft(self):
+        self.op("enqueue",provider="gmail",sendId="retained",delaySeconds=0,
+                payload=dict(raw="aGVsbG8",draftId="draft123"))
+        state=self.wait("retained","sent")
+        self.assertIn("warning",state["result"])
+        self.assertNotIn("draftRemoved",state["result"])
+        self.assertEqual(len(self.log.read_text().splitlines()),1)
+
+    def test_malformed_parked_fields_never_reach_provider(self):
+        for key, extra in (("thread", dict(threadId=12)),
+                           ("files", dict(attachments=["/private/file"])),
+                           ("draft", dict(draftId=42))):
+            self.op("enqueue", provider="gmail", sendId=key, delaySeconds=0,
+                    payload=dict(raw="aGVsbG8", **extra))
+            self.wait(key, "failed")
         self.assertFalse(self.log.exists())
 
 if __name__ == "__main__":

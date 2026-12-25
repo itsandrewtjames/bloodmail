@@ -13,6 +13,10 @@ import unittest
 STUB = r'''
 namespace mailcli
 struct RpcSession {serving:bool=false,reader:McReaderStore=McReaderStore {}}
+fn ar_begin(mut session:RpcSession,value:std.json.Value) -> Option<RpcReply> {.None}
+fn ar_collect(mut session:RpcSession,eof:bool) -> bool {true}
+fn rpc_idle(mut session:RpcSession) -> bool {true}
+fn rpc_cleanup(session:RpcSession) {}
 fn rpc_drain(mut session:RpcSession) -> bool {true}
 fn rpc_child(method:str,data:Vec<u8>) -> RpcResult {
     if method=="accounts.list" {return RpcResult {result:"{\"accounts\":[{\"id\":\"fixture@example.org\"},{\"id\":\"contract@example.org\"}]}"}}
@@ -35,7 +39,7 @@ fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs
     rpc_content(method,params)
 }
 pub fn main() -> u8 {
-    provide {std.sys.Host} {
+    provide {std.sys.Host,OAuthSocket} {
         let args=std.os.args()
         if args.len()>0 && args[0]=="serve" {return rpc_serve(mut RpcSession {})}
         rpc_call(mut RpcSession {},if args.len()>0 {args[0]} else {""},true)
@@ -69,9 +73,8 @@ class ContentTest(unittest.TestCase):
         chronology = (here / "chronology.blood").read_text().split("fn chronological_message_stamp")[0]
         (root / "chronology.blood").write_text(chronology)
         (root / "lower.blood").write_text('namespace mailcli\nfn lower(s:str) -> str {std.text.ascii_lower_str(s.clone())}\n')
-        (root / "package.blood").write_text(
-            'Package {name:"content_fixture", version:"0.1.0", entry:"mailcli.main", toolchain:"0.0.19"}\n'
-        )
+        for name in ("package.blood","auth_socket.blood"):
+            shutil.copy2(Path(__file__).with_name(name), root / name)
         (root / "stub.blood").write_text(STUB)
         subprocess.run(["blood","build","mailcli.main","-o","fixture"], cwd=root, check=True)
         cls.binary = root / "fixture"

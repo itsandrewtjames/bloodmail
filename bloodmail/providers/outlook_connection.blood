@@ -1,0 +1,25 @@
+namespace bloodmail_provider
+
+fn outlook_connection_probe(auth:GraphAuth) -> u8 needs {
+    std.sys.Env,std.sys.Process,std.sys.Stdio
+} {
+    let mail=false
+    if microsoft_refresh(auth.clone()) is .Some(access) {
+        if outlook_mail(auth.clone(),access,["verify-outlook"],"") is .Some(reply) {
+            mail=reply.trim()=="{\"verified\":true}"
+        }
+    }
+    let graph=false
+    let graph_auth=auth.clone()
+    graph_auth.graph_consent=true
+    if microsoft_refresh(graph_auth) is .Some(access) {
+        graph=graph_identity_matches(access,auth.account)
+    }
+    let calendar=false
+    let cal_auth=auth.clone()
+    cal_auth.calendar_consent=true
+    if microsoft_refresh(cal_auth) is .Some(access) {
+        calendar=ms_calendar_catalog(access,auth.account).is_some()
+    }
+    emit("{\"mail\":${mail},\"graph\":${graph},\"calendar\":${calendar}}")
+}

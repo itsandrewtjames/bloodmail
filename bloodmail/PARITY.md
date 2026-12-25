@@ -17,6 +17,8 @@ Reference revision `bb6168b` of [Omamail](../README.md), with its [keyboard guid
 
 ## Linux validation notes
 
+- The [CLI audit](cli/PARITY.md) tracks the backend separately from user workflows. The isolated server matched all 207 method names and passed the 97 reference examples. Tests also checked cancellation of a running provider, idle account and outbox updates, and separation of local address-book imports from cached correspondents.
+
 - The final invitation and selection pass on Linux ARM64 ran 297 native app tests, four touch tests and two IME tests. The staged IMAP build passed 45 native tests, with five additional synthetic RSVP tests. The multiprovider suite passed 24 tests and the JMAP identity fixture passed seven. Forwarded review now shows the sending address and organizer before the ordinary response choices. The desktop fixture verifies that continuing alone does not send a response, and that explicit confirmation queues only one reply. A mock worker now publishes its receipt atomically and the harness waits for it to be consumed. The package smoke test passed on the rebuilt binary.
 
 - Linux ARM64 checkpoint `10e4195` passed all sections of `tests/regression` in separate runs, with 169 captures in private Sway. The final app rebuild passed 295 native tests, four touch tests and two IME tests. The calendar and keyboard checks ran again after the duration and shortcut edits. The New York daylight-saving fixture passed separately. The Gmail test initially counted a prior expected mock send. After the assertion was scoped to the rejected request, all 42 Gmail tests passed. The desktop fallback test waits for the sender lookup before choosing a response. Provider checks included 45 native IMAP tests, 55 Google Calendar tests, 13 CalDAV tests and 24 multiprovider tests. No live messages were sent.
@@ -98,5 +100,6 @@ The integration for `61bb22f` passed 176 native app tests, 27 IMAP model tests, 
 | A sender’s dark heading lost its light background | Draw the sender background on a container and check contrast | Original mode keeps the heading readable at both tested widths |
 | A soft wrap ended a keyboard selection | Shift and arrow keys follow the original paragraph | Copy and replacement work across visual lines |
 | Archive could disappear during an automatic read update | Deferred the action until the update finished | Fast keyboard triage preserves the selected messages |
+| Recipient and subject hints disappeared while typing | Persistent labels and a theme-colored outline follow focus | Recipients, subject and body stay identifiable when returning from Settings or editing a populated draft |
 
 The screen harness exercises 375-pixel, 480-pixel, desktop and 2× layouts. Physical devices, screen readers, production mailboxes and complete keyboard equivalence remain unverified.

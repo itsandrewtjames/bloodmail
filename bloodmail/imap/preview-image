@@ -47,7 +47,7 @@ def decode(data, kind):
     loader = new(kind.encode(), None)
     if not loader:
         raise ValueError("Raster decoder unavailable.")
-    valid = [False]
+    original = [0, 0]
     callback_type = c.CFUNCTYPE(None, ptr, integer, integer, ptr)
 
     @callback_type
@@ -55,7 +55,7 @@ def decode(data, kind):
         if width <= 0 or height <= 0 or width > 16384 or height > 16384 or width * height > MAX_PIXELS:
             set_size(handle, 1, 1)
             return
-        valid[0] = True
+        original[:] = [width, height]
         scale = max(width, height) / MAX_EDGE
         if scale > 1:
             set_size(handle, max(1, round(width / scale)), max(1, round(height / scale)))
@@ -66,7 +66,7 @@ def decode(data, kind):
             chunk = data[offset:offset + 16384]
             if not write(loader, c.c_char_p(chunk), len(chunk), None):
                 raise ValueError("Invalid image.")
-        if not close(loader, None) or not valid[0]:
+        if not close(loader, None) or not original[0]:
             raise ValueError("Invalid image dimensions.")
         image = get(loader)
         if not image:
@@ -90,7 +90,7 @@ def decode(data, kind):
                 expanded[0::4], expanded[1::4], expanded[2::4] = row[0::3], row[1::3], row[2::3]
                 expanded[3::4] = b"\xff" * width
                 rgba.extend(expanded)
-        return width, height, rgba
+        return width, height, rgba, original[0], original[1]
     finally:
         unref(loader)
 
@@ -109,11 +109,12 @@ def main():
         data = stream.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES or signature(data) != kind:
         return 1
-    width, height, rgba = decode(data, kind)
+    width, height, rgba, natural_width, natural_height = decode(data, kind)
     out = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(out, "wb") as stream:
         stream.write(rgba)
-    print(json.dumps({"width": width, "height": height}))
+    print(json.dumps({"width": width, "height": height,
+                      "naturalWidth": natural_width, "naturalHeight": natural_height}))
     return 0
 
 

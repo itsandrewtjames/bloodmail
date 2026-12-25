@@ -1,0 +1,397 @@
+namespace mailcli
+
+// Loopback OAuth. Only a live server can own listeners. Client secrets and
+// the verifier remain in memory and the browser URL contains only a challenge.
+struct AuthFlow {
+    id:str,client:str,secret:str,state:str,verifier:str,port:u64,deadline:u64,
+    fd:i32,peer:i32=-1,started:u64=0,request:Vec<u8>=[],code:str="",
+    provider:str="",account:str="",tenant:str="",device:str="",interval:u64=0,next_poll:u64=0,done:str="",denied:bool=false
+}
+
+fn auth_methods() -> Vec<str> {
+    ["auth.begin","auth.poll","auth.cancel","auth.form","auth.store","auth.clear","auth.invalidate","auth.token"]
+}
+
+fn ao_hex(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { return .Some(c - 48) }
+    if c >= 65 && c <= 70 { return .Some(c - 55) }
+    if c >= 97 && c <= 102 { return .Some(c - 87) }
+    .None
+}
+fn ao_encode(s: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126 {
+            out.push(s[i..i+1])
+        } else {
+            out.push("%")
+            let hi = c.to_u64() / 16
+            let lo = c.to_u64() % 16
+            out.push(digits[hi..hi+1])
+            out.push(digits[lo..lo+1])
+        }
+    }
+    out
+}
+
+fn ao_decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 37 {
+            if i + 2 >= s.len() { return .None }
+            let .Some(a) = ao_hex(s.byte(i+1)) else { return .None }
+            let .Some(b) = ao_hex(s.byte(i+2)) else { return .None }
+            out.push_byte(a * 16 + b)
+            i += 3
+        } else { out.push_byte(s.byte(i)); i += 1 }
+    }
+    try { .Some(out.to_str()?) } catch { _ => .None }
+}
+
+struct AuthListener { fd: i32, port: u64 }
+
+fn auth_listen(port:u64) -> Option<AuthListener> needs {OAuthSocket} {
+    let address=std.bytes.Bytes.new()
+    for b in [2u8,0u8,(port/256).to_u8(),(port%256).to_u8(),127u8,0u8,0u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8] {
+        address.push_byte(b)
+    }
+    let fd=OAuthSocket.socket(2,526337,0)
+    if fd<0 {return .None}
+    // Permit a new loopback flow after the previous callback enters TIME_WAIT.
+    if OAuthSocket.setsockopt(fd,1,2,[1u8,0u8,0u8,0u8],4)!=0 {
+        let _=OAuthSocket.close(fd)
+        return .None
+    }
+    if OAuthSocket.bind(fd,address.view_of())==0 && OAuthSocket.listen(fd,4)==0 {
+        return .Some(AuthListener {fd,port})
+    }
+    let _=OAuthSocket.close(fd)
+    .None
+}
+
+fn ao_b64(bytes:[u8]) -> str {
+    std.enc.base64_str(bytes,.Standard).replace("=","").replace("+","-").replace("/","_")
+}
+fn ao_random() -> Option<str> needs {std.sys.Random} {
+    let bytes=try {std.sys.Random.bytes(32)?} catch {_=>return .None}
+    .Some(ao_b64(bytes.view_of()))
+}
+
+fn ao_callback(raw:str,state:str,port:u64) -> Option<str> {
+    let lines=raw.split("\r\n")
+    if lines.len()<3 {return .None}
+    let first=lines[0].split(" ")
+    if first.len()!=3 || first[0]!="GET" || !first[1].starts_with("/oauth2callback?") ||
+        first[1].contains("#") || (first[2]!="HTTP/1.1" && first[2]!="HTTP/1.0") {return .None}
+    let host=false
+    for i in 1..lines.len() {
+        if lines[i].is_empty() {break}
+        if lower(lines[i]).starts_with("host:") {
+            if host || lines[i][5..].trim()!="127.0.0.1:${port}" {return .None}
+            host=true
+        }
+    }
+    if !host {return .None}
+    let checked=false
+    let code=""
+    for pair in first[1][16..].clone().split("&") {
+        let i=try {pair.find("=")?} catch {_=>return .None}
+        let .Some(key)=ao_decode(pair[0..i].clone()) else {return .None}
+        let .Some(value)=ao_decode(pair[i+1..].clone().replace("+"," ")) else {return .None}
+        if key=="error" {return .None}
+        if key=="state" {
+            if checked || value!=state {return .None}
+            checked=true
+        }
+        if key=="code" {
+            if !code.is_empty() || value.is_empty() {return .None}
+            for j in 0..value.len() {if value.byte(j)<33 || value.byte(j)>126 {return .None}}
+            code=value.clone()
+        }
+    }
+    if checked && !code.is_empty() {.Some(code)} else {.None}
+}
+
+fn ao_declined(raw:str,state:str,port:u64) -> bool {
+    let lines=raw.split("\r\n")
+    if lines.len()<3 {return false}
+    let first=lines[0].split(" ")
+    if first.len()!=3 || first[0]!="GET" || !first[1].starts_with("/oauth2callback?") ||
+        first[1].contains("#") || (first[2]!="HTTP/1.1" && first[2]!="HTTP/1.0") {return false}
+    let host=false
+    for i in 1..lines.len() {
+        if lines[i].is_empty() {break}
+        if lower(lines[i]).starts_with("host:") {
+            if host || lines[i][5..].trim()!="127.0.0.1:${port}" {return false}
+            host=true
+        }
+    }
+    if !host {return false}
+    let checked=false
+    let denied=false
+    for pair in first[1][16..].clone().split("&") {
+        let at=try {pair.find("=")?} catch {_=>return false}
+        let .Some(key)=ao_decode(pair[0..at].clone()) else {return false}
+        let .Some(value)=ao_decode(pair[at+1..].clone().replace("+"," ")) else {return false}
+        if key=="code" {return false}
+        if key=="state" {if checked || value!=state {return false};checked=true}
+        if key=="error" {if denied || value!="access_denied" {return false};denied=true}
+    }
+    checked && denied
+}
+
+fn ao_close(f:AuthFlow) needs {OAuthSocket} {
+    if f.peer>=0 {let _=OAuthSocket.close(f.peer)}
+    if f.fd>=0 {let _=OAuthSocket.close(f.fd)}
+}
+
+fn ao_pump(mut f:AuthFlow,now:u64) needs {OAuthSocket} {
+    if f.fd<0 {return}
+    if now>=f.deadline {
+        ao_close(f)
+        f.fd=-1
+        f.peer=-1
+        return
+    }
+    if f.peer<0 {
+        f.peer=OAuthSocket.accept4(f.fd,0,0,526336)
+        if f.peer<0 {return}
+        f.started=now
+    }
+    let bytes=[0u8;4096]
+    let n=OAuthSocket.recv(f.peer,mut bytes,64)
+    if n>0 {for i in 0..n.to_u64() {f.request.push(bytes[i])}}
+    let raw=try {std.bytes.to_str(f.request.view_of())?.clone()} catch {_=>""}
+    if !raw.contains("\r\n\r\n") && f.request.len()<16384 && n!=0 && now<f.started+3000 {return}
+    let message="Invalid callback. Return to BloodMail."
+    let status="400 Bad Request"
+    if f.provider=="m365" && f.request.len()<=16384 && raw.contains("\r\n\r\n") && ao_declined(raw,f.state,f.port) {
+        f.denied=true
+        status="200 OK"
+        message="Sign-in was declined. Return to BloodMail."
+        let _=OAuthSocket.close(f.fd)
+        f.fd=-1
+    } else if f.request.len()<=16384 && raw.contains("\r\n\r\n") && ao_callback(raw,f.state,f.port) is .Some(code) {
+        f.code=code.clone()
+        status="200 OK"
+        message="Return to BloodMail to finish signing in."
+        let _=OAuthSocket.close(f.fd)
+        f.fd=-1
+    }
+    let reply="HTTP/1.1 ${status}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: text/plain\r\nContent-Length: ${message.len()}\r\n\r\n${message}"
+    let _=OAuthSocket.send(f.peer,std.bytes.of_str(reply),16384)
+    let _=OAuthSocket.close(f.peer)
+    f.peer=-1
+    f.request.clear()
+}
+
+fn auth_begin(mut session:RpcSession,p:std.json.Value) -> RpcResult needs {OAuthSocket,std.sys.Clock,std.sys.Random} {
+    let invalid=RpcResult {error:"invalid_params"}
+    if !session.serving {return RpcResult {error:"auth_session_required"}}
+    let port=q_num(q_get(p,"port"))
+    let client=q_str(q_get(p,"clientId"))
+    let secret=q_str(q_get(p,"clientSecret"))
+    let hint=q_str(q_get(p,"loginHint"))
+    for key in ["clientId","clientSecret","loginHint"] {
+        let .Some(value)=q_get(p,key).as_str() else {return invalid.clone()}
+        if !safe_arg(value,8192) {return invalid.clone()}
+    }
+    let scopes=q_get(p,"scopes")
+    if client.is_empty() || port<1024 || port>65535 || !scopes.is_array() || scopes.len()>32 {return invalid.clone()}
+    let words:Vec<str>=[]
+    for value in q_rows(scopes) {
+        let .Some(s)=value.as_str() else {return invalid.clone()}
+        if !safe_arg(s,511) || s.contains(" ") {return invalid.clone()}
+        words.push(s.clone())
+    }
+    let now=q_now()
+    let active:Vec<AuthFlow>=[]
+    for f in session.flows {
+        if now>=f.deadline {ao_close(f)} else {active.push(f.clone())}
+    }
+    session.flows=move active
+    if session.flows.len()>=4 {return RpcResult {error:"auth_too_many_flows"}}
+    let .Some(id)=ao_random() else {return RpcResult {error:"auth_random_failed"}}
+    let .Some(state)=ao_random() else {return RpcResult {error:"auth_random_failed"}}
+    let .Some(verifier)=ao_random() else {return RpcResult {error:"auth_random_failed"}}
+    let challenge=ao_b64(std.crypto.sha256(std.bytes.of_str(verifier)))
+    let redirect="http://127.0.0.1:${port}/oauth2callback"
+    let url="https://accounts.google.com/o/oauth2/v2/auth?client_id=${ao_encode(client)}&redirect_uri=${ao_encode(redirect)}&response_type=code&scope=${ao_encode(std.text.join(words," "))}&state=${state}&code_challenge=${challenge}&code_challenge_method=S256&access_type=offline&prompt=consent&include_granted_scopes=true&login_hint=${ao_encode(hint)}"
+    let listener=auth_listen(port)
+    let .Some(sock)=listener else {return RpcResult {error:"auth_port_unavailable"}}
+    session.flows.push(AuthFlow {id:id.clone(),client,secret,state,verifier,port,deadline:now+180000,fd:sock.fd})
+    RpcResult {result:q_object(["id","url"],[q_s(id),q_s(url)]).encode()}
+}
+
+fn ao_http(url:str,body:str,bearer:str) -> RpcResult needs {std.sys.Process} {
+    let failed=RpcResult {error:"auth_transport_failed"}
+    let cmd=std.sys.command("curl")
+    for arg in ["-q","--globoff","--proto","=https","--max-redirs","0","--connect-timeout","10","--max-time","20","--max-filesize","262144","--config","-"] {std.sys.arg(mut cmd,arg.clone())}
+    let config="url = ${std.json.encode(url)}\nsilent\nwrite-out = \"\\n%{http_code}\"\n"
+    if bearer.is_empty() {
+        config.push("request = \"POST\"\nheader = \"Content-Type: application/x-www-form-urlencoded\"\ndata-raw = ${std.json.encode(body)}\n")
+    } else {
+        if !safe_arg(bearer,16384) {return failed.clone()}
+        config.push("header = ${std.json.encode("Authorization: Bearer ${bearer}")}\n")
+    }
+    std.sys.timeout(mut cmd,22000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return failed.clone()}
+    let wrote=try {child.write_all(std.bytes.of_str(config))?;true} catch {_=>false}
+    child.close_stdin()
+    let reply=try {child.close()?} catch {_=>return failed.clone()}
+    if !wrote || reply.timed_out || !(reply.status is .Code {code:0}) || reply.stdout.len()<6 {return failed.clone()}
+    let n=reply.stdout.len()-4
+    if n>262144 || reply.stdout.byte(n)!=10 {return failed.clone()}
+    let status=try {std.num.parse_u64(reply.stdout[n+1..].clone())?} catch {_=>return failed.clone()}
+    let data=reply.stdout[0..n].clone()
+    if !q_parse(data).is_object() {return RpcResult {error:"auth_invalid_response"}}
+    RpcResult {result:q_object(["status","body"],[q_n(status),q_s(data)]).encode()}
+}
+
+fn auth_form(p:std.json.Value) -> RpcResult needs {std.sys.Process} {
+    let bad=RpcResult {error:"invalid_params"}
+    if !rpc_only(p,["provider","endpoint","tenant","body"]) {return bad.clone()}
+    let .Some(body)=q_get(p,"body").as_str() else {return bad.clone()}
+    if !safe_arg(body,262144) {return bad.clone()}
+    let provider=q_str(q_get(p,"provider"))
+    let endpoint=q_str(q_get(p,"endpoint"))
+    if provider=="gmail" && endpoint=="token" {return ao_http("https://oauth2.googleapis.com/token",body,"")}
+    if provider!="outlook" || (endpoint!="token" && endpoint!="device") {return bad.clone()}
+    let tenant=if q_has(p,"tenant") {q_str(q_get(p,"tenant"))} else {"consumers"}
+    if tenant.is_empty() || tenant.len()>255 || tenant.contains("..") {return bad.clone()}
+    for i in 0..tenant.len() {
+        let c=tenant.byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || (i>0 && (c==45 || c==46))) {return bad.clone()}
+    }
+    let path=if endpoint=="token" {"token"} else {"devicecode"}
+    ao_http("https://login.microsoftonline.com/${tenant}/oauth2/v2.0/${path}",body,"")
+}
+
+fn auth_key(account:str,client:str,google:bool) -> std.json.Value {
+    q_object(["accountId","clientId","kind"],[q_s(account),q_s(client),q_s(if google {"google-refresh-token"} else {"outlook-refresh-token"})])
+}
+
+fn ao_finish(f:AuthFlow) -> RpcResult needs {std.sys.Process} {
+    let redirect="http://127.0.0.1:${f.port}/oauth2callback"
+    let body="client_id=${ao_encode(f.client)}&client_secret=${ao_encode(f.secret)}&code=${ao_encode(f.code)}&code_verifier=${ao_encode(f.verifier)}&grant_type=authorization_code&redirect_uri=${ao_encode(redirect)}"
+    let exchange=ao_http("https://oauth2.googleapis.com/token",body,"")
+    let response=q_parse(exchange.result)
+    if !exchange.error.is_empty() || q_num(q_get(response,"status"))!=200 {return move exchange}
+    let token=q_parse(q_str(q_get(response,"body")))
+    let scopes=q_str(q_get(token,"scope")).split(" ")
+    for scope in ["gmail.modify","gmail.send","calendar.events","calendar.calendarlist.readonly"] {
+        if !scopes.contains("https://www.googleapis.com/auth/${scope}") {return RpcResult {error:"auth_missing_scope"}}
+    }
+    let access=q_str(q_get(token,"access_token"))
+    let refresh=q_str(q_get(token,"refresh_token"))
+    if access.is_empty() {return RpcResult {error:"auth_invalid_response"}}
+    if refresh.is_empty() {return RpcResult {error:"auth_offline_access_missing"}}
+    let info=ao_http("https://gmail.googleapis.com/gmail/v1/users/me/profile","",access)
+    let reply=q_parse(info.result)
+    let profile=q_parse(q_str(q_get(reply,"body")))
+    let address=lower(q_str(q_get(profile,"emailAddress")))
+    if q_num(q_get(reply,"status"))!=200 || !email_valid(address) {return RpcResult {error:"auth_invalid_response"}}
+    let saved=credentials_rpc("credentials.put",q_put(auth_key(address,f.client,true),"secret",q_s(refresh)).encode())
+    if !saved.error.is_empty() {return move saved}
+    let clean=q_delete(token,"refresh_token")
+    RpcResult {result:q_put(q_put(response,"body",q_s(clean.encode())),"profile",profile).encode()}
+}
+
+fn ao_manage(method:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let invalid=RpcResult {error:"invalid_params"}
+    let account=lower(q_str(q_get(p,"accountId")))
+    let token=method=="auth.token"
+    let provider=if token {q_str(q_get(p,"provider"))} else {"outlook"}
+    let google=provider=="gmail"
+    let resource=if q_has(p,"resource") {q_str(q_get(p,"resource"))} else {"mail"}
+    if method=="auth.invalidate" {
+        if !rpc_only(p,["accountId"]) || (!account.starts_with("outlook:") && !account.starts_with("m365:")) {return invalid.clone()}
+        // Access tokens are never cached by the RPC client.
+        return RpcResult {result:"{\"invalidated\":true}"}
+    }
+    if token {
+        if !rpc_only(p,["accountId","provider","resource"]) || (!google && provider!="outlook") ||
+            (resource!="mail" && (google || resource!="graph")) {return invalid.clone()}
+    } else if !rpc_only(p,["accountId","clientId","token"]) {return invalid.clone()}
+    if account.is_empty() {return invalid.clone()}
+    let registry=rpc_accounts("accounts.read","{}")
+    if !registry.error.is_empty() {return move registry}
+    let reg=q_get(q_parse(registry.result),"registry")
+    let config=std.json.Value.Null
+    for row in q_rows(q_get(reg,"accounts")) {
+        let summary=account_summary(q_object(["accounts"],[q_array([row.clone()])]))
+        if q_str(q_get(summary,"activeId"))==account && (if google {email_valid(account)} else {account.starts_with("outlook:")}) {
+            config=row.clone()
+            break
+        }
+    }
+    if !config.is_object() {return RpcResult {error:"auth_account_missing"}}
+    let client=q_str(q_get(config,"clientId"))
+    if client.is_empty() {return RpcResult {error:"auth_client_missing"}}
+    let key=auth_key(account,client,google)
+    if !token {
+        if client!=q_str(q_get(p,"clientId")) {return RpcResult {error:"auth_client_invalid"}}
+        let clear=method=="auth.clear"
+        let value=q_str(q_get(p,"token"))
+        if !clear && (value.is_empty() || !safe_arg(value,16384)) {return RpcResult {error:"auth_secret_invalid"}}
+        let changed=if clear {credentials_rpc("credentials.delete",key.encode())}
+            else {credentials_rpc("credentials.put",q_put(key,"secret",q_s(value)).encode())}
+        if !changed.error.is_empty() {return move changed}
+        return RpcResult {result:q_object(["saved","cleared"],[q_b(!clear),q_b(clear)]).encode()}
+    }
+    let found=credentials_rpc("credentials.get",key.encode())
+    if !found.error.is_empty() {return move found}
+    let secret=q_str(q_get(q_parse(found.result),"secret"))
+    if secret.is_empty() {return RpcResult {error:"auth_secret_missing"}}
+    let scope=if resource=="mail" {"openid offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"}
+        else {"https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Calendars.ReadWrite"}
+    let body="client_id=${ao_encode(client)}&refresh_token=${ao_encode(secret)}&grant_type=refresh_token"
+    if google {
+        let clientSecret=q_str(q_get(config,"clientSecret"))
+        if !clientSecret.is_empty() {body.push("&client_secret=${ao_encode(clientSecret)}")}
+    } else {body.push("&scope=${ao_encode(scope)}")}
+    let request=q_object(["provider","endpoint","body"],[q_s(provider),q_s("token"),q_s(body)])
+    if !google && q_has(config,"tenant") {request=q_put(request,"tenant",q_get(config,"tenant"))}
+    let result=auth_form(request)
+    if !result.error.is_empty() {return move result}
+    let envelope=q_parse(result.result)
+    let reply=q_parse(q_str(q_get(envelope,"body")))
+    let access=q_str(q_get(reply,"access_token"))
+    if q_num(q_get(envelope,"status"))!=200 || access.is_empty() || !safe_arg(access,16384) {return RpcResult {error:"auth_refresh_failed"}}
+    let rotated=q_str(q_get(reply,"refresh_token"))
+    if !rotated.is_empty() && rotated!=secret {
+        let saved=credentials_rpc("credentials.put",q_put(key,"secret",q_s(rotated)).encode())
+        if !saved.error.is_empty() {return move saved}
+    }
+    let answer=q_object(["access_token","expires_in"],[q_s(access),q_n(60)])
+    if !google {answer=q_put(answer,"scope",q_s(scope))}
+    RpcResult {result:answer.encode()}
+}
+
+fn rpc_auth(mut session:RpcSession,method:str,params:str) -> RpcResult needs {OAuthSocket,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Process} {
+    let p=q_parse(params)
+    if method=="auth.begin" {return auth_begin(mut session,p)}
+    if method=="auth.form" {return auth_form(p)}
+    if method!="auth.poll" && method!="auth.cancel" {return ao_manage(method,p)}
+    let .Some(id)=q_get(p,"id").as_str() else {return RpcResult {error:"invalid_params"}}
+    let kept:Vec<AuthFlow>=[]
+    let answer=RpcResult {error:"auth_flow_missing"}
+    for item in session.flows {
+        let f=item.clone()
+        if f.id!=id || f.provider=="m365" {kept.push(move f);continue}
+        if method=="auth.cancel" {
+            ao_close(f)
+            answer=RpcResult {result:"{\"cancelled\":true}"}
+            continue
+        }
+        ao_pump(mut f,q_now())
+        if f.fd>=0 {kept.push(move f);answer=RpcResult {result:"{\"pending\":true}"};continue}
+        if f.code.is_empty() {answer=RpcResult {error:"auth_timeout"};continue}
+        answer=ao_finish(f)
+    }
+    session.flows=move kept
+    move answer
+}

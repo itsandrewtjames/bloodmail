@@ -1,0 +1,99 @@
+namespace mailcli
+
+fn m35_bridge_one(method:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let account=q_str(q_get(p,"accountId"))
+    let grant=m35_grant(account)
+    if method=="m365.signOut" && grant is .Some(saved) {
+        if lower(saved.client.clone())!=lower(q_str(q_get(p,"clientId"))) {return RpcResult {error:"auth_account_missing"}}
+        let tombstone=q_object(["clientId","signedOut"],[q_s(saved.client),q_b(true)]).encode()
+        let cleared=credentials_rpc("credentials.put",q_put(m35_key(account),"secret",q_s(tombstone)).encode())
+        if !cleared.error.is_empty() {return move cleared}
+        return RpcResult {result:"{\"signedOut\":true}"}
+    }
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return RpcResult {error:"m365_send_not_attempted"}}
+    if !root.starts_with("/") || root=="/" || root.contains("/../") {return RpcResult {error:"backend_unavailable"}}
+    let access=Option<str>.None
+    let cmd=std.sys.command("${root}/run-linux")
+    if grant is .Some(saved) {
+        if saved.signed_out {return RpcResult {error:"auth_account_missing"}}
+        access=m35_access(account,saved)
+        if access.is_none() {return RpcResult {error:"m365_auth_failed"}}
+        cmd=std.sys.command("${root}/providers/bloodmail-provider")
+        std.sys.arg(mut cmd,"graph")
+        std.sys.arg(mut cmd,"m365-rpc")
+    } else {
+        let .Some(path)=default_cache() else {return RpcResult {error:"auth_account_missing"}}
+        let .Some(registry)=cli_accounts(Cache {messages:[]},path) else {return RpcResult {error:"auth_account_missing"}}
+        let .Some(native)=resolve_registered_account(registry,account) else {return RpcResult {error:"auth_account_missing"}}
+        let graph=false
+        for row in registry.accounts {if row.id==native && row.provider=="graph" {graph=true}}
+        if !graph {return RpcResult {error:"auth_account_missing"}}
+        std.sys.arg(mut cmd,native)
+        std.sys.arg(mut cmd,if method=="m365.send" {"raw-send"} else {"m365-rpc"})
+    }
+    let payload=if method=="m365.send" && access.is_none() {p.encode()} else {
+        let fields=p.clone()
+        for key in ["id","messageId","draftId"] {
+            let value=q_str(q_get(fields,key))
+            if !value.is_empty() {
+                let .Some(id)=m35_decode_id(value) else {return RpcResult {error:"invalid_params"}}
+                fields=q_put(fields,key,q_s(id))
+            }
+        }
+        if method=="m365.list" {
+            let query=m35_query(q_str(q_get(fields,"query"))) ?? ""
+            fields=q_put(fields,"query",q_s(query))
+            let cursor=m35_cursor(q_str(q_get(fields,"pageToken")),query)
+            if cursor is .Some(value) {
+                fields=q_put(fields,"pageToken",q_get(value,"n"))
+                fields=q_put(fields,"limit",q_get(value,"l"))
+            } else {fields=q_put(fields,"pageToken",q_s(""))}
+        }
+        if q_has(fields,"ids") {
+            let ids:Vec<std.json.Value>=[]
+            for value in q_rows(q_get(fields,"ids")) {
+                let .Some(id)=m35_decode_id(q_str(value)) else {return RpcResult {error:"invalid_params"}}
+                ids.push(q_s(id))
+            }
+            fields=q_put(fields,"ids",q_array(ids))
+        }
+        let envelope=q_object(["method","params"],[q_s(method),fields])
+        if access is .Some(token) {q_put(envelope,"accessToken",q_s(token)).encode()} else {envelope.encode()}
+    }
+    std.sys.timeout(mut cmd,180000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return RpcResult {error:if method=="m365.send" {"m365_send_not_attempted"} else {"m365_auth_failed"}}}
+    let wrote=try {child.write_all(std.bytes.of_str(payload))?;true} catch {_=>false}
+    child.close_stdin()
+    let out=try {child.close()?} catch {_=>return RpcResult {error:if method=="m365.send" {"m365_send_failed"} else {"m365_invalid_response"}}}
+    if !wrote || out.timed_out || out.stdout.len()>67108864 {return RpcResult {error:if method=="m365.send" {"m365_send_failed"} else {"m365_timeout"}}}
+    if method=="m365.send" && access.is_none() {
+        if out.status is .Code {code:0} {return RpcResult {result:"{\"sent\":true,\"warning\":\"\"}"}}
+        return RpcResult {error:if out.status is .Code {code:6} {"m365_send_failed"} else {"m365_send_not_attempted"}}
+    }
+    if !(out.status is .Code {code:0}) {return RpcResult {error:"m365_auth_failed"}}
+    let reply=rpc_parse(out.stdout.trim()) ?? .Null
+    if q_bool(q_get(reply,"ok")) {return m35_project(method,p,q_get(reply,"result"))}
+    let code=q_str(q_get(reply,"error"))
+    if cal_rpc_in(code,"invalid_params|auth_account_missing|m365_auth_failed|m365_invalid_response|m365_message_not_found|m365_folder_unavailable|m365_not_a_draft|m365_draft_unconfirmed|m365_message_too_large|m365_timeout|m365_access_denied|m365_invalid_request|m365_server_error|m365_throttled|m365_attachment_not_found|m365_send_failed|m365_send_not_attempted") {
+        return RpcResult {error:code}
+    }
+    RpcResult {error:"m365_invalid_response"}
+}
+
+
+fn m35_bridge(method:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    if method!="m365.messages" || !q_bool(q_get(p,"full")) {return m35_bridge_one(method,p)}
+    let out:Vec<std.json.Value>=[]
+    let failed=false
+    let cause=""
+    for id in q_rows(q_get(p,"ids")) {
+        let single=q_parse("{\"accountId\":${q_get(p,"accountId").encode()},\"id\":${id.encode()},\"full\":true}")
+        let result=m35_bridge_one("m365.read",single)
+        if !result.error.is_empty() {
+            failed=true
+            if result.error!="m365_message_not_found" && cause.is_empty() {cause=result.error.clone()}
+        } else if rpc_parse(result.result) is .Some(row) {out.push(row)} else {failed=true}
+    }
+    if out.is_empty() && !cause.is_empty() {return RpcResult {error:cause}}
+    RpcResult {result:"{\"messages\":${q_array(out).encode()},\"warning\":${if failed {"\"partial\""} else {"null"}},\"continuation\":null}"}
+}

@@ -97,10 +97,20 @@ fn mime_payload(raw:[u8],id:str,depth:u64,mut remaining:u64,mut error:str) -> Op
 }
 
 fn parse_message_command() -> u8 needs {std.sys.Stdio} {
-    let data=try {std.sys.Stdio.read_all_bytes(16777217)?} catch { _ => {
+    parse_message_limit(16777216)
+}
+
+// Graph permits messages up to 24 MiB. The ordinary local parser retains
+// its 16 MiB limit; this entrypoint is used by the bounded M365 bridge.
+fn parse_message_m365() -> u8 needs {std.sys.Stdio} {
+    parse_message_limit(25165824)
+}
+
+fn parse_message_limit(limit:u64) -> u8 needs {std.sys.Stdio} {
+    let data=try {std.sys.Stdio.read_all_bytes(limit+1)?} catch { _ => {
         output("{\"ok\":false,\"error\":{\"code\":\"message_input_failed\"}}\n");return 1
     } }
-    if data.len()>16777216 {
+    if data.len()>limit {
         output("{\"ok\":false,\"error\":{\"code\":\"message_too_large\"}}\n");return 1
     }
     let remaining=4096u64

@@ -101,7 +101,7 @@ fn rpc_request(value:std.json.Value) -> Option<RpcRequest> {
     .Some(RpcRequest {id,method,params})
 }
 
-fn rpc_one(mut session:RpcSession,value:std.json.Value) -> RpcReply needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+fn rpc_one(mut session:RpcSession,value:std.json.Value) -> RpcReply needs {OAuthSocket,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
     let .Some(request)=rpc_request(value) else {
         return RpcReply {body:rpc_error("null",-32600,"Invalid Request"),refused:rpc_error("null",-32001,"Response too large")}
     }
@@ -138,7 +138,7 @@ fn rpc_one(mut session:RpcSession,value:std.json.Value) -> RpcReply needs {std.s
     RpcReply {body,refused,quit}
 }
 
-fn rpc_frame(mut session:RpcSession,raw:str) -> RpcReply needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+fn rpc_frame(mut session:RpcSession,raw:str) -> RpcReply needs {OAuthSocket,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
     let .Some(value)=rpc_parse(raw) else {return RpcReply {body:rpc_error("null",-32700,"Parse error")}}
     if value is .List {items} {
         if items.len()==0 || items.len()>128 {return RpcReply {body:rpc_error("null",-32600,"Invalid Request")}}
@@ -160,6 +160,7 @@ fn rpc_frame(mut session:RpcSession,raw:str) -> RpcReply needs {std.sys.Fs,std.s
         let output=if tooLarge {refused} else {bodies}
         return RpcReply {body:if output.is_empty() {""} else {"[${std.text.join(output,",")}]"},quit}
     }
+    if ar_begin(mut session,value) is .Some(deferred) {return deferred}
     rpc_one(mut session,value)
 }
 
@@ -200,14 +201,17 @@ fn rpc_write_reply(raw:str,transfer:u64) -> bool needs {std.sys.Stdio} {
 
 // Incremental reads preserve frame boundaries and distinguish a truncated
 // final frame from a clean EOF. The byte limit includes the terminating LF.
-fn rpc_serve(mut session:RpcSession) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+fn rpc_serve(mut session:RpcSession) -> u8 needs {OAuthSocket,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
     session.serving=true
+    defer rpc_cleanup(session)
     let frame:Vec<u8> = []
     let transfer=1u64
     while true {
+        if !rpc_idle(mut session) {return 1}
         let buffer=std.bytes.Bytes.new()
         let count=try {std.sys.Stdio.read_in_max(mut buffer,8192)?} catch {_=>return 1}
         if count==0 {
+            if !ar_collect(mut session,true) {return 1}
             if !frame.is_empty() {let _=rpc_write(rpc_error("null",-32700,"Truncated frame"))}
             return 0
         }
@@ -232,7 +236,7 @@ fn rpc_serve(mut session:RpcSession) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys
     0
 }
 
-fn rpc_call(mut session:RpcSession,method:str,json:bool) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+fn rpc_call(mut session:RpcSession,method:str,json:bool) -> u8 needs {OAuthSocket,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
     let input=try {std.sys.Stdio.read_all_bytes(RPC_FRAME+1)?} catch {_=>return rpc_call_error(json,"input_failed")}
     if input.len()>RPC_FRAME {return rpc_call_error(json,"input_too_large")}
     let raw=if input.is_empty() {"{}"} else {

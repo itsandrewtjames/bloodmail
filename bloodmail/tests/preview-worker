@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import base64
 import os
 from pathlib import Path
 import struct
@@ -13,12 +14,12 @@ from email.message import EmailMessage
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def png():
+def png(width=2, height=2):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
 
-    rows = (b"\0" + b"\xff\0\0\xff" * 2) * 2
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0)) +
+    rows = (b"\0" + b"\xff\0\0\xff" * width) * height
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) +
             chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
@@ -89,6 +90,29 @@ class PreviewWorkerTest(unittest.TestCase):
         self.assertEqual(self.run_worker(7, self.source).returncode, 0)
         self.assertTrue((self.state / "reader-preview-7.failed").exists())
         self.assertFalse((self.state / "reader-preview-7.thumb-0").exists())
+
+    def test_large_inline_picture_preserves_intrinsic_size(self):
+        image = png(1600, 800)
+        message = EmailMessage()
+        message["From"] = "sender@example.test"
+        message.set_content("Synthetic message")
+        message.add_attachment(image, maintype="image", subtype="png", filename="banner.png",
+                               disposition="inline", cid="<banner@example.test>")
+        self.source.write_bytes(message.as_bytes())
+        self.assertEqual(self.run_worker(8, self.source).returncode, 0)
+        item = json.loads((self.state / "reader-preview-8.ready").read_text())["entries"][0]
+        self.assertEqual((item["width"], item["height"]), (384, 192))
+        self.assertEqual((item["naturalWidth"], item["naturalHeight"]), (1600, 800))
+        self.assertEqual((self.state / "reader-preview-8.thumb-0").stat().st_size, 384 * 192 * 4)
+
+        source = "data:image/png;base64," + base64.b64encode(image).decode()
+        (self.state / "remote-9.request").write_text(json.dumps({"urls": [source]}))
+        result = subprocess.run([str(ROOT / "providers/public-image-worker"), "9"],
+                                env={**os.environ, "BLOODMAIL_DIR": str(self.state)}, timeout=30)
+        self.assertEqual(result.returncode, 0)
+        meta = json.loads((self.state / "remote-9.0.json").read_text())
+        self.assertEqual((meta["width"], meta["height"]), (1024, 512))
+        self.assertEqual((meta["naturalWidth"], meta["naturalHeight"]), (1600, 800))
 
 
 if __name__ == "__main__":
