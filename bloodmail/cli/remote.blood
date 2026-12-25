@@ -34,6 +34,9 @@ struct RemoteReadMessage {
 struct RemoteReadResult { accountId:str, message:RemoteReadMessage, source:str="provider" }
 
 @derive(std.Json)
+struct RemoteRawReadResult { accountId:str, message:RemoteReadMessage, html:str }
+
+@derive(std.Json)
 struct RemotePage { messages:Vec<RemoteMessage>, nextPageToken:str="", estimate:u64=0 }
 
 @derive(std.Json)
@@ -102,6 +105,10 @@ fn remote_mail_read(o:Options,registry:Accounts,reading:bool) -> u8 needs {
         let render=RemoteRender {document:RemoteDocument {children:nodes}}
         let result=RemoteReadResult {accountId:public_id,message:RemoteReadMessage {id:m.id.clone(),
             summary:remote_summary(m),nativeContent:content,nativeRender:render,attachments:m.attachments.clone()}}
+        if o.readerRaw {
+            let private=RemoteRawReadResult {accountId:result.accountId.clone(),message:result.message.clone(),html:m.html.clone()}
+            return if emit_task(std.json.encode(private),true) {0} else {1}
+        }
         if o.json {return if emit_task(std.json.encode(result),true) {0} else {1}}
         let _=emit("From: ${printable(result.message.summary.from.display)}")
         let _=emit("Subject: ${printable(result.message.summary.subject)}")

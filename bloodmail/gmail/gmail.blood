@@ -1875,7 +1875,7 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         return 2
     }
     let action = args[0]
-    if !(((action == "setup" || action=="replace-client") && args.len() == 2) || ((action == "search-page" || action=="watch-inbox") && args.len()==1) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
+    if !(((action == "setup" || action=="replace-client") && args.len() == 2) || ((action == "search-page" || action=="resource" || action=="watch-inbox") && args.len()==1) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
          ((action == "thread-drafts" || action == "attachments" || action == "reply-info" || action == "draft-get" || action == "draft-send") && args.len() == 2 && safe_id(args[1])) ||
          (action == "create-label" && args.len() == 2 && label_path_safe(args[1])) ||
          (action == "download" && args.len() == 4 && safe_id(args[1]) && gmail_download_id(args[2])) || (action == "sync" && args.len() == 2 && folder_label(args[1]).is_some()) ||
@@ -1983,6 +1983,14 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         return 1
     }
     let .Some(store) = active_store(dir, email) else { std.sys.Stdio.eprintln("Gmail is not connected or token refresh failed. Check Secret Service and account setup."); return 1 }
+    if action=="resource" {
+        let bytes=try {std.sys.Stdio.read_all_bytes(67108865)?} catch {_=>return 2}
+        if bytes.len()>67108864 {return 2}
+        let req=try {std.json.decode<ResourceRequest>(bytes.to_str()?)?} catch {_=>return 2}
+        let .Some(raw)=resource_request(store,req) else {return 1}
+        if print_json(raw) {return 0}
+        return 1
+    }
     if action=="watch-inbox" {
         let .Some(inbox)=watch_inbox(store) else {return 1}
         if print_json(views_json(std.json.encode(inbox))) {return 0}

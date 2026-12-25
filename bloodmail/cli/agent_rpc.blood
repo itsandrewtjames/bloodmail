@@ -1,0 +1,18 @@
+namespace mailcli
+
+fn rpc_agent_methods() -> Vec<str> {
+    ["agent.context","agent.contextCancel","agent.jobsList","agent.providerStatus","agent.jobsProjection",
+     "agent.jobStart","agent.jobShow","agent.jobCancel","agent.jobForget"]
+}
+fn rpc_agent(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let .Some(p)=rpc_parse(params) else {return RpcResult {error:"invalid_params"}}
+    if !p.is_object() {return RpcResult {error:"invalid_params"}}
+    if method=="agent.jobsProjection" {return q_agent_projection(p)}
+    if method=="agent.providerStatus" {return q_agent_status(p)}
+    if method=="agent.context" || method=="agent.contextCancel" {return q_agent_context(method,p)}
+    if method=="agent.jobStart" {
+        let error=q_agent_preflight(p)
+        if !error.is_empty() {return RpcResult {error}}
+    }
+    q_agent_store_call(method,p)
+}

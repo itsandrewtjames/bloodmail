@@ -1,0 +1,178 @@
+namespace mailcli
+
+fn cal_rpc_in(value:str,choices:str) -> bool {
+    for choice in choices.split("|") {if choice==value {return true}}
+    false
+}
+
+fn rpc_calendar_methods() -> Vec<str> {
+    ["calendar.request","calendar.discover","calendar.attendance","calendar.saveInvitation","calendar.reminders","calendar.verify"]
+}
+
+fn cal_rpc_error(code:str,provider:str,operation:str,stage:str) -> RpcResult {
+    let data:Vec<str>=[]
+    if cal_rpc_in(provider,"google|microsoft|caldav|icloud|imap") {
+        data.push("\"provider\":${std.json.encode(provider)}")
+    }
+    if cal_rpc_in(operation,"list|get|lookup|instances|create|update|delete|move|import|saveInvitation|attendance|verify") {
+        data.push("\"operation\":${std.json.encode(operation)}")
+    }
+    if cal_rpc_in(stage,"validation|authentication|request|response") {
+        data.push("\"stage\":${std.json.encode(stage)}")
+    }
+    RpcResult {error:code.clone(),data:if data.is_empty() {""} else {"{${std.text.join(data,",")}}"}}
+}
+
+fn cal_rpc_text(v:std.json.Value,key:str,limit:u64) -> Option<str> {
+    let .Some(s)=q_get(v,key).as_str() else {return .None}
+    if s.is_empty() || s.len()>limit {return .None}
+    for i in 0..s.len() {if s.byte(i)<32 || s.byte(i)==127 {return .None}}
+    .Some(s)
+}
+
+fn cal_rpc_optional_text(v:std.json.Value,key:str) -> bool {
+    !q_has(v,key) || cal_rpc_text(v,key,8192).is_some()
+}
+
+fn cal_rpc_positive(v:std.json.Value,key:str) -> Option<i64> {
+    let .Some(n)=q_get(v,key).as_i64() else {return .None}
+    if n<=0 {.None} else {.Some(n)}
+}
+
+fn cal_rpc_fields(v:std.json.Value,allowed:Vec<str>) -> bool {
+    if v is .Object {keys,values} {
+        let seen:Vec<str>=[]
+        for i in 0..keys.len() {
+            let key=keys[i].clone()
+            if !allowed.contains(key) || seen.contains(key) {return false}
+            seen.push(key.clone())
+        }
+        return true
+    }
+    false
+}
+
+fn cal_rpc_reminder_validate(p:std.json.Value) -> str {
+    if !cal_rpc_fields(p,["operation","candidates","now","lastCheck","key","minutes"]) ||
+        cal_rpc_positive(p,"now").is_none() {return "invalid_params"}
+    let op=q_str(q_get(p,"operation"))
+    if op=="poll" {
+        let candidates=q_get(p,"candidates")
+        if !candidates.is_array() {return "invalid_params"}
+        if candidates.len()>5000 {return "calendar_too_many_reminders"}
+        for row in q_rows(candidates) {
+            for field in ["key","occurrence","eventId","sourceId","title","accountId"] {
+                let .Some(text)=q_get(row,field).as_str() else {return "invalid_params"}
+                if text.len()>8192 || text.contains("\0") {return "invalid_params"}
+            }
+            for field in ["start","end","due"] {
+                if cal_rpc_positive(row,field).is_none() {return "invalid_params"}
+            }
+            if (cal_rpc_positive(row,"end") ?? 0)<=(cal_rpc_positive(row,"start") ?? 0) {return "invalid_params"}
+        }
+    } else if cal_rpc_in(op,"snooze|dismiss|failed") {
+        let id=q_str(q_get(p,"key"))
+        if id.len()!=64 {return "invalid_params"}
+        for i in 0..id.len() {
+            let c=id.byte(i)
+            if !((c>=48 && c<=57) || (c>=65 && c<=70) || (c>=97 && c<=102)) {return "invalid_params"}
+        }
+        if op=="snooze" {
+            let minutes=cal_rpc_positive(p,"minutes") ?? 0
+            if minutes<1 || minutes>1440 {return "invalid_params"}
+        }
+    } else {return "invalid_params"}
+    if p.encode().len()>4194304 {return "calendar_too_many_reminders"}
+    ""
+}
+
+fn cal_rpc_reminders(p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env} {
+    let problem=cal_rpc_reminder_validate(p)
+    if !problem.is_empty() {return RpcResult {error:problem}}
+    let .Some(root)=rpc_cache_root() else {return RpcResult {error:"calendar_reminders_unavailable"}}
+    let lock=std.path.join(root,"calendar-reminders.lock")
+    if rpc_cache_kind(lock)>1 {return RpcResult {error:"calendar_reminders_unavailable"}}
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock),.ReadWriteCreateNoFollow,384u32)?}
+        catch {_=>return RpcResult {error:"calendar_reminders_unavailable"}}
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked=try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?;true} catch {_=>false}
+    let op=q_str(q_get(p,"operation"))
+    if !locked {
+        return if op=="poll" {RpcResult {result:"{\"notifications\":[],\"retry\":true}"}}
+            else {RpcResult {error:"calendar_reminders_unavailable"}}
+    }
+    let path=std.path.join(root,"calendar-reminders.json")
+    if rpc_cache_kind(path)>1 {return RpcResult {error:"calendar_reminders_invalid"}}
+    let raw=if rpc_cache_kind(path)==1 {
+        let .Some(contents)=rpc_cache_read(path,4194304) else {return RpcResult {error:"calendar_reminders_invalid"}}
+        contents
+    } else {""}
+    let ledger=if raw.is_empty() {q_parse("{}")} else {rpc_parse(raw) ?? .Null}
+    if !ledger.is_object() {return RpcResult {error:"calendar_reminders_invalid"}}
+    let now=cal_rpc_positive(p,"now") ?? 0
+    let entries=q_object([],[])
+    if ledger is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let end=q_get(values[i].clone(),"end").as_i64() ?? 0
+            if end>now-86400000 {entries=q_put(entries,keys[i].clone(),values[i].clone())}
+        }
+    }
+    let notices:Vec<std.json.Value>=[]
+    if op=="poll" {
+        let last=q_get(p,"lastCheck").as_i64() ?? 0
+        let caught:Vec<str>=[]
+        for candidate in q_rows(q_get(p,"candidates")) {
+            let id=rpc_cache_hash(q_str(q_get(candidate,"key")))
+            let occurrence=rpc_cache_hash(q_str(q_get(candidate,"occurrence")))
+            let start=q_get(candidate,"start").as_i64() ?? 0
+            let end=q_get(candidate,"end").as_i64() ?? 0
+            if end<=now {continue}
+            let previous=q_get(entries,id)
+            let same=(q_get(previous,"start").as_i64() ?? 0)==start
+            let pending=same && q_bool(q_get(previous,"pending"))
+            if same && !pending {continue}
+            let due=if pending {q_get(previous,"due").as_i64() ?? 0} else {q_get(candidate,"due").as_i64() ?? 0}
+            let on_time=due<=now && now-due<=60000 && (pending || due>last)
+            let catch_up=due<=now && start<=now && now-start<=600000
+            if !on_time && !catch_up {continue}
+            if !on_time && catch_up {
+                let group="${occurrence}:${start}"
+                let already=caught.contains(group)
+                if entries is .Object {keys,values} {
+                    for i in 0..values.len() {
+                        let record=values[i].clone()
+                        if q_str(q_get(record.clone(),"occurrence"))==occurrence &&
+                            (q_get(record.clone(),"start").as_i64() ?? 0)==start &&
+                            !q_bool(q_get(record,"pending")) {already=true}
+                    }
+                }
+                if already {continue}
+                caught.push(group)
+            }
+            let record=q_put(q_put(q_put(candidate,"key",q_s(id.clone())),"occurrence",q_s(occurrence)),"pending",q_b(false))
+            entries=q_put(entries,id,record.clone())
+            notices.push(record)
+        }
+    } else {
+        let id=q_str(q_get(p,"key"))
+        let record=q_get(entries,id)
+        if !record.is_object() {return RpcResult {error:"calendar_reminder_not_found"}}
+        record=q_put(record,"pending",q_b(op!="dismiss"))
+        if op!="dismiss" {
+            let minutes=if op=="failed" {1} else {cal_rpc_positive(p,"minutes") ?? 0}
+            if now>9223372036854775807i64-minutes*60000 {return RpcResult {error:"invalid_params"}}
+            record=q_put(record,"due",q_parse("${now+minutes*60000}"))
+        }
+        entries=q_put(entries,id,record)
+    }
+    let encoded=entries.encode()
+    if encoded.len()>4194304 {return RpcResult {error:"calendar_too_many_reminders"}}
+    if !rpc_cache_write(path,encoded) {return RpcResult {error:"calendar_reminders_unavailable"}}
+    RpcResult {result:"{\"notifications\":${q_array(notices).encode()}}"}
+}
+
+fn rpc_calendar(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let .Some(p)=rpc_parse(params) else {return RpcResult {error:"invalid_params"}}
+    if method=="calendar.reminders" {return cal_rpc_reminders(p)}
+    cal_rpc_provider(method,p)
+}

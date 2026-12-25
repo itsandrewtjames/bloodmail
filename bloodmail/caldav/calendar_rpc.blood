@@ -1,0 +1,103 @@
+namespace caldav
+
+fn cr_get(v:std.json.Value,key:str) -> std.json.Value {
+    if v is .Object {keys,values} {
+        for i in 0..keys.len() {if keys[i]==key {return values[i].clone()}}
+    }
+    .Null
+}
+fn cr_str(v:std.json.Value,key:str) -> str {cr_get(v,key).as_str() ?? ""}
+fn cr_fail(code:str,stage:str) -> u8 needs {std.sys.Stdio} {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("{\"ok\":false,\"error\":${std.json.encode(code)},\"stage\":${std.json.encode(stage)}}"))?
+        0
+    } catch {_=>1}
+}
+fn cr_ok(raw:str) -> u8 needs {std.sys.Stdio} {
+    try {std.sys.Stdio.write_out(std.bytes.of_str("{\"ok\":true,\"result\":${raw}}"))?;0} catch {_=>1}
+}
+fn cr_status(status:i64) -> str {
+    if status==412 {"calendar_conflict"} else if status==404 {"calendar_not_found"}
+    else if status==401 || status==403 {"calendar_auth_refused"}
+    else if status>=300 && status<400 {"calendar_redirected"} else {"calendar_request_failed"}
+}
+fn cr_discover(native:str,account:str) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let .Some(credential)=mail_credential(native) else {return cr_fail("auth_account_missing","authentication")}
+    let consent=if credential.icloud {"https://caldav.icloud.com/"} else {"https://${credential.host}/"}
+    let result=discover(native,consent)
+    if !result.ok {return cr_fail("calendar_request_failed","request")}
+    let provider=if credential.icloud {"icloud"} else {"imap"}
+    let rows:Vec<str>=[]
+    for source in result.sources {
+        let hash=std.crypto.sha256(std.bytes.of_str("${provider}\0${account}\0${source.url}"))
+        let digest=""
+        for b in hash {std.text.push_hex_u64(mut digest,b.to_u64(),2)}
+        rows.push("{\"sourceId\":${std.json.encode("${provider}:${account}:${digest}")},\"url\":${std.json.encode(source.url)},\"username\":${std.json.encode(source.username)},\"name\":${std.json.encode(source.name)},\"readOnly\":${!source.writable}}")
+    }
+    cr_ok("{\"provider\":${std.json.encode(provider)},\"accountId\":${std.json.encode(account)},\"calendars\":[${std.text.join(rows,",")}]}")
+}
+fn calendar_rpc_command(native:str) -> u8 needs {std.sys.Stdio,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let bytes=try {std.sys.Stdio.read_all_bytes(16781312)?} catch {_=>return 1}
+    let raw=try {bytes.to_str()?} catch {_=>return 1}
+    let env=try {std.json.Value.parse(raw)?} catch {_=>return cr_fail("calendar_invalid_input","validation")}
+    let method=cr_str(env,"method")
+    let p=cr_get(env,"params")
+    if method=="calendar.discover" {
+        if !account_id(native) {return cr_fail("auth_account_missing","authentication")}
+        return cr_discover(native,cr_str(p,"accountId"))
+    }
+    if method=="calendar.verify" {
+        let source=cr_get(p,"source")
+        let url=cr_str(source,"url");let user=cr_str(source,"username");let pass=cr_str(p,"password")
+        if cr_str(source,"kind")!="caldav" || !valid_url(url) {return cr_fail("calendar_invalid_url","validation")}
+        if !clean(user,254) || user.contains(":") || !clean(pass,8192) {return cr_fail("calendar_invalid_input","validation")}
+        let s=Source {id:"",name:"",url,username:user,writable:false}
+        let .Some(r)=http(s,pass,"PROPFIND",s.url,"<d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>","0","") else {
+            return cr_fail("calendar_network_failed","request")
+        }
+        if r.status==207 {return cr_ok("{\"verified\":true}")}
+        return cr_fail(if r.status>=200 && r.status<300 {"calendar_not_found"} else {cr_status(r.status)},"request")
+    }
+    if method!="calendar.request" {return cr_fail("calendar_provider_unsupported","validation")}
+    let source=cr_get(p,"source")
+    let kind=cr_str(source,"kind")
+    let op=cr_str(p,"operation")
+    if op!="list" && op!="create" && op!="update" && op!="delete" {return cr_fail("calendar_invalid_operation","validation")}
+    let url=cr_str(source,"url")
+    if !valid_url(url) {return cr_fail("calendar_invalid_url","validation")}
+    let s=Source {id:"",name:"",url:url.clone(),username:"",writable:false}
+    let pass:Option<str>=.None
+    if kind=="caldav" {
+        let .Some(data)=load() else {return cr_fail("calendar_keyring_failed","authentication")}
+        let .Some(saved)=find(data,cr_str(source,"id")) else {return cr_fail("calendar_password_missing","authentication")}
+        if saved.url!=url || saved.username!=cr_str(source,"username") || !saved.authAccount.is_empty() {
+            return cr_fail("calendar_origin_refused","authentication")
+        }
+        if op!="list" && !saved.writable {return cr_fail("calendar_auth_refused","request")}
+        s=saved
+        pass=secret(s.id)
+    } else if kind=="imap" || kind=="icloud" {
+        let .Some(credential)=mail_credential(native) else {return cr_fail("auth_account_missing","authentication")}
+        if (kind=="icloud" && !credential.icloud) || !trusted(credential,url) {
+            return cr_fail("calendar_origin_refused","authentication")
+        }
+        s=Source {id:"",name:"",url:url.clone(),username:credential.user,writable:true,authAccount:native.clone()}
+        pass=.Some(credential.password)
+    } else {return cr_fail("calendar_provider_unsupported","validation")}
+    let .Some(password)=pass else {return cr_fail("calendar_password_missing","authentication")}
+    let target=if op=="list" {url.clone()} else {
+        let .Some(href)=href_url(s,cr_str(p,"href")) else {return cr_fail("calendar_origin_refused","validation")}
+        href
+    }
+    let body=cr_str(p,"body")
+    if body.starts_with("@") || body.len()>16777216 {return cr_fail("calendar_invalid_input","validation")}
+    let etag=cr_str(p,"ifMatch")
+    if !etag.is_empty() && !clean(etag,512) {return cr_fail("calendar_invalid_input","validation")}
+    let condition=if etag.is_empty() {""} else {"If-Match: ${etag}"}
+    let verb=if op=="list" {"REPORT"} else if op=="delete" {"DELETE"} else {"PUT"}
+    let .Some(reply)=http(s,password,verb,target,if op=="delete" {""} else {body},if op=="list" {"1"} else {""},condition) else {
+        return cr_fail("calendar_network_failed","request")
+    }
+    if reply.status<200 || reply.status>=300 {return cr_fail(cr_status(reply.status),"request")}
+    cr_ok("{\"body\":${std.json.encode(reply.body)},\"status\":${reply.status}}")
+}

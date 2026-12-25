@@ -201,6 +201,7 @@ fn rpc_write_reply(raw:str,transfer:u64) -> bool needs {std.sys.Stdio} {
 // Incremental reads preserve frame boundaries and distinguish a truncated
 // final frame from a clean EOF. The byte limit includes the terminating LF.
 fn rpc_serve(mut session:RpcSession) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    session.serving=true
     let frame:Vec<u8> = []
     let transfer=1u64
     while true {
@@ -220,7 +221,8 @@ fn rpc_serve(mut session:RpcSession) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys
             if b==10 {
                 let raw=try {std.bytes.to_str(frame.view_of())?} catch {_=>""}
                 let response=rpc_frame(mut session,raw)
-                if !rpc_write_reply(response.body,transfer) {return 1}
+                let sent=rpc_write_reply(response.body,transfer)
+                if !rpc_drain(mut session) || !sent {return 1}
                 if response.body.len()>=RPC_FRAME {transfer+=1}
                 if response.quit {return 0}
                 frame.clear()

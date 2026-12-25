@@ -1,0 +1,361 @@
+namespace gcal
+
+fn cr_get(v:std.json.Value,key:str) -> std.json.Value {
+    if v is .Object {keys,values} {
+        for i in 0..keys.len() {if keys[i]==key {return values[i].clone()}}
+    }
+    .Null
+}
+fn cr_str(v:std.json.Value,key:str) -> str {cr_get(v,key).as_str() ?? ""}
+fn cr_in(value:str,choices:str) -> bool {
+    for choice in choices.split("|") {if value==choice {return true}}
+    false
+}
+fn cr_text(s:str,max:u64) -> bool {
+    if s.is_empty() || s.len()>max {return false}
+    for i in 0..s.len() {if s.byte(i)<32 || s.byte(i)==127 {return false}}
+    true
+}
+fn cr_id(s:str) -> bool {cr_text(s,8192) && s!="." && s!=".."}
+fn cr_ok(raw:str) -> u8 needs {std.sys.Stdio} {
+    if print_json("{\"ok\":true,\"result\":${raw}}") {0} else {1}
+}
+fn cr_fail(code:str,stage:str) -> u8 needs {std.sys.Stdio} {
+    if print_json("{\"ok\":false,\"error\":${std.json.encode(code)},\"stage\":${std.json.encode(stage)}}") {0} else {1}
+}
+fn cr_status(status:i64) -> str {
+    if status==412 {"calendar_conflict"} else if status==404 {"calendar_not_found"}
+    else if status==401 || status==403 {"calendar_auth_refused"}
+    else if status>=300 && status<400 {"calendar_redirected"} else {"calendar_request_failed"}
+}
+fn cr_request(store:Store,p:std.json.Value) -> Option<HttpResult> needs {std.sys.Process} {
+    let source=cr_get(p,"source")
+    let op=cr_str(p,"operation")
+    if cr_str(source,"kind")!="google" {return .None}
+    let id=cr_str(source,"calendarId")
+    if !id.is_empty() && !cr_id(id) {return .None}
+    let cal=if id.is_empty() {"primary"} else {id.clone()}
+    let base="https://www.googleapis.com/calendar/v3/calendars/${escape(cal)}/events"
+    let url=base.clone()
+    let method=""
+    let body=cr_str(p,"body")
+    let etag=cr_str(p,"ifMatch")
+    if !etag.is_empty() && !safe_etag(etag) {return .None}
+    if op=="list" {
+        let start=cr_str(p,"start");let end=cr_str(p,"end")
+        if !cr_text(start,8192) || !cr_text(end,8192) {return .None}
+        method="GET"
+        url.push("?singleEvents=true&orderBy=startTime&maxResults=2500&timeMin=${escape(start)}&timeMax=${escape(end)}")
+    } else if op=="lookup" {
+        let uid=cr_str(p,"uid")
+        if !cr_text(uid,8192) {return .None}
+        method="GET";url.push("?iCalUID=${escape(uid)}&showHiddenInvitations=true&showDeleted=true&maxResults=2500")
+    } else if op=="create" || op=="import" {
+        method="POST"
+        if op=="import" {url.push("/import")}
+    } else if cr_in(op,"get|update|delete|instances|move") {
+        let event=cr_str(p,"eventId")
+        if !cr_id(event) {return .None}
+        url.push("/${escape(event)}")
+        method=if op=="update" {"PATCH"} else if op=="delete" {"DELETE"} else if op=="move" {"POST"} else {"GET"}
+        if op=="instances" {
+            url.push("/instances?showDeleted=true")
+            let original=cr_str(p,"originalStart")
+            if !original.is_empty() {url.push("&originalStart=${escape(original)}")}
+        } else if op=="move" {
+            let destination=cr_str(p,"destination")
+            if !cr_id(destination) {return .None}
+            url.push("/move?destination=${escape(destination)}")
+        }
+    } else {return .None}
+    if cr_in(op,"create|update|import") {
+        let value=try {std.json.Value.parse(body)?} catch {_=>return .None}
+        if !value.is_object() {return .None}
+    }
+    if cr_in(op,"create|update|move|delete") {
+        let updates=cr_str(p,"sendUpdates")
+        if !updates.is_empty() {
+            if !cr_in(updates,"all|externalOnly|none") {return .None}
+            url.push(if url.contains("?") {"&"} else {"?"})
+            url.push("sendUpdates=${escape(updates)}")
+        }
+        if cr_in(op,"create|update") {
+            url.push(if url.contains("?") {"&"} else {"?"})
+            url.push("conferenceDataVersion=1")
+        }
+    }
+    let page=cr_str(p,"_pageToken")
+    if !page.is_empty() {
+        if !cr_in(op,"list|lookup|instances") || !cr_text(page,8192) {return .None}
+        url.push(if url.contains("?") {"&"} else {"?"})
+        url.push("pageToken=${escape(page)}")
+    }
+    http(method,url,store.access_token,if cr_in(op,"create|update|import") {body} else {""},false,etag)
+}
+
+fn cr_request_all(store:Store,p:std.json.Value) -> Option<HttpResult> needs {std.sys.Process} {
+    let op=cr_str(p,"operation")
+    let request=p.clone()
+    let items:Vec<str>=[]
+    let seen=Set.new<str>()
+    let total=0u64
+    for _ in 0..100 {
+        let .Some(r)=cr_request(store,request) else {return .None}
+        if r.status<200 || r.status>=300 || !cr_in(op,"list|lookup|instances") {return .Some(r)}
+        total+=r.body.len()
+        if total>16777216 {return .None}
+        let doc=cr_parse(r.body)
+        let list=cr_get(doc,"items")
+        if !list.is_array() {return .None}
+        if list is .List {items: rows} {
+            for i in 0..rows.len() {items.push(rows[i].encode())}
+        }
+        let next=cr_str(doc,"nextPageToken")
+        if next.is_empty() {
+            let merged=cr_parse("[${std.text.join(items,",")}]")
+            let body=cr_put(doc,"items",merged).encode()
+            return .Some(HttpResult {status:r.status,body})
+        }
+        if !cr_text(next,8192) || !seen.insert(next.clone()) {return .None}
+        request=cr_put(p,"_pageToken",cr_parse(std.json.encode(next)))
+    }
+    .None
+}
+
+fn cr_google_sources(store:Store) -> Option<str> needs {std.sys.Process} {
+    let token=""
+    let visited=Set.new<str>()
+    let rows:Vec<str>=[]
+    for _ in 0..100 {
+        if !visited.insert(token.clone()) {return .None}
+        let url="https://www.googleapis.com/calendar/v3/users/me/calendarList?showHidden=true&maxResults=250"
+        if !token.is_empty() {url.push("&pageToken=${escape(token)}")}
+        let .Some(raw)=http_ok("GET",url,store.access_token,"",false,"") else {return .None}
+        let page=try {std.json.decode<CalendarListPage>(raw)?} catch {_=>return .None}
+        for item in page.items {
+            if !cr_id(item.id) || !cr_text(item.id,8192) || rows.len()>=256 {return .None}
+            let sid=if item.primary {"google:${store.email}"} else {
+                let bytes="google\0${store.email}\0${item.id}"
+                let hash=std.crypto.sha256(std.bytes.of_str(bytes))
+                let digest=""
+                for b in hash {std.text.push_hex_u64(mut digest,b.to_u64(),2)}
+                "google:${store.email}:${digest}"
+            }
+            let can=false
+            for kind in item.conferenceProperties.allowedConferenceSolutionTypes {if kind=="hangoutsMeet" {can=true}}
+            let writable=item.accessRole=="owner" || item.accessRole=="writer"
+            rows.push("{\"sourceId\":${std.json.encode(sid)},\"calendarId\":${std.json.encode(item.id)},\"name\":${std.json.encode(if item.summary.is_empty() {item.id} else {item.summary})},\"isDefault\":${item.primary},\"readOnly\":${!writable},\"accessRole\":${std.json.encode(item.accessRole)},\"timeZone\":${std.json.encode(item.timeZone)},\"selected\":${item.selected},\"hidden\":${item.hidden},\"defaultReminders\":[],\"canCreateMeet\":${can}}")
+        }
+        if page.nextPageToken.is_empty() {
+            return .Some("{\"provider\":\"google\",\"accountId\":${std.json.encode(store.email)},\"calendars\":[${std.text.join(rows,",")}]}")
+        }
+        token=page.nextPageToken
+    }
+    .None
+}
+
+fn calendar_rpc_command(dir:str) -> u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    let bytes=try {std.sys.Stdio.read_all_bytes(16781312)?} catch {_=>return 1}
+    let raw=try {bytes.to_str()?} catch {_=>return 1}
+    let env=try {std.json.Value.parse(raw)?} catch {_=>return cr_fail("calendar_invalid_input","validation")}
+    let method=cr_str(env,"method")
+    let p=cr_get(env,"params")
+    let source=cr_get(p,"source")
+    let account=if method=="calendar.discover" || method=="calendar.attendance" {cr_str(p,"accountId")} else {cr_str(source,"accountId")}
+    if !safe_email(account) {return cr_fail("calendar_invalid_input","authentication")}
+    let .Some(store)=active_store(dir,account) else {return cr_fail("auth_account_missing","authentication")}
+    if method=="calendar.discover" {
+        if !store.calendar_list {return cr_fail("calendar_auth_required","authentication")}
+        let .Some(result)=cr_google_sources(store) else {return cr_fail("calendar_request_failed","request")}
+        return cr_ok(result)
+    }
+    if method!="calendar.request" {return cr_google_invite(store,method,p)}
+    let .Some(r)=cr_request_all(store,p) else {return cr_fail("calendar_network_failed","request")}
+    if r.status<200 || r.status>=300 {return cr_fail(cr_status(r.status),"request")}
+    cr_ok("{\"body\":${std.json.encode(r.body)},\"status\":${r.status}}")
+}
+
+fn cr_put(v:std.json.Value,key:str,value:std.json.Value) -> std.json.Value {
+    let parts:Vec<str>=[]
+    let found=false
+    if v is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if keys[i]==key {parts.push("${std.json.encode(key)}:${value.encode()}");found=true}
+            else {parts.push("${std.json.encode(keys[i].clone())}:${values[i].encode()}")}
+        }
+    }
+    if !found {parts.push("${std.json.encode(key)}:${value.encode()}")}
+    try {std.json.Value.parse("{${std.text.join(parts,",")}}")?} catch {_=>.Null}
+}
+fn cr_parse(raw:str) -> std.json.Value {
+    try {std.json.Value.parse(raw)?} catch {_=>.Null}
+}
+fn cr_call(store:Store,source:std.json.Value,op:str,fields:std.json.Value) -> Option<HttpResult> needs {std.sys.Process} {
+    let p=cr_put(cr_put(fields,"source",source),"operation",cr_parse(std.json.encode(op)))
+    cr_request(store,p)
+}
+fn cr_time_eq(value:str,t:EventTime) -> bool {
+    if value.len()==10 {return t.date==value}
+    if value==t.dateTime {return true}
+    let a=stamp(value)
+    let b=stamp(t.dateTime)
+    a.is_some() && a==b
+}
+
+fn cr_find_invite(store:Store,source:std.json.Value,uid:str,organizer:str,original:str) -> (str,str) needs {std.sys.Process} {
+    let fields=cr_parse("{\"uid\":${std.json.encode(uid)}}")
+    let .Some(r)=cr_call(store,source,"lookup",fields) else {return ("calendar_network_failed","")}
+    if r.status<200 || r.status>=300 {return (cr_status(r.status),"")}
+    let doc=cr_parse(r.body)
+    if !cr_str(doc,"nextPageToken").is_empty() {return ("calendar_ambiguous_invitation","")}
+    let items=cr_get(doc,"items")
+    if !items.is_array() {return ("calendar_invalid_response","")}
+    let selected:Option<str> = .None
+    let parent=Option<Event>.None
+    if items is .List {items: rows} {
+        for i in 0..rows.len() {
+            let raw=rows[i].encode()
+            let item=try {std.json.decode<Event>(raw)?} catch {_=>return ("calendar_invalid_response","")}
+            if item.iCalUID!=uid || !item.recurringEventId.is_empty() {continue}
+            if lower(item.organizer.email)!=lower(organizer) {return ("calendar_organizer_mismatch","")}
+            if selected is .Some(_) {return ("calendar_ambiguous_invitation","")}
+            selected=.Some(raw.clone())
+            parent=.Some(item)
+        }
+    }
+    let .Some(root)=parent else {return ("calendar_invitation_not_found","")}
+    if original.is_empty() {
+        let .Some(raw)=selected else {return ("calendar_invitation_not_found","")}
+        return ("",raw)
+    }
+    if root.recurrence.is_empty() || !cr_id(root.id) {return ("calendar_invitation_series_required","")}
+    let fields=cr_parse("{\"eventId\":${std.json.encode(root.id)},\"originalStart\":${std.json.encode(original)}}")
+    let .Some(instances)=cr_call(store,source,"instances",fields) else {return ("calendar_network_failed","")}
+    if instances.status<200 || instances.status>=300 {return (cr_status(instances.status),"")}
+    let doc=cr_parse(instances.body)
+    if !cr_str(doc,"nextPageToken").is_empty() {return ("calendar_ambiguous_invitation","")}
+    let items=cr_get(doc,"items")
+    if !items.is_array() {return ("calendar_invalid_response","")}
+    let found:Option<str> = .None
+    if items is .List {items: rows} {
+        for i in 0..rows.len() {
+            let raw=rows[i].encode()
+            let item=try {std.json.decode<Event>(raw)?} catch {_=>return ("calendar_invalid_response","")}
+            if !cr_time_eq(original,item.originalStartTime) {continue}
+            if item.iCalUID!=uid || item.recurringEventId!=root.id || lower(item.organizer.email)!=lower(organizer) {
+                return ("calendar_organizer_mismatch","")
+            }
+            if found is .Some(_) {return ("calendar_ambiguous_invitation","")}
+            found=.Some(raw)
+        }
+    }
+    let .Some(raw)=found else {return ("calendar_invitation_not_found","")}
+    ("",raw)
+}
+
+fn cr_google_invite(store:Store,method:str,p:std.json.Value) -> u8 needs {std.sys.Process,std.sys.Env,std.sys.Stdio} {
+    let source=if method=="calendar.attendance" {
+        cr_parse("{\"kind\":\"google\",\"accountId\":${std.json.encode(store.email)},\"calendarId\":\"primary\"}")
+    } else {cr_get(p,"source")}
+    if cr_str(source,"kind")!="google" || lower(cr_str(source,"accountId"))!=lower(store.email) {
+        return cr_fail("calendar_invalid_input","validation")
+    }
+    let uid=cr_str(p,"uid")
+    let organizer=cr_str(p,"organizer")
+    let original=cr_str(p,"originalStart")
+    if !cr_text(uid,8192) || !safe_email(organizer) {return cr_fail("invalid_params","validation")}
+    if method=="calendar.saveInvitation" && !original.is_empty() {
+        let (root_problem,root_raw)=cr_find_invite(store,source,uid,organizer,"")
+        if !root_problem.is_empty() {return cr_fail(if root_problem=="calendar_invitation_not_found" {"calendar_invitation_series_required"} else {root_problem},"request")}
+        let root=cr_parse(root_raw)
+        let private=cr_get(cr_get(root,"extendedProperties"),"private")
+        if cr_str(private,"omamailMailbox")!=cr_str(p,"mailbox") {return cr_ok("{\"status\":\"existing\"}")}
+        let prior=try {std.num.parse_u64(cr_str(private,"omamailSequence"))?} catch {_=>0}
+        if prior>(cr_get(p,"sequence").as_u64() ?? 0) {return cr_ok("{\"status\":\"newer\"}")}
+    }
+    let (problem,raw)=cr_find_invite(store,source,uid,organizer,original)
+    if !problem.is_empty() {
+        if method=="calendar.saveInvitation" && problem=="calendar_invitation_not_found" && original.is_empty() {
+            // A missing copy may be imported below.
+        } else {return cr_fail(problem,"request")}
+    }
+    let event=if raw.is_empty() {Option<Event>.None} else {
+        let decoded=try {std.json.decode<Event>(raw)?} catch {_=>return cr_fail("calendar_invalid_response","response")}
+        Option<Event>.Some(decoded)
+    }
+    if method=="calendar.attendance" {
+        let .Some(e)=event else {return cr_fail("calendar_invitation_not_found","request")}
+        let answer=cr_str(p,"response")
+        if e.status=="cancelled" {
+            if !answer.is_empty() {return cr_fail("calendar_invitation_cancelled","request")}
+            return cr_ok("{\"event\":${raw},\"response\":\"\",\"cancelled\":true}")
+        }
+        let guests:Vec<str>=[]
+        for guest in e.attendees {guests.push(guest.email.clone())}
+        let .Some(address)=verified_invited_address(store.email,guests,organizer) else {
+            return cr_fail("calendar_attendee_not_found","request")
+        }
+        let .Some(guest)=invited_guest(e,address) else {return cr_fail("calendar_attendee_not_found","request")}
+        if answer.is_empty() {return cr_ok("{\"event\":${raw},\"response\":${std.json.encode(guest.responseStatus)}}")}
+        if !cr_in(answer,"accepted|tentative|declined") || !safe_etag(e.etag) || !cr_id(e.id) {return cr_fail("invalid_params","validation")}
+        let body="{\"attendeesOmitted\":true,\"attendees\":[{\"email\":${std.json.encode(address)},\"responseStatus\":${std.json.encode(answer)}}]}"
+        let fields=cr_parse("{\"eventId\":${std.json.encode(e.id)},\"ifMatch\":${std.json.encode(e.etag)},\"sendUpdates\":\"all\",\"body\":${std.json.encode(body)}}")
+        let .Some(patched)=cr_call(store,source,"update",fields) else {return cr_fail("calendar_network_failed","request")}
+        if patched.status<200 || patched.status>=300 {return cr_fail(cr_status(patched.status),"request")}
+        let fields=cr_parse("{\"eventId\":${std.json.encode(e.id)}}")
+        let .Some(read)=cr_call(store,source,"get",fields) else {return cr_fail("calendar_attendance_unconfirmed","response")}
+        if read.status<200 || read.status>=300 {return cr_fail("calendar_attendance_unconfirmed","response")}
+        let saved=try {std.json.decode<Event>(read.body)?} catch {_=>return cr_fail("calendar_attendance_unconfirmed","response")}
+        let .Some(actual)=invited_guest(saved,address) else {return cr_fail("calendar_attendance_unconfirmed","response")}
+        if saved.iCalUID!=uid || lower(saved.organizer.email)!=lower(organizer) || actual.responseStatus!=answer {
+            return cr_fail("calendar_attendance_unconfirmed","response")
+        }
+        return cr_ok("{\"event\":${read.body},\"response\":${std.json.encode(answer)}}")
+    }
+    if method!="calendar.saveInvitation" {return cr_fail("invalid_params","validation")}
+    let mailbox=cr_str(p,"mailbox")
+    let answer=cr_str(p,"response")
+    let sequence=cr_get(p,"sequence").as_u64() ?? 0
+    let owner=cr_str(source,"calendarId")
+    let destination=if owner.is_empty() || owner=="primary" {store.email.clone()} else {owner.clone()}
+    if !safe_email(destination) || !cr_text(mailbox,8192) || !cr_in(answer,"accepted|tentative|declined|cancelled") || sequence>2147483647 {
+        return cr_fail("invalid_params","validation")
+    }
+    if event is .Some(e) {
+        let doc=cr_parse(raw)
+        let private=cr_get(cr_get(doc,"extendedProperties"),"private")
+        if cr_str(private,"omamailMailbox")!=mailbox {return cr_ok("{\"status\":\"existing\"}")}
+        let prior=try {std.num.parse_u64(cr_str(private,"omamailSequence"))?} catch {_=>0}
+        if prior>sequence {return cr_ok("{\"status\":\"newer\"}")}
+        if !safe_etag(e.etag) || !cr_id(e.id) {return cr_fail("calendar_invalid_response","response")}
+    }
+    let remove=cr_in(answer,"declined|cancelled")
+    if remove && event is .None {return cr_ok("{\"status\":\"absent\"}")}
+    let body=if remove {cr_parse("{\"status\":\"cancelled\"}")} else {cr_get(p,"event")}
+    if !body.is_object() {return cr_fail("invalid_params","validation")}
+    let marker=cr_parse("{\"private\":{\"omamailMailbox\":${std.json.encode(mailbox)},\"omamailSequence\":${std.json.encode("${sequence}")}}}")
+    body=cr_put(body,"extendedProperties",marker)
+    if !remove {
+        body=cr_put(body,"status",cr_parse(std.json.encode(if answer=="tentative" {"tentative"} else {"confirmed"})))
+        body=cr_put(body,"transparency",cr_parse("\"opaque\""))
+        body=cr_put(body,"attendees",cr_parse("[{\"email\":${std.json.encode(destination)},\"responseStatus\":${std.json.encode(answer)}}]"))
+        if event is .Some(_) {body=cr_put(body,"attendeesOmitted",cr_parse("true"))}
+    }
+    let result=if event is .Some(e) {
+        let fields=cr_parse("{\"eventId\":${std.json.encode(e.id)},\"ifMatch\":${std.json.encode(e.etag)},\"sendUpdates\":\"none\",\"body\":${std.json.encode(body.encode())}}")
+        cr_call(store,source,"update",fields)
+    } else {
+        body=cr_put(body,"iCalUID",cr_parse(std.json.encode(uid)))
+        body=cr_put(body,"organizer",cr_parse("{\"email\":${std.json.encode(organizer)}}"))
+        cr_call(store,source,"import",cr_parse("{\"body\":${std.json.encode(body.encode())}}"))
+    }
+    let .Some(saved)=result else {return cr_fail("calendar_network_failed","request")}
+    if saved.status<200 || saved.status>=300 {return cr_fail(cr_status(saved.status),"request")}
+    let doc=cr_parse(saved.body)
+    let private=cr_get(cr_get(doc,"extendedProperties"),"private")
+    if cr_str(doc,"iCalUID")!=uid || lower(cr_str(cr_get(doc,"organizer"),"email"))!=lower(organizer) ||
+        cr_str(private,"omamailMailbox")!=mailbox || cr_str(private,"omamailSequence")!="${sequence}" {
+        return cr_fail("calendar_invalid_response","response")
+    }
+    cr_ok(if remove {"{\"status\":\"removed\"}"} else {"{\"status\":\"saved\"}"})
+}

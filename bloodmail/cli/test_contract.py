@@ -10,7 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = json.loads((ROOT.parent / "core/backend-api.json").read_text())["contractCases"]
-METHODS = {"contacts.google","contacts.dav","message.summarize","message.prepare","credentials.get","credentials.put","credentials.delete","auth.builtinClient","providers.resolve", "providers.snapshot", "system.info", "message.parse",
+METHODS = {"outbox.enqueue","calendar.request","calendar.discover","calendar.attendance","calendar.saveInvitation","calendar.reminders","calendar.verify","agent.jobsProjection","agent.jobStart","agent.jobsList","agent.jobShow","agent.providerStatus","gmail.batchModify","gmail.trash","message.prepareCached","message.render","attachment.image","contacts.google","contacts.dav","message.summarize","message.prepare","credentials.get","credentials.put","credentials.delete","auth.builtinClient","providers.resolve", "providers.snapshot", "system.info", "message.parse",
            "compose.recoveryRead", "compose.recoverySave", "cache.calendarRead",
            "mail.act", "mail.list", "mail.read", "mail.send"}
 
@@ -18,7 +18,10 @@ METHODS = {"contacts.google","contacts.dav","message.summarize","message.prepare
 def at(result, path):
     if path:
         for key in path.split("."):
-            result = result[int(key)] if isinstance(result, list) else result[key]
+            if isinstance(result, list):
+                result = len(result) if key == "length" else result[int(key)]
+            else:
+                result = result[key]
     return result
 
 
@@ -28,6 +31,23 @@ def private(path, data):
 
 
 class BackendContract(unittest.TestCase):
+    def seed_history(self):
+        # Ten private, completed turns in one conversation for the upstream
+        # transcript paging and watched-job cases. No agent process is started.
+        root = self.mail / "agent-rpc"
+        root.mkdir(mode=0o700, exist_ok=True)
+        parent = ""
+        for i in range(10):
+            key = f"{i+1:032x}"
+            path = root / key
+            path.mkdir(mode=0o700)
+            private(path / "job.json",dict(id=key,conversationId=f"{1:032x}",state="done",
+                    sessionId="11111111-2222-3333-4444-555555555555",createdOrder=i+1,
+                    kind="message",accountId="contract-account",messageId="42"))
+            private(path / "payload.json",dict(prompt=f"question-{i}",parent=parent))
+            private(path / "turn-1.ready",dict(answer=f"answer-{i}"))
+            parent = key
+
     def test_keyring_roundtrip(self):
         # No session bus or system helper. Verify the only secret channel is stdin.
         tool = self.home / "secret-tool"
@@ -91,7 +111,15 @@ else:
         r = subprocess.run([ROOT / "cli/bloodmail-cli","serve"],input=data,text=True,env=self.env,
                            capture_output=True,timeout=12)
         self.assertEqual(r.returncode,0,r.stderr)
-        return json.loads(r.stdout)
+        replies = [json.loads(line) for line in r.stdout.splitlines()]
+        if method in ("gmail.trash","gmail.batchModify"):
+            self.assertEqual(len(replies),2,replies)
+            self.assertEqual(replies[1]["method"],"gmail.settled")
+            self.assertFalse(replies[1]["params"]["ok"])  # No provider in this sandbox
+            self.assertEqual(replies[1]["params"]["ticket"],replies[0]["result"]["ticket"])
+        else:
+            self.assertEqual(len(replies),1)
+        return replies[0]
 
     def test_reference(self):
         revision = None
@@ -106,6 +134,8 @@ else:
                     continue
                 method = case["method"]
                 params = case["params"].copy()
+                if method=="agent.jobShow" and "before" not in params:
+                    self.seed_history()
                 if method=="compose.recoverySave" and "expectedRevision" not in params:
                     self.assertTrue(revision)
                     params["expectedRevision"]=revision

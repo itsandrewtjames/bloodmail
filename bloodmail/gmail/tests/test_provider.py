@@ -250,6 +250,9 @@ def fake_curl():
             ])
     elif url.endswith("/messages/send"):
         result = {"id": "sent1", "threadId": "thread1"}
+    elif url.endswith("/messages/batchModify"):
+        sys.stdout.write("\n204")
+        return
     elif url.endswith(("/modify", "/trash", "/untrash")):
         result = {"id": "m1"}
     else:

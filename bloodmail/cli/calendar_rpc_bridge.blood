@@ -1,0 +1,81 @@
+namespace mailcli
+
+fn cal_rpc_bridge(kind:str,account:str,method:str,p:std.json.Value) -> RpcResult needs {
+    std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio
+} {
+    let provider=kind
+    let operation=if method=="calendar.request" {q_str(q_get(p,"operation"))}
+        else if method=="calendar.saveInvitation" {"saveInvitation"}
+        else if method=="calendar.attendance" {"attendance"}
+        else if method=="calendar.verify" {"verify"} else {""}
+    let stage="authentication"
+    let native=""
+    if kind!="caldav" {
+        let .Some(path)=default_cache() else {return cal_rpc_bridge_error(method,"auth_account_missing",provider,operation,stage)}
+        let .Some(registry)=cli_accounts(Cache {messages:[]},path) else {
+            return cal_rpc_bridge_error(method,"auth_account_missing",provider,operation,stage)
+        }
+        let .Some(id)=resolve_registered_account(registry,account) else {
+            return cal_rpc_bridge_error(method,"auth_account_missing",provider,operation,stage)
+        }
+        let matched=false
+        for row in registry.accounts {
+            if row.id!=id {continue}
+            if (kind=="google" && row.provider=="gmail") ||
+                (kind=="microsoft" && (row.provider=="graph" || row.provider=="outlook")) ||
+                ((kind=="imap" || kind=="icloud") && row.provider=="imap") {
+                matched=true
+            }
+        }
+        if !matched {return cal_rpc_bridge_error(method,"auth_account_missing",provider,operation,stage)}
+        native=id
+    }
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {
+        return cal_rpc_bridge_error(method,"calendar_provider_unavailable",provider,operation,stage)
+    }
+    if !root.starts_with("/") || root=="/" || root.contains("/../") {
+        return cal_rpc_bridge_error(method,"calendar_provider_unavailable",provider,operation,stage)
+    }
+    let cmd=if kind=="google" {
+        let c=std.sys.command("${root}/gcal/bloodmail-gcal")
+        std.sys.arg(mut c,"calendar-rpc")
+        c
+    } else if kind=="microsoft" {
+        let c=std.sys.command("${root}/run-linux")
+        std.sys.arg(mut c,native)
+        std.sys.arg(mut c,"calendar-rpc")
+        c
+    } else if kind=="imap" || kind=="icloud" {
+        let c=std.sys.command("${root}/account-helper")
+        for arg in ["run",native.clone(),"${root}/caldav/bloodmail-caldav","calendar-rpc",native.clone()] {std.sys.arg(mut c,arg.clone())}
+        c
+    } else if kind=="caldav" {
+        let c=std.sys.command("${root}/caldav/bloodmail-caldav")
+        std.sys.arg(mut c,"calendar-rpc")
+        c
+    } else {return RpcResult {error:"calendar_provider_unsupported"}}
+    let envelope="{\"method\":${std.json.encode(method)},\"params\":${p.encode()}}"
+    std.sys.timeout(mut cmd,240000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return cal_rpc_bridge_error(method,"calendar_provider_unavailable",provider,operation,stage)}
+    let wrote=try {child.write_all(std.bytes.of_str(envelope))?;true} catch {_=>false}
+    child.close_stdin()
+    let output=try {child.close()?} catch {_=>return cal_rpc_bridge_error(method,"calendar_provider_unavailable",provider,operation,stage)}
+    if !wrote || output.timed_out || !(output.status is .Code {code:0}) || output.stdout.len()>16781312 {
+        return cal_rpc_bridge_error(method,"calendar_provider_unavailable",provider,operation,stage)
+    }
+    let reply=rpc_parse(output.stdout.trim()) ?? .Null
+    if q_bool(q_get(reply,"ok")) {
+        let result=q_get(reply,"result")
+        if result is .Null {return RpcResult {error:"calendar_invalid_response"}}
+        return RpcResult {result:result.encode()}
+    }
+    let error=q_str(q_get(reply,"error"))
+    let code=if cal_rpc_in(error,"calendar_invalid_input|calendar_invalid_url|calendar_origin_refused|calendar_invalid_operation|calendar_provider_unsupported|calendar_provider_unavailable|calendar_auth_required|auth_account_missing|calendar_auth_refused|calendar_not_found|calendar_conflict|calendar_redirected|calendar_request_failed|calendar_network_failed|calendar_timeout|calendar_invalid_response|calendar_response_too_large|calendar_too_many_pages|calendar_password_missing|calendar_password_invalid|calendar_keyring_failed|calendar_attendance_unconfirmed|calendar_invitation_cancelled|calendar_input_too_large|calendar_ambiguous_invitation|calendar_organizer_mismatch|calendar_invitation_series_required|calendar_invitation_not_found|calendar_attendee_not_found|invalid_params") {error} else {"calendar_request_failed"}
+    let reported=q_str(q_get(reply,"stage"))
+    cal_rpc_bridge_error(method,code,provider,operation,if cal_rpc_in(reported,"validation|authentication|request|response") {reported} else {"request"})
+}
+
+fn cal_rpc_bridge_error(method:str,code:str,provider:str,operation:str,stage:str) -> RpcResult {
+    if method=="calendar.attendance" || method=="calendar.discover" {return RpcResult {error:code.clone()}}
+    cal_rpc_error(code,provider,operation,stage)
+}

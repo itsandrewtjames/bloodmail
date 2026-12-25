@@ -15,6 +15,41 @@ def encode(data):
     return base64.urlsafe_b64encode(data).decode().rstrip("=")
 
 class Methods(unittest.TestCase):
+    def test_identities_and_threads(self):
+        boxes = [dict(id="x",ready=True,aliases=[dict(email="A@example.org"),dict(email="a@example.org")]),
+                 dict(id="y",ready=True,email="a@example.org"),dict(id="z",ready=True,canSend=False,email="z@example.org")]
+        choices = self.call("account.identities",dict(mailboxes=boxes))["identities"]
+        self.assertEqual([row["accountId"] for row in choices], ["x","y"])
+        message = dict(id="b",labelIds=["SENT","UNREAD","STARRED"])
+        req = dict(operation="seed",thread=dict(id="t",memberIds=["a","b","c"]),selectedId="b",
+                   mailboxKey="starred",mailboxes=[dict(key="sent",label="Sent")],
+                   conversations=True,messages=[message],previewMessages=[dict(id="a")])
+        result = self.call("account.conversation",req)
+        self.assertEqual(result["missing"],["c"])
+        self.assertEqual(result["caption"],"3 messages · 1 unread")
+        self.assertEqual(result["navigation"]["b"],dict(previous="c",next="a",neighbor="c"))
+        self.assertEqual(result["stops"][1]["mailbox"],"Sent")
+        self.assertTrue(result["stops"][1]["flagged"])
+        self.assertTrue(result["showsRail"])
+        req.update(operation="select",selectedId="missing")
+        self.assertIsNone(self.call("account.conversation",req)["thread"])
+
+    def test_registry(self):
+        first=self.call("accounts.read",{})
+        accounts = [dict(email="me@example.org"),dict(provider="imap",imap=dict(username="me@example.org"))]
+        reg=dict(version=1,accounts=accounts,activeId="imap:me@example.org")
+        write=dict(registry=reg,revision=first["revision"])
+        version=self.call("accounts.save",write)["revision"]
+        self.assertEqual(self.call("accounts.save",write,False),"accounts_conflict")
+        self.assertEqual(self.call("accounts.list",{})["activeId"],"imap:me@example.org")
+        self.assertEqual(self.call("accounts.read",{})["registry"],reg)
+        accounts.pop()
+        write.update(revision=version)
+        self.assertEqual(self.call("accounts.save",write,False),"accounts_unexpected_removal")
+        write.update(releasedIds=["imap:me@example.org"])
+        self.call("accounts.save",write)
+        self.assertEqual((self.root/"rpc-accounts.json").stat().st_mode & 0o777,0o600)
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

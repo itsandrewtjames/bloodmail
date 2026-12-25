@@ -12,7 +12,8 @@ import unittest
 
 STUB = r'''
 namespace mailcli
-struct RpcSession {}
+struct RpcSession {serving:bool=false}
+fn rpc_drain(mut session:RpcSession) -> bool {true}
 fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random} {
     if method.starts_with("cache.") {return rpc_cache(method,params)}
     RpcResult {error:"unknown_method"}

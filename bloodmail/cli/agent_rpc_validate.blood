@@ -1,0 +1,115 @@
+namespace mailcli
+
+fn q_agent_text(v:std.json.Value) -> bool {
+    let s=v.as_str() ?? ""
+    if !(v is .Str) {return false}
+    for i in 0..s.len() {
+        let b=s.byte(i)
+        if (b<32 && b!=9 && b!=10 && b!=13) || b==127 {return false}
+    }
+    true
+}
+fn q_agent_id(id:str) -> bool {id.len()==32 && std.enc.is_lower_hex(id)}
+fn q_agent_draft(d:std.json.Value,complete:bool) -> bool {
+    if !(d is .Object) {return false}
+    if d is .Object {keys,values} {
+        if complete && keys.len()!=6 {return false}
+        for i in 0..keys.len() {
+            let k=keys[i].clone()
+            if k!="from" && k!="to" && k!="cc" && k!="bcc" && k!="subject" && k!="body" {return false}
+            if !q_agent_text(values[i]) {return false}
+        }
+    }
+    true
+}
+fn q_agent_envelope(e:std.json.Value,account:std.json.Value,draft:std.json.Value) -> str {
+    if !(e is .Object) {return "agent_invalid_envelope"}
+    if !q_equal(q_get(e,"accountId"),account) || (!(draft is .Null) && !q_equal(q_get(e,"draftKey"),draft)) {return "agent_context_owner_mismatch"}
+    for k in ["from","to","cc","bcc","subject","body","replyTo","threadId","inReplyTo","draftId","accountId"] {
+        if !q_has(e,k) {return "agent_invalid_envelope"}
+        if !q_agent_text(q_get(e,k)) {return "agent_invalid_text"}
+    }
+    let attachments=q_get(e,"attachments")
+    if !(attachments is .List) || q_rows(attachments).len()>100 {return "agent_invalid_envelope"}
+    for attachment in q_rows(attachments) {if !(attachment is .Object) {return "agent_invalid_envelope"}}
+    if e is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let k=keys[i].clone()
+            if k=="attachments" {continue}
+            let valid=k=="from" || k=="to" || k=="cc" || k=="bcc" || k=="subject" || k=="body" || k=="replyTo" ||
+                k=="threadId" || k=="inReplyTo" || k=="draftId" || k=="accountId" || k=="draftKey" || k=="replyMessageId" || k=="replyQuote"
+            if !valid {return "agent_invalid_envelope"}
+            if !q_agent_text(values[i]) {return "agent_invalid_text"}
+        }
+    }
+    ""
+}
+fn q_agent_messages(v:std.json.Value,limit:u64) -> bool {
+    if !(v is .List) {return false}
+    let rows=q_rows(v)
+    if rows.is_empty() || rows.len()>limit {return false}
+    for row in rows {
+        if !(row is .Object) || row.len()!=2 || !q_agent_text(q_get(row,"messageId")) || !q_agent_text(q_get(row,"message")) {return false}
+    }
+    true
+}
+fn q_agent_validate(v:std.json.Value) -> str {
+    if !(v is .Object) {return "agent_invalid_context"}
+    if v.encode().len()>1048576 {return "agent_context_too_large"}
+    if q_has(v,"parent") {
+        if !q_has(v,"prompt") {return "agent_continuation_override"}
+        if v is .Object {keys,values} {
+            for i in 0..keys.len() {
+                let k=keys[i].clone()
+                if k!="parent" && k!="prompt" && k!="draftUpdate" && k!="mailUpdate" {return "agent_continuation_override"}
+            }
+        }
+    }
+    if v is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let k=keys[i].clone()
+            let item=values[i].clone()
+            if k=="draftUpdate" {
+                if !q_has(v,"parent") || !(item is .Object) || !q_has(item,"draft") ||
+                    !q_agent_draft(q_get(item,"draft"),true) ||
+                    !rpc_cache_identity(q_string_field(item,"accountId")) || !rpc_cache_identity(q_string_field(item,"draftKey")) {
+                    return "agent_invalid_draft"
+                }
+                if q_has(item,"envelope") {
+                    let err=q_agent_envelope(q_get(item,"envelope"),q_get(item,"accountId"),q_get(item,"draftKey"))
+                    if !err.is_empty() {return err}
+                }
+            } else if k=="mailUpdate" {
+                if !q_has(v,"parent") || !(item is .Object) || !q_agent_text(q_get(item,"accountId")) ||
+                    !q_agent_text(q_get(item,"messageId")) || !q_agent_text(q_get(item,"message")) {return "agent_invalid_context"}
+                if item is .Object {keys:mkeys,values:mvalues} {
+                    for j in 0..mkeys.len() {
+                        let m=mkeys[j].clone()
+                        if m=="threadMessages" {if !q_agent_messages(mvalues[j],100) {return "agent_invalid_messages"}}
+                        else if m!="accountId" && m!="messageId" && m!="message" && m!="threadContext" {return "agent_invalid_context"}
+                        else if !q_agent_text(mvalues[j]) {return "agent_invalid_context"}
+                    }
+                }
+            } else if k=="envelope" {
+                let err=q_agent_envelope(item,q_get(v,"accountId"),q_get(v,"draftKey"))
+                if !err.is_empty() {return err}
+            } else if k=="messages" || k=="threadMessages" {
+                if !q_agent_messages(item,if k=="messages" {20} else {100}) {return "agent_invalid_messages"}
+            } else if k=="draft" {
+                if !q_agent_draft(item,false) {return "agent_invalid_draft"}
+            } else if k=="events" {
+                if !q_bool(item) || q_has(v,"messages") || q_has(v,"draft") || q_has(v,"parent") || q_string_field(v,"messageId").is_empty() {return "agent_invalid_events"}
+            } else if k=="accountId" || k=="account" || k=="messageId" || k=="subject" || k=="prompt" ||
+                k=="message" || k=="threadContext" || k=="draftKey" || k=="draftFingerprint" || k=="parent" || k=="folder" {
+                if !q_agent_text(item) {return "agent_invalid_text"}
+                let s=q_str(item)
+                if (k=="accountId" || k=="messageId" || k=="subject" || k=="draftKey" || k=="draftFingerprint") && s.len()>4096 {
+                    return "agent_identifier_too_large"
+                }
+                if k=="parent" && !q_agent_id(s) {return "agent_invalid_id"}
+            } else {return "agent_unsupported_context"}
+        }
+    }
+    if q_string_field(v,"prompt").trim().is_empty() {return "agent_prompt_required"}
+    ""
+}

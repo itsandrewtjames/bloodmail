@@ -1,0 +1,213 @@
+namespace mailcli
+
+fn rpc_identities(params:str) -> RpcResult {
+    let limit=RpcResult {error:"identities_limit"}
+    if params.len()>4194304 {return limit.clone()}
+    let boxes=q_rows(q_get(q_parse(params),"mailboxes"))
+    if boxes.len()>128 {return limit.clone()}
+    let seen=Set.new<str>()
+    let rows:Vec<std.json.Value>=[]
+    let size=32u64
+    for box in boxes {
+        if !q_true_field(box,"ready") || q_get(box,"canSend").as_bool()==.Some(false) {continue}
+        let account=q_id(box)
+        if account.is_empty() {continue}
+        let aliases=q_rows(q_get(box,"aliases"))
+        if aliases.len()>1024 {return limit.clone()}
+        if aliases.is_empty() {aliases.push(box.clone())}
+        for alias in aliases {
+            let email=q_string_field(alias,"email").trim().clone()
+            if email.is_empty() || !seen.insert("${account.len()}:${account}${lower(email)}") {continue}
+            let row=q_object(["accountId","email","displayName","label"],
+                [q_s(account),q_s(email),q_s(q_string_field(alias,"displayName")),q_s(q_string_field(box,"label"))])
+            size+=row.encode().len()+1
+            if size>4194304 {return limit.clone()}
+            rows.push(move row)
+        }
+    }
+    RpcResult {result:q_object(["identities"],[q_array(rows)]).encode()}
+}
+
+fn conv_box(summary:std.json.Value,view:str,boxes:std.json.Value) -> str {
+    let labels=q_rows(q_get(summary,"labelIds"))
+    for label in ["TRASH","SPAM","DRAFT","SENT","INBOX"] {
+        if !q_contains(labels,q_s(label)) {continue}
+        let key=if label=="DRAFT" {"drafts"} else {lower(label)}
+        if key==view {return ""}
+        for box in q_rows(boxes) {
+            if q_string_field(box,"key").trim()==key {return q_string_field(box,"label")}
+        }
+        break
+    }
+    ""
+}
+
+fn conv_merge(p:std.json.Value,ids:Vec<std.json.Value>,existing:std.json.Value,seed:bool) -> std.json.Value {
+    let result=existing.clone()
+    if existing is .Object {keys,values} {
+        if keys.len()>=500 {
+            result=q_parse("{}")
+            for i in 0..keys.len() {
+                if q_contains(ids,q_s(keys[i].clone())) {result=q_put(result,keys[i].clone(),values[i].clone())}
+            }
+        }
+    }
+    if seed {
+        for source in ["messages","previewMessages"] {
+            for row in q_rows(q_get(p,source)) {
+                let key=q_id(row)
+                if !q_contains(ids,q_s(key)) || q_get(result,key).is_object() {continue}
+                result=q_put(result,key,row.clone())
+            }
+        }
+    } else if q_get(p,"additions") is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let key=keys[i].trim().clone()
+            let v=values[i].clone()
+            if key.is_empty() || v.is_null() || v.as_bool()==.Some(false) {continue}
+            result=q_put(result,key,v)
+            if result.len()>2000 {break}
+        }
+    }
+    move result
+}
+
+fn rpc_conversation(params:str) -> RpcResult {
+    let limit=RpcResult {error:"conversation_limit"}
+    if params.len()>8388608 {return limit.clone()}
+    let p=q_parse(params)
+    let thread=q_block(p)
+    let summaries=q_get(p,"summaries")
+    if !summaries.is_object() {summaries=q_parse("{}")}
+    let op=q_get(p,"operation").as_str() ?? "project"
+    let open=q_string_field(p,"selectedId").trim().clone()
+    let ids=q_rows(q_get(thread,"memberIds"))
+    if ids.len()>2000 || summaries.len()>2000 {return limit.clone()}
+    if op=="select" {
+        if !q_contains(ids,q_s(open)) {
+            thread=q_block(q_get(p,"summary"))
+            if q_get(thread,"memberIds").len()<2 {thread=.Null}
+            ids=q_rows(q_get(thread,"memberIds"))
+        }
+    } else if op=="merge" || op=="seed" {summaries=conv_merge(p,ids,summaries,op=="seed")}
+    else if op!="project" {return RpcResult {error:"invalid_params"}}
+    let count=ids.len()
+    if count>2000 || summaries.len()>2000 {return limit.clone()}
+    let view=q_string_field(p,"mailboxKey").trim().clone()
+    if q_true_field(p,"searching") {view=""} else if view=="unread" || view=="starred" {view="inbox"}
+    let missing:Vec<std.json.Value>=[]
+    let stops:Vec<std.json.Value>=[]
+    let navKeys:Vec<str>=[]
+    let navValues:Vec<std.json.Value>=[]
+    let boxes=q_get(p,"mailboxes")
+    let unread=0u64
+    let budget=thread.encode().len()+summaries.encode().len()
+    for id in ids {if !q_get(summaries,q_str(id)).is_object() {missing.push(id.clone())}}
+    let i=count
+    while i>0 {
+        i-=1
+        let name=q_str(ids[i])
+        let summary=q_get(summaries,name)
+        let from=q_get(summary,"from")
+        let sender=q_string_field(from,"display").trim().clone()
+        if sender.is_empty() {sender=q_string_field(from,"email").trim().clone()}
+        let fresh=q_member_label(summary,"UNREAD")
+        if fresh {unread+=1}
+        let stop=q_object(["id","known","open","sender","time","fullTime","unread","flagged","mailbox"],
+            [q_s(name),q_b(summary.is_object()),q_b(name==open),q_s(sender),q_s(q_string_field(summary,"time")),
+             q_s(q_string_field(summary,"fullTime")),q_b(fresh),q_b(q_member_label(summary,"STARRED")),q_s(conv_box(summary,view,boxes))])
+        let prev=if i+1<count {q_str(ids[i+1])} else {""}
+        let next=if i>0 {q_str(ids[i-1])} else {""}
+        let dest=q_object(["previous","next","neighbor"],[q_s(prev),q_s(next),q_s(if i+1<count {prev.clone()} else {next.clone()})])
+        budget+=stop.encode().len()+dest.encode().len()+name.len()
+        if budget>8388608 {return limit.clone()}
+        stops.push(move stop)
+        navKeys.push(name.clone())
+        navValues.push(move dest)
+    }
+    let caption=if count<2 {""} else if unread>0 {"${count} messages · ${unread} unread"} else {"${count} messages"}
+    let first=if count>0 {q_str(ids[count-1])} else {""}
+    let last=if count>0 {q_str(ids[0])} else {""}
+    let result=q_object(["thread","summaries","missing","showsRail","viewedMailboxKey","stops","caption","navigation","memberIds","first","last"],
+        [thread.clone(),summaries.clone(),q_array(missing),q_b(q_true_field(p,"conversations") && count>=2),q_s(view),q_array(stops),q_s(caption),
+         q_object(navKeys,navValues),q_array(ids),q_s(first),q_s(last)]).encode()
+    if result.len()>8388608 {return limit.clone()}
+    RpcResult {result:move result}
+}
+
+// Store RPC preferences separately. The presence of an address here does
+// not confer access to credentials or register a native provider profile.
+fn account_summary(reg:std.json.Value) -> std.json.Value {
+    let seen=Set.new<str>()
+    let accounts:Vec<std.json.Value>=[]
+    let active=""
+    let wanted=lower(q_str(q_get(reg,"activeId")))
+    for a in q_rows(q_get(reg,"accounts")) {
+        if !a.is_object() {continue}
+        let provider=lower(q_str(q_get(a,"provider")))
+        if provider.is_empty() {provider="gmail"}
+        let supported:Vec<str>=["gmail","imap","jmap","m365","hey","outlook"]
+        if !supported.contains(provider) {continue}
+        let email=q_str(q_get(a,"email")).trim().clone()
+        if !email_valid(email) && (provider=="imap" || provider=="outlook") {
+            let user=q_str(q_get(q_get(a,"imap"),"username"))
+            if email_valid(user) {email=user.clone()}
+        }
+        let id=if !email_valid(email) {""} else if provider=="gmail" {lower(email)} else {"${provider}:${lower(email)}"}
+        if !id.is_empty() {
+            if !seen.insert(id.clone()) {continue}
+            if active.is_empty() || id==wanted {active=id.clone()}
+        }
+        accounts.push(q_object(["id","provider","email","label","pending"],[q_s(id),q_s(provider),q_s(email),q_s(q_str(q_get(a,"label"))),q_b(id.is_empty() && q_true_field(a,"pending"))]))
+    }
+    q_object(["accounts","activeId"],[q_array(accounts),q_s(active)])
+}
+
+fn rpc_accounts(method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env} {
+    let p=q_parse(params)
+    let bad=RpcResult {error:"accounts_invalid"}
+    let unavailable=RpcResult {error:"accounts_unreadable"}
+    let .Some(path)=default_cache() else {return unavailable.clone()}
+    let dir=try {std.path.parent(path)?} catch {_=>return unavailable.clone()}
+    if !rpc_cache_dir(dir) {return unavailable.clone()}
+    let lock=std.path.join(dir,"rpc-accounts.lock")
+    let file=std.path.join(dir,"rpc-accounts.json")
+    if rpc_cache_kind(lock)>1 || rpc_cache_kind(file)>1 {return unavailable.clone()}
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock),.ReadWriteCreateNoFollow,384u32)?} catch {_=>return unavailable.clone()}
+    defer std.sys.Fs.close_quiet(move fd)
+    try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?} catch {_=>return RpcResult {error:"accounts_busy"}}
+    let old=if rpc_cache_kind(file)==0 {""} else {
+        let .Some(raw)=rpc_cache_read(file,1048576) else {return unavailable.clone()}
+        raw.clone()
+    }
+    let reg=if old.is_empty() {q_parse("{\"version\":1,\"accounts\":[],\"activeId\":\"\"}")} else {q_parse(old)}
+    if !q_get(reg,"accounts").is_array() || q_num(q_get(reg,"version"))!=1 {return bad.clone()}
+    let revision=digest(std.bytes.of_str(old))
+    if method=="accounts.read" {return RpcResult {result:q_object(["registry","revision"],[reg.clone(),q_s(revision)]).encode()}}
+    if method=="accounts.list" {
+        if old.is_empty() {return RpcResult {error:"registry_absent"}}
+        return RpcResult {result:account_summary(reg).encode()}
+    }
+    let next=q_get(p,"registry")
+    let raw=next.encode()
+    if raw.len()>1048576 {return RpcResult {error:"accounts_too_large"}}
+    if q_num(q_get(next,"version"))!=1 {return RpcResult {error:"accounts_version_unsupported"}}
+    if !q_get(next,"accounts").is_array() {return bad.clone()}
+    let after=Set.new<str>()
+    for row in q_rows(q_get(account_summary(next),"accounts")) {
+        let id=q_id(row)
+        if !id.is_empty() {let _=after.insert(id)}
+    }
+    if after.len()==0 {return RpcResult {error:"accounts_setup_replacement"}}
+    if q_get(p,"revision").as_str().is_none() {return RpcResult {error:"invalid_params"}}
+    if revision!=q_str(q_get(p,"revision")) {return RpcResult {error:"accounts_conflict"}}
+    if !q_true_field(p,"allowDrop") {
+        let released=q_rows(q_get(p,"releasedIds"))
+        for row in q_rows(q_get(account_summary(reg),"accounts")) {
+            let id=q_id(row)
+            if !id.is_empty() && !after.contains(id) && !q_contains(released,q_s(id)) {return RpcResult {error:"accounts_unexpected_removal"}}
+        }
+    }
+    if !rpc_cache_write(file,raw) {return RpcResult {error:"accounts_write_failed"}}
+    RpcResult {result:q_object(["revision"],[q_s(digest(std.bytes.of_str(raw)))]).encode()}
+}

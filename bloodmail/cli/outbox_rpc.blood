@@ -1,0 +1,280 @@
+namespace mailcli
+
+// Each submission has one lease and a single transition from queued to
+// sending. No restart or later snapshot may re-dispatch a lost attempt.
+struct OutboxDb {revision:u64=0,rows:Vec<std.json.Value>=[]}
+
+fn outbox_methods() -> Vec<str> {
+    ["outbox.enqueue","outbox.snapshot","outbox.undo","outbox.flush","outbox.abandon","outbox.forget"]
+}
+
+fn rpc_only(p:std.json.Value,allowed:Vec<str>) -> bool {
+    let .Object {keys,values}=p else {return false}
+    let seen=Set.new<str>()
+    for i in 0..keys.len() {let key=keys[i].clone();if !allowed.contains(key) || !seen.insert(key.clone()) {return false}}
+    true
+}
+
+fn ob_dir() -> Option<str> needs {std.sys.Fs,std.sys.Env} {
+    let .Some(path)=default_cache() else {return .None}
+    let dir=try {std.path.parent(path)?} catch {_=>return .None}
+    if !rpc_cache_dir(dir) {return .None}
+    let root=std.path.join(dir,"outbox-rpc")
+    if rpc_cache_dir(root) {.Some(root)} else {.None}
+}
+
+fn ob_running(root:str,key:str) -> bool needs {std.sys.Fs} {
+    if !q_agent_id(key) {return false}
+    let path=std.path.join(root,"${key}.lease")
+    if rpc_cache_kind(path)!=1 {return false}
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNoFollow,384u32)?} catch {_=>return false}
+    defer std.sys.Fs.close_quiet(move fd)
+    try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?;false} catch {_=>true}
+}
+
+fn ob_spawn(root:str,key:str) -> bool needs {std.sys.Process} {
+    // Hand off a locked descriptor before the caller releases the ledger.
+    // Neither account names nor message content goes on the command line.
+    let cmd=std.sys.command("/usr/bin/python3")
+    let launcher=r##"
+import fcntl, os, subprocess, sys
+fd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+exe=os.readlink('/proc/%d/exe'%os.getppid())
+subprocess.Popen([exe,'--outbox-worker',sys.argv[2]],pass_fds=(fd,),start_new_session=True,
+    stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+"##
+    for arg in ["-I","-c",launcher.clone(),"${root}/${key}.lease",key.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,5000000000)
+    let result=try {std.sys.Process.run(cmd)?} catch {_=>return false}
+    !result.timed_out && result.status is .Code {code:0}
+}
+
+fn ob_save(root:str,mut db:OutboxDb) -> bool needs {std.sys.Fs} {
+    db.revision+=1
+    let raw=q_object(["revision","entries"],[q_n(db.revision),q_array(db.rows)]).encode()
+    raw.len()<=134217728 && rpc_cache_write("${root}/entries.json",raw)
+}
+
+fn ob_load(root:str) -> Option<OutboxDb> needs {std.sys.Fs} {
+    let path="${root}/entries.json"
+    if rpc_cache_kind(path)==0 {return .Some(OutboxDb {})}
+    let .Some(raw)=rpc_cache_read(path,134217728) else {return .None}
+    let p=q_parse(raw)
+    let entries=q_get(p,"entries")
+    if !entries.is_array() || entries.len()>65536 || q_get(p,"revision").as_u64().is_none() {return .None}
+    let db=OutboxDb {revision:q_num(q_get(p,"revision")),rows:q_rows(entries)}
+    let changed=false
+    for i in 0..db.rows.len() {
+        let row=db.rows[i].clone()
+        let state=q_str(q_get(row,"state"))
+        if q_id(row).is_empty() || q_str(q_get(row,"accountId")).is_empty() {return .None}
+        if state!="queued" && state!="sending" {continue}
+        let lease=q_str(q_get(row,"lease"))
+        if !ob_running(root,lease) {
+            let next=if state=="queued" {"cancelled"} else {"unknown"}
+            let error=if state=="queued" {"outbox_recovered_unsent"} else {"outbox_delivery_unknown"}
+            db.rows[i]=q_put(q_put(q_delete(row,"lease"),"state",q_s(next)),"error",q_s(error))
+            changed=true
+        }
+    }
+    if changed && !ob_save(root,mut db) {return .None}
+    .Some(move db)
+}
+
+fn ob_snapshot(db:OutboxDb,account:str,id:str,include:bool) -> std.json.Value {
+    let rows:Vec<std.json.Value>=[]
+    for row in db.rows {
+        if q_str(q_get(row,"accountId"))!=account {continue}
+        if id.is_empty() && q_true_field(row,"acknowledged") {continue}
+        if !id.is_empty() && q_id(row)!=id {continue}
+        let visible=q_delete(row,"lease")
+        rows.push(if include {visible.clone()} else {q_delete(visible,"payload")})
+    }
+    q_object(["accountId","revision","entries"],[q_s(account),q_n(db.revision),q_array(rows)])
+}
+
+fn ob_request(root:str,mut db:OutboxDb,method:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process} {
+    let bad=RpcResult {error:"outbox_invalid_params"}
+    let allowed:Vec<str>=match method {
+        "outbox.enqueue"=>["accountId","provider","payload","sendId","order","delaySeconds"]
+        "outbox.snapshot"=>["accountId","includePayloads","sendId"]
+        "outbox.undo" | "outbox.forget"=>["accountId","sendId"]
+        _=>["accountId"]
+    }
+    let account=q_str(q_get(p,"accountId"))
+    let id=q_str(q_get(p,"sendId"))
+    if !rpc_only(p,allowed) || account.is_empty() || !safe_arg(account,1024) ||
+        (q_has(p,"sendId") && (id.is_empty() || !safe_arg(id,1024))) {return bad.clone()}
+    if method=="outbox.snapshot" {
+        if q_has(p,"includePayloads") && q_get(p,"includePayloads").as_bool().is_none() {return bad.clone()}
+        let include=q_true_field(p,"includePayloads")
+        if include && id.is_empty() {return RpcResult {error:"outbox_payload_id_required"}}
+        return RpcResult {result:ob_snapshot(db,account,id,include).encode()}
+    }
+    if method=="outbox.enqueue" {
+        let provider=q_str(q_get(p,"provider"))
+        let providers:Vec<str>=["gmail","outlook","imap","jmap","hey","m365"]
+        if !providers.contains(provider) {return RpcResult {error:"outbox_invalid_provider"}}
+        let payload=q_get(p,"payload")
+        if !payload.is_object() {return bad.clone()}
+        if !rpc_only(payload,["raw","threadId","draftId","attachments","sendId"]) {return RpcResult {error:"outbox_invalid_payload"}}
+        let raw=payload.encode()
+        if raw.len()>50331648 {return RpcResult {error:"outbox_message_too_large"}}
+        let hash=digest(std.bytes.of_str(raw))
+        let delay=if q_has(p,"delaySeconds") {q_get(p,"delaySeconds").as_u64() ?? 61} else {10u64}
+        if delay>60 {return RpcResult {error:"outbox_invalid_delay"}}
+        let stamp=q_now()
+        if q_has(p,"order") && q_get(p,"order").as_u64().is_none() {return bad.clone()}
+        let order=q_get(p,"order").as_u64() ?? stamp
+        let .Some(key)=q_agent_new_id() else {return RpcResult {error:"outbox_storage_unavailable"}}
+        if id.is_empty() {id="send-${stamp}-${key}"}
+        let recoverable=0u64
+        for row in db.rows {
+            if q_has(row,"payload") {recoverable+=1}
+            if q_id(row)!=id || q_str(q_get(row,"accountId"))!=account {continue}
+            if q_str(q_get(row,"digest"))!=hash || q_str(q_get(row,"provider"))!=provider {return RpcResult {error:"outbox_send_id_conflict"}}
+            return RpcResult {result:q_object(["id","duplicate","snapshot"],[q_s(id),q_b(true),ob_snapshot(db,account,"",false)]).encode()}
+        }
+        if db.rows.len()>=65536 || recoverable>=128 {return RpcResult {error:"outbox_full"}}
+        let entry=q_object(["accountId","id","state","queuedAt","dueAt","order","provider","draftId","digest","payload","lease"],
+            [q_s(account),q_s(id),q_s("queued"),q_n(stamp),q_n(stamp+delay*1000),q_n(order),q_s(provider),q_s(q_str(q_get(payload,"draftId"))),q_s(hash),payload.clone(),q_s(key)])
+        db.rows.push(move entry)
+        if !ob_spawn(root,key) {return RpcResult {error:"outbox_worker_unavailable"}}
+    } else {
+        let found=false
+        let i=db.rows.len()
+        while i>0 {
+            i-=1
+            let row=db.rows[i].clone()
+            if q_str(q_get(row,"accountId"))!=account || (!id.is_empty() && q_id(row)!=id) {continue}
+            let state=q_str(q_get(row,"state"))
+            if method=="outbox.forget" {
+                if id.is_empty() {return bad.clone()}
+                if state=="queued" || state=="sending" {return RpcResult {error:"outbox_not_finished"}}
+                db.rows[i]=q_put(q_delete(row,"payload"),"acknowledged",q_b(true))
+                found=true
+                break
+            }
+            if state!="queued" {continue}
+            if method=="outbox.flush" {db.rows[i]=q_put(row,"dueAt",q_n(0));continue}
+            db.rows[i]=q_put(q_delete(row,"lease"),"state",q_s("cancelled"))
+            if method=="outbox.undo" {id=q_id(row);found=true;break}
+        }
+        if method=="outbox.undo" && !found {return RpcResult {error:"outbox_not_queued"}}
+        if method=="outbox.forget" {
+            if id.is_empty() {return bad.clone()}
+            if !found {return RpcResult {error:"outbox_not_found"}}
+            id=""
+        }
+    }
+    if !ob_save(root,mut db) {return RpcResult {error:"outbox_storage_unavailable"}}
+    RpcResult {result:q_object(["id","snapshot"],[q_s(id),ob_snapshot(db,account,"",false)]).encode()}
+}
+
+fn ob_tick(root:str,mut db:OutboxDb,key:str,finish:bool,answer:RpcResult) -> RpcResult needs {std.sys.Fs,std.sys.Clock} {
+    let failed=RpcResult {error:"outbox_storage_unavailable"}
+    for i in 0..db.rows.len() {
+        let row=db.rows[i].clone()
+        if q_str(q_get(row,"lease"))!=key {continue}
+        if finish {
+            if q_str(q_get(row,"state"))!="sending" {return failed.clone()}
+            let next=q_delete(row,"lease")
+            if answer.error.is_empty() {
+                next=q_put(q_delete(next,"payload"),"state",q_s("sent"))
+                let receipt=q_parse(answer.result)
+                let visible=q_parse("{}")
+                for name in ["id","threadId","draftId"] {
+                    let v=q_get(receipt,name)
+                    if v.as_str() is .Some(s) && safe_arg(s,1024) {visible=q_put(visible,name,v)}
+                }
+                if q_true_field(receipt,"draftRemoved") {visible=q_put(visible,"draftRemoved",q_b(true))}
+                if q_has(receipt,"warning") {visible=q_put(visible,"warning",q_s("Sent, but a follow-up operation failed"))}
+                next=q_put(next,"result",visible)
+            } else {
+                let refused=answer.error=="outbox_send_refused"
+                next=q_put(next,"state",q_s(if refused {"failed"} else {"unknown"}))
+                next=q_put(next,"error",q_s(if refused {"outbox_send_refused"} else {"outbox_delivery_unknown"}))
+            }
+            db.rows[i]=move next
+            if !ob_save(root,mut db) {return failed.clone()}
+            return RpcResult {result:"done"}
+        }
+        if q_str(q_get(row,"state"))!="queued" {return RpcResult {result:"done"}}
+        if q_num(q_get(row,"dueAt"))>q_now() {return RpcResult {result:"wait"}}
+        for j in 0..i {
+            if q_get(db.rows[j],"accountId").encode()!=q_get(row,"accountId").encode() {continue}
+            let state=q_str(q_get(db.rows[j],"state"))
+            if state=="queued" || state=="sending" {return RpcResult {result:"wait"}}
+        }
+        db.rows[i]=q_put(row,"state",q_s("sending"))
+        if !ob_save(root,mut db) {return failed.clone()}
+        return RpcResult {result:row.encode()}
+    }
+    RpcResult {result:"done"}
+}
+
+fn ob_locked(method:str,p:std.json.Value,key:str,answer:RpcResult) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let failed=RpcResult {error:"outbox_storage_unavailable"}
+    let .Some(root)=ob_dir() else {return failed.clone()}
+    let path="${root}/entries.lock"
+    if rpc_cache_kind(path)>1 {return failed.clone()}
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNoFollow,384u32)?} catch {_=>return failed.clone()}
+    defer std.sys.Fs.close_quiet(move fd)
+    try {std.sys.Fs.lock(fd,.Exclusive)?} catch {_=>return failed.clone()}
+    let .Some(db)=ob_load(root) else {return failed.clone()}
+    if !key.is_empty() {return ob_tick(root,mut db,key,method=="finish",answer)}
+    ob_request(root,mut db,method,p)
+}
+
+fn ob_send(row:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
+    let refused=RpcResult {error:"outbox_send_refused"}
+    let account=q_str(q_get(row,"accountId"))
+    let provider=q_str(q_get(row,"provider"))
+    let .Some(profile)=rpc_profile(account) else {return refused.clone()}
+    if profile.provider!=(if provider=="m365" {"graph"} else {provider.clone()}) {return refused.clone()}
+    let method=if provider=="imap" || provider=="outlook" {"imap.send"} else {"${provider}.send"}
+    if !rpc_methods().contains(method) {return refused.clone()}
+    let payload=q_get(row,"payload")
+    let draft=q_str(q_get(payload,"draftId"))
+    let raw=q_str(q_get(payload,"raw"))
+    if !safe_arg(draft,1024) || raw.is_empty() || mc_base64_strict(raw).is_none() {return refused.clone()}
+    let params=q_object(["accountId","raw"],[q_s(account),q_s(raw)])
+    if (provider=="gmail" || provider=="jmap" || provider=="hey") && !q_str(q_get(payload,"threadId")).is_empty() {
+        params=q_put(params,"threadId",q_get(payload,"threadId"))
+    }
+    if provider=="jmap" && !draft.is_empty() {params=q_put(params,"draftId",q_s(draft))}
+    let session=RpcSession {}
+    let result=rpc_dispatch(mut session,method,params.encode())
+    if result.error=="invalid_params" {return refused.clone()}
+    if !result.error.is_empty() || draft.is_empty() || provider=="jmap" {return move result}
+    let receipt=q_parse(result.result)
+    let cleanup=if provider=="outlook" {"imap.deleteDraft"} else {"${provider}.deleteDraft"}
+    let deleted=rpc_dispatch(mut session,cleanup,q_object(["accountId","id"],[q_s(account),q_s(draft)]).encode())
+    if deleted.error.is_empty() {return RpcResult {result:q_put(receipt,"draftRemoved",q_b(true)).encode()}}
+    RpcResult {result:q_put(receipt,"warning",q_s("Original draft retained")).encode()}
+}
+
+fn ob_worker(key:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
+    if !q_agent_id(key) {return 2}
+    let .Some(root)=ob_dir() else {return 1}
+    if !ob_running(root,key) {return 1}
+    while true {
+        let step=ob_locked("claim",.Null,key,RpcResult {})
+        if !step.error.is_empty() {return 1}
+        if step.result=="done" {break}
+        if step.result=="wait" {
+            let cmd=std.sys.command("/usr/bin/sleep")
+            std.sys.arg(mut cmd,"0.25")
+            let waited=try {std.sys.Process.run(cmd)?} catch {_=>return 1}
+            if !(waited.status is .Code {code:0}) {return 1}
+            continue
+        }
+        let answer=ob_send(q_parse(step.result))
+        let done=ob_locked("finish",.Null,key,answer)
+        if !done.error.is_empty() {return 1}
+        break
+    }
+    remove_file("${root}/${key}.lease")
+    0
+}

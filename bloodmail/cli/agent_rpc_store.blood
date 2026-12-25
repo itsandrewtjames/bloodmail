@@ -1,0 +1,231 @@
+namespace mailcli
+
+fn q_agent_root() -> Option<str> needs {std.sys.Fs,std.sys.Env} {
+    let base=if std.sys.Env.var("BLOODMAIL_DIR") is .Some(s) {s} else {job_directory() ?? ""}
+    if !base.starts_with("/") || base=="/" || base.contains("/../") || base.ends_with("/..") {return .None}
+    if !rpc_cache_dir(base) {return .None}
+    let root=std.path.join(base,"agent-rpc")
+    if !rpc_cache_dir(root) {return .None}
+    .Some(root)
+}
+fn q_agent_dir(root:str,id:str) -> str {std.path.join(root,id)}
+fn q_agent_path(root:str,id:str,name:str) -> str {std.path.join(q_agent_dir(root,id),name)}
+fn q_agent_new_id() -> Option<str> needs {std.sys.Random} {
+    let bytes=try {std.sys.Random.bytes(16)?} catch {_=>return .None}
+    let out=""
+    for b in bytes {std.text.push_hex_u64(mut out,b.to_u64(),2)}
+    if q_agent_id(out) {.Some(out)} else {.None}
+}
+fn q_agent_read(root:str,id:str) -> std.json.Value needs {std.sys.Fs} {
+    if !q_agent_id(id) || rpc_cache_kind(q_agent_dir(root,id))!=2 {return .Null}
+    let .Some(raw)=rpc_cache_read(q_agent_path(root,id,"job.json"),1048576) else {return .Null}
+    let job=q_parse(raw)
+    if q_string_field(job,"id")!=id {return .Null}
+    job
+}
+fn q_agent_payload(root:str,id:str) -> std.json.Value needs {std.sys.Fs} {
+    if q_agent_read(root,id) is .Null {return .Null}
+    let .Some(raw)=rpc_cache_read(q_agent_path(root,id,"payload.json"),1048576) else {return .Null}
+    q_parse(raw)
+}
+fn q_agent_exists(path:str) -> bool needs {std.sys.Fs} {rpc_cache_kind(path)==1}
+fn q_agent_refresh(root:str,id:str) -> std.json.Value needs {std.sys.Fs} {
+    let job=q_agent_read(root,id)
+    if job is .Null {return job}
+    if !q_agent_active(job) {return job}
+    let stem=q_agent_path(root,id,"turn-1")
+    if q_agent_exists("${stem}.ready") {
+        let answer=q_parse(rpc_cache_read("${stem}.ready",1048576) ?? "")
+        if !(answer is .Object) || q_string_field(answer,"answer").is_empty() {
+            return q_put(q_put(job,"state",q_s("failed")),"error",q_s("The AI worker returned an invalid answer."))
+        }
+        job=q_put(q_put(q_put(job,"state",q_s("done")),"resultReady",q_b(true)),"canContinue",q_b(q_string_field(job,"kind")!="events"))
+        job=q_put(job,"progress",q_s(""))
+    } else if q_agent_exists("${stem}.cancelled") {
+        job=q_put(q_put(job,"state",q_s("cancelled")),"canContinue",q_b(q_string_field(job,"kind")!="events"))
+    } else if q_agent_exists("${stem}.unconfirmed") {
+        job=q_put(q_put(job,"stopUnconfirmed",q_b(true)),"progress",q_s("Stop unconfirmed"))
+    } else if q_agent_exists("${stem}.failed") {
+        job=q_put(q_put(job,"state",q_s("failed")),"error",q_s("The AI worker could not complete the request."))
+    } else {job=q_put(job,"state",q_s("running"))}
+    job
+}
+fn q_agent_list(root:str) -> Vec<std.json.Value> needs {std.sys.Fs} {
+    let jobs:Vec<std.json.Value>=[]
+    let entries=try {std.sys.Fs.list(root)?} catch {_=>return jobs}
+    for e in entries {
+        if !q_agent_id(e.name) {continue}
+        let job=q_agent_refresh(root,e.name)
+        if job is .Object {jobs.push(job)}
+    }
+    jobs.sort_by(|a,b| q_agent_order(b).cmp(q_agent_order(a)))
+    jobs
+}
+fn q_agent_public(job:std.json.Value) -> std.json.Value {
+    q_delete(job,"parent")
+}
+fn q_agent_answer(root:str,id:str) -> std.json.Value needs {std.sys.Fs} {
+    q_parse(rpc_cache_read(q_agent_path(root,id,"turn-1.ready"),1048576) ?? "")
+}
+fn q_agent_transcript(root:str,id:str) -> std.json.Value needs {std.sys.Fs} {
+    let chunks:Vec<std.json.Value>=[]
+    let current=id.clone()
+    let seen=Set.new<str>()
+    for _ in 0..128u64 {
+        if current.is_empty() || !q_agent_id(current) || !seen.insert(current.clone()) {break}
+        let job=q_agent_refresh(root,current)
+        let payload=q_agent_payload(root,current)
+        if !(job is .Object) || !(payload is .Object) {break}
+        let chunk=q_parse("[]")
+        let turns:Vec<std.json.Value>=[]
+        turns.push(q_put(q_put(q_parse("{}"),"role",q_s("user")),"text",q_get(payload,"prompt")))
+        let answer=q_string_field(q_agent_answer(root,current),"answer")
+        if !answer.is_empty() {turns.push(q_put(q_put(q_parse("{}"),"role",q_s("assistant")),"text",q_s(answer)))}
+        chunks.push(q_array(turns))
+        current=q_string_field(payload,"parent")
+    }
+    let out:Vec<std.json.Value>=[]
+    let i=chunks.len()
+    while i>0 {i-=1;for turn in q_rows(chunks[i]) {out.push(turn.clone())}}
+    q_array(out)
+}
+fn q_agent_list_result(root:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs} {
+    let jobs=q_agent_list(root)
+    let offset=q_num(q_get(p,"offset"))
+    if q_has(p,"offset") && q_get(p,"offset").as_u64().is_none() {return RpcResult {error:"invalid_params"}}
+    let watch=q_get(p,"watchIds")
+    if !(watch is .Null) && !(watch is .List) {return RpcResult {error:"invalid_params"}}
+    let ids=q_rows(watch)
+    if ids.len()>4 {return RpcResult {error:"invalid_params"}}
+    for id in ids {if !q_agent_id(q_str(id)) {return RpcResult {error:"agent_invalid_id"}}}
+    let heads:Vec<std.json.Value>=[]
+    let conversations=Set.new<str>()
+    for job in jobs {
+        let conversation=q_string_field(job,"conversationId")
+        let c=if conversation.is_empty() {q_id(job)} else {conversation}
+        let fresh=conversations.insert(c)
+        if fresh || q_agent_active(job) {heads.push(q_agent_public(job))}
+    }
+    let page:Vec<std.json.Value>=[]
+    for i in offset..heads.len() {
+        if page.len()>=32 {break}
+        page.push(heads[i].clone())
+    }
+    if !q_true_field(p,"paged") {return RpcResult {result:q_array(page).encode()}}
+    let more=offset+page.len()<heads.len()
+    for job in heads {
+        let id=q_id(job)
+        if (q_agent_active(job) || q_contains(ids,q_s(id))) && !q_contains(page,q_s(id)) {
+            let found=false
+            for prior in page {if q_id(prior)==id {found=true}}
+            if !found {page.push(job.clone())}
+        }
+    }
+    let result=q_put(q_put(q_parse("{}"),"jobs",q_array(page)),"hasMore",q_b(more))
+    RpcResult {result:result.encode()}
+}
+
+fn q_agent_show(root:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs} {
+    let id=q_string_field(p,"id")
+    if id.is_empty() {return RpcResult {error:"agent_id_required"}}
+    if !q_agent_id(id) {return RpcResult {error:"agent_invalid_id"}}
+    let job=q_agent_refresh(root,id)
+    if job is .Null {return RpcResult {error:"agent_job_missing"}}
+    let conversation=q_string_field(job,"conversationId")
+    let before=q_string_field(p,"before")
+    if !before.is_empty() && !q_agent_id(before) {return RpcResult {error:"agent_invalid_id"}}
+    let current=if before.is_empty() {id.clone()} else {before}
+    let cursor=current.clone()
+    let chunks:Vec<std.json.Value>=[]
+    let seen=Set.new<str>()
+    for _ in 0..8u64 {
+        if cursor.is_empty() || !seen.insert(cursor.clone()) {break}
+        let turn=q_agent_refresh(root,cursor)
+        let payload=q_agent_payload(root,cursor)
+        if !(turn is .Object) || !(payload is .Object) {cursor="";break}
+        if q_string_field(turn,"conversationId")!=conversation {return RpcResult {error:"agent_context_owner_mismatch"}}
+        let chunk=q_parse("[]")
+        let rows:Vec<std.json.Value>=[]
+        rows.push(q_put(q_put(q_parse("{}"),"role",q_s("user")),"text",q_get(payload,"prompt")))
+        let answer=q_string_field(q_agent_answer(root,cursor),"answer")
+        if !answer.is_empty() {rows.push(q_put(q_put(q_parse("{}"),"role",q_s("assistant")),"text",q_s(answer)))}
+        chunk=q_array(rows)
+        chunks.push(chunk)
+        cursor=q_string_field(payload,"parent")
+    }
+    let transcript:Vec<std.json.Value>=[]
+    let proposals:Vec<std.json.Value>=[]
+    let i=chunks.len()
+    while i>0 {i-=1;for turn in q_rows(chunks[i]) {transcript.push(turn.clone())}}
+    let answer=q_agent_answer(root,id)
+    let draft=q_get(answer,"draft")
+    if draft is .Object && q_true_field(job,"resultReady") {
+        let item=q_parse("{}")
+        item=q_put(item,"id",q_s("${id}-0"))
+        item=q_put(item,"jobId",q_s(id.clone()))
+        for k in ["accountId","draftKey","messageId"] {item=q_put(item,k,q_get(job,k))}
+        for k in ["subject","body"] {item=q_put(item,k,q_get(draft,k))}
+        item=q_put(item,"afterTurn",q_n(if transcript.is_empty() {0} else {transcript.len()-1}))
+        item=q_put(item,"applicable",q_b(true))
+        proposals.push(item)
+    }
+    let result=q_put(q_put(q_put(q_put(q_put(q_parse("{}"),"job",q_agent_public(job)),
+        "output",q_s(q_string_field(answer,"answer"))),"transcript",q_array(transcript)),"proposals",q_array(proposals)),"previous",q_s(cursor))
+    RpcResult {result:result.encode()}
+}
+fn q_agent_cancel(root:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs} {
+    let id=q_string_field(p,"id")
+    if id.is_empty() {return RpcResult {error:"agent_id_required"}}
+    if !q_agent_id(id) {return RpcResult {error:"agent_invalid_id"}}
+    let job=q_agent_refresh(root,id)
+    if job is .Null {return RpcResult {error:"agent_job_missing"}}
+    if q_agent_active(job) {
+        if !rpc_cache_write(q_agent_path(root,id,"turn-1.cancel"),"true") {return RpcResult {error:"agent_cancel_failed"}}
+    }
+    RpcResult {result:q_agent_public(job).encode()}
+}
+fn q_agent_forget(root:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs} {
+    let id=q_string_field(p,"id")
+    if id.is_empty() {return RpcResult {error:"agent_id_required"}}
+    if !q_agent_id(id) {return RpcResult {error:"agent_invalid_id"}}
+    let job=q_agent_refresh(root,id)
+    if job is .Null {return RpcResult {error:"agent_job_missing"}}
+    if q_agent_active(job) {return RpcResult {error:"agent_job_active"}}
+    let conversation=q_string_field(job,"conversationId")
+    let remove:Vec<str>=[]
+    let entries=try {std.sys.Fs.list(root)?} catch {_=>return RpcResult {error:"agent_storage_unavailable"}}
+    for entry in entries {
+        if !q_agent_id(entry.name) {continue}
+        let candidate=q_agent_refresh(root,entry.name)
+        if !(candidate is .Object) {continue}
+        if q_string_field(candidate,"conversationId")==conversation {
+            if q_agent_active(candidate) {return RpcResult {error:"agent_job_active"}}
+            remove.push(entry.name.clone())
+        }
+    }
+    for candidate in remove {
+        let ok=try {std.sys.Fs.remove_tree(q_agent_dir(root,candidate))?;true} catch {_=>false}
+        if !ok {return RpcResult {error:"agent_storage_unavailable"}}
+    }
+    RpcResult {result:"{}"}
+}
+fn q_agent_locked(root:str,method:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    if method=="agent.jobStart" {return q_agent_start(root,p)}
+    if method=="agent.jobsList" {return q_agent_list_result(root,p)}
+    if method=="agent.jobShow" {return q_agent_show(root,p)}
+    if method=="agent.jobCancel" {return q_agent_cancel(root,p)}
+    if method=="agent.jobForget" {return q_agent_forget(root,p)}
+    RpcResult {error:"unknown_method"}
+}
+fn q_agent_store_call(method:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let .Some(root)=q_agent_root() else {return RpcResult {error:"agent_storage_unavailable"}}
+    let lock=std.path.join(root,"jobs.lock")
+    if rpc_cache_kind(lock)>1 {return RpcResult {error:"agent_unsafe_storage"}}
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock),.ReadWriteCreateNoFollow,384u32)?}
+        catch {_=>return RpcResult {error:"agent_storage_unavailable"}}
+    let locked=try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?;true} catch {_=>false}
+    if !locked {std.sys.Fs.close_quiet(move fd);return RpcResult {error:"agent_storage_busy"}}
+    let result=q_agent_locked(root,method,p)
+    std.sys.Fs.close_quiet(move fd)
+    result
+}

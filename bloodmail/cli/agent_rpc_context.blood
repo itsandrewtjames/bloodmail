@@ -1,0 +1,152 @@
+namespace mailcli
+
+fn q_agent_context_valid(p:std.json.Value) -> bool {
+    if p.encode().len()>2097152 {return false}
+    if p is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let k=keys[i].clone()
+            if k!="accountId" && k!="requestId" && k!="ids" && k!="summaries" && k!="prompt" && k!="folder" {return false}
+        }
+    }
+    let account=q_string_field(p,"accountId")
+    let request=q_string_field(p,"requestId")
+    let prompt=q_string_field(p,"prompt")
+    let folder=q_get(p,"folder")
+    if !rpc_cache_identity(account) || account.len()>1024 || !rpc_cache_identity(request) || request.len()>128 ||
+       prompt.trim().is_empty() || !q_agent_text(q_get(p,"prompt")) || !q_agent_text(folder) || q_str(folder).len()>4096 {return false}
+    let ids=q_rows(q_get(p,"ids"))
+    let summaries=q_rows(q_get(p,"summaries"))
+    if !(q_get(p,"ids") is .List) || !(q_get(p,"summaries") is .List) || ids.is_empty() || ids.len()>20 || ids.len()!=summaries.len() {return false}
+    let seen=Set.new<str>()
+    for i in 0..ids.len() {
+        let id=q_str(ids[i])
+        if !rpc_cache_identity(id) || id.trim()!=id || !seen.insert(id.clone()) || q_id(summaries[i])!=id {return false}
+    }
+    true
+}
+fn q_agent_context_cancel_path(root:str,account:str,id:str) -> str {
+    std.path.join(root,"cancel-${rpc_cache_hash("${account.len()}:${account}${id}")}.json")
+}
+fn q_agent_context_id_valid(provider:str,id:str) -> bool {
+    if provider=="jmap" {return id.len()<=1024}
+    if provider=="gmail" {
+        for i in 0..id.len() {
+            let b=id.byte(i)
+            if !((b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122) || b==95 || b==45) {return false}
+        }
+        return true
+    }
+    if provider=="imap" || provider=="outlook" {
+        if !rpc_cache_message_id("${provider}:x",id) {return false}
+        return true
+    }
+    if provider=="hey" {
+        let parts=id.split(":")
+        if parts.len()!=2 {return false}
+        return chrono_digits(parts[0]) && chrono_digits(parts[1])
+    }
+    if provider=="m365" {
+        for i in 0..id.len() {
+            let b=id.byte(i)
+            if !((b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122) || b==45 || b==95) {return false}
+        }
+        return !id.is_empty()
+    }
+    false
+}
+fn q_agent_address(row:std.json.Value) -> str {
+    let email=q_string_field(row,"email")
+    let name=q_string_field(row,"name")
+    if name.is_empty() {name=q_string_field(row,"display")}
+    if name.is_empty() {return email}
+    if email.is_empty() || name==email {return name}
+    "${name} <${email}>"
+}
+fn q_agent_message_text(summary:std.json.Value,body:str) -> str {
+    let lines:Vec<str>=[]
+    lines.push("From: ${q_agent_address(q_get(summary,"from"))}")
+    for key in ["to","cc"] {
+        let addresses:Vec<str>=[]
+        for row in q_rows(q_get(summary,key)) {let s=q_agent_address(row);if !s.is_empty() {addresses.push(s)}}
+        if !addresses.is_empty() {lines.push("${if key=="to" {"To"} else {"Cc"}}: ${std.text.join(addresses,", ")}")}
+    }
+    let date=q_string_field(summary,"fullTime")
+    if !date.is_empty() {lines.push("Date: ${date}")}
+    lines.push("Subject: ${q_string_field(summary,"subject")}")
+    let attachments:Vec<str>=[]
+    for a in q_rows(q_get(summary,"attachments")) {attachments.push(q_string_field(a,"filename"))}
+    if !attachments.is_empty() {lines.push("Attachments (contents not supplied): ${std.text.join(attachments,", ")}")}
+    let mid=q_string_field(summary,"messageId")
+    if !mid.is_empty() {lines.push("Message-ID: ${mid}")}
+    lines.push("");lines.push(body.clone())
+    std.text.join(lines,"\n")
+}
+fn q_agent_context(method:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    if method=="agent.contextCancel" {
+        if p.len()!=2 {return RpcResult {error:"agent_context_invalid"}}
+        let account=q_string_field(p,"accountId")
+        let request=q_string_field(p,"requestId")
+        if !rpc_cache_identity(account) || account.len()>1024 || !rpc_cache_identity(request) || request.len()>128 {return RpcResult {error:"agent_context_invalid"}}
+        let .Some(root)=q_agent_root() else {return RpcResult {error:"agent_storage_unavailable"}}
+        let path=q_agent_context_cancel_path(root,account,request)
+        if !rpc_cache_write(path,"${q_now()}") {return RpcResult {error:"agent_context_failed"}}
+        return RpcResult {result:"{\"cancelled\":false}"}
+    }
+    if !q_agent_context_valid(p) {return RpcResult {error:"agent_context_invalid"}}
+    let .Some(root)=q_agent_root() else {return RpcResult {error:"agent_storage_unavailable"}}
+    let account=q_string_field(p,"accountId")
+    let request=q_string_field(p,"requestId")
+    let cancel=q_agent_context_cancel_path(root,account,request)
+    let stamp=try {std.num.parse_u64(rpc_cache_read(cancel,64) ?? "0")?} catch {_=>0u64}
+    if stamp>0 && (q_now()<=stamp || q_now()-stamp<120000) {return RpcResult {error:"agent_context_cancelled"}}
+    let registry=rpc_child("accounts.list",std.bytes.of_str("{}"))
+    if !registry.error.is_empty() {return RpcResult {error:"agent_context_account_missing"}}
+    let native=q_parse(registry.result)
+    let found=q_parse("null")
+    for row in q_rows(q_get(native,"accounts")) {
+        let id=q_string_field(row,"id")
+        let provider=q_string_field(row,"provider")
+        let email=q_string_field(row,"email")
+        if account==id || (!email.is_empty() && account=="${provider}:${email}") {found=row.clone();break}
+    }
+    if found is .Null {return RpcResult {error:"agent_context_account_missing"}}
+    let provider=q_string_field(found,"provider")
+    let native_id=q_string_field(found,"id")
+    let ids=q_rows(q_get(p,"ids"))
+    let summaries=q_rows(q_get(p,"summaries"))
+    for id in ids {if !q_agent_context_id_valid(provider,q_str(id)) {return RpcResult {error:"agent_context_invalid"}}}
+    let messages:Vec<std.json.Value>=[]
+    let total=0u64
+    for i in 0..ids.len() {
+        let id=q_str(ids[i])
+        let args=q_put(q_put(q_parse("{}"),"account",q_s(native_id.clone())),"id",q_s(id.clone()))
+        let read=rpc_child("mail.read",std.bytes.of_str(args.encode()))
+        if !read.error.is_empty() {return RpcResult {error:"agent_context_failed"}}
+        let message=q_get(q_parse(read.result),"message")
+        if q_string_field(message,"id")!=id {return RpcResult {error:"agent_context_invalid"}}
+        let summary=q_get(message,"summary")
+        let content=q_get(message,"nativeContent")
+        let body=q_string_field(q_get(content,"body"),"text")
+        let row=q_put(summary,"attachments",q_get(message,"attachments"))
+        let text=q_agent_message_text(row,body)
+        total+=text.len()
+        if total>200000 {return RpcResult {error:"agent_context_too_large"}}
+        messages.push(q_put(q_put(q_parse("{}"),"messageId",q_s(id)),"message",q_s(text)))
+    }
+    let payload=q_parse("{}")
+    payload=q_put(payload,"messageId",if ids.len()==1 {ids[0].clone()} else {q_s("")})
+    payload=q_put(payload,"accountId",q_s(account))
+    payload=q_put(payload,"account",q_get(found,"email"))
+    payload=q_put(payload,"folder",q_get(p,"folder"))
+    payload=q_put(payload,"prompt",q_s(q_string_field(p,"prompt").trim().clone()))
+    if ids.len()==1 {
+        payload=q_put(payload,"subject",q_get(summaries[0],"subject"))
+        payload=q_put(payload,"message",q_get(messages[0],"message"))
+        payload=q_put(payload,"threadContext",q_s("This provider supplied no separate conversation membership. Only the selected email and any history quoted in its body are available; do not claim to have seen other emails."))
+    } else {
+        payload=q_put(payload,"subject",q_s("${ids.len()} messages"))
+        payload=q_put(payload,"message",q_s(""))
+        payload=q_put(payload,"messages",q_array(messages))
+    }
+    RpcResult {result:q_put(q_parse("{}"),"payload",payload).encode()}
+}

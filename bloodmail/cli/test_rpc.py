@@ -11,7 +11,8 @@ import unittest
 
 STUB = r'''
 namespace mailcli
-struct RpcSession { calls:u64=0 }
+struct RpcSession {serving:bool=false,  calls:u64=0 }
+fn rpc_drain(mut session:RpcSession) -> bool {true}
 fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult {
     if method=="echo" {return RpcResult {result:params.clone()}}
     if method=="increment" {

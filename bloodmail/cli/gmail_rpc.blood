@@ -1,0 +1,195 @@
+namespace mailcli
+
+struct GmailJob {account:str,method:str,ticket:str,payload:str}
+
+fn gmail_methods() -> Vec<str> {
+    ["gmail.list","gmail.read","gmail.attachment","gmail.invalidate","gmail.labels","gmail.labelCounts",
+     "gmail.profile","gmail.sendAs","gmail.modify","gmail.batchModify","gmail.createLabel","gmail.renameLabel",
+     "gmail.deleteLabel","gmail.trash","gmail.untrash","gmail.send","gmail.saveDraft","gmail.updateDraft",
+     "gmail.deleteDraft","gmail.threadDrafts"]
+}
+
+fn resource_id(s:str,limit:u64) -> bool {
+    if s.is_empty() || s.len()>limit {return false}
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45 || c==95) {return false}
+    }
+    true
+}
+
+fn gmail_valid(method:str,p:std.json.Value) -> bool {
+    let .Object {keys,values}=p else {return false}
+    let allowed:Vec<str>=match method {
+        "gmail.list" => ["query","pageSize","pageToken"]
+        "gmail.read" => ["id","full"]
+        "gmail.attachment" => ["messageId","attachmentId"]
+        "gmail.labelCounts" | "gmail.deleteLabel" | "gmail.trash" | "gmail.untrash" | "gmail.deleteDraft" => ["id"]
+        "gmail.threadDrafts" => ["threadId"]
+        "gmail.modify" => ["id","addLabelIds","removeLabelIds"]
+        "gmail.batchModify" => ["ids","addLabelIds","removeLabelIds"]
+        "gmail.createLabel" => ["name"]
+        "gmail.renameLabel" => ["id","name"]
+        "gmail.send" | "gmail.saveDraft" => ["raw","threadId"]
+        "gmail.updateDraft" => ["id","raw","threadId"]
+        _ => []
+    }
+    let seen=Set.new<str>()
+    for i in 0..keys.len() {
+        let key=keys[i].clone()
+        if !seen.insert(key.clone()) {return false}
+        let v=values[i].clone()
+        let s=q_str(v)
+        if key=="accountId" {if !email_valid(s) {return false};continue}
+        if !allowed.contains(key) {return false}
+        match key {
+            "ids" | "addLabelIds" | "removeLabelIds" => {
+                if !(v is .List) || v.len()>(if key=="ids" {1000u64} else {100u64}) || (key=="ids" && v.len()==0) {return false}
+                for item in q_rows(v) {if !resource_id(q_str(item),256) {return false}}
+            }
+            "query" | "pageToken" => {if v.as_str().is_none() || !safe_arg(s,8192) {return false}}
+            "raw" => {if s.is_empty() || mc_base64_strict(s).is_none() {return false}}
+            "name" => {if s.trim().is_empty() || !safe_arg(s,1024) {return false}}
+            "full" => {if v.as_bool().is_none() {return false}}
+            "pageSize" => {if q_num(v)==0 || q_num(v)>100 {return false}}
+            "attachmentId" => {if !resource_id(s,8192) {return false}}
+            _ => {if !resource_id(s,256) {return false}}
+        }
+    }
+    for key in allowed {
+        if !q_has(p,key) && (key=="id" || key=="messageId" || key=="attachmentId" || key=="ids" || key=="name" || key=="raw" ||
+            (key=="threadId" && method=="gmail.threadDrafts")) {return false}
+    }
+    q_has(p,"accountId")
+}
+
+fn gmail_run(job:GmailJob) -> RpcResult needs {std.sys.Env,std.sys.Process} {
+    let failed=RpcResult {error:"gmail_unavailable"}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return failed.clone()}
+    if !root.starts_with("/") {return failed.clone()}
+    let cmd=std.sys.command("${root}/gmail/bloodmail-gmail")
+    for arg in ["--account",job.account.clone(),"resource"] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,180000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return failed.clone()}
+    let wrote=try {child.write_all(std.bytes.of_str(job.payload))?;true} catch {_=>false}
+    child.close_stdin()
+    let reply=try {child.close()?} catch {_=>return failed.clone()}
+    if !wrote || reply.timed_out || !(reply.status is .Code {code:0}) {return failed.clone()}
+    let .Some(data)=rpc_parse(reply.stdout) else {return RpcResult {error:"gmail_invalid_response"}}
+    gmail_result(job.method,data)
+}
+
+fn gmail_rpc(mut session:RpcSession,method:str,params:str) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let p=q_parse(params)
+    if !gmail_valid(method,p) {return RpcResult {error:"invalid_params"}}
+    let account=lower(q_str(q_get(p,"accountId")))
+    if method=="gmail.invalidate" {
+        // Each request uses an independent process. Retire any pending work in this frame.
+        for i in 0..session.gmailJobs.len() {
+            if session.gmailJobs[i].account==account {session.gmailJobs[i].payload=""}
+        }
+        return RpcResult {result:"{\"invalidated\":true}"}
+    }
+    if rpc_profile(account).is_none() {return RpcResult {error:"gmail_account_unknown"}}
+    let data=q_put(q_put(p,"accountId",q_s(account)),"method",q_s(method[6..method.len()].clone()))
+    let queued=session.serving && (method=="gmail.trash" || method=="gmail.untrash" || method=="gmail.modify" || method=="gmail.batchModify")
+    if queued {session.sequence+=1}
+    let job=GmailJob {account,method:method.clone(),ticket:"${session.sequence}",payload:data.encode()}
+    if !queued {return gmail_run(job)}
+    if session.gmailJobs.len()>=256 {return RpcResult {error:"gmail_queue_full"}}
+    session.gmailJobs.push(move job)
+    RpcResult {result:"{\"queued\":true,\"ticket\":\"${session.sequence}\"}"}
+}
+
+// Drain in submission order after returning each frame's tickets. A closed
+// response pipe must not discard already accepted requests in the same batch.
+fn rpc_drain(mut session:RpcSession) -> bool needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let sent=true
+    for job in session.gmailJobs {
+        let result=if job.payload.is_empty() {RpcResult {error:"gmail_invalidated"}} else {gmail_run(job)}
+        let fields=q_object(["accountId","ticket","method","ok","error"],
+            [q_s(job.account),q_s(job.ticket),q_s(job.method),q_b(result.error.is_empty()),q_s(result.error)])
+        if !rpc_write("{\"jsonrpc\":\"2.0\",\"method\":\"gmail.settled\",\"params\":${fields.encode()}}") {sent=false}
+    }
+    session.gmailJobs.clear()
+    sent
+}
+
+fn gmail_count(v:std.json.Value) -> std.json.Value {
+    if v.as_str() is .Some(s) {return q_n(try {std.num.parse_u64(s)?} catch {_=>0})}
+    q_n(q_num(v))
+}
+
+fn gmail_display(id:str,raw:str) -> str {
+    match id {
+        "INBOX"=>"Inbox"
+        "STARRED"=>"Starred"
+        "IMPORTANT"=>"Important"
+        "SENT"=>"Sent"
+        "DRAFT"=>"Drafts"
+        "SPAM"=>"Spam"
+        "TRASH"=>"Trash"
+        "UNREAD"=>"Unread"
+        "CATEGORY_PERSONAL"=>"Personal"
+        "CATEGORY_SOCIAL"=>"Social"
+        "CATEGORY_PROMOTIONS"=>"Promotions"
+        "CATEGORY_UPDATES"=>"Updates"
+        "CATEGORY_FORUMS"=>"Forums"
+        _=>raw.clone()
+    }
+}
+
+fn gmail_result(method:str,data:std.json.Value) -> RpcResult {
+    let bad=RpcResult {error:"gmail_invalid_response"}
+    if !data.is_object() {return bad.clone()}
+    let rows:Vec<std.json.Value>=[]
+    if method=="gmail.list" || method=="gmail.threadDrafts" {
+        let ids:Vec<str>=[]
+        let threads:Vec<str>=[]
+        let messages=q_get(data,"messages")
+        if q_has(data,"messages") && !(messages is .List) {return bad.clone()}
+        for m in q_rows(messages) {
+            let id=q_str(q_get(m,"id"))
+            if method=="gmail.list" {
+                if id.is_empty() {return bad.clone()}
+                ids.push(id.clone())
+                threads.push(q_str(q_get(m,"threadId")))
+            } else {
+                let labels=q_rows(q_get(m,"labelIds"))
+                if id.is_empty() || !q_contains(labels,q_s("DRAFT")) || q_contains(labels,q_s("TRASH")) {continue}
+                rows.push(q_object(["id","snippet","internalDate"],[q_s(id),q_s(mc_html_text(q_str(q_get(m,"snippet")))),gmail_count(q_get(m,"internalDate"))]))
+            }
+        }
+        if method=="gmail.threadDrafts" {return RpcResult {result:q_object(["drafts"],[q_array(rows)]).encode()}}
+        return RpcResult {result:q_object(["ids","threadIds","nextPageToken","estimate"],
+            [q_parse(std.json.encode(ids)),q_parse(std.json.encode(threads)),q_s(q_str(q_get(data,"nextPageToken"))),gmail_count(q_get(data,"resultSizeEstimate"))]).encode()}
+    }
+    if method=="gmail.profile" {
+        return RpcResult {result:q_object(["email","messagesTotal","threadsTotal","historyId"],
+            [q_s(q_str(q_get(data,"emailAddress"))),gmail_count(q_get(data,"messagesTotal")),gmail_count(q_get(data,"threadsTotal")),q_s(q_str(q_get(data,"historyId")))]).encode()}
+    }
+    if method=="gmail.sendAs" {
+        for item in q_rows(q_get(data,"sendAs")) {
+            let email=q_str(q_get(item,"sendAsEmail")).trim().clone()
+            let primary=q_true_field(item,"isPrimary")
+            if email.is_empty() || (!primary && lower(q_str(q_get(item,"verificationStatus")))=="pending") {continue}
+            rows.push(q_object(["email","displayName","isPrimary","isDefault"],[q_s(email),q_s(q_str(q_get(item,"displayName")).trim()),q_b(primary),q_b(q_true_field(item,"isDefault"))]))
+        }
+        return RpcResult {result:q_array(rows).encode()}
+    }
+    if method=="gmail.labels" || method=="gmail.labelCounts" {
+        let labels:Vec<std.json.Value>=if method=="gmail.labels" {q_rows(q_get(data,"labels"))} else {[data.clone()]}
+        for item in labels {
+            let id=q_str(q_get(item,"id"))
+            if id.is_empty() {continue}
+            let counts=q_object(["id","unread","total","threadsUnread"],[q_s(id),gmail_count(q_get(item,"messagesUnread")),gmail_count(q_get(item,"messagesTotal")),gmail_count(q_get(item,"threadsUnread"))])
+            if method=="gmail.labelCounts" {return RpcResult {result:counts.encode()}}
+            let name=q_str(q_get(item,"name"))
+            let raw=if name.is_empty() {id.clone()} else {name.clone()}
+            rows.push(q_put(q_put(q_put(counts,"name",q_s(gmail_display(id,raw))),"rawName",q_s(raw)),"system",q_b(q_str(q_get(item,"type"))=="system")))
+        }
+        if method=="gmail.labelCounts" {return bad.clone()}
+        return RpcResult {result:q_array(rows).encode()}
+    }
+    RpcResult {result:data.encode()}
+}

@@ -1,0 +1,99 @@
+namespace gmail
+
+// This process accepts a method and typed data, never a caller-supplied URL.
+// The host, path structure, verb and authenticated account stay local.
+@derive(std.Json)
+struct ResourceRequest {
+    method:str, accountId:str, id:str="", messageId:str="", attachmentId:str="", threadId:str="",
+    query:str="", pageToken:str="", pageSize:u64=25, full:bool=true, name:str="", raw:str="",
+    ids:Vec<str>=[], addLabelIds:Vec<str>=[], removeLabelIds:Vec<str>=[]
+}
+
+fn resource_request(store:Store,p:ResourceRequest) -> Option<str> needs {std.sys.Process} {
+    if p.accountId!=store.email {return .None}
+    let verb="GET"
+    let body=""
+    let path=""
+    let id=p.id.clone()
+    let method=p.method.clone()
+    let requireId:Vec<str>=["read","modify","trash","untrash","labelCounts","renameLabel","deleteLabel","updateDraft","deleteDraft"]
+    if requireId.contains(method) && !safe_id(id) {return .None}
+    match method {
+        "profile" => {path="profile"}
+        "sendAs" => {path="settings/sendAs"}
+        "labels" => {path="labels"}
+        "labelCounts" => {path="labels/${id}"}
+        "list" => {
+            if p.pageSize==0 || p.pageSize>100 || p.query.len()>8192 || p.pageToken.len()>8192 {return .None}
+            path="messages?maxResults=${p.pageSize}"
+            if !p.query.is_empty() {path.push("&q=${escape(p.query)}")}
+            if !p.pageToken.is_empty() {path.push("&pageToken=${escape(p.pageToken)}")}
+        }
+        "read" => {
+            path="messages/${id}?format="
+            path.push(if p.full {"full"} else {"metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=List-Unsubscribe"})
+        }
+        "attachment" => {
+            if !safe_id(p.messageId) || p.attachmentId.is_empty() || p.attachmentId.len()>8192 {return .None}
+            for part in p.attachmentId.split(".") {if part.is_empty() {return .None}}
+            path="messages/${p.messageId}/attachments/${escape(p.attachmentId)}"
+        }
+        "threadDrafts" => {
+            if !safe_id(p.threadId) {return .None}
+            path="threads/${p.threadId}?format=minimal"
+        }
+        "modify" | "batchModify" => {
+            if p.addLabelIds.len()>100 || p.removeLabelIds.len()>100 || p.ids.len()>1000 {return .None}
+            for item in p.addLabelIds {if !safe_id(item) {return .None}}
+            for item in p.removeLabelIds {if !safe_id(item) {return .None}}
+            for item in p.ids {if !safe_id(item) {return .None}}
+            verb="POST"
+            path="messages/${id}/modify"
+            body="{\"addLabelIds\":${std.json.encode(p.addLabelIds)},\"removeLabelIds\":${std.json.encode(p.removeLabelIds)}"
+            if method=="batchModify" {
+                if p.ids.is_empty() {return .None}
+                path="messages/batchModify"
+                body.push(",\"ids\":${std.json.encode(p.ids)}")
+            }
+            body.push("}")
+        }
+        "trash" | "untrash" => {verb="POST";path="messages/${id}/${method}"}
+        "deleteLabel" => {verb="DELETE";path="labels/${id}"}
+        "renameLabel" | "createLabel" => {
+            if !label_path_safe(p.name) {return .None}
+            if method=="createLabel" {
+                verb="POST";path="labels"
+                body="{\"name\":${std.json.encode(p.name)},\"labelListVisibility\":\"labelShow\",\"messageListVisibility\":\"show\"}"
+            } else {
+                verb="PATCH";path="labels/${id}"
+                body="{\"name\":${std.json.encode(p.name)}}"
+            }
+        }
+        "send" | "saveDraft" | "updateDraft" | "deleteDraft" => {
+            verb="POST"
+            path="drafts"
+            if method!="deleteDraft" {
+                if p.raw.is_empty() || (!p.threadId.is_empty() && !safe_id(p.threadId)) {return .None}
+                body="{\"raw\":${std.json.encode(p.raw)}"
+                if !p.threadId.is_empty() {body.push(",\"threadId\":${std.json.encode(p.threadId)}")}
+                body.push("}")
+                if method=="send" {path="messages/send"} else {body="{\"message\":${body}}"}
+            }
+            if method=="updateDraft" || method=="deleteDraft" {
+                let .Some(refs)=draft_refs(store) else {return .None}
+                let found=""
+                for draft in refs {if draft.message.id==id {found=draft.id.clone();break}}
+                if found.is_empty() {
+                    if method=="deleteDraft" {return .Some("{}")}
+                    return .None
+                }
+                path="drafts/${found}"
+                verb=if method=="deleteDraft" {"DELETE"} else {"PUT"}
+            }
+        }
+        _ => {return .None}
+    }
+    let .Some(answer)=http(verb,"https://gmail.googleapis.com/gmail/v1/users/me/${path}",store.access_token,body,false) else {return .None}
+    if answer.is_empty() && (verb=="DELETE" || method=="batchModify") {return .Some("{}")}
+    .Some(move answer)
+}

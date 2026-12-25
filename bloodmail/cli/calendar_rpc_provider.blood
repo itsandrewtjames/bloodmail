@@ -1,0 +1,181 @@
+namespace mailcli
+
+fn cal_rpc_email(s:str) -> bool {
+    if s.is_empty() || s.len()>1024 || !s.contains("@") || s.contains(":") {return false}
+    for i in 0..s.len() {if s.byte(i)<=32 || s.byte(i)==127 {return false}}
+    true
+}
+
+fn cal_rpc_url(s:str) -> bool {
+    if !s.starts_with("https://") || s.len()>8192 || s.contains("\\") || s.contains("#") {return false}
+    let end=8u64
+    while end<s.len() && s.byte(end)!=47 && s.byte(end)!=63 {
+        let c=s.byte(end)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45 || c==46 || c==58) {return false}
+        end+=1
+    }
+    if end==8 {return false}
+    for i in 0..s.len() {if s.byte(i)<=32 || s.byte(i)==127 {return false}}
+    true
+}
+
+fn cal_rpc_validate_request(p:std.json.Value) -> str {
+    let source=q_get(p,"source")
+    let .Some(kind)=cal_rpc_text(source,"kind",8192) else {return "calendar_invalid_input"}
+    let .Some(op)=cal_rpc_text(p,"operation",8192) else {return "calendar_invalid_input"}
+    if !cal_rpc_in(op,"list|get|lookup|instances|create|move|import|update|delete") {return "calendar_invalid_operation"}
+    if q_get(p,"body").as_str() is .Some(body) && body.len()>16777216 {return "calendar_input_too_large"}
+    if !cal_rpc_optional_text(p,"ifMatch") {return "calendar_invalid_input"}
+    if kind=="google" || kind=="microsoft" {
+        if q_get(source,"calendarId").as_str() is .Some(id) && !id.is_empty() &&
+            (id=="." || id==".." || id.len()>8192 || !rpc_cache_identity(id)) {return "calendar_invalid_input"}
+        if kind=="microsoft" && !cal_rpc_in(op,"list|create|update|delete") {return "calendar_invalid_operation"}
+        if cal_rpc_in(op,"get|update|delete|instances|move") {
+            let .Some(id)=cal_rpc_text(p,"eventId",8192) else {return "calendar_invalid_input"}
+            if id=="." || id==".." {return "calendar_invalid_input"}
+        }
+        if op=="instances" && !cal_rpc_optional_text(p,"originalStart") {return "calendar_invalid_input"}
+        if op=="lookup" && cal_rpc_text(p,"uid",8192).is_none() {return "calendar_invalid_input"}
+        if op=="move" && cal_rpc_text(p,"destination",8192).is_none() {return "calendar_invalid_input"}
+        if kind=="google" && cal_rpc_in(op,"create|update|move|delete") &&
+            q_get(p,"sendUpdates").as_str() is .Some(updates) && !cal_rpc_in(updates,"all|externalOnly|none") {
+            return "calendar_invalid_input"
+        }
+        if cal_rpc_in(op,"create|update|import") {
+            let body=q_str(q_get(p,"body"))
+            if !(rpc_parse(body) ?? .Null).is_object() {return "calendar_invalid_input"}
+        }
+    } else if cal_rpc_in(kind,"caldav|icloud|imap") {
+        if !cal_rpc_in(op,"list|create|update|delete") {return "calendar_invalid_operation"}
+        if kind=="caldav" && (cal_rpc_text(source,"id",8192).is_none() || cal_rpc_text(source,"username",8192).is_none()) {
+            return "calendar_invalid_input"
+        }
+        if kind!="caldav" && cal_rpc_text(source,"accountId",8192).is_none() {return "calendar_invalid_input"}
+        let .Some(url)=cal_rpc_text(source,"url",8192) else {return "calendar_invalid_input"}
+        if !cal_rpc_url(url) {return "calendar_invalid_url"}
+        if kind=="icloud" {
+            let host=url[8..url.len()].clone().split("/")[0].clone()
+            let apple=host=="caldav.icloud.com" || (host.starts_with("p") && host.ends_with("-caldav.icloud.com") &&
+                host.len()>18 && cal_rpc_digits(host[1..host.len()-18].clone()))
+            if !apple {return "calendar_origin_refused"}
+        }
+        if op!="list" {
+            let .Some(href)=cal_rpc_text(p,"href",8192) else {return "calendar_invalid_input"}
+            if href.contains("\\") || href.contains("#") || href.starts_with("//") {return "calendar_invalid_url"}
+            if href.contains(":") && (!cal_rpc_url(href) || cal_rpc_origin(href)!=cal_rpc_origin(url)) {
+                return "calendar_origin_refused"
+            }
+        }
+    } else {return "calendar_provider_unsupported"}
+    ""
+}
+
+fn cal_rpc_digits(s:str) -> bool {
+    if s.is_empty() {return false}
+    for i in 0..s.len() {if s.byte(i)<48 || s.byte(i)>57 {return false}}
+    true
+}
+
+fn cal_rpc_origin(s:str) -> str {
+    if !cal_rpc_url(s) {return ""}
+    let end=8u64
+    while end<s.len() && s.byte(end)!=47 && s.byte(end)!=63 {end+=1}
+    lower(s[0..end].clone())
+}
+
+fn cal_rpc_date(s:str) -> bool {
+    if s.len()!=10 {return false}
+    let d=try {std.time.parse_date(s)?} catch {_=>return false}
+    std.time.format_date(d)==s
+}
+
+fn cal_rpc_valid_attendance(p:std.json.Value) -> bool {
+    if !cal_rpc_fields(p,["accountId","uid","organizer","originalStart","response"]) {return false}
+    let .Some(account)=cal_rpc_text(p,"accountId",8192) else {return false}
+    let .Some(organizer)=cal_rpc_text(p,"organizer",8192) else {return false}
+    if !cal_rpc_email(account) || !cal_rpc_email(organizer) || cal_rpc_text(p,"uid",8192).is_none() {return false}
+    if q_has(p,"originalStart") {
+        let .Some(start)=cal_rpc_text(p,"originalStart",8192) else {return false}
+        if chrono_epoch_millis(start).is_none() && !cal_rpc_date(start) {return false}
+    }
+    !q_has(p,"response") || cal_rpc_in(q_str(q_get(p,"response")),"accepted|tentative|declined")
+}
+
+fn cal_rpc_validate_invitation(p:std.json.Value) -> RpcResult {
+    let source=q_get(p,"source")
+    let kind=q_str(q_get(source,"kind"))
+    if !cal_rpc_fields(p,["source","mailbox","uid","organizer","response","sequence","event","originalStart"]) ||
+        kind!="google" || q_bool(q_get(source,"readOnly")) {return RpcResult {error:"invalid_params"}}
+    let .Some(account)=cal_rpc_text(source,"accountId",8192) else {
+        return cal_rpc_error("calendar_invalid_input","google","saveInvitation","validation")
+    }
+    if !cal_rpc_email(account) {return RpcResult {error:"invalid_params"}}
+    let .Some(owner)=cal_rpc_text(source,"calendarId",8192) else {return cal_rpc_validate_invitation_fields(p)}
+    if owner!="primary" && !cal_rpc_email(owner) {return cal_rpc_error("calendar_invalid_input","google","saveInvitation","validation")}
+    cal_rpc_validate_invitation_fields(p)
+}
+
+fn cal_rpc_validate_invitation_fields(p:std.json.Value) -> RpcResult {
+    if cal_rpc_text(p,"mailbox",8192).is_none() || cal_rpc_text(p,"uid",8192).is_none() ||
+        cal_rpc_text(p,"organizer",8192).is_none() {
+        return cal_rpc_error("calendar_invalid_input","google","saveInvitation","validation")
+    }
+    let organizer=q_str(q_get(p,"organizer"))
+    let seq=q_get(p,"sequence").as_u64()
+    if cal_rpc_text(p,"mailbox",8192).is_none() || cal_rpc_text(p,"uid",8192).is_none() ||
+        !cal_rpc_email(organizer) || seq.is_none() || (seq ?? 0)>2147483647 ||
+        !cal_rpc_in(q_str(q_get(p,"response")),"accepted|tentative|declined|cancelled") {
+        return RpcResult {error:"invalid_params"}
+    }
+    if !cal_rpc_in(q_str(q_get(p,"response")),"declined|cancelled") {
+        let event=q_get(p,"event")
+        if !cal_rpc_fields(event,["summary","description","location","start","end","recurrence"]) ||
+            !q_get(event,"start").is_object() || !q_get(event,"end").is_object() {return RpcResult {error:"invalid_params"}}
+    }
+    RpcResult {result:"true"}
+}
+
+fn cal_rpc_provider(method:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    if method=="calendar.attendance" {
+        if !cal_rpc_valid_attendance(p) {return RpcResult {error:"invalid_params"}}
+        return cal_rpc_bridge("google",q_str(q_get(p,"accountId")),method,p)
+    }
+    if method=="calendar.saveInvitation" {
+        let validation=cal_rpc_validate_invitation(p)
+        if !validation.error.is_empty() {return move validation}
+        return cal_rpc_bridge("google",q_str(q_get(q_get(p,"source"),"accountId")),method,p)
+    }
+    if method=="calendar.discover" {
+        if !cal_rpc_fields(p,["accountId"]) {return RpcResult {error:"invalid_params"}}
+        let .Some(account)=cal_rpc_text(p,"accountId",1024) else {return RpcResult {error:"invalid_params"}}
+        if !(cal_rpc_email(account) || account.starts_with("m365:") || account.starts_with("outlook:") || account.starts_with("imap:")) {
+            return RpcResult {error:"invalid_params"}
+        }
+        let kind=if cal_rpc_email(account) {"google"} else if account.starts_with("imap:") {"imap"} else {"microsoft"}
+        return cal_rpc_bridge(kind,account,method,p)
+    }
+    if method=="calendar.verify" {
+        let source=q_get(p,"source")
+        let .Some(kind)=cal_rpc_text(source,"kind",8192) else {return RpcResult {error:"calendar_invalid_input"}}
+        if kind!="caldav" {return cal_rpc_error("calendar_provider_unsupported",kind,"verify","validation")}
+        let .Some(url)=cal_rpc_text(source,"url",8192) else {return cal_rpc_error("calendar_invalid_input",kind,"verify","validation")}
+        if !cal_rpc_url(url) {return cal_rpc_error("calendar_invalid_url",kind,"verify","validation")}
+        if cal_rpc_text(source,"username",8192).is_none() || cal_rpc_text(p,"password",8192).is_none() {
+            return cal_rpc_error("calendar_invalid_input",kind,"verify","validation")
+        }
+        return cal_rpc_bridge("caldav","",method,p)
+    }
+    if method=="calendar.request" {
+        let source=q_get(p,"source")
+        let kind=q_str(q_get(source,"kind"))
+        let op=q_str(q_get(p,"operation"))
+        let problem=cal_rpc_validate_request(p)
+        if !problem.is_empty() {return cal_rpc_error(problem,kind,op,"validation")}
+        let account=q_str(q_get(source,"accountId"))
+        if (kind=="google" || kind=="microsoft") && account.is_empty() {
+            return cal_rpc_error("invalid_params",kind,op,"authentication")
+        }
+        return cal_rpc_bridge(kind,account,method,p)
+    }
+    RpcResult {error:"unknown_method"}
+}

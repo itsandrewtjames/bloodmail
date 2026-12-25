@@ -127,12 +127,23 @@ fn mc_read_attachment(params:std.json.Value) -> RpcResult needs {std.sys.Fs} {
 fn mc_open_allowed(name:str,bytes:[u8]) -> bool {
     let mime=mc_raster(bytes)
     let lower=std.text.ascii_lower_str(name.clone())
-    // Desktop opening is restricted to a raster with a matching extension.
-    (mime=="image/png" && lower.ends_with(".png")) ||
+    let matches=(mime=="image/png" && lower.ends_with(".png")) ||
     (mime=="image/jpeg" && (lower.ends_with(".jpg") || lower.ends_with(".jpeg"))) ||
     (mime=="image/gif" && lower.ends_with(".gif")) ||
     (mime=="image/webp" && lower.ends_with(".webp")) ||
-    (mime=="image/bmp" && lower.ends_with(".bmp"))
+    (mime=="image/bmp" && lower.ends_with(".bmp")) ||
+    (lower.ends_with(".pdf") && bytes.len>=5 && std.text.from_utf8_lossy(bytes[0..5])=="%PDF-") ||
+    (lower.ends_with(".txt") && std.bytes.is_valid_utf8(bytes))
+    if !matches {return false}
+    // Refuse active content disguised as an otherwise permitted attachment.
+    // PDF XML declarations are also refused when their safety is uncertain.
+    let end=if bytes.len>65536 {65536} else {bytes.len}
+    let sample=std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[0..end]).replace("\u{0}",""))
+    if sample.trim_start().starts_with("#!") {return false}
+    for marker in ["<!doctype","<html","<head","<body","<script","<iframe","<meta","<svg","<?xml","[desktop entry]"] {
+        if sample.contains(marker) {return false}
+    }
+    true
 }
 
 fn mc_store_attachment(params:std.json.Value,bytes:Vec<u8>) -> RpcResult needs {std.sys.Fs,std.sys.Env} {
@@ -158,7 +169,10 @@ fn mc_store_attachment(params:std.json.Value,bytes:Vec<u8>) -> RpcResult needs {
     }
     let attempt=0u64
     while attempt<1000 {
-        let candidate=if attempt==0 {name.clone()} else {"${name} (${attempt})"}
+        let parts=name.split(".")
+        let suffix=if parts.len()>1 && !parts[parts.len()-1].is_empty() {".${parts[parts.len()-1]}"} else {""}
+        let stem=if suffix.is_empty() {name.clone()} else {name[0..name.len()-suffix.len()].clone()}
+        let candidate=if attempt==0 {name.clone()} else {"${stem} (${attempt})${suffix}"}
         let path=std.path.join(base,candidate)
         let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNew,384u32)?}
             catch {_=>{attempt+=1;continue}}

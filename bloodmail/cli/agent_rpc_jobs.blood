@@ -1,0 +1,186 @@
+namespace mailcli
+
+fn q_agent_provider(p:std.json.Value) -> str {
+    let provider=q_string_field(p,"provider")
+    if provider=="claude" || provider=="codex" || provider=="opencode" {return provider}
+    ""
+}
+fn q_agent_default() -> str needs {std.sys.Process} {
+    let cmd=std.sys.command("omarchy-default-agent")
+    std.sys.timeout(mut cmd,5000000000u64)
+    try {
+        let result=std.sys.Process.run(cmd)?
+        if result.timed_out || !(result.status is .Code {code:0}) {return ""}
+        let provider=result.stdout.trim().clone()
+        if provider=="claude" || provider=="codex" || provider=="opencode" {provider} else {""}
+    } catch {_=>""}
+}
+fn q_agent_status(p:std.json.Value) -> RpcResult needs {std.sys.Process} {
+    let v=q_get(p,"provider")
+    if q_has(p,"provider") && !(v is .Str) {return RpcResult {error:"agent_invalid_provider"}}
+    let requested=q_str(v)
+    let provider=if requested.is_empty() {q_agent_default()} else {q_agent_provider(p)}
+    if !requested.is_empty() && provider.is_empty() {return RpcResult {error:"agent_invalid_provider"}}
+    let result=q_put(q_put(q_parse("{}"),"available",q_b(!provider.is_empty())),"provider",q_s(provider))
+    RpcResult {result:result.encode()}
+}
+fn q_agent_preview(prompt:str) -> str {
+    let out=""
+    let space=false
+    let count=0u64
+    let at=0u64
+    while at<prompt.len() && count<120 {
+        let b=prompt.byte(at)
+        if b==32 || b==9 || b==10 || b==13 {if !out.is_empty() {space=true};at+=1;continue}
+        let n=if b<128 {1u64} else if b<224 {2u64} else if b<240 {3u64} else {4u64}
+        if at+n>prompt.len() {break}
+        if space {out.push(" ");space=false}
+        out.push(prompt[at..at+n]);at+=n;count+=1
+    }
+    out.trim().clone()
+}
+fn q_agent_worker(stem:str) -> bool needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    if !root.starts_with("/") || root.contains("/../") {return false}
+    let worker="${root}/assistant/worker"
+    let valid=try {
+        let st=std.sys.Fs.lstat(worker)?
+        st.mode/4096==8 && (st.mode/64%2==1 || st.mode/8%2==1 || st.mode%2==1)
+    } catch {_=>false}
+    if !valid {return false}
+    let cmd=std.sys.command("/usr/bin/python3")
+    for arg in ["-c","import subprocess,sys;subprocess.Popen(sys.argv[1:],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True,close_fds=True)",worker,stem.clone()] {
+        std.sys.arg(mut cmd,arg.clone())
+    }
+    std.sys.timeout(mut cmd,5000000000u64)
+    try {
+        let result=std.sys.Process.run(cmd)?
+        !result.timed_out && result.status is .Code {code:0}
+    } catch {_=>false}
+}
+fn q_agent_request(payload:std.json.Value,provider:str,model:str,history:std.json.Value) -> std.json.Value {
+    let body=q_string_field(payload,"message")
+    for item in q_rows(q_get(payload,"messages")) {
+        body.push("\n\n");body.push(q_string_field(item,"message"))
+    }
+    let draft=q_get(payload,"draft")
+    if draft is .Object {
+        for key in ["from","to","cc","bcc","subject","body"] {
+            body.push("\n");body.push(key);body.push(": ");body.push(q_string_field(draft,key))
+        }
+    }
+    let req=q_parse("{}")
+    req=q_put(req,"agent",q_s(provider))
+    req=q_put(req,"model",q_s(model))
+    req=q_put(req,"sender",q_s(q_string_field(payload,"account")))
+    req=q_put(req,"subject",q_s(q_string_field(payload,"subject")))
+    req=q_put(req,"body",q_s(body))
+    req=q_put(req,"question",q_get(payload,"prompt"))
+    req=q_put(req,"consent",q_b(true))
+    q_put(req,"history",history)
+}
+fn q_agent_preflight(p:std.json.Value) -> str {
+    let provider=q_string_field(p,"provider")
+    if q_has(p,"provider") && !(q_get(p,"provider") is .Str) {return "agent_invalid_provider"}
+    if !provider.is_empty() && q_agent_provider(p).is_empty() {return "agent_invalid_provider"}
+    let model=q_string_field(p,"model")
+    if (q_has(p,"model") && !(q_get(p,"model") is .Str)) || !q_agent_model_valid(model) {return "agent_invalid_model"}
+    if !q_has(p,"payload") {return "agent_context_required"}
+    let payload=q_get(p,"payload")
+    let validation=q_agent_validate(payload)
+    if !validation.is_empty() {return validation}
+    if !q_string_field(payload,"parent").is_empty() && (!provider.is_empty() || !model.is_empty()) {return "agent_continuation_override"}
+    ""
+}
+fn q_agent_start(root:str,p:std.json.Value) -> RpcResult needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let provider=q_string_field(p,"provider")
+    if q_has(p,"provider") && !(q_get(p,"provider") is .Str) {return RpcResult {error:"agent_invalid_provider"}}
+    if !provider.is_empty() && q_agent_provider(p).is_empty() {return RpcResult {error:"agent_invalid_provider"}}
+    let model=q_string_field(p,"model")
+    if (q_has(p,"model") && !(q_get(p,"model") is .Str)) || !q_agent_model_valid(model) {return RpcResult {error:"agent_invalid_model"}}
+    if !q_has(p,"payload") {return RpcResult {error:"agent_context_required"}}
+    let payload=q_get(p,"payload")
+    let validation=q_agent_validate(payload)
+    if !validation.is_empty() {return RpcResult {error:validation}}
+    let parent=q_string_field(payload,"parent")
+    let conversation=""
+    let history=q_parse("[]")
+    if !parent.is_empty() {
+        if !provider.is_empty() || !model.is_empty() {return RpcResult {error:"agent_continuation_override"}}
+        let prev=q_agent_refresh(root,parent)
+        let old=q_agent_payload(root,parent)
+        if !(prev is .Object) || !(old is .Object) {return RpcResult {error:"agent_job_missing"}}
+        if !q_true_field(prev,"canContinue") {return RpcResult {error:"agent_parent_not_ready"}}
+        provider=q_string_field(prev,"provider")
+        model=q_string_field(prev,"model")
+        conversation=q_string_field(prev,"conversationId")
+        for other in q_agent_list(root) {
+            if q_string_field(other,"conversationId")==conversation && q_agent_active(other) {return RpcResult {error:"agent_conversation_busy"}}
+            if q_string_field(other,"conversationId")==conversation && q_agent_order(other)>q_agent_order(prev) {return RpcResult {error:"agent_parent_not_latest"}}
+        }
+        let mail=q_get(payload,"mailUpdate")
+        if mail is .Object && (!q_equal(q_get(mail,"accountId"),q_get(old,"accountId")) ||
+            !q_equal(q_get(mail,"messageId"),q_get(old,"messageId")) || q_has(old,"messages")) {return RpcResult {error:"agent_continuation_override"}}
+        let draft=q_get(payload,"draftUpdate")
+        if draft is .Object && (!q_equal(q_get(draft,"accountId"),q_get(old,"accountId")) ||
+            !q_equal(q_get(draft,"draftKey"),q_get(old,"draftKey"))) {return RpcResult {error:"agent_continuation_override"}}
+        history=q_agent_transcript(root,parent)
+        let updated=q_delete(old,"parent")
+        if mail is .Object {
+            for k in ["message","threadMessages","threadContext"] {
+                updated=if q_has(mail,k) {q_put(updated,k,q_get(mail,k))} else {q_delete(updated,k)}
+            }
+        }
+        if draft is .Object {
+            updated=q_put(updated,"draft",q_get(draft,"draft"))
+            if q_has(draft,"envelope") {updated=q_put(updated,"envelope",q_get(draft,"envelope"))}
+        }
+        updated=q_put(q_put(updated,"parent",q_s(parent)),"prompt",q_get(payload,"prompt"))
+        payload=updated
+    } else if provider.is_empty() {
+        provider=q_agent_default()
+        if provider.is_empty() {return RpcResult {error:"agent_choose_claude"}}
+    }
+    let .Some(id)=q_agent_new_id() else {return RpcResult {error:"agent_storage_unavailable"}}
+    let dir=q_agent_dir(root,id)
+    let created=try {std.sys.Fs.create_dir_mode(dir,448u32)?;true} catch {_=>false}
+    if !created {return RpcResult {error:"agent_storage_unavailable"}}
+    let now=(std.time.wall_ns()/1000000000).to_u64()
+    let order=std.time.wall_ns().to_u64()
+    let kind=if q_get(payload,"draft") is .Object {"draft"} else if q_true_field(payload,"events") {"events"} else {"message"}
+    let job=q_parse("{}")
+    job=q_put(job,"id",q_s(id.clone()))
+    job=q_put(job,"conversationId",q_s(if conversation.is_empty() {id.clone()} else {conversation}))
+    job=q_put(job,"requestPreview",q_s(q_agent_preview(q_string_field(payload,"prompt"))))
+    job=q_put(job,"kind",q_s(kind))
+    job=q_put(job,"messageIds",q_parse("[]"))
+    let ids=q_rows(q_get(payload,"messages"))
+    let mids:Vec<std.json.Value>=[]
+    for m in ids {mids.push(q_get(m,"messageId"))}
+    let single=q_string_field(payload,"messageId")
+    if !single.is_empty() && !q_contains(mids,q_s(single.clone())) {mids.push(q_s(single))}
+    job=q_put(job,"messageIds",q_array(mids))
+    job=q_put(job,"state",q_s("queued"))
+    for k in ["created","updated"] {job=q_put(job,k,q_n(now))}
+    job=q_put(job,"createdOrder",q_n(order))
+    job=q_put(job,"resultReady",q_b(false))
+    job=q_put(job,"canContinue",q_b(false))
+    job=q_put(job,"provider",q_s(provider.clone()))
+    job=q_put(job,"model",q_s(model.clone()))
+    job=q_put(job,"displayVersion",q_n(2))
+    job=q_put(job,"progress",q_s("Starting..."))
+    for k in ["accountId","subject","messageId","draftKey","draftFingerprint"] {job=q_put(job,k,q_s(q_string_field(payload,k)))}
+    if !parent.is_empty() {job=q_put(job,"parent",q_s(parent))}
+    let request=q_agent_request(payload,provider,model,history)
+    if request.encode().len()>1048576 || !rpc_cache_write(q_agent_path(root,id,"payload.json"),payload.encode()) ||
+       !rpc_cache_write(q_agent_path(root,id,"job.json"),job.encode()) ||
+       !rpc_cache_write(q_agent_path(root,id,"turn-1.request"),request.encode()) {
+        let _=try {std.sys.Fs.remove_tree(dir)?;true} catch {_=>false}
+        return RpcResult {error:"agent_storage_unavailable"}
+    }
+    if !q_agent_worker(q_agent_path(root,id,"turn-1")) {
+        let _=try {std.sys.Fs.remove_tree(dir)?;true} catch {_=>false}
+        return RpcResult {error:"agent_worker_failed"}
+    }
+    RpcResult {result:q_agent_public(job).encode()}
+}

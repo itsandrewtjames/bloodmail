@@ -1,0 +1,209 @@
+namespace mailcli
+
+fn q_agent_active(job:std.json.Value) -> bool {
+    let state=q_string_field(job,"state")
+    state=="queued" || state=="running"
+}
+fn q_agent_order(job:std.json.Value) -> u64 {
+    if q_has(job,"createdOrder") {q_num(q_get(job,"createdOrder"))}
+    else {q_num(q_get(job,"created"))*1000000000}
+}
+fn q_agent_model_valid(s:str) -> bool {
+    if s.is_empty() {return true}
+    if s.len()>200 {return false}
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        let alpha=(c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122)
+        if !alpha && (i==0 || c>127 || !"-._/:#@+".contains(s[i..i+1])) {return false}
+    }
+    true
+}
+fn q_agent_job_valid(job:std.json.Value) -> str {
+    let budget=job.encode().len()
+    if budget>32768 || !(job is .Object) {return "agent_invalid_jobs"}
+    if job is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let k=keys[i].clone()
+            let v=values[i].clone()
+            if k=="id" || k=="accountId" || k=="subject" || k=="messageId" || k=="draftKey" || k=="draftFingerprint" ||
+               k=="conversationId" || k=="requestPreview" || k=="kind" || k=="state" || k=="provider" || k=="resume" ||
+               k=="sessionId" || k=="error" || k=="progress" || k=="question" || k=="summary" {
+                if !(v is .Str) || !safe_arg(q_str(v).replace("\n","").replace("\r","").replace("\t",""),16448) {return "agent_invalid_jobs"}
+            } else if k=="createdOrder" || k=="created" || k=="updated" || k=="pid" || k=="displayVersion" {
+                if v.as_u64().is_none() {return "agent_invalid_jobs"}
+            } else if k=="resultReady" || k=="canContinue" || k=="stopUnconfirmed" {
+                if v.as_bool().is_none() {return "agent_invalid_jobs"}
+            } else if k=="model" {
+                if !(v is .Str) || !q_agent_model_valid(q_str(v)) {return "agent_invalid_model"}
+            } else if k=="events" {
+                if q_str(q_get(job,"kind"))!="events" || !q_agent_events_valid(v) {return "agent_invalid_jobs"}
+            } else if k=="messageIds" {
+                if !(v is .List) || q_rows(v).len()>20 {return "agent_invalid_jobs"}
+                for id in q_rows(v) {if !(id is .Str) || q_str(id).len()>4096 {return "agent_invalid_jobs"}}
+            } else {return "agent_invalid_jobs"}
+        }
+    }
+    ""
+}
+fn q_agent_attention(job:std.json.Value,seen:Vec<std.json.Value>) -> bool {
+    let state=q_string_field(job,"state")
+    q_string_field(job,"kind")!="events" && !q_contains(seen,q_get(job,"id")) &&
+        (q_true_field(job,"resultReady") || state=="done" || state=="failed")
+}
+fn q_agent_prefer(job:std.json.Value,prior:std.json.Value) -> bool {
+    !(prior is .Object) || q_agent_active(job) || (!q_agent_active(prior) && q_agent_order(job)>q_agent_order(prior))
+}
+fn q_agent_ids(job:std.json.Value) -> Vec<std.json.Value> {
+    let ids=q_rows(q_get(job,"messageIds"))
+    let single=q_get(job,"messageId")
+    if !q_str(single).is_empty() && !q_contains(ids,single) {ids.push(single.clone())}
+    ids
+}
+fn q_agent_scope(job:std.json.Value) -> str {
+    if q_string_field(job,"kind")=="draft" {return "draft:${q_string_field(job,"draftKey")}"}
+    let ids=q_agent_ids(job)
+    ids.sort_by(|a,b| std.text.cmp(q_str(a),q_str(b)))
+    q_array(ids).encode()
+}
+fn q_agent_projection(p:std.json.Value) -> RpcResult {
+    let jobs=q_rows(q_get(p,"jobs"))
+    let before=q_rows(q_get(p,"before"))
+    let seen=q_rows(q_get(p,"seenIds"))
+    if !(q_get(p,"jobs") is .List) || jobs.len()>40 || before.len()>40 || seen.len()>4096 {return RpcResult {error:"agent_invalid_jobs"}}
+    for id in seen {if !(id is .Str) || q_str(id).len()>128 {return RpcResult {error:"agent_invalid_jobs"}}}
+    for job in before {
+        let e=q_agent_job_valid(job)
+        if !e.is_empty() {return RpcResult {error:e}}
+    }
+    let budget=0u64
+    for job in jobs {
+        let e=q_agent_job_valid(job)
+        if !e.is_empty() {return RpcResult {error:e}}
+        budget+=job.encode().len()*(2*q_agent_ids(job).len()+6)
+        if budget>8388608 {return RpcResult {error:"agent_projection_too_large"}}
+    }
+    let accounts=q_parse("{}")
+    let looks=q_parse("{}")
+    let active:Vec<std.json.Value>=[]
+    let finished:Vec<std.json.Value>=[]
+    let attention:Vec<std.json.Value>=[]
+    let newly:Vec<std.json.Value>=[]
+    let active_looks=0u64
+    for job in jobs {
+        let account=q_string_field(job,"accountId")
+        let id=q_string_field(job,"id")
+        let is_active=q_agent_active(job)
+        let is_look=q_string_field(job,"kind")=="events"
+        if is_active {active.push(q_s(id.clone()))} else {
+            finished.push(q_s(id.clone()))
+            for old in before {
+                if q_string_field(old,"id")==id && q_agent_active(old) {newly.push(job.clone());break}
+            }
+        }
+        if q_agent_attention(job,seen) {attention.push(q_s(id.clone()))}
+        if account.is_empty() {continue}
+        if is_look {
+            if is_active {active_looks+=1}
+            let message=q_string_field(job,"messageId")
+            let status=q_string_field(job,"state")
+            if message.is_empty() || (!is_active && status!="done") {continue}
+            let map=q_get(looks,account)
+            if q_agent_prefer(job,q_get(map,message)) {looks=q_put(looks,account,q_put(map,message,job.clone()))}
+            continue
+        }
+        for message in q_agent_ids(job) {
+            let mid=q_str(message)
+            if mid.is_empty() {continue}
+            let map=q_get(accounts,account)
+            if q_agent_prefer(job,q_get(map,mid)) {accounts=q_put(accounts,account,q_put(map,mid,job.clone()))}
+        }
+    }
+    let scopes=q_parse("{}")
+    let grouped=q_parse("{}")
+    for job in jobs {
+        let account=q_string_field(job,"accountId")
+        if account.is_empty() || q_string_field(job,"kind")=="events" {continue}
+        let key=q_agent_scope(job)
+        let group=q_get(grouped,account)
+        let list=q_rows(q_get(group,key))
+        list.push(job.clone())
+        grouped=q_put(grouped,account,q_put(group,key,q_array(list)))
+    }
+    if grouped is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let group=values[i].clone()
+            let scope=q_parse("{}")
+            if group is .Object {keys:gkeys,values:gvalues} {
+                for j in 0..gkeys.len() {
+                    let entries=q_rows(gvalues[j])
+                    entries.sort_by(|a,b| q_agent_order(b).cmp(q_agent_order(a)))
+                    let chosen=entries[0].clone()
+                    for job in entries {if q_agent_active(job) {chosen=job.clone();break}}
+                    let history:Vec<std.json.Value>=[]
+                    let seen_conversations=Set.new<str>()
+                    for job in entries {
+                        let c=q_string_field(job,"conversationId")
+                        if seen_conversations.insert(if c.is_empty() {q_string_field(job,"id")} else {c}) {history.push(job.clone())}
+                    }
+                    let v=q_put(q_put(q_put(q_parse("{}"),"job",chosen),"history",q_array(history)),"jobs",q_array(entries))
+                    scope=q_put(scope,gkeys[j].clone(),v)
+                }
+            }
+            scopes=q_put(scopes,keys[i].clone(),scope)
+        }
+    }
+    let owner=q_string_field(p,"accountId")
+    let map=if q_get(accounts,owner) is .Object {q_get(accounts,owner)} else {q_parse("{}")}
+    let attention_map=q_parse("{}")
+    if map is .Object {keys,values} {
+        for i in 0..keys.len() {if q_agent_attention(values[i],seen) {attention_map=q_put(attention_map,keys[i].clone(),q_b(true))}}
+    }
+    let result=q_parse("{}")
+    result=q_put(result,"scopesByAccount",scopes)
+    result=q_put(result,"attentionIds",q_array(attention))
+    result=q_put(result,"byAccount",accounts)
+    result=q_put(result,"byMessage",map)
+    result=q_put(result,"anyActive",q_b(!active.is_empty()))
+    result=q_put(result,"attention",q_b(!attention.is_empty()))
+    result=q_put(result,"attentionByMessage",attention_map)
+    result=q_put(result,"activeIds",q_array(active))
+    result=q_put(result,"finishedIds",q_array(finished))
+    result=q_put(result,"newlyFinished",q_array(newly))
+    result=q_put(result,"eventLooks",looks)
+    result=q_put(result,"activeEventLooks",q_n(active_looks))
+    RpcResult {result:result.encode()}
+}
+
+fn q_agent_events_valid(events:std.json.Value) -> bool {
+    if !(events is .List) || events.len()>10 {return false}
+    for event in q_rows(events) {
+        let .Object {keys,values}=event else {return false}
+        if q_str(q_get(event,"title")).is_empty() || (q_get(event,"startMs").as_i64() ?? 0)<=0 {return false}
+        for i in 0..keys.len() {
+            let k=keys[i].clone()
+            let v=values[i].clone()
+            match k {
+                "startMs" | "endMs" => {if v.as_i64().is_none() {return false}}
+                "allDay" => {if v.as_bool().is_none() {return false}}
+                "confidence" => {
+                    let .Some(c)=v.as_f64() else {return false}
+                    if c<0.0 || c>1.0 {return false}
+                }
+                "title" | "location" | "start" | "end" | "notes" => {
+                    let .Some(s)=v.as_str() else {return false}
+                    let limit:u64=match k {"title"=>200, "location"=>300, "notes"=>2000, _=>40}
+                    let chars=0u64
+                    for j in 0..s.len() {
+                        let b=s.byte(j)
+                        if b<128 || b>=192 {chars+=1}
+                        if b==127 || (b==194 && j+1<s.len() && s.byte(j+1)<160) ||
+                            (b<32 && !(k=="notes" && (b==9 || b==10))) {return false}
+                    }
+                    if chars>limit {return false}
+                }
+                _=>{return false}
+            }
+        }
+    }
+    true
+}

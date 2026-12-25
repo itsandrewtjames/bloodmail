@@ -1,0 +1,106 @@
+namespace bloodmail_provider
+
+fn cr_get(v:std.json.Value,key:str) -> std.json.Value {
+    if v is .Object {keys,values} {
+        for i in 0..keys.len() {if keys[i]==key {return values[i].clone()}}
+    }
+    .Null
+}
+fn cr_str(v:std.json.Value,key:str) -> str {cr_get(v,key).as_str() ?? ""}
+fn cr_in(value:str,choices:str) -> bool {
+    for choice in choices.split("|") {if value==choice {return true}}
+    false
+}
+fn cr_text(s:str,max:u64) -> bool {
+    if s.is_empty() || s.len()>max {return false}
+    for i in 0..s.len() {if s.byte(i)<32 || s.byte(i)==127 {return false}}
+    true
+}
+fn cr_id(s:str) -> bool {cr_text(s,8192) && s!="." && s!=".."}
+fn cr_parse(raw:str) -> std.json.Value {
+    try {std.json.Value.parse(raw)?} catch {_=>.Null}
+}
+fn cr_ok(raw:str) -> u8 needs {std.sys.Stdio} {
+    emit("{\"ok\":true,\"result\":${raw}}")
+}
+fn cr_fail(code:str,stage:str) -> u8 needs {std.sys.Stdio} {
+    emit("{\"ok\":false,\"error\":${std.json.encode(code)},\"stage\":${std.json.encode(stage)}}")
+}
+fn cr_status(status:u64) -> str {
+    if status==412 {"calendar_conflict"} else if status==404 {"calendar_not_found"}
+    else if status==401 || status==403 {"calendar_auth_refused"}
+    else if status>=300 && status<400 {"calendar_redirected"} else {"calendar_request_failed"}
+}
+
+fn cr_ms_sources(token:str,account:str) -> Option<str> needs {std.sys.Env,std.sys.Process} {
+    let .Some(sources)=ms_calendar_catalog(token,account) else {return .None}
+    let rows:Vec<str>=[]
+    for source in sources {
+        let sid=if source.primary {"microsoft:${account}"} else {
+            let hash=std.crypto.sha256(std.bytes.of_str("microsoft\0${account}\0${source.id}"))
+            let digest=""
+            for b in hash {std.text.push_hex_u64(mut digest,b.to_u64(),2)}
+            "microsoft:${account}:${digest}"
+        }
+        rows.push("{\"sourceId\":${std.json.encode(sid)},\"calendarId\":${std.json.encode(source.id)},\"name\":${std.json.encode(source.name)},\"readOnly\":${!source.writable},\"isDefault\":${source.primary}}")
+    }
+    .Some("{\"provider\":\"microsoft\",\"accountId\":${std.json.encode(account)},\"calendars\":[${std.text.join(rows,",")}]}")
+}
+
+fn cr_ms_request(token:str,p:std.json.Value) -> Option<HttpResult> needs {std.sys.Env,std.sys.Process} {
+    let source=cr_get(p,"source")
+    if cr_str(source,"kind")!="microsoft" {return .None}
+    let op=cr_str(p,"operation")
+    if !cr_in(op,"list|create|update|delete") {return .None}
+    let id=cr_str(source,"calendarId")
+    if !id.is_empty() && !cr_id(id) {return .None}
+    let url="https://graph.microsoft.com/v1.0/me"
+    if id.is_empty() {
+        url.push(if op=="list" {"/calendarView"} else {"/events"})
+    } else {
+        url.push("/calendars/${graph_escape(id)}/${if op=="list" {"calendarView"} else {"events"}}")
+    }
+    let method="GET"
+    if op=="list" {
+        let start=cr_str(p,"start");let end=cr_str(p,"end")
+        if !cr_text(start,8192) || !cr_text(end,8192) {return .None}
+        url.push("?startDateTime=${graph_escape(start)}&endDateTime=${graph_escape(end)}&$$top=500&$$orderby=start/dateTime")
+    } else if op=="create" {method="POST"}
+    else {
+        let event=cr_str(p,"eventId")
+        if !cr_id(event) {return .None}
+        url.push("/${graph_escape(event)}")
+        method=if op=="update" {"PATCH"} else {"DELETE"}
+    }
+    let body=cr_str(p,"body")
+    if cr_in(op,"create|update") && !cr_parse(body).is_object() {return .None}
+    let etag=cr_str(p,"ifMatch")
+    if !etag.is_empty() && !safe_token(etag) {return .None}
+    transport_checked(method,url,token,if cr_in(op,"create|update") {body} else {""},
+        "outlook.timezone=\"UTC\"",false,"","","",etag)
+}
+
+fn calendar_rpc_ms(provider:str) -> u8 needs {std.sys.Stdio,std.sys.Env,std.sys.Process} {
+    let bytes=try {std.sys.Stdio.read_all_bytes(16781312)?} catch {_=>return 1}
+    let raw=try {bytes.to_str()?} catch {_=>return 1}
+    let env=cr_parse(raw)
+    let method=cr_str(env,"method")
+    let p=cr_get(env,"params")
+    if !cr_in(method,"calendar.request|calendar.discover") {return cr_fail("calendar_provider_unsupported","validation")}
+    let account=if method=="calendar.discover" {cr_str(p,"accountId")} else {cr_str(cr_get(p,"source"),"accountId")}
+    let auth=if provider=="graph" {graph_auth()} else if provider=="outlook" {outlook_auth()} else {Option<GraphAuth>.None}
+    let .Some(config)=auth else {return cr_fail("auth_account_missing","authentication")}
+    let parts=account.split(":")
+    if parts.len()!=2 || !cr_in(parts[0],"m365|outlook|graph") || ascii_lower(parts[1])!=ascii_lower(config.account) {
+        return cr_fail("auth_account_missing","authentication")
+    }
+    config.calendar_consent=true
+    let .Some(token)=microsoft_refresh(config) else {return cr_fail("calendar_auth_required","authentication")}
+    if method=="calendar.discover" {
+        let .Some(result)=cr_ms_sources(token,account) else {return cr_fail("calendar_request_failed","request")}
+        return cr_ok(result)
+    }
+    let .Some(result)=cr_ms_request(token,p) else {return cr_fail("calendar_network_failed","request")}
+    if result.status<200 || result.status>=300 {return cr_fail(cr_status(result.status),"request")}
+    cr_ok("{\"body\":${std.json.encode(result.body)},\"status\":${result.status}}")
+}

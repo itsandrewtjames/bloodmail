@@ -1,6 +1,6 @@
 namespace mailcli
 
-struct RpcSession {query:QueryState=QueryState {},sequence:u64=0,slots:Vec<RpcUpload>=[]}
+struct RpcSession {reader:McReaderStore=McReaderStore {},serving:bool=false,gmailJobs:Vec<GmailJob>=[],query:QueryState=QueryState {},sequence:u64=0,slots:Vec<RpcUpload>=[]}
 
 @derive(std.Json)
 struct BackendInfo {
@@ -8,7 +8,7 @@ struct BackendInfo {
     methods:Vec<str>, capabilities:BackendCapabilities=BackendCapabilities {}
 }
 @derive(std.Json)
-struct BackendCapabilities {agent:bool=false}
+struct BackendCapabilities {agent:bool=true}
 
 @derive(std.Json)
 struct MailFile {path:str,name:str="",size:u64=0}
@@ -25,8 +25,12 @@ fn storage_methods() -> Vec<str> {
 }
 
 fn rpc_methods() -> Vec<str> {
-    let names:Vec<str>=["contacts.google","contacts.dav","system.info","system.quit","auth.builtinClient","credentials.get","credentials.put","credentials.delete","accounts.list","providers.list","providers.snapshot","providers.resolve","attachment.read","attachment.image","attachment.store","attachment.forget","attachment.storeUpload","message.parse","message.direction","message.composeText","message.prepare","message.render","message.prepareCached","message.summarize","message.summaries","compose.recoveryRead","compose.recoverySave","cache.bodyPutUpload","upload.begin","upload.append","upload.discard","request.upload","message.parseUpload","mail.list","mail.read","mail.act","mail.send"]
+    let names:Vec<str>=["reader.open","reader.render","reader.cancel","contacts.google","contacts.dav","system.info","system.quit","auth.builtinClient","credentials.get","credentials.put","credentials.delete","accounts.read","accounts.save","account.identities","account.conversation","accounts.list","providers.list","providers.snapshot","providers.resolve","attachment.read","attachment.image","attachment.store","attachment.forget","attachment.storeUpload","message.parse","message.direction","message.compose","message.signatureImport","message.signatureInline","message.composeText","message.prepare","message.render","message.prepareCached","message.summarize","message.summaries","compose.recoveryRead","compose.recoverySave","cache.bodyPutUpload","upload.begin","upload.append","upload.discard","request.upload","message.parseUpload","mail.list","mail.read","mail.act","mail.send"]
     for name in storage_methods() {names.push(name.clone())}
+    for name in outbox_methods() {names.push(name.clone())}
+    for name in gmail_methods() {names.push(name.clone())}
+    for name in rpc_calendar_methods() {names.push(name.clone())}
+    for name in rpc_agent_methods() {names.push(name.clone())}
     for name in rpc_query_methods() {names.push(name.clone())}
     move names
 }
@@ -43,7 +47,7 @@ fn rpc_task(method:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sy
     if method=="accounts.list" {args.push("accounts");args.push("list")}
     else if method=="mail.list" {
         for a in ["list","--mailbox",p.mailbox.clone(),"--limit","${p.limit}","--query",p.query.clone(),"--page-token",p.pageToken.clone()] {args.push(a.clone())}
-    } else if method=="mail.read" {
+    } else if method=="mail.read" || method=="reader.readRaw" {
         if p.id.is_empty() || p.id.starts_with("-") {return cli_error(true,"invalid_params")}
         args.push("read");args.push(p.id.clone())
     } else if method=="mail.act" {
@@ -66,6 +70,7 @@ fn rpc_task(method:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sy
     } else {return cli_error(true,"unknown_method")}
     if p.execute {args.push("--execute")}
     let .Some(options)=parse(args) else {return cli_error(true,"invalid_params")}
+    if method=="reader.readRaw" {options.readerRaw=true}
     if method=="mail.send" {options.rpcBody=.Some(p.body.clone())}
     run(mut options)
 }
@@ -76,8 +81,21 @@ fn rpc_dispatch(mut session:RpcSession,method:str,params:str) -> RpcResult needs
     if storage_methods().contains(method) {return rpc_cache(method,params)}
     if method=="compose.recoveryRead" || method=="compose.recoverySave" {return rpc_recovery(method,params)}
     if method=="message.render" || method=="message.prepareCached" || method=="message.prepare" || method=="message.summarize" || method=="message.summaries" {return rpc_content(method,params)}
+    if method=="message.compose" || method=="message.signatureImport" || method=="message.signatureInline" {return rpc_message_mime(method,params)}
     if method=="message.direction" {return rpc_direction(params)}
     if method=="message.composeText" {return rpc_compose_text(params)}
+    if method=="reader.open" || method=="reader.render" || method=="reader.cancel" {return rpc_reader(mut session.reader,method,params)}
+    if method=="accounts.read" || method=="accounts.save" {return rpc_accounts(method,params)}
+    if method=="accounts.list" && rpc_params_valid(method,params) {
+        let stored=rpc_accounts(method,params)
+        if stored.error!="registry_absent" {return move stored}
+    }
+    if method=="account.identities" {return rpc_identities(params)}
+    if method=="account.conversation" {return rpc_conversation(params)}
+    if outbox_methods().contains(method) {return ob_locked(method,q_parse(params),"",RpcResult {})}
+    if gmail_methods().contains(method) {return gmail_rpc(mut session,method,params)}
+    if rpc_calendar_methods().contains(method) {return rpc_calendar(method,params)}
+    if rpc_agent_methods().contains(method) {return rpc_agent(method,params)}
     if rpc_query_methods().contains(method) {return rpc_query(mut session.query,method,params)}
     if !rpc_methods().contains(method) {return RpcResult {error:"unknown_method"}}
     if method.starts_with("credentials.") {return credentials_rpc(method,params)}
@@ -160,7 +178,7 @@ fn rpc_params_valid(method:str,params:str) -> bool {
     let .Object {keys,values}=value else {return false}
     let fields:Vec<str>=match method {
         "mail.list" => ["account","mailbox","query","limit","pageToken"]
-        "mail.read" => ["account","id"]
+        "mail.read" | "reader.readRaw" => ["account","id"]
         "mail.act" => ["account","operation","ids","execute"]
         "mail.send" => ["account","to","cc","bcc","from","subject","body","attachments","execute"]
         "attachment.storeUpload" => ["upload","filename","open"]

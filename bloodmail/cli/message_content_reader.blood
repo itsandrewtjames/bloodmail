@@ -1,0 +1,251 @@
+namespace mailcli
+
+// Reader snapshots live only for this RPC session. A key is always bound to
+// its account and message; re-rendering never accepts source HTML from a caller.
+struct McReaderEntry {
+    account:str="",id:str="",key:str="",base:str="",source:str="",inline:str="{}",bytes:u64=0
+}
+struct McReaderCancelled {account:str="",request:str="",at:i64=0}
+struct McReaderStore {
+    entries:Vec<McReaderEntry> = [],cancelled:Vec<McReaderCancelled> = [],sequence:u64=0,bytes:u64=0
+}
+const MC_READER_MAX:u64 = 67108864
+
+fn mc_reader_field(p:std.json.Value,key:str) -> Option<str> {
+    mc_reader_nonempty(mc_text(p,key))
+}
+fn mc_reader_nonempty(raw:str) -> Option<str> {
+    if !rpc_cache_identity(raw) {.None} else {.Some(raw.clone())}
+}
+fn mc_reader_now() -> i64 needs {std.sys.Clock} {std.sys.Clock.wall().ns/1000000}
+
+fn mc_reader_prune(mut store:McReaderStore,now:i64) {
+    let keep:Vec<McReaderCancelled> = []
+    for row in store.cancelled {
+        if now>=row.at && now-row.at<60000 {keep.push(row.clone())}
+    }
+    store.cancelled=move keep
+}
+fn mc_reader_cancel(mut store:McReaderStore,p:std.json.Value) -> RpcResult needs {std.sys.Clock} {
+    let .Some(account)=mc_reader_field(p,"accountId") else {return RpcResult {error:"invalid_params"}}
+    let .Some(request)=mc_reader_field(p,"requestId") else {return RpcResult {error:"invalid_params"}}
+    let now=mc_reader_now()
+    mc_reader_prune(mut store,now)
+    for row in store.cancelled {
+        if row.account==std.text.lower(account.clone()) && row.request==request {return RpcResult {result:"{\"cancelled\":true}"}}
+    }
+    if store.cancelled.len()>=256 {let _=try {store.cancelled.remove(0)?;true} catch {_=>false}}
+    store.cancelled.push(McReaderCancelled {account:std.text.lower(account),request,at:now})
+    RpcResult {result:"{\"cancelled\":true}"}
+}
+
+fn mc_reader_calendars(part:std.json.Value,depth:u64,mut budget:u64) -> Option<str> {
+    if depth>32 || budget==0 {return .None}
+    budget-=1
+    let out:Vec<str> = []
+    if std.text.ascii_lower_str(mc_text(part,"mimeType").split(";")[0].trim().clone())=="text/calendar" {
+        let fields:Vec<str> = []
+        for key in ["partId","mimeType","filename","headers","body"] {
+            if mc_has(part,key) {fields.push("${std.json.encode(key.clone())}:${mc_field(part,key).encode()}")}
+        }
+        out.push("{${std.text.join(fields,",")}}")
+    } else {
+        let children=mc_field(part,"parts")
+        if children is .List {items} {
+            for i in 0..items.len() {
+                let .Some(child)=mc_reader_calendars(items[i].clone(),depth+1,mut budget) else {return .None}
+                if child!="[]" {
+                    let inner=child[1..child.len()-1].clone()
+                    if !inner.is_empty() {out.push(inner)}
+                }
+            }
+        }
+    }
+    .Some("[${std.text.join(out,",")}]")
+}
+
+fn mc_reader_inline(part:std.json.Value,depth:u64,mut budget:u64,mut total:u64,mut out:Vec<str>) {
+    if depth>32 || budget==0 || total>=8388608 {return}
+    budget-=1
+    let mime=std.text.ascii_lower_str(mc_text(part,"mimeType"))
+    let cid=mc_cid(mc_header(part,"Content-ID"))
+    let disp=std.text.ascii_lower_str(mc_header(part,"Content-Disposition").split(";")[0].trim().clone())
+    if mime.starts_with("image/") && !cid.is_empty() && disp!="attachment" {
+        let data=mc_text(mc_field(part,"body"),"data")
+        if !data.is_empty() && data.len()<=8388608-total {
+            let bytes=mc_b64(data)
+            let kind=mc_raster(bytes.view_of())
+            if !kind.is_empty() {
+                let uri="data:${kind};base64,${std.enc.base64_str(bytes.view_of(),.Standard)}"
+                if uri.len()<=8388608-total {
+                    total+=uri.len()
+                    out.push("${std.json.encode(cid)}:${std.json.encode(uri)}")
+                }
+            }
+        }
+    }
+    let children=mc_field(part,"parts")
+    if children is .List {items} {
+        for i in 0..items.len() {mc_reader_inline(items[i].clone(),depth+1,mut budget,mut total,mut out)}
+    }
+}
+
+fn mc_reader_registered(account:str) -> bool needs {std.sys.Process} {
+    let list=rpc_child("accounts.list",std.bytes.of_str("{}"))
+    if !list.error.is_empty() {return false}
+    let root=rpc_parse(list.result) ?? .Null
+    let accounts=mc_field(root,"accounts")
+    if accounts is .List {items} {
+        for i in 0..items.len() {
+            if std.text.lower(mc_text(items[i].clone(),"id"))==std.text.lower(account.clone()) {return true}
+        }
+    }
+    false
+}
+
+fn mc_reader_store(mut store:McReaderStore,account:str,id:str,base:str,source:str,inline:str) -> Option<str> {
+    let size=base.len()+source.len()+inline.len()
+    if size>MC_READER_MAX {return .None}
+    let count=0u64
+    for row in store.entries {if row.account==account {count+=1}}
+    while store.bytes+size>MC_READER_MAX || store.entries.len()>=64 || count>=12 {
+        let at=0u64
+        for i in 0..store.entries.len() {if store.entries[i].account==account {at=i;break}}
+        let old=try {store.entries.remove(at)?} catch {_=>return .None}
+        store.bytes-=old.bytes
+        if old.account==account {count-=1}
+    }
+    store.sequence+=1
+    let key="${store.sequence}"
+    store.entries.push(McReaderEntry {account:account.clone(),id:id.clone(),key:key.clone(),base:base.clone(),source:source.clone(),inline:inline.clone(),bytes:size})
+    store.bytes+=size
+    .Some(key)
+}
+
+fn mc_reader_render(entry:McReaderEntry,options:std.json.Value) -> RpcResult {
+    let opts=rpc_cache_set(options,"withReader","true")
+    let base=rpc_parse(entry.base) ?? .Null
+    let html_body=mc_text(mc_field(mc_field(base,"nativeContent"),"body"),"source")=="html"
+    let opts=rpc_cache_set(rpc_parse(opts) ?? .Null,"withPlainText",if html_body {"true"} else {"false"})
+    let revision=rpc_cache_hash("${entry.source}\n${entry.inline}\n${opts}")
+    let opts=rpc_cache_set(rpc_parse(opts) ?? .Null,"inlineImageData",entry.inline)
+    let args=rpc_parse("{\"html\":${std.json.encode(entry.source)},\"options\":${opts}}") ?? .Null
+    let rendered=mc_render(args)
+    if !rendered.error.is_empty() {return rendered}
+    let value=rpc_parse(rendered.result) ?? .Null
+    let value=rpc_parse(mc_without(value,"html")) ?? .Null
+    let reader=mc_field(value,"reader")
+    let value=if reader.is_object() {
+        rpc_cache_set(value,"reader",mc_without(reader,"html"))
+    } else {value.encode()}
+    let native=rpc_cache_set(rpc_parse(value) ?? .Null,"revision",std.json.encode(revision))
+    let content=mc_field(base,"nativeContent")
+    let plain=mc_field(rpc_parse(native) ?? .Null,"plainText")
+    let base=if html_body && plain.is_object() {
+        let body="{\"text\":${std.json.encode(mc_text(plain,"text"))},\"source\":\"html\",\"bodyDirection\":${std.json.encode(mc_text(plain,"bodyDirection"))}}"
+        let content=rpc_cache_set(content,"body",body)
+        rpc_parse(rpc_cache_set(base,"nativeContent",content)) ?? .Null
+    } else {base}
+    let base=rpc_cache_set(base,"readerKey",std.json.encode(entry.key))
+    RpcResult {result:rpc_cache_set(rpc_parse(base) ?? .Null,"nativeRender",native)}
+}
+
+fn mc_reader_base(resource:std.json.Value,now:i64) -> RpcResult needs {std.sys.Clock} {
+    let prepared=mc_prepare(resource,now)
+    if !prepared.error.is_empty() {return prepared}
+    let content=rpc_parse(prepared.result) ?? .Null
+    let summary=mc_field(content,"summary")
+    let source=mc_text(content,"html")
+    let payload=mc_field(resource,"payload")
+    let budget=4096u64
+    let .Some(calendars)=mc_reader_calendars(payload,0,mut budget) else {return RpcResult {error:"too_many_mime_parts"}}
+    let payload="{\"mimeType\":\"multipart/mixed\",\"headers\":${mc_field(payload,"headers").encode()},\"parts\":${calendars}}"
+    let base="{\"id\":${mc_field(resource,"id").encode()},\"threadId\":${mc_field(resource,"threadId").encode()},\"labelIds\":${mc_field(resource,"labelIds").encode()},\"hasHtml\":${!source.is_empty()},\"payload\":${payload},\"nativeSummary\":${summary.encode()},\"nativeContent\":${mc_without(content,"html")}}"
+    RpcResult {result:"{\"base\":${base},\"source\":${std.json.encode(source)}}"}
+}
+
+fn mc_reader_live_base(value:std.json.Value,id:str) -> RpcResult {
+    let message=mc_field(value,"message")
+    if mc_text(message,"id")!=id {return RpcResult {error:"reader_message_mismatch"}}
+    let content=mc_field(message,"nativeContent")
+    if !content.is_object() {return RpcResult {error:"reader_message_missing"}}
+    let source=mc_text(value,"html")
+    let summary=mc_field(message,"summary")
+    let content=rpc_cache_set(rpc_parse(mc_without(content,"html")) ?? .Null,"summary",summary.encode())
+    let base=rpc_cache_set(message,"nativeContent",content)
+    let base=rpc_cache_set(rpc_parse(base) ?? .Null,"nativeSummary",summary.encode())
+    let base=rpc_cache_set(rpc_parse(base) ?? .Null,"hasHtml",if source.is_empty() {"false"} else {"true"})
+    RpcResult {result:"{\"base\":${base},\"source\":${std.json.encode(source)}}"}
+}
+
+fn rpc_reader(mut store:McReaderStore,method:str,params:str) -> RpcResult needs {
+    std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Process
+} {
+    let .Some(p)=rpc_parse(params) else {return RpcResult {error:"invalid_params"}}
+    if !p.is_object() {return RpcResult {error:"invalid_params"}}
+    let .Some(account)=mc_reader_field(p,"accountId") else {return RpcResult {error:"invalid_params"}}
+    account=std.text.lower(account)
+    let now=mc_reader_now()
+    mc_reader_prune(mut store,now)
+    if method=="reader.cancel" {return mc_reader_cancel(mut store,p)}
+    if method!="reader.open" && method!="reader.render" {return RpcResult {error:"unknown_method"}}
+    let .Some(id)=mc_reader_field(p,"id") else {return RpcResult {error:"invalid_params"}}
+    if !mc_field(p,"now").as_i64().is_some() {return RpcResult {error:"invalid_params"}}
+    let options=mc_field(p,"options")
+    if !options.is_object() {return RpcResult {error:"invalid_params"}}
+    if method=="reader.render" {
+        let .Some(key)=mc_reader_field(p,"readerKey") else {return RpcResult {error:"invalid_params"}}
+        if !mc_reader_registered(account) {return RpcResult {error:"reader_account_unknown"}}
+        let at=0u64
+        let found=false
+        for i in 0..store.entries.len() {
+            if store.entries[i].account==account && store.entries[i].id==id && store.entries[i].key==key {at=i;found=true;break}
+        }
+        if !found {return RpcResult {error:"reader_source_expired"}}
+        let entry=try {store.entries.remove(at)?} catch {_=>return RpcResult {error:"reader_source_expired"}}
+        let result=mc_reader_render(entry.clone(),options)
+        store.entries.push(entry)
+        return result
+    }
+    let .Some(request)=mc_reader_field(p,"requestId") else {return RpcResult {error:"invalid_params"}}
+    let .Some(cache_only)=mc_field(p,"cacheOnly").as_bool() else {return RpcResult {error:"invalid_params"}}
+    for row in store.cancelled {
+        if row.account==account && row.request==request {return RpcResult {error:"reader_cancelled"}}
+    }
+    if !mc_reader_registered(account) {return RpcResult {error:"reader_account_unknown"}}
+    let identity="{\"accountId\":${std.json.encode(account)},\"id\":${std.json.encode(id)}}"
+    let base=""
+    let source=""
+    let inline="{}"
+    if cache_only {
+        let cached=rpc_cache("cache.resourceRead",identity)
+        if !cached.error.is_empty() {return cached}
+        let resource=rpc_parse(cached.result) ?? .Null
+        if resource.is_null() {return RpcResult {result:"null"}}
+        if resource.encode().len()>MC_READER_MAX {return RpcResult {error:"reader_resource_too_large"}}
+        let prepared=mc_reader_base(resource.clone(),mc_field(p,"now").as_i64() ?? 0i64)
+        if !prepared.error.is_empty() {return prepared}
+        let prepared=rpc_parse(prepared.result) ?? .Null
+        base=mc_field(prepared,"base").encode()
+        source=mc_text(prepared,"source")
+        let pictures:Vec<str> = []
+        let budget=4096u64
+        let total=0u64
+        mc_reader_inline(mc_field(resource,"payload"),0,mut budget,mut total,mut pictures)
+        inline="{${std.text.join(pictures,",")}}"
+    } else {
+        // The normal mail.read worker owns provider access and account selection.
+        let live=rpc_child("reader.readRaw",std.bytes.of_str("{\"account\":${std.json.encode(account)},\"id\":${std.json.encode(id)}}"))
+        if !live.error.is_empty() {return live}
+        let value=rpc_parse(live.result) ?? .Null
+        if std.text.lower(mc_text(value,"accountId"))!=account {return RpcResult {error:"reader_message_mismatch"}}
+        let prepared=mc_reader_live_base(value,id)
+        if !prepared.error.is_empty() {return prepared}
+        let prepared=rpc_parse(prepared.result) ?? .Null
+        base=mc_field(prepared,"base").encode()
+        source=mc_text(prepared,"source")
+    }
+    let .Some(key)=mc_reader_store(mut store,account,id,base,source,inline) else {return RpcResult {error:"reader_resource_too_large"}}
+    let entry=store.entries[store.entries.len()-1].clone()
+    mc_reader_render(entry,options)
+}
