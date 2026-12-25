@@ -60,6 +60,7 @@ case ${DATA:-demo} in
         export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_DIR"
         cp tests/demo.json "$tmp/mail.json" ;;
+    boundaries) jq '.messages=[range(0;6) as $i | .messages[0] | .id=($i|tostring) | .thread=.id | .unread=true]' tests/demo.json >"$tmp/mail.json" ;;
     many) jq ' .messages=[range(0;80) as $i | .messages[0] | .id=($i|tostring) | .thread=.id | .subject=("Conversation "+.id)]' tests/demo.json >"$tmp/mail.json" ;;
     interrupted)
         export BLOODMAIL_ROOT="$tmp/never-send" BLOODMAIL_DIR="$tmp/data/bloodmail"
@@ -1238,7 +1239,7 @@ PY
             done
             jq -e '[.messages[]|select(.id=="r2")|.account]|unique|length==2' "$tmp/mail.json" ;;
         search-pages)
-            wtype -s 280 -k slash -s 350 -d 100 forest -s 350 -M ctrl -k Return -m ctrl -s 2200
+            wtype -s 280 -k slash -s 350 -d 100 forest -s 350 -k Return -s 2200
             if [[ ! -e $HOME/first-page ]]; then grim "$1"; exit 1; fi
             jq -e 'any(.messages[]; .id=="r1")' "$tmp/mail.json"
             wtype -s 250 -M ctrl -k Return -m ctrl -s 2100
@@ -1267,6 +1268,9 @@ PY
             cmp "$tmp/selected" "$tmp/expected"
             wtype -s 300 -k Escape -s 500 -k Return -s 1000 ;;
         wrap) wtype -s 180 -k c -s 220 -d 35 "mail@example.test" -k Tab -s 120 "News" -k Tab -s 160 -d 32 "The first sentence has a few words to wrap onto a second line. This second sentence is still part of the original paragraph." -s 250 ;;
+        subject-home) wtype -s 550 -k c -s 600 -d 100 "mail@example.test" -k Tab -s 480 "night" -s 480 -k Home -s 480 "friday " -s 480 ;;
+        replace-end) wtype -s 300 -k End -s 300 -M shift -s 100 -k Left -s 100 -k Left -s 100 -k Left -s 100 -k Left -s 100 -k Left -s 100 -m shift -s 480 -d 75 "meeting" -s 500 ;;
+        first-last) wtype -s 420 -M alt -k Down -m alt -s 600 -M alt -k Up -m alt -s 500 ;;
         paragraphs) wtype -s 180 -k c -s 220 -d 55 "mail@example.test" -k Tab -s 120 "News" -k Tab -s 160 "First" -k Return -s 230 "Second" -s 200 ;;
         save) wtype -s 150 -M ctrl -k s -m ctrl -s 300 ;;
         save-failure)

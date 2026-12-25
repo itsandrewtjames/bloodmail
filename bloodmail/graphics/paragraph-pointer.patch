@@ -1,12 +1,23 @@
 --- view.blood
 +++ view.blood
-@@ -1645,4 +1645,5 @@
+@@ -1645,4 +1645,6 @@
      paragraph_len: u32 = 0
      paragraph_offset: u64 = 0
 +    body_offset: u64 = 0
++    compose_header: bool = false
      paragraph_selection: ui.FieldSelection = ui.FieldSelection {}
  }
-@@ -2218,4 +2219,5 @@
+@@ -2171,3 +2173,4 @@
+-    let node = if text.len == 0 && !read_only {
++    // Compose headers already have a persistent visible label. Retain their accessible name.
++    let node = if text.len == 0 && !read_only && !key.starts_with("field-") {
+         put_id_styled(mut v, id, .Button, w, h, 0.0, .None, label, font, style_slot)
+     } else {
+@@ -2215,2 +2218,3 @@
+     let paragraph = f.ended_preedit && (key.starts_with("line-") || key.starts_with("wrap-"))
++    if key.starts_with("field-") { v.fields[v.fields.len()-1].compose_header = true }
+     if paragraph {
+@@ -2218,4 +2222,5 @@
          v.fields[index].paragraph = true
          v.fields[index].paragraph_offset = f.clause.anchor
 +        v.fields[index].body_offset = f.clause.caret
@@ -41,7 +52,7 @@
 +        }
 +        // Preview only the rows between the two glyph hits. No draft changes
 +        // or focus moves are emitted while the button is held.
-+        if f.paragraph && eph.paragraph_preview is .Some((a,b,first,last)) {
++        if (f.paragraph || f.compose_header) && eph.paragraph_preview is .Some((a,b,first,last)) {
 +            if (first<=f.node && f.node<=last) || (last<=f.node && f.node<=first) {
 +                let start=f.body_offset
 +                let end=start+value_len.to_u64()
@@ -50,7 +61,7 @@
 +            }
          }
          let sel_lo = clamp_field_offset(bytes, text_at, value_len, (if anchor < head { anchor } else { head }).to_u64())
-@@ -1033,2 +1043,38 @@
+@@ -1033,2 +1043,43 @@
      if w.eph.caret_to(value.field, sel.head) { .Paint } else { .Idle }
  }
 +
@@ -60,7 +71,8 @@
 +    if w.eph.focus != origin || w.eph.preedit.is_some() {return .None}
 +    let .Some(first)=current_field(w,origin) else {return .None}
 +    let .Some(last)=current_field(w,target) else {return .None}
-+    if !first.paragraph || !last.paragraph || first.read_only || last.read_only {return .None}
++    let header=origin==target && first.compose_header
++    if (!header && (!first.paragraph || !last.paragraph)) || first.read_only || last.read_only {return .None}
 +    let .Some(start)=w.pointer_field_route(origin) else {return .None}
 +    let route=if w.routing.pointer_frozen {ui.authority.field_route(w.routing.pointer_routes,up)?} else {ui.authority.field_route(w.latch.routes(),up)?}
 +    if start.text_rev!=first.text_rev || route.text_rev!=last.text_rev {return .None}
@@ -87,6 +99,10 @@
 +
 +fn paragraph_release<Msg>(mut w: ui.Scene<Msg>, origin: ui.Id, target: ui.Id, up: ui.authority.Pick, x: f32) -> Option<PendingField> {
 +    let .Some((anchor,caret,_,_))=paragraph_span(w,origin,target,up,x) else {return .None}
++    let .Some(binding)=current_field(w,origin) else {return .None}
++    if binding.compose_header {
++        return .Some(field_change_at(w,origin,ui.FieldOperation.Select,"",ui.FieldSelection {anchor,caret},binding.text_rev))
++    }
 +    field_change(mut w,origin,ui.FieldOperation.Select,"paragraph-hit:${anchor}:${caret}")
 +}
 --- step.blood

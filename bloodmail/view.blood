@@ -277,7 +277,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.searching || !s.query.value.is_empty() {v.key(.Enter,ui.Mods {cmd:true},.OnlineSearch)}
     if s.searching {
         v.key(.Char {ch:44},ui.Mods {cmd:true},.Act("Preferences"))
-        v.key(.Enter,plain,.Pick(s.selected))
+        v.key(.Enter,plain,.SubmitSearch)
         return
     }
     let viewport=mail_viewport(s,v.height())
@@ -326,8 +326,8 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     }
     v.key(.Home,plain,.Step(-1000000,viewport))
     v.key(.End,plain,.Step(1000000,viewport))
-    v.key(.Up,ui.Mods {opt:true},.Step(-1000000,viewport))
-    v.key(.Down,ui.Mods {opt:true},.Step(1000000,viewport))
+    v.key(.Up,ui.Mods {opt:true},.OpenBoundary(false,viewport))
+    v.key(.Down,ui.Mods {opt:true},.OpenBoundary(true,viewport))
     v.key(.Char {ch:120},plain,.Mark(false))
     if s.reading && s.selected<s.rows.len() {
         v.key(.Char {ch:97},ui.Mods {cmd:true},.ReaderSelection(.Open(reader_index(s))))
@@ -691,10 +691,8 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         let header=compose_header_box(s,mut v,1)
                         v.row("header-1",header) {mut v =>
                             compose_header_label(s,mut v,1,"Subject")
-                            v.text_field("field-1","",s.fields[1],ui.FieldSpec {style:entry},{move change => Msg.Edit(1,move change)})
-                            v.describe(0u8,"Subject")
+                            v.text_field("field-1","Subject",s.fields[1],ui.FieldSpec {style:entry},{move change => Msg.Edit(1,move change)})
                             v.on_input({move ev => match move ev.kind {
-                                .Text {text} => if ev.mods.opt || ev.mods.cmd || ev.mods.ctrl {.Pass} else {.Send(Msg.SubjectText(move text,ev.time_ns))}
                                 .Focus => .Send(Msg.ComposeFocus(1))
                                 _ => .Pass
                             }})

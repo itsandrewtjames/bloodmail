@@ -7,7 +7,8 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 | Key | Action |
 | --- | --- |
 | `J` / `K`, `Down` / `Up` | Move between conversations |
-| `Alt+Up` / `Alt+Down`, `Home` / `End` | First or last loaded row |
+| `Alt+Up` / `Alt+Down` | Open the first or last loaded message |
+| `Home` / `End` | Select the first or last loaded row |
 | `Enter`, `O`, `Right`, `Ctrl+O`, `Ctrl+Down` | Open the selected message |
 | `U`, `Left`, `Ctrl+Up` in the reader | Return to the list |
 | `Alt+D` in a Gmail conversation | Continue editing the first saved thread draft |
@@ -25,7 +26,7 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 | `Ctrl+S`, `Ctrl+O` in Message pictures | Save or open a PNG of the loaded picture |
 | `Alt+U`, `Shift+B` | Review unsubscribe options, open the current Gmail search in the browser |
 | `R`, `A`, `F`, `C`, `Alt+G` | Reply, reply all, forward, compose, ask assistant |
-| `/`, `Ctrl+Enter` | Search cached mail, submit a server search |
+| `/`, `Enter`, `Ctrl+Enter` | Filter cached mail, submit a connected search, load more results or retry |
 | `Ctrl+1` through `Ctrl+9` | Open the corresponding mailbox slot |
 | `Alt+1` through `Alt+0`, `Ctrl+Alt+0` | Switch to a numbered account or all accounts |
 | `Alt+A` | Search and switch accounts |

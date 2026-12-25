@@ -6,7 +6,7 @@ struct RecipientEditors {
 }
 
 enum RecipientMsg {
-    Text(u64,str,u64), Edit(u64,ui.FieldChange), Commit(u64), Remove(u64,u64),
+    Edit(u64,ui.FieldChange), Commit(u64), Remove(u64,u64),
     Backspace(u64), Focus(u64,i64), Choose(u64,u64), Step(u64,i64), Dismiss(u64), Traverse(u64,bool)
 }
 
@@ -73,11 +73,6 @@ fn recipient_chips_focus(mut cmds: ui.Cmds<Msg>, field: u64, index: i64) {
 fn recipient_chips_handle(mut s: State, move action: RecipientMsg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     recipient_chips_ensure(mut s)
     match move action {
-        .Text(field,text,ns) => {
-            let .Some(slot)=recipient_slot(field) else {return move cmds}
-            let change=ui.FieldChange {operation:.Type,selection:s.recipient_editors.inputs[slot].selection,text,time_ns:ns}
-            return recipient_chips_handle(mut s,.Edit(field,change),move cmds)
-        }
         .Edit(field,change) => {
             let .Some(slot)=recipient_slot(field) else {return move cmds}
             if field>=s.fields.len() {return move cmds}
@@ -228,10 +223,8 @@ fn recipient_chips_view(s: State, mut v: ui.View<Msg>, field: u64, style: ui.Sty
     let header=compose_header_box(s,mut v,field)
     v.row("header-${field}",header) {mut v =>
         compose_header_label(s,mut v,field,title)
-        v.text_field("field-${field}","",input,ui.FieldSpec {style},{move change => Msg.Recipient(.Edit(field,move change))})
-        v.describe(0u8,title)
+        v.text_field("field-${field}",title,input,ui.FieldSpec {style},{move change => Msg.Recipient(.Edit(field,move change))})
         v.on_input({move ev => match move ev.kind {
-            .Text {text} => if ev.mods.opt || ev.mods.cmd || ev.mods.ctrl {.Pass} else {.Send(Msg.Recipient(.Text(field,move text,ev.time_ns)))}
             .Focus => .Send(Msg.ComposeFocus(field))
             _ => .Pass
         }})

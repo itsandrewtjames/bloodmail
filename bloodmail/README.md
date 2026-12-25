@@ -75,7 +75,7 @@ Select a Gmail account and press Shift+F5 to refresh its labels. Use the plus or
 
 Cached search accepts quoted phrases, exclusions and OR. Try `from:alex has:attachment -subject:"old copy"` or `on:2026-12-23`. Attachment matches depend on cached provider metadata. Refresh older mail before relying on that filter.
 
-Press / and type to filter cached mail. Ctrl+Enter searches the selected account on its server. In All accounts, Search all sends the query to each connected provider. Use Ctrl+Enter again to load the next page or retry a failed mailbox. Successful results stay visible while another account retries. The default page size is 50. Choose 10–500 in Preferences. Large pages use several smaller requests. Server search operators vary by provider.
+Press / and type to filter cached mail. Enter searches the selected account on its server. In All accounts, Enter sends the query to each connected provider. When offline, Enter opens the selected cached result. Use Ctrl+Enter again to load the next page or retry a failed mailbox. Successful results stay visible while another account retries. The default page size is 50. Choose 10–500 in Preferences. Large pages use several smaller requests. Server search operators vary by provider.
 
 BloodMail remembers the last selected account. Automatic refresh starts off. When enabled it defaults to two minutes, with checks staggered across accounts at least 15 seconds apart. While the app is open, automatic refresh checks up to 50 unread inbox messages per account for notifications before the full refresh. The first check establishes a baseline. A failed refresh may leave a notified message unavailable in the reader.
 

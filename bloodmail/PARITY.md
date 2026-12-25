@@ -17,6 +17,8 @@ Reference revision `bb6168b` of [Omamail](../README.md), with its [keyboard guid
 
 ## Linux validation notes
 
+- Linux ARM64 checkpoint `ee0d306` passed 298 app tests and the sharded desktop and provider suites. The public image test needed a rerun after the loader started returning intrinsic sizes for scaled images. The subsequent keyboard run checked returning from Settings, moving the caret by mouse, and inserting before an existing subject. A separate test inserts text with Home and replaces the last word with Shift+Left. The search run fetched uncached mail with Enter, continued with Ctrl+Enter, and tested offline selection and retries.
+
 - The [CLI audit](cli/PARITY.md) tracks the backend separately from user workflows. The isolated server matched all 207 method names and passed the 97 reference examples. Tests also checked cancellation of a running provider, idle account and outbox updates, and separation of local address-book imports from cached correspondents.
 
 - The final invitation and selection pass on Linux ARM64 ran 297 native app tests, four touch tests and two IME tests. The staged IMAP build passed 45 native tests, with five additional synthetic RSVP tests. The multiprovider suite passed 24 tests and the JMAP identity fixture passed seven. Forwarded review now shows the sending address and organizer before the ordinary response choices. The desktop fixture verifies that continuing alone does not send a response, and that explicit confirmation queues only one reply. A mock worker now publishes its receipt atomically and the harness waits for it to be consumed. The package smoke test passed on the rebuilt binary.
