@@ -65,10 +65,10 @@ def write_new(path, data):
         stream.write(data)
 
 
-def thumbnail(raw, width, height):
+def thumbnail(raw, width, height, edge=EDGE):
     if not (0 < width <= 1024 and 0 < height <= 1024 and len(raw) == width * height * 4):
         raise ValueError("Invalid image")
-    scale = max(1, width / EDGE, height / EDGE)
+    scale = max(1, width / edge, height / edge)
     w, h = max(1, round(width / scale)), max(1, round(height / scale))
     out = bytearray()
     for y in range(h):
@@ -124,7 +124,7 @@ def prepare(base, identity):
                 try:
                     run([mail_parts, "attachment", local, part["part"], str(image)], deadline)
                     dims = json.loads(run([str(ROOT / "imap" / "preview-image"), kind, str(image), str(rgba)], deadline))
-                    w, h, pixels = thumbnail(rgba.read_bytes(), dims["width"], dims["height"])
+                    w, h, pixels = thumbnail(rgba.read_bytes(), dims["width"], dims["height"], 384 if part.get("contentId") else EDGE)
                     target = Path(str(base) + f".thumb-{index}")
                     write_new(target, pixels)
                     created.append(target)

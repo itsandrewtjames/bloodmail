@@ -4,7 +4,7 @@ namespace gmail
 struct ClientFile { installed: Client }
 
 @derive(std.Json)
-struct Client { client_id: str, client_secret: str }
+struct Client { client_id: str, client_secret: str = "" }
 
 @derive(std.Json)
 struct Store {
@@ -725,8 +725,9 @@ fn active_store(dir: str, email: str) -> Option<Store> needs { std.sys.Fs, std.s
     let .Some(store) = unlock(path, disk) else { return .None }
     if lower(store.email) != lower(selected) { return .None }
     if store.expires_at > now() + 60 && safe_token(store.access_token) { return .Some(store) }
-    if !safe_token(store.client_id) || !safe_token(store.client_secret) || !safe_token(store.refresh_token) { return .None }
-    let body = "client_id=${escape(store.client_id)}&client_secret=${escape(store.client_secret)}&refresh_token=${escape(store.refresh_token)}&grant_type=refresh_token"
+    if !safe_token(store.client_id) || (!store.client_secret.is_empty() && !safe_token(store.client_secret)) || !safe_token(store.refresh_token) { return .None }
+    let secret=if store.client_secret.is_empty() {""} else {"&client_secret=${escape(store.client_secret)}"}
+    let body = "client_id=${escape(store.client_id)}${secret}&refresh_token=${escape(store.refresh_token)}&grant_type=refresh_token"
     let .Some(token) = token_request(body) else { return .None }
     if !safe_token(token.access_token) || token.expires_in <= 0 || token.expires_in > 86400 { return .None }
     let updated = Store {
@@ -1308,30 +1309,50 @@ fn query(url: str, key: str) -> Option<str> {
     .None
 }
 
-fn setup(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn google_client_id_valid(id:str) -> bool {
+    let suffix=".apps.googleusercontent.com"
+    if !safe_token(id) || !id.ends_with(suffix) || id.len()<=suffix.len()+2 {return false}
+    let prefix=id[0..(id.len()-suffix.len())].clone()
+    let parts=prefix.split("-")
+    if parts.len()!=2 || parts[0].is_empty() || parts[1].is_empty() {return false}
+    for i in 0..parts[0].len() {if parts[0].byte(i)<48 || parts[0].byte(i)>57 {return false}}
+    for i in 0..parts[1].len() {
+        let c=parts[1].byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==95) {return false}
+    }
+    true
+}
+
+fn read_client(path:str) -> Option<Client> needs {std.sys.Fs} {
     let private_file = try {
         let st = std.sys.Fs.lstat(path)?
         st.mode / 4096 == 8 && st.mode % 64 == 0
     } catch { _ => false }
-    if !private_file { return false }
-    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?.to_str()? } catch { _ => return false }
-    let client = try { std.json.decode<ClientFile>(raw)? } catch { _ => return false }
-    if !safe_token(client.installed.client_id) || !safe_token(client.installed.client_secret) { return false }
+    if !private_file { return .None }
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?.to_str()? } catch { _ => return .None }
+    let file = try { std.json.decode<ClientFile>(raw)? } catch { _ => return .None }
+    if !google_client_id_valid(file.installed.client_id) ||
+        (!file.installed.client_secret.is_empty() && !safe_token(file.installed.client_secret)) { return .None }
+    .Some(file.installed)
+}
+
+fn setup(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(client)=read_client(path) else {return false}
     let store = Store {}
     if (try { std.sys.Fs.exists(store_path(dir))? } catch { _ => true }) {
         let .Some(disk) = load(dir) else { return false }
         let .Some(existing) = unlock(store_path(dir), disk) else { return false }
-        if !existing.refresh_token.is_empty() && existing.client_id != client.installed.client_id { return false }
+        if !existing.refresh_token.is_empty() && (existing.client_id != client.client_id || existing.client_secret != client.client_secret) { return false }
         store = existing
     }
-    save(dir, Store { client_id: client.installed.client_id, client_secret: client.installed.client_secret, ..store })
+    save(dir, Store { client_id: client.client_id, client_secret: client.client_secret, ..store })
 }
 
 @derive(std.Json)
 struct Profile { emailAddress: str }
 
 fn authorize(store: Store, expected: str, contacts: bool) -> Option<Store> needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
-    if !safe_token(store.client_id) || !safe_token(store.client_secret) { return .None }
+    if !safe_token(store.client_id) || (!store.client_secret.is_empty() && !safe_token(store.client_secret)) { return .None }
     let a = try { std.rand.below(10000000000000000000u64)? } catch { _ => return .None }
     let b = try { std.rand.below(10000000000000000000u64)? } catch { _ => return .None }
     let c = try { std.rand.below(10000000000000000000u64)? } catch { _ => return .None }
@@ -1359,7 +1380,8 @@ fn authorize(store: Store, expected: str, contacts: bool) -> Option<Store> needs
         if received.is_empty() { return .None }
         code = received
     }
-    let body = "client_id=${escape(store.client_id)}&client_secret=${escape(store.client_secret)}&code=${escape(code)}&redirect_uri=${escape(redirect)}&grant_type=authorization_code&code_verifier=${escape(verifier)}"
+    let secret=if store.client_secret.is_empty() {""} else {"&client_secret=${escape(store.client_secret)}"}
+    let body = "client_id=${escape(store.client_id)}${secret}&code=${escape(code)}&redirect_uri=${escape(redirect)}&grant_type=authorization_code&code_verifier=${escape(verifier)}"
     let .Some(token) = token_request(body) else { return .None }
     let .Some(refresh) = token.refresh_token else { return .None }
     if !safe_token(token.access_token) || !safe_token(refresh) || token.expires_in <= 0 || token.expires_in > 86400 { return .None }
@@ -1385,6 +1407,38 @@ fn login(dir: str) -> bool needs { MailSocket, std.sys.Fs, std.sys.Process, std.
     let .Some(updated)=authorize(store,"",false) else {return false}
     if !save_file(dir,account_path(dir,updated.email),updated) {return false}
     save(dir,updated)
+}
+
+fn replace_client(dir:str,path:str) -> bool needs {MailSocket,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Random,std.sys.Env} {
+    let .Some(client)=read_client(path) else {return false}
+    let previous:Option<Store> = if try {std.sys.Fs.exists(store_path(dir))?} catch {_=>true} {
+        let .Some(disk)=load(dir) else {return false}
+        let .Some(current)=unlock(store_path(dir),disk) else {return false}
+        .Some(current)
+    } else {.None}
+    let candidate=Store {client_id:client.client_id,client_secret:client.client_secret}
+    // Authorization and profile verification finish before any existing store changes.
+    let .Some(updated)=authorize(candidate,"",false) else {return false}
+    if previous is .Some(old) && !old.email.is_empty() && safe_email(old.email) && !old.refresh_token.is_empty() {
+        let old_path=account_path(dir,old.email)
+        if !(try {std.sys.Fs.exists(old_path)?} catch {_=>true}) && !save_file(dir,old_path,old) {return false}
+    }
+    let target=account_path(dir,updated.email)
+    let prior:Option<Store> = if try {std.sys.Fs.exists(target)?} catch {_=>true} {
+        let .Some(disk)=read_store(dir,target) else {return false}
+        let .Some(value)=unlock(target,disk) else {return false}
+        .Some(value)
+    } else {.None}
+    if !save_file(dir,target,updated) {
+        if prior is .Some(old) {let _=save_file(dir,target,old)}
+        return false
+    }
+    if !save(dir,updated) {
+        if previous is .Some(old) {let _=save(dir,old)}
+        if prior is .Some(old) {let _=save_file(dir,target,old)}
+        return false
+    }
+    true
 }
 
 fn contacts_permitted(email: str, nonce: str) -> bool needs { std.sys.Env, std.sys.Process } {
@@ -1655,7 +1709,7 @@ fn disconnect(dir: str, email: str) -> Option<DisconnectResult> needs { std.sys.
         if default_cleared {
             let restored = false
             if stored is .Some(store) {
-                if safe_token(store.client_id) && safe_token(store.client_secret) {
+                if safe_token(store.client_id) && (store.client_secret.is_empty() || safe_token(store.client_secret)) {
                     restored = save(dir, Store { client_id: store.client_id, client_secret: store.client_secret })
                 }
             }
@@ -1689,7 +1743,7 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         return 2
     }
     let action = args[0]
-    if !((action == "setup" && args.len() == 2) || ((action == "search-page" || action=="watch-inbox") && args.len()==1) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
+    if !(((action == "setup" || action=="replace-client") && args.len() == 2) || ((action == "search-page" || action=="watch-inbox") && args.len()==1) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
          ((action == "attachments" || action == "reply-info" || action == "draft-get" || action == "draft-send") && args.len() == 2 && safe_id(args[1])) ||
          (action == "create-label" && args.len() == 2 && label_path_safe(args[1])) ||
          (action == "download" && args.len() == 4 && safe_id(args[1]) && gmail_download_id(args[2])) || (action == "sync" && args.len() == 2 && folder_label(args[1]).is_some()) ||
@@ -1767,6 +1821,11 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
     if action == "setup" {
         if setup(dir, args[1]) { return 0 }
         std.sys.Stdio.eprintln("Gmail client setup failed. Check file permissions and Secret Service.")
+        return 1
+    }
+    if action=="replace-client" {
+        if replace_client(dir,args[1]) {return 0}
+        std.sys.Stdio.eprintln("Gmail client replacement was not completed. Check the desktop client, sign-in and Secret Service.")
         return 1
     }
     if action == "login" {

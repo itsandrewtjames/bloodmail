@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Test unsubscribe IPC with a fake provider and no network access."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+PROVIDER = '''#!/usr/bin/env python3
+import os, pathlib, sys
+root = pathlib.Path(os.environ['TEST_ROOT'])
+assert sys.argv[1:] == ['unsubscribe']
+assert sys.stdin.read() == 'https://lists.example.org/leave?token=synthetic'
+assert not list((root / 'data' / 'bloodmail').glob('*.request'))
+(root / 'called').touch()
+if os.environ.get('FAIL_POST'):
+    sys.exit(6)
+print('{"accepted":true}')
+'''
+
+
+class UnsubscribeWorkerTest(unittest.TestCase):
+    def test_framed_stdin_and_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'providers').mkdir()
+            (root / 'data' / 'bloodmail').mkdir(parents=True)
+            shutil.copy2(Path(__file__).resolve().parents[1] / 'worker', root / 'worker')
+            provider = root / 'providers' / 'bloodmail-provider'
+            provider.write_text(PROVIDER)
+            provider.chmod(0o755)
+            env = dict(os.environ, XDG_DATA_HOME=str(root / 'data'), TEST_ROOT=tmp)
+            url = 'https://lists.example.org/leave?token=synthetic'
+
+            def run(number, payload, **extra):
+                return subprocess.run([str(root / 'worker'), str(number), 'unsubscribe', 'public'],
+                                      input=payload, text=True, env=dict(env, **extra), timeout=10)
+
+            self.assertNotEqual(run(1, url).returncode, 0)
+            self.assertFalse((root / 'called').exists())
+            self.assertTrue((root / 'data/bloodmail/job-1.failed').exists())
+            self.assertEqual(run(2, url + '\n').returncode, 0)
+            self.assertTrue((root / 'called').exists())
+            self.assertEqual(json.loads((root / 'data/bloodmail/job-2.ready').read_text()), {'accepted': True})
+            self.assertNotEqual(run(3, url + '\n', FAIL_POST='1').returncode, 0)
+            self.assertTrue((root / 'data/bloodmail/job-3.failed').exists())
+            self.assertFalse(list((root / 'data/bloodmail').glob('*.request')))
+
+
+if __name__ == '__main__':
+    unittest.main()

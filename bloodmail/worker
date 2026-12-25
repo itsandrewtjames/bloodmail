@@ -6,7 +6,9 @@ cd "$(dirname "$(readlink -f "$0")")"
 [[ ( $# == 3 || ( $# == 4 && ( $2 == queue || $4 == consent ) ) ) && $1 =~ ^[0-9]+$ ]] || exit 2
 dir="${XDG_DATA_HOME:-$HOME/.local/share}/bloodmail"
 path="$dir/job-$1"
-exec </dev/null >/dev/null 2>&1 9>&- 8>&-
+if [[ $2 == unsubscribe ]]; then exec 8<&0; fi
+exec </dev/null >/dev/null 2>&1 9>&-
+if [[ $2 != unsubscribe ]]; then exec 8>&-; fi
 unset BLOODMAIL_MS_ATTEMPT
 if [[ $2 != queue && ${4:-} == consent ]]; then
     [[ $2 =~ ^(graph-)?(browser-)?login$ && ${3%%:*} =~ ^(outlook|graph)$ ]] || exit 2
@@ -121,8 +123,10 @@ case "$2" in
             *) exit 2 ;;
         esac ;;
     unsubscribe)
-        ./providers/bloodmail-provider unsubscribe <"$path.request" | jq -ce 'select(.accepted==true)' >"$path.tmp"
-        rm -f "$path.request" ;;
+        IFS= read -r -u 8 destination || exit 2
+        exec 8<&-
+        printf '%s' "$destination" | ./providers/bloodmail-provider unsubscribe | jq -ce 'select(.accepted==true)' >"$path.tmp"
+        unset destination ;;
     rsvp)
         [[ $kind == imap || $kind == outlook || $kind == graph || $kind == jmap ]] || exit 2
         ./imap/bloodmail-imap rsvp-format <"$path.request" | "${provider[@]}" send |
@@ -159,8 +163,12 @@ case "$2" in
         [[ $2 == login || $kind == graph || $kind == outlook ]] || exit 2
         if [[ $account == gmail ]]; then
             client=$(<"$path.request")
-            if [[ -n $client ]]; then [[ $client == /* ]] || exit 2; "${provider[@]}" setup "$client"; fi
-            "${provider[@]}" login
+            if [[ -n $client ]]; then
+                [[ $client == /* ]] || exit 2
+                "${provider[@]}" replace-client "$client"
+            else
+                "${provider[@]}" login
+            fi
             rm -f "$path.request"
         elif [[ $account == hey ]]; then
             command -v hey >/dev/null || exit 2
@@ -188,11 +196,15 @@ case "$2" in
                 fi
                 export BLOODMAIL_LOGIN_PROFILE="$path.request"
             fi
-            "${provider[@]}" "$2" 2>&1 | while IFS= read -r line; do
+            if "${provider[@]}" "$2" 2>&1 | while IFS= read -r line; do
                 if [[ $line =~ ^Open\ https://microsoft.com/devicelogin\ and\ enter\ ([A-Za-z0-9-]{4,32})$ ]]; then
                     printf '%s' "${BASH_REMATCH[1]}" >"$path.code"
                 fi
-            done
+            done; then :; else
+                status=$?
+                if [[ $kind == outlook && $status == 7 ]]; then printf 'disabled' >"$path.imap-disabled"; fi
+                exit 1
+            fi
             if [[ -s $path.request ]]; then
                 if [[ $kind == outlook && -f $dir/$account.profile ]] && jq -e '.work==true and .graph==true and .disabled!=true' "$dir/$account.profile" >/dev/null; then
                     jq '.graph=true' "$path.request" > "$path.tmp"
@@ -255,7 +267,7 @@ case "$2" in
                 .folder=="Inbox" and .unread==true)) |
             select(([.messages[].id]|unique|length)==(.messages|length)) |
             del(.completeFolder) |
-            .messages |= map(del(.localFiles,.draftOriginalFiles,.draftRevision,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) |
+            .messages |= map(del(.localFiles,.forwardOrigin,.draftOriginalFiles,.draftRevision,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) |
                 .account=$account | (.date // "") as $date |
                 .receivedAt=(if ($date|type)=="string" and ($date|length)<=160 then $date else "" end) |
                 if ($account|startswith("gmail:")) and ($date|type)=="string" and ($date|test("^-?[0-9]{1,15}$"))
@@ -274,7 +286,7 @@ case "$2" in
             select(length==1) | .[0] |
             select((.messages|type)=="array" and (.nextPageToken|type)=="string" and (.estimate|type)=="number") |
             select(all(.messages[]; (.id|type)=="string" and .id!="")) |
-            .messages |= map(del(.localFiles,.draftOriginalFiles,.draftRevision,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) |
+            .messages |= map(del(.localFiles,.forwardOrigin,.draftOriginalFiles,.draftRevision,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) |
               .account=$account | (.date // "") as $date |
               .receivedAt=(if ($date|type)=="string" and ($date|length)<=160 then $date else "" end) |
               if ($account|startswith("gmail:")) and ($date|type)=="string" and ($date|test("^-?[0-9]{1,15}$"))
@@ -304,7 +316,7 @@ case "$2" in
         "${provider[@]}" "${args[@]}" | jq -sce --arg account "$account" '
            if length!=1 or (.[0].messages|type)!="array" then error("Invalid mail") else .[0] end |
            if any(.messages[]; (.id|type)!="string" or .id=="") then error("Missing message identity") else . end |
-           .messages |= map(del(.localFiles,.draftOriginalFiles,.draftRevision,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) | .account=$account |
+           .messages |= map(del(.localFiles,.forwardOrigin,.draftOriginalFiles,.draftRevision,.localEdits,.sendToken,.sendDue,.readUntil,.starUntil,.localFolder,.localRead,.localStar,.due) | .account=$account |
              (.date // "") as $date |
              .receivedAt=(if ($date|type)=="string" and ($date|length)<=160 then $date else "" end) |
              if ($account|startswith("gmail:")) and ($date|type)=="string" and ($date|test("^-?[0-9]{1,15}$"))

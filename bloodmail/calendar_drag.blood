@@ -18,7 +18,7 @@ struct CalendarDrag {
 }
 
 fn calendar_drag_allowed(e: MonthEvent) -> bool {
-    local_event(e) && !e.recurring &&
+    ((local_event(e) && !e.recurring) || (e.canDrag && google_calendar_id(e.sourceId) is .Some(_))) &&
         (try {std.time.parse_date(e.date)?;true} catch { _ => false }) &&
         (e.endDate.is_empty() || (try {std.time.parse_date(e.endDate)?;true} catch { _ => false })) &&
         (e.allDay || (calendar_minute(e.time)>=0 && calendar_minute(e.endTime)>=0))
@@ -164,6 +164,10 @@ fn calendar_drag(mut s: State, input: CalendarDragInput) needs {std.sys.Process,
     }
     let .Some(after)=preview else {return}
     let .Some(args)=calendar_drag_args(drag.original,after) else {return}
+    if google_calendar_id(drag.original.sourceId) is .Some(_) {
+        google_calendar_drag_submit(mut s,drag.original,after)
+        return
+    }
     let data=calendar_call(["events","show","${drag.original.eventId}"])
     let .Some(raw)=data else {s.month.error="Cannot verify the event. Reload before moving.";return}
     let current=try {std.json.decode<MonthEvent>(raw)?} catch { _ => {
@@ -190,7 +194,7 @@ fn calendar_drag(mut s: State, input: CalendarDragInput) needs {std.sys.Process,
 }
 
 fn calendar_drag_preview(s: State, mut v: ui.View<Msg>, hint: ui.StyleId) {
-    let label="Drag a local event to move it."
+    let label="Drag an editable event to move it."
     if s.month.drag is .Some(drag) {
         if drag.active && drag.preview is .Some(row) {
             let time=if row.allDay {"All day"} else {"${row.time} - ${row.endTime}"}
@@ -271,6 +275,11 @@ test "Calendar drag threshold and eligibility" {
     assert !calendar_drag_allowed(MonthEvent {eventId:0,calendar:"Work",..e.clone()})
     assert !calendar_drag_allowed(MonthEvent {time:"25:00",..e.clone()})
     assert !calendar_drag_allowed(MonthEvent {date:"not a date",..e.clone()})
+    let google=MonthEvent {eventId:0,sourceId:"gcal:reader%40example.test:abc:%22rev%22",recurring:true,canDrag:true,..e.clone()}
+    assert calendar_drag_allowed(google)
+    assert !calendar_drag_allowed(MonthEvent {canDrag:false,..google.clone()})
+    let .Some(moved)=calendar_drag_shift(google,1,15) else {assert false;return}
+    assert moved.recurring && moved.sourceId==google.sourceId && moved.time=="23:30"
 }
 
 test "Calendar drag preserves durations across midnight and year boundaries" {

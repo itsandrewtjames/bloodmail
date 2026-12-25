@@ -1,11 +1,13 @@
 namespace bloodmail
 
 enum Msg {
-    CancelSignIn, FocusDetached, RetryDraftFiles, SubjectExpand(str), ExitRoot, SignatureBreak(u64), SignatureImport, SignaturePlain, Recipient(RecipientMsg), CalendarDavEdit(u64,ui.FieldChange), InlineLink(str,u64), CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), ReviewAssistantEvent(u64), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), LinkStep(i64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftTenant(ui.FieldChange), MicrosoftWork, MicrosoftMethod, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Tick, Pick(u64), PreviewRow(u64), DraftChoice(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
-    Paragraph(u64,u64,ui.FieldChange), HeaderDetails, CopyHeader(str,str), RenderHeavy, ExpandBody(str), CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Interval(i64), PageSize(i64), Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), GoogleReminderEdit(ui.FieldChange), OAuthPortEdit(ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str), CalendarDrag(CalendarDragInput), CalendarSlotDrag(CalendarSlotInput)
+    ReaderSelection(ReaderSelectionMsg), OutlookHelp, WebMailbox, CancelSignIn, FocusDetached, RetryDraftFiles, SubjectExpand(str), ExitRoot, SignatureBreak(u64), SignatureImport, SignaturePlain, Recipient(RecipientMsg), CalendarDavEdit(u64,ui.FieldChange), InlineLink(str,u64), CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), ReviewAssistantEvent(u64), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), LinkStep(i64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftTenant(ui.FieldChange), MicrosoftWork, MicrosoftMethod, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Tick, Pick(u64), PreviewRow(u64), DraftChoice(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
+    Paragraph(u64,u64,ui.FieldChange), HeaderDetails, CopyHeader(str,str), RenderHeavy, ExpandBody(str), CloudSave, Save, Send, Confirm, AccountPicker(AccountPickerMsg), Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Interval(i64), PageSize(i64), Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), GoogleReminderEdit(ui.FieldChange), OAuthPortEdit(ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str), CalendarDrag(CalendarDragInput), CalendarSlotDrag(CalendarSlotInput)
 }
 
 struct State {
+    reader_selection:ReaderSelection=ReaderSelection {}
+    account_picker:AccountPicker=AccountPicker {}
     forward_files:ForwardFiles = ForwardFiles {}
     draft_files:DraftFiles=DraftFiles {}
     body_quote:str = ""
@@ -251,6 +253,7 @@ fn compose_from(mut s: State,kind:str,restored:Option<Letter>) {
             s.fields[3].set(m.cc)
             s.fields[4].set(m.bcc)
             draft_files_start(mut s,m)
+            resume_forward(mut s,m)
         } else if kind == "Forward" {
             let original=m.clone()
             forward_begin(mut s,original)
@@ -278,7 +281,7 @@ fn draft_message(s: State) -> Letter needs { std.sys.Clock } {
         sender:"Me", fromAddress:s.sender.alias.clone(),replyTo:s.sender.reply.value.trim().clone(), account:s.source.clone(), recipient:s.fields[0].value.clone(),
         subject:s.fields[1].value.clone(), body:message_text(s),bodyQuote:s.body_quote.clone(),includeQuote:s.include_quote,html:message_html(s),signature:s.signature.clone(),signatureRich:s.signature_rich.clone(),deliveryUncertain:s.delivery_uncertain,replyRoute:s.sender.route.clone(),paragraphStyles:s.styles.clone(),
         cc:s.fields[3].value.clone(), bcc:s.fields[4].value.clone(),
-        draftId:s.provider_draft.clone(),draftOriginalFiles:s.draft_files.originals.clone(),draftRevision:s.draft_files.revision.clone(), localEdits:true,hasAttachments:!s.picker.files.is_empty(),localFiles:s.picker.files.clone(),inReplyTo:s.parent.clone(),references:s.refs.clone(),date:"Draft", folder:"Drafts", unread:false, thread:s.reply_thread.clone() }
+        draftId:s.provider_draft.clone(),forwardOrigin:s.forward_files.origin.clone(),draftOriginalFiles:s.draft_files.originals.clone(),draftRevision:s.draft_files.revision.clone(), localEdits:true,hasAttachments:!s.picker.files.is_empty(),localFiles:s.picker.files.clone(),inReplyTo:s.parent.clone(),references:s.refs.clone(),date:"Draft", folder:"Drafts", unread:false, thread:s.reply_thread.clone() }
 }
 
 fn store_draft(mut s: State, m: Letter) -> bool needs { std.sys.Fs } {
@@ -513,7 +516,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             poll_preview(mut s)
             poll_reader_preview(mut s)
             poll_remote_images(mut s)
-            poll_forward_files(mut s)
+            forward_tick(mut s)
             if s.panel=="Restore attachments" {
                 if s.draft_files.phase is .Pending {draft_files_launch(mut s)}
                 poll_draft_files(mut s)
@@ -562,6 +565,11 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if s.panel=="Restore attachments" && (s.draft_files.phase is .Failed) {draft_files_launch(mut s)}
         }
         .ForwardFiles(msg) => handle_forward_files(mut s,move msg)
+        .WebMailbox => {
+            let url=web_mailbox(s)
+            if url.is_empty() {s.notice="Select a Gmail mailbox to open it on the web."}
+            else if open_suite(url) {s.panel=""} else {s.notice="Cannot open the web mailbox."}
+        }
         .WebMessage => {
             if !s.rows.is_empty() {
                 let url=web_message(s.mail.messages[reader_index(s)])
@@ -649,6 +657,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if client {let _=s.ms_client.apply_change(c)} else {let _=s.ms_address.apply_change(c)}
         }
         .GraphSending(enable) => graph_sending(mut s,enable)
+        .OutlookHelp => {
+            if s.panel=="Connect Outlook" && !open_suite("https://support.microsoft.com/en-us/outlook/pop-imap-and-smtp-settings-for-outlook-com") {s.notice="Could not open Microsoft support."}
+        }
         .CancelSignIn => cancel_microsoft_login(mut s)
         .MicrosoftMethod => {if s.job.is_empty() {s.ms_device= !s.ms_device}}
         .MicrosoftTenant(c) => {let _=s.ms_tenant.apply_change(c)}
@@ -741,7 +752,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .LocalCommand(index) => {s.assistant.command_index=index;select_command(mut s,0)}
         .AssistantEdit(c) => {
             s.assistant.commands_hidden=false
-            let _ = s.assistant.question.apply_change(c)
+            assistant_question_change(mut s,c)
+            if s.panel=="Assistant" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("question-body").child("line-question"))}
             s.assistant.command_index=0
         }
         .AssistantModelEdit(c) => {let _=s.assistant.model_field.apply_change(c)}
@@ -752,7 +764,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .AssistantClose => close_assistant(mut s)
         .AskDraft => {
             ask_about_draft(mut s)
-            if s.panel=="Assistant" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("question"))}
+            if s.panel=="Assistant" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("question-body").child("line-question"))}
         }
         .ReplaceDraftText => replace_draft_text(mut s)
         .Remote(op) => {
@@ -808,6 +820,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .CalendarMove(d) => calendar_move(mut s,d)
         .AgendaEvent(i) => {s.agenda_index=i;calendar_move(mut s,0)}
         .Calendar => {
+            s.month.day=local_day()
             s.agenda_index=0
             s.panel = "Calendar"
             s.agenda = load_agenda()
@@ -857,19 +870,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             s.reading = false
             reload_rows(mut s)
         }
-        .Account => {
-            s.pages=ServerPages {}
-            s.online=false
-            let next = ""
-            if s.account.is_empty() && !s.accounts.is_empty() { next = s.accounts[0].clone() }
-            for i in 0..s.accounts.len() {
-                if s.accounts[i] == s.account && i+1 < s.accounts.len() { next = s.accounts[i+1].clone() }
-            }
-            s.account = move next
-            remember_account(mut s)
-            if !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
-            reload_rows(mut s)
-        }
+        .ReaderSelection(action) => {cmds=reader_selection_handle(mut s,move action,move cmds)}
+        .AccountPicker(action) => {cmds=account_picker_handle(mut s,move action,move cmds)}
         .Search => {
             s.reading=false
             s.searching = true
@@ -896,7 +898,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 let key=if s.panel=="Connect Gmail" {"path"} else if s.ms_client.value.is_empty() {"client"} else {"email"}
                 cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child(key))
             }
-            if s.panel=="Assistant" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("question"))}
+            if s.panel=="Assistant" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("question-body").child("line-question"))}
             if s.panel=="Connect IMAP" || s.panel=="Connect JMAP" {
                 let key=if s.panel=="Connect IMAP" {"input-5"} else {"input-2"}
                 cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("profile").child(key))
@@ -916,6 +918,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         }
         .Close => {
+            if s.panel=="Select message text" {s.reader_selection=ReaderSelection {}}
             if s.panel.starts_with("Connect ") && microsoft_login_pending(s) {
                 cancel_microsoft_login(mut s)
                 return move cmds
@@ -926,7 +929,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 s.settings_return=""
                 let dialog=ui.key("window").child("shade").child("center").child("dialog")
                 if s.panel=="Compose" {cmds.focus(dialog.child("body").child("line-${s.line}"))}
-                if s.panel=="Assistant" {cmds.focus(dialog.child("question"))}
+                if s.panel=="Assistant" {cmds.focus(dialog.child("question-body").child("line-question"))}
                 return move cmds
             }
             if s.panel=="Assistant" && !s.assistant.job.is_empty() {cancel_assistant(mut s);return move cmds}

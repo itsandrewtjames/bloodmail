@@ -633,7 +633,8 @@ struct CalendarRow {
     location:str,description:str,calendar:str,recurring:bool,startMs:Option<i64>,
     uid:str,guests:str,organizer:str,canEdit:bool,canReply:bool,
     canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,
-    reminderLeads:Vec<i64>=[],endMs:Option<i64>=.None,reminderMode:str="default",reminderMinutes:str="",canTransfer:bool=false
+    reminderLeads:Vec<i64>=[],endMs:Option<i64>=.None,reminderMode:str="default",reminderMinutes:str="",canTransfer:bool=false,canDrag:bool=false,
+    reminderAllowed:bool=false,originalStartMs:Option<i64>=.None,originalStartDate:str=""
 }
 
 fn stamp(raw: str) -> Option<i64> {
@@ -728,12 +729,17 @@ fn guest_status(status: str) -> str {
     }
 }
 
+fn reminder_allowed(e:Event,email:str) -> bool {
+    if e.status=="cancelled" || (!e.reminders.useDefault && e.reminders.overrides.is_empty()) {return false}
+    for guest in e.attendees {
+        if (guest.r#self || lower(guest.email)==lower(email)) && lower(guest.responseStatus)=="declined" {return false}
+    }
+    true
+}
+
 fn reminder_leads(e: Event, defaults: Vec<PopupReminder>, email: str) -> Vec<i64> {
     let out=Vec.new<i64>()
-    if e.status=="cancelled" {return out}
-    for guest in e.attendees {
-        if (guest.r#self || lower(guest.email)==lower(email)) && lower(guest.responseStatus)=="declined" {return out}
-    }
+    if !reminder_allowed(e,email) {return out}
     let seen=Set.new<i64>()
     let rules=if e.reminders.useDefault {defaults} else {e.reminders.overrides}
     for rule in rules {
@@ -796,12 +802,13 @@ fn event_row(e: Event, email: str) -> Option<CalendarRow> {
         canEdit:can_edit(e,email),canReply:can_reply(e,email),canManageGuests:can_manage_guests(e,email),guestRows,
         canDelete:can_delete(e),hasOtherGuests:has_other_guests(e,email),
         canTransfer:!e.locked && e.status!="cancelled" && (e.eventType.is_empty() || e.eventType=="default") && e.organizer.r#self,
+        canDrag:can_edit(e,email) && (e.recurrence.is_empty() || !e.recurringEventId.is_empty()) && drag_precision(e),
         endMs:if all {.None} else {stamp(e.end.dateTime)},reminderMode,reminderMinutes})
 }
 
 fn calendar_row(e: Event, source: CalendarSourceInfo) -> Option<CalendarRow> {
     let .Some(row)=event_row(e,source.account) else {return .None}
-    if !source.writable {row.canTransfer=false}
+    if !source.writable {row.canTransfer=false;row.canDrag=false}
     if source.primary {return .Some(row)}
     row.sourceId="gcal:${escape(lower(source.account))}:${escape(e.id)}:${escape(e.etag)}:${escape(source.id)}"
     row.calendar="${source.name} · ${source.account}"
@@ -839,6 +846,9 @@ fn list_events(store: Store, first: str, last: str, source: CalendarSourceInfo) 
         for e in page.items {
             let .Some(row)=calendar_row(e,source) else {continue}
             row.reminderLeads=reminder_leads(e,page.defaultReminders,store.email)
+            row.reminderAllowed=reminder_allowed(e,store.email)
+            row.originalStartMs=stamp(e.originalStartTime.dateTime)
+            row.originalStartDate=e.originalStartTime.date.clone()
             let end=if row.endDate.is_empty() {row.date.clone()} else {row.endDate.clone()}
             if row.date<=last && end>=first {rows.push(row)}
             if rows.len()>20000 {return .None}
@@ -874,7 +884,10 @@ struct Job {
 struct JobResult {ok:bool=false,rows:Vec<CalendarRow>=[],error:str="",status:str=""}
 
 @derive(std.Json)
-struct ReminderPreferences {reminders:bool=true,reminderDisabled:Vec<str>=[]}
+struct ReminderOverride {id:str,minutes:i64}
+
+@derive(std.Json)
+struct ReminderPreferences {reminders:bool=true,reminderDisabled:Vec<str>=[],reminderOverrides:Vec<ReminderOverride>=[]}
 
 @derive(std.Json)
 struct ReminderKey {uid:str,organizer:str,startMs:i64,lead:i64}
@@ -889,7 +902,7 @@ struct ReminderRecord {
 struct ReminderLedger {records:Vec<ReminderRecord>=[]}
 
 @derive(std.Json)
-struct ReminderCache {fetched:i64=0,from:str="",to:str="",accounts:Vec<str>=[],discovery:Vec<str>=[],rows:Vec<CalendarRow>=[],complete:bool=true}
+struct ReminderCache {fetched:i64=0,from:str="",to:str="",accounts:Vec<str>=[],discovery:Vec<str>=[],rows:Vec<CalendarRow>=[],complete:bool=true,policyVersion:i64=0,policySignature:str=""}
 
 fn guest_json(g: Guest) -> str {
     let body="{\"email\":${std.json.encode(g.email)},\"optional\":${g.optional},\"resource\":${g.resource},\"additionalGuests\":${g.additionalGuests}"
@@ -1001,6 +1014,85 @@ fn details_payload(e: Event, d: EventDetails, email: str) -> Option<Vec<str>> {
         }
     }
     .Some(fields)
+}
+
+fn drag_precision(e:Event) -> bool {
+    if !e.start.date.is_empty() {return true}
+    let .Some(first)=stamp(e.start.dateTime) else {return false}
+    let .Some(last)=stamp(e.end.dateTime) else {return false}
+    first%60000==0 && last%60000==0
+}
+
+fn drag_zone_command(zone:str,raw:str,format:str) -> Option<str> needs {std.sys.Fs,std.sys.Process} {
+    if zone.is_empty() || zone.len()>128 || zone.starts_with("/") || zone.contains("..") {return .None}
+    for i in 0..zone.len() {
+        let c=zone.byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==47 || c==95 || c==45 || c==43) {return .None}
+    }
+    if !(try {std.sys.Fs.exists("/usr/share/zoneinfo/${zone}")?} catch {_=>false}) {return .None}
+    let cmd=std.sys.command("env")
+    for a in ["TZ=${zone}","date","--date",raw.clone(),format.clone()] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let r=try {std.sys.Process.run(cmd)?} catch {_=>return .None}
+    if r.timed_out || !(r.status is .Code {code:0}) {return .None}
+    .Some(r.stdout.trim().clone())
+}
+
+fn drag_zone_epoch(zone:str,date:str,minute:str) -> Option<i64> needs {std.sys.Fs,std.sys.Process} {
+    if valid_day(date) is .None || !valid_minute(minute) {return .None}
+    let .Some(raw)=drag_zone_command(zone,"${date} ${minute}:00","+%s|%Y-%m-%dT%H:%M") else {return .None}
+    let p=raw.split("|")
+    if p.len()!=2 || p[1]!="${date}T${minute}" {return .None}
+    let epoch=try {std.num.parse_i64(p[0])?} catch {_=>return .None}
+    for offset in [-10800i64,-7200i64,-5400i64,-3600i64,-1800i64,1800i64,3600i64,5400i64,7200i64,10800i64] {
+        let .Some(other)=drag_zone_command(zone,"@${epoch+offset}","+%Y-%m-%dT%H:%M") else {return .None}
+        if other==p[1] {return .None}
+    }
+    .Some(epoch)
+}
+
+fn drag_minute_seconds(m:str) -> i64 {
+    ((m.byte(0)-48).to_i64()*10+(m.byte(1)-48).to_i64())*3600+
+        ((m.byte(3)-48).to_i64()*10+(m.byte(4)-48).to_i64())*60
+}
+
+fn drag_time(original:EventTime,date:str,minute:str) -> Option<(str,i64)> needs {std.sys.Fs,std.sys.Process} {
+    let .Some(day)=valid_day(date) else {return .None}
+    if !valid_minute(minute) || original.dateTime.len()<20 {return .None}
+    let .Some(original_stamp)=stamp(original.dateTime) else {return .None}
+    if original_stamp%60000!=0 {return .None}
+    let .Some(old_day)=valid_day(original.dateTime[0..10]) else {return .None}
+    let old_min=original.dateTime[11..16].clone()
+    if !valid_minute(old_min) {return .None}
+    let epoch=0i64
+    let payload=""
+    if !original.timeZone.is_empty() {
+        let .Some(old_epoch)=drag_zone_epoch(original.timeZone,original.dateTime[0..10],old_min) else {return .None}
+        if old_epoch*1000!=original_stamp {return .None}
+        let .Some(next)=drag_zone_epoch(original.timeZone,date,minute) else {return .None}
+        epoch=next
+        payload="{\"dateTime\":${std.json.encode("${date}T${minute}:00")},\"timeZone\":${std.json.encode(original.timeZone)}}"
+    } else {
+        let old_naive=std.time.days_from_civil(old_day)*86400+drag_minute_seconds(old_min)
+        let offset=old_naive-original_stamp/1000
+        if offset< -86400 || offset>86400 {return .None}
+        let .Some((_,suffix))=time_suffix(original.dateTime) else {return .None}
+        epoch=std.time.days_from_civil(day)*86400+drag_minute_seconds(minute)-offset
+        payload="{\"dateTime\":${std.json.encode("${date}T${minute}:00${suffix}")}}"
+    }
+    .Some((payload,epoch))
+}
+
+fn drag_payload(e:Event,d:EventDetails,email:str) -> Option<Vec<str>> needs {std.sys.Fs,std.sys.Process} {
+    let .Some(row)=event_row(e,email) else {return .None}
+    if !row.canDrag || d.title!=row.title || d.location!=row.location || d.description!=row.description {return .None}
+    if d.date==row.date && d.time==row.time && d.endTime==row.endTime && d.endDate==row.endDate {return .None}
+    if row.allDay {return details_payload(e,d,email)}
+    let last=if d.endDate.is_empty() {d.date.clone()} else {d.endDate.clone()}
+    let .Some((start,a))=drag_time(e.start,d.date,d.time) else {return .None}
+    let .Some((end,b))=drag_time(e.end,last,d.endTime) else {return .None}
+    if b<=a {return .None}
+    .Some(["\"start\":${start}","\"end\":${end}"])
 }
 
 fn local_date_command(raw: str, format: str) -> Option<str> needs {std.sys.Process} {
@@ -1194,7 +1286,32 @@ fn create_event(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult 
     JobResult {ok:true}
 }
 
-fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult needs {std.sys.Process} {
+fn transfer_allowed(store:Store,job:Job,source:CalendarSourceInfo,e:Event) -> bool needs {std.sys.Process} {
+    if !source.writable || e.locked || e.status=="cancelled" || (!e.eventType.is_empty() && e.eventType!="default") ||
+        !e.organizer.r#self || !e.recurringEventId.is_empty() || job.destination.is_empty() {return false}
+    let .Some(destination)=writable_calendar(store,job.destination) else {return false}
+    destination.id!=source.id
+}
+
+fn transfer_event(store:Store,job:Job,source:CalendarSourceInfo,e:Event,notify:bool) -> JobResult needs {std.sys.Process} {
+    if !transfer_allowed(store,job,source,e) {return JobResult {error:"Only ordinary events you organize can move to another writable calendar in this account."}}
+    let .Some(base)=calendar_base(source.id) else {return JobResult {error:"Invalid calendar."}}
+    let .Some(destination)=writable_calendar(store,job.destination) else {return JobResult {error:"The destination calendar is unavailable or read-only."}}
+    let url="${base}/${escape(job.eventId)}/move?destination=${escape(destination.id)}&sendUpdates=${if notify {"all"} else {"none"}}"
+    let .Some(result)=http("POST",url,store.access_token,"",false,job.etag) else {
+        return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}
+    }
+    if result.status==412 {return JobResult {error:"Event changed. Refresh before moving."}}
+    if result.status>=500 {return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}}
+    if result.status<200 || result.status>=300 {return JobResult {error:"Calendar refused the transfer."}}
+    let moved=try {std.json.decode<Event>(result.body)?} catch {_=>return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}}
+    if moved.iCalUID!=e.iCalUID || !safe_id(moved.id) || !safe_etag(moved.etag) {
+        return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}
+    }
+    JobResult {ok:true}
+}
+
+fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult needs {std.sys.Fs,std.sys.Process} {
     if !safe_id(job.eventId) || !safe_etag(job.etag) || !safe_uid(job.uid) || !safe_email(job.organizer) {
         return JobResult {error:"Invalid event identity."}
     }
@@ -1214,26 +1331,10 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
         return JobResult {ok:true,rows:[row]}
     }
     if job.operation=="move" {
-        if !source.writable || e.locked || e.status=="cancelled" || (!e.eventType.is_empty() && e.eventType!="default") ||
-            !e.organizer.r#self || !e.recurringEventId.is_empty() {
-            return JobResult {error:"Only ordinary events you organize can change calendars. Open the entire series first."}
-        }
-        let .Some(destination)=writable_calendar(store,job.destination) else {
-            return JobResult {error:"The destination calendar is unavailable or read-only."}
-        }
-        if job.destination.is_empty() || destination.id==source.id {return JobResult {error:"Choose a different calendar."}}
-        let url="${base}/${escape(job.eventId)}/move?destination=${escape(destination.id)}&sendUpdates=none"
-        let .Some(result)=http("POST",url,store.access_token,"",false,job.etag) else {
-            return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}
-        }
-        if result.status==412 {return JobResult {error:"Event changed. Refresh before moving."}}
-        if result.status>=500 {return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}}
-        if result.status<200 || result.status>=300 {return JobResult {error:"Calendar refused the transfer."}}
-        let moved=try {std.json.decode<Event>(result.body)?} catch {_=>return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}}
-        if moved.iCalUID!=e.iCalUID || !safe_id(moved.id) || !safe_etag(moved.etag) {
-            return JobResult {error:"Transfer unconfirmed. Refresh before trying again."}
-        }
-        return JobResult {ok:true}
+        return transfer_event(store,job,source,e,false)
+    }
+    if job.operation=="patch-move" && (!transfer_allowed(store,job,source,e) || !e.recurrence.is_empty()) {
+        return JobResult {error:"The transfer destination or event is unavailable. No changes were saved."}
     }
     if job.operation=="delete" {
         if !can_delete(e) {return JobResult {error:"This event cannot be deleted."}}
@@ -1252,7 +1353,17 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
     }
     let body=""
     let notify=false
-    if job.operation=="patch" {
+    if job.operation=="drag" {
+        if !source.writable || !can_edit(e,store.email) || (e.recurrence.len()>0 && e.recurringEventId.is_empty()) ||
+            job.updateGuests || job.reminder is .Some(_) || job.details is .None {
+            return JobResult {error:"This event cannot be moved by dragging."}
+        }
+        let .Some(details)=job.details else {return JobResult {error:"Missing time change."}}
+        let .Some(changes)=drag_payload(e,details,store.email) else {
+            return JobResult {error:"Time change is invalid or ambiguous in its timezone."}
+        }
+        body="{${std.text.join(changes,",")}}"
+    } else if job.operation=="patch" || job.operation=="patch-move" {
         let .Some(choice)=job.notify else {return JobResult {error:"Choose whether to notify guests."}}
         if !can_edit(e,store.email) {return JobResult {error:"Guest editing is not permitted."}}
         let fields=Vec.new<str>()
@@ -1317,6 +1428,17 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
             return JobResult {error:"Reminder change unconfirmed. Refresh before trying again."}
         }
     }
+    if job.operation=="patch-move" {
+        if !safe_etag(saved.etag) || saved.organizer.email!=e.organizer.email {
+            return JobResult {error:"Changes were saved, but the transfer is unconfirmed. Refresh before retrying."}
+        }
+        let next=Job {etag:saved.etag.clone(),..job.clone()}
+        let moved=transfer_event(store,next,source,saved,notify)
+        if !moved.ok {
+            let detail=if moved.error.contains("unconfirmed") {"Transfer unconfirmed."} else {"Transfer failed."}
+            return JobResult {error:"Changes were saved. ${detail} Refresh before retrying."}
+        }
+    }
     JobResult {ok:true}
 }
 
@@ -1364,13 +1486,25 @@ fn same_accounts(a: Vec<str>, b: Vec<str>) -> bool {
     true
 }
 
-fn reminder_cache(dir: str, first: str, last: str, linked: Vec<str>) -> Option<ReminderCache> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+fn reminder_source_override(prefs:ReminderPreferences,source:str) -> Option<i64> {
+    for entry in prefs.reminderOverrides {
+        if entry.id==source && entry.minutes>=0 && entry.minutes<=40320 {return .Some(entry.minutes)}
+    }
+    .None
+}
+
+fn reminder_source_id(source:CalendarSourceInfo) -> str {
+    if source.primary {"gcal:${lower(source.account)}"} else {"gcal:${lower(source.account)}:${escape(source.id)}"}
+}
+
+fn reminder_cache(dir: str, first: str, last: str, linked: Vec<str>,prefs:ReminderPreferences) -> Option<ReminderCache> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
     let .Some(path)=app_path("google-reminder-events.json") else {return .None}
     let discovery=accounts(dir).discovery
+    let signature=std.json.encode(prefs.reminderOverrides)
     if read_private_text(path,16777216) is .Some(raw) {
         let parsed:Option<ReminderCache>=try {.Some(std.json.decode<ReminderCache>(raw)?)} catch { _ => .None }
         if parsed is .Some(cache) {
-            if cache.from==first && cache.to==last && cache.fetched<=now() && now()-cache.fetched<300 &&
+            if cache.policyVersion==1 && cache.policySignature==signature && cache.from==first && cache.to==last && cache.fetched<=now() && now()-cache.fetched<300 &&
                 same_accounts(cache.accounts,linked) && same_accounts(cache.discovery,discovery) {return .Some(cache)}
         }
     }
@@ -1385,17 +1519,20 @@ fn reminder_cache(dir: str, first: str, last: str, linked: Vec<str>) -> Option<R
         }
         let .Some(access)=store else {continue}
         let .Some(sources)=calendar_sources(access) else {continue}
-        let items=Vec.new<CalendarRow>()
+        let items=Vec.new<(CalendarRow,str)>()
         let complete=true
         for source in sources {
             let .Some(page)=list_events(access,first,last,source) else {complete=false;break}
-            for row in page {items.push(row.clone())}
+            for row in page {items.push((row.clone(),reminder_source_id(source)))}
         }
         if !complete {continue}
         completed+=1
         for borrowed in items {
-            let item=borrowed.clone()
+            let item=borrowed.0.clone()
+            if !item.reminderAllowed {continue}
+            if reminder_source_override(prefs,borrowed.1) is .Some(minutes) {item.reminderLeads=[minutes]}
             if item.reminderLeads.is_empty() {continue}
+            if !item.originalStartDate.is_empty() {item.originalStartMs=reminder_midnight(item.originalStartDate)}
             if item.allDay {
                 let day=try {std.time.parse_date(item.date)?} catch { _ => continue }
                 let lastday=if item.endDate.is_empty() {day} else {
@@ -1417,7 +1554,7 @@ fn reminder_cache(dir: str, first: str, last: str, linked: Vec<str>) -> Option<R
         }
     }
     if completed==0 {return .None}
-    let cache=ReminderCache {fetched:now(),from:first.clone(),to:last.clone(),accounts:linked.clone(),discovery,rows,complete:completed==linked.len()}
+    let cache=ReminderCache {fetched:now(),from:first.clone(),to:last.clone(),accounts:linked.clone(),discovery,rows,complete:completed==linked.len(),policyVersion:1,policySignature:signature}
     if !cache.complete {return .Some(cache)}
     let raw=std.json.encode(cache)
     if raw.len()>16777216 || !write_private_json(path,raw) {return .None}
@@ -1458,7 +1595,7 @@ fn reminder_dispatch(cache: ReminderCache, prefs: ReminderPreferences, millis: i
         if record.delivered>0 {
             let parsed:Option<ReminderKey>=try {.Some(std.json.decode<ReminderKey>(record.key)?)} catch { _ => .None }
             if parsed is .Some(key) {
-                let _=caught.insert("${key.uid}\n${key.organizer}\n${key.startMs}")
+                let _=caught.insert("${key.uid}\n${key.organizer}\n${record.startMs}")
             }
         }
     }
@@ -1475,12 +1612,14 @@ fn reminder_dispatch(cache: ReminderCache, prefs: ReminderPreferences, millis: i
         let .Some(end)=row.endMs else {continue}
         if end<=millis || end<=start {continue}
         for lead in row.reminderLeads {
-            let key=std.json.encode(ReminderKey {uid:row.uid.clone(),organizer:lower(row.organizer),startMs:start,lead})
+            let key=std.json.encode(ReminderKey {uid:row.uid.clone(),organizer:lower(row.organizer),startMs:row.originalStartMs ?? start,lead})
             let occurrence="${row.uid}\n${lower(row.organizer)}\n${start}"
             if !seen.insert(key.clone()) {continue}
             let due=start-lead*60000
             let index:Option<u64>=try {.Some(indices.get(key)?)} catch { _ => .None }
-            if index is .Some(i) {
+            let current=index
+            if index is .Some(i) && ledger.records[i].startMs!=start {current=.None}
+            if current is .Some(i) {
                 let old=ledger.records[i]
                 if old.dismissed || old.snoozeUntil==0 || old.snoozeUntil>millis {continue}
             } else {
@@ -1524,7 +1663,7 @@ fn remind(dir: str) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock
     let today=try {std.time.local(stamp)?} catch { _ => std.time.utc(stamp) }
     let first=std.time.format_date(std.time.add_days(today.date,-2))
     let last=std.time.format_date(std.time.add_days(today.date,30))
-    let .Some(cache)=reminder_cache(dir,first,last,linked) else {return JobResult {error:"Google reminders could not refresh."}}
+    let .Some(cache)=reminder_cache(dir,first,last,linked,prefs) else {return JobResult {error:"Google reminders could not refresh."}}
     let .Some(fresh)=reminder_preferences() else {return JobResult {error:"Reminder settings unavailable."}}
     let current=accounts(dir)
     if !fresh.reminders || !same_accounts(cache.accounts,current.accounts) || !same_accounts(cache.discovery,current.discovery) {return JobResult {ok:true}}
@@ -1559,7 +1698,7 @@ fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,st
         let .Some(invitation)=job.invitation else {return JobResult {error:"Invalid invitation."}}
         return import_invitation(store,invitation,source.id)
     }
-    if job.operation=="create" || job.operation=="patch" || job.operation=="respond" || job.operation=="delete" || job.operation=="series" || job.operation=="move" {
+    if job.operation=="create" || job.operation=="patch" || job.operation=="patch-move" || job.operation=="drag" || job.operation=="respond" || job.operation=="delete" || job.operation=="series" || job.operation=="move" {
         let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
         let .Some(source)=writable_calendar(store,job.calendarId) else {return JobResult {error:"The calendar is unavailable or read-only."}}
         if job.operation=="create" {return create_event(store,job,source)}
@@ -1585,8 +1724,10 @@ fn run_job(dir: str, token: str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys
         defer std.sys.Fs.close_quiet(move fd)
         execute(dir,job)
     } else {JobResult {error:"Google Calendar storage is busy. Refresh before retrying."}}
-    if out.ok && (job.operation=="create" || job.operation=="patch" || job.operation=="delete" ||
-        job.operation=="respond" || job.operation=="import-invite" || job.operation=="move") {
+    if (out.ok && (job.operation=="create" || job.operation=="patch" || job.operation=="patch-move" || job.operation=="drag" || job.operation=="delete" ||
+        job.operation=="respond" || job.operation=="import-invite" || job.operation=="move")) ||
+        ((job.operation=="patch-move" || job.operation=="drag" || job.operation=="move") &&
+            (out.error.contains("unconfirmed") || out.error.contains("Changes were saved"))) {
         if app_path("google-reminder-events.json") is .Some(path) {let _=try {std.sys.Fs.remove(path)?;true} catch { _ => false }}
     }
     let written=try {std.sys.Fs.write_atomic(result,std.bytes.of_str(std.json.encode(out)))?;true} catch { _ => false }

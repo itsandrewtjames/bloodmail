@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Exercise the Outlook login failure relay without Microsoft or keyring access."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+PROVIDER = '''#!/usr/bin/env python3
+import os, sys
+assert sys.argv[1] in ('outlook', 'graph')
+assert sys.argv[2] in ('login', 'browser-login')
+sys.exit(int(os.environ['FAKE_STATUS']))
+'''
+
+
+class OutlookLoginTest(unittest.TestCase):
+    def test_disabled_is_distinct_from_generic_or_graph_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / 'data' / 'bloodmail'
+            data.mkdir(parents=True)
+            shutil.copy2(Path(__file__).resolve().parents[1] / 'worker', root / 'worker')
+            provider = root / 'run-linux'
+            provider.write_text(PROVIDER)
+            provider.chmod(0o755)
+            for number, (account, op, status, disabled) in enumerate([
+                    ('outlook', 'login', 7, True), ('outlook', 'browser-login', 7, True),
+                    ('outlook', 'login', 4, False), ('graph', 'login', 7, False)], 1):
+                request = data / f'job-{number}.request'
+                request.write_text(json.dumps(dict(client='synthetic', account='a@example.org')))
+                env = dict(os.environ, XDG_DATA_HOME=str(root / 'data'), FAKE_STATUS=str(status))
+                result = subprocess.run([str(root / 'worker'), str(number), op, account], env=env, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue((data / f'job-{number}.failed').exists())
+                self.assertEqual((data / f'job-{number}.imap-disabled').exists(), disabled)
+                self.assertFalse(request.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

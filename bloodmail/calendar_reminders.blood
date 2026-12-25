@@ -18,6 +18,8 @@ struct GoogleCalendarReminderSetting {mode:str,minutes:i64=0}
 struct CalendarReminderState {
     token:str="",started:i64=0,next:i64=0,records:Vec<CalendarGoogleReminderRecord>=[],error:str="",
     formMode:str="keep",formMinutes:ui.TextField=ui.TextField {}
+    settingsField:str="",settingsSource:str="",settingsMinutes:ui.TextField=ui.TextField {},
+    openRecord:Option<CalendarGoogleReminderRecord>=.None
 }
 
 fn calendar_google_reminder_source(record: CalendarGoogleReminderRecord) -> str {
@@ -33,7 +35,115 @@ fn calendar_google_reminder_form_reset(mut s: State) {
 }
 
 fn calendar_google_reminder_edit(mut s: State, change: ui.FieldChange) {
+    if s.panel=="Calendar settings" && !s.calendarReminders.settingsField.is_empty() {
+        let _=s.calendarReminders.settingsMinutes.apply_change(change)
+        return
+    }
     let _=s.calendarReminders.formMinutes.apply_change(change)
+}
+
+fn calendar_google_reminder_override(prefs:CalendarPreferences,id:str) -> Option<i64> {
+    for entry in prefs.reminderOverrides {
+        if entry.id==id && entry.minutes>=0 && entry.minutes<=40320 {return .Some(entry.minutes)}
+    }
+    .None
+}
+
+fn calendar_google_reminder_policy(prefs:CalendarPreferences,id:str,mode:str,minutes:i64) -> Option<CalendarPreferences> {
+    if !id.starts_with("gcal:") || (mode!="default" && mode!="off" && mode!="custom") || minutes<0 || minutes>40320 {return .None}
+    let next=prefs.clone()
+    let disabled=Vec.new<str>()
+    for old in prefs.reminderDisabled {if old!=id {disabled.push(old.clone())}}
+    if mode=="off" {disabled.push(id.clone())}
+    next.reminderDisabled=move disabled
+    let overrides=Vec.new<CalendarGoogleReminderOverride>()
+    for old in prefs.reminderOverrides {if old.id!=id {overrides.push(old.clone())}}
+    if mode=="custom" {overrides.push(CalendarGoogleReminderOverride {id:id.clone(),minutes})}
+    if mode=="off" {
+        if calendar_google_reminder_override(prefs,id) is .Some(previous) {
+            overrides.push(CalendarGoogleReminderOverride {id:id.clone(),minutes:previous})
+        }
+    }
+    next.reminderOverrides=move overrides
+    .Some(next)
+}
+
+fn calendar_google_reminder_settings_option(mut s:State,option:str) -> bool needs {std.sys.Fs,std.sys.Env} {
+    if !option.starts_with("reminder-policy|") && option!="reminder-policy-save" && option!="reminder-policy-cancel" &&
+        option!="snooze-edit" && option!="snooze-save" && option!="snooze-cancel" {return false}
+    if s.panel!="Calendar settings" {return true}
+    if option=="reminder-policy-cancel" || option=="snooze-cancel" {
+        s.calendarReminders.settingsField="";s.calendarReminders.settingsSource="";s.month.error="";return true
+    }
+    if option=="snooze-edit" {
+        s.calendarReminders.settingsField="snooze"
+        s.calendarReminders.settingsMinutes.set("${s.month.prefs.snoozeMinutes}")
+        return true
+    }
+    if option.starts_with("reminder-policy|") {
+        let p=option.split("|")
+        if p.len()!=3 {return true}
+        let i=try {std.num.parse_u64(p[1])?} catch {_=>return true}
+        if i>=s.month.sources.len() {return true}
+        let id=s.month.sources[i].id.clone()
+        if !id.starts_with("gcal:") {return true}
+        if p[2]=="custom" {
+            s.calendarReminders.settingsField="policy"
+            s.calendarReminders.settingsSource=id.clone()
+            s.calendarReminders.settingsMinutes.set("${calendar_google_reminder_override(s.month.prefs,id) ?? 10}")
+            return true
+        }
+        let .Some(prefs)=calendar_google_reminder_policy(calendar_preferences_read(),id,p[2],0) else {return true}
+        if !calendar_preferences_write(prefs) {s.month.error="Calendar settings could not be saved.";return true}
+        s.month.prefs=move prefs;s.month.error="";s.calendarReminders.settingsField="";return true
+    }
+    let .Some(minutes)=calendar_google_reminder_minutes(s.calendarReminders.settingsMinutes.value.trim()) else {
+        s.month.error="Enter a valid number of minutes.";return true
+    }
+    let prefs=calendar_preferences_read()
+    if option=="snooze-save" && s.calendarReminders.settingsField=="snooze" {
+        if minutes<1 || minutes>1440 {s.month.error="Enter 1 to 1440 minutes.";return true}
+        prefs.snoozeMinutes=minutes
+    } else if option=="reminder-policy-save" && s.calendarReminders.settingsField=="policy" {
+        let id=s.calendarReminders.settingsSource.clone()
+        let found=false
+        for source in s.month.sources {if source.id==id {found=true}}
+        if !found {s.month.error="Calendar source changed. Reopen settings.";return true}
+        let .Some(next)=calendar_google_reminder_policy(prefs,id,"custom",minutes) else {return true}
+        prefs=next
+    } else {return true}
+    if !calendar_preferences_write(prefs) {s.month.error="Calendar settings could not be saved.";return true}
+    s.month.prefs=move prefs;s.month.error="";s.calendarReminders.settingsField="";s.calendarReminders.settingsSource=""
+    true
+}
+
+fn calendar_google_reminder_settings_view(s:State,mut v:ui.View<Msg>,button:ui.StyleId,active:ui.StyleId,field:ui.StyleId,hint:ui.StyleId) {
+    for i in 0..s.month.sources.len() {
+        let source=s.month.sources[i]
+        if !source.id.starts_with("gcal:") {continue}
+        let minutes=calendar_google_reminder_override(s.month.prefs,source.id)
+        let mode=if s.month.prefs.reminderDisabled.contains(source.id) {"off"} else if minutes is .Some(_) {"custom"} else {"default"}
+        v.text_box("source-reminder-${i}","${source.name}${if calendar_source_hidden(s.month.prefs,source.id) {" · Hidden, still reminds"} else {""}}",.Fill,.Hug,hint)
+        v.row("source-policy-${i}",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+            for choice in ["default","off","custom"] {
+                let label=match choice {"default"=>"Google default","off"=>"Off",_=>if minutes is .Some(n) {"${n} min"} else {"Custom"}}
+                v.button_box("policy-${choice}",label,.Hug,.Hug,if mode==choice {active} else {button},.CalendarOption("reminder-policy|${i}|${choice}"))
+            }
+        }
+        if s.calendarReminders.settingsField=="policy" && s.calendarReminders.settingsSource==source.id {
+            v.text_field("policy-minutes-${i}","Minutes before event (0 to 40320)",s.calendarReminders.settingsMinutes,
+                ui.FieldSpec {style:field},{move c=>Msg.GoogleReminderEdit(move c)})
+            v.button_box("save","Save reminder policy",.Hug,.Hug,active,.CalendarOption("reminder-policy-save"))
+            v.button_box("cancel","Cancel",.Hug,.Hug,button,.CalendarOption("reminder-policy-cancel"))
+        }
+    }
+    v.text_box("snooze","Snooze · ${s.month.prefs.snoozeMinutes} minutes",.Fill,.Hug,hint)
+    if s.calendarReminders.settingsField=="snooze" {
+        v.text_field("snooze-minutes","Minutes to snooze (1 to 1440)",s.calendarReminders.settingsMinutes,
+            ui.FieldSpec {style:field},{move c=>Msg.GoogleReminderEdit(move c)})
+        v.button_box("snooze-save","Save snooze duration",.Hug,.Hug,active,.CalendarOption("snooze-save"))
+        v.button_box("snooze-cancel","Cancel",.Hug,.Hug,button,.CalendarOption("snooze-cancel"))
+    } else {v.button_box("snooze-edit","Change snooze duration",.Hug,.Hug,button,.CalendarOption("snooze-edit"))}
 }
 
 fn calendar_google_reminder_minutes(raw: str) -> Option<i64> {
@@ -116,7 +226,7 @@ fn calendar_google_reminders_load(mut s: State) needs {std.sys.Env,std.sys.Fs,st
     let catalog=google_calendar_catalog(linked)
     let now=std.time.wall_ns()/1000000
     for record in ledger.records {
-        if record.dismissed || record.delivered<=0 || record.endMs<=now || !linked.contains(lower(record.account)) {continue}
+        if record.dismissed || record.snoozeUntil>0 || record.delivered<=0 || record.endMs<=now || !linked.contains(lower(record.account)) {continue}
         let .Some(id)=google_calendar_id(record.sourceId) else {continue}
         if !google_calendar_in_catalog(id,catalog) {continue}
         if prefs.reminderDisabled.contains(calendar_google_reminder_source(record)) {continue}
@@ -145,6 +255,8 @@ fn calendar_google_reminder_start() -> Option<str> needs {std.sys.Env,std.sys.Fs
 
 fn calendar_reminder_tick(mut s: State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
     if s.detached || s.accounts.contains("Demo") {return}
+    if s.calendarReminders.openRecord is .Some(record) &&
+        (s.panel!="Month" || std.time.format_date(s.month.day)!=record.date) {s.calendarReminders.openRecord=.None}
     let now=std.time.wall_ns()/1000000000
     if !s.calendarReminders.token.is_empty() {
         let .Some(path)=google_calendar_job_path(s.calendarReminders.token,"result") else {
@@ -200,7 +312,7 @@ fn calendar_google_reminder_change(record: CalendarGoogleReminderRecord, action:
         "dismiss"=>{ledger.records[i].dismissed=true;ledger.records[i].snoozeUntil=0},
         "cancel"=>{ledger.records[i].snoozeUntil=0},
         "snooze"=>{
-            if minutes<1 || minutes>60 || now+minutes*60000>=ledger.records[i].endMs {return false}
+            if minutes<1 || minutes>1440 {return false}
             ledger.records[i].snoozeUntil=now+minutes*60000
         },
         _=>return false
@@ -208,6 +320,25 @@ fn calendar_google_reminder_change(record: CalendarGoogleReminderRecord, action:
     let file=try {std.sys.AtomicFile.create(path,384)?} catch { _ => return false }
     try {file.write_all(std.bytes.of_str(std.json.encode(ledger)))?} catch { _ => {file.abort();return false} }
     try {file.commit()?;true} catch { _ => false }
+}
+
+fn calendar_google_reminder_focus(mut s:State,first:str,last:str) needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
+    let .Some(record)=s.calendarReminders.openRecord.clone() else {return}
+    if s.panel!="Month" || std.time.format_date(s.month.day)!=record.date || record.date<first || record.date>last {return}
+    s.calendarReminders.openRecord=.None
+    let key=try {std.json.decode<CalendarGoogleReminderKey>(record.key)?} catch {_=>return}
+    let found=Option<u64>.None
+    for i in 0..s.month.rows.len() {
+        let row=s.month.rows[i]
+        let sameStart=row.startMs==.Some(record.startMs) || (row.allDay && record.time.is_empty() && row.date==record.date)
+        if google_calendar_id(row.sourceId) is .Some(id) && lower(id.account)==lower(record.account) &&
+            google_calendar_source_id(id.account,id.calendarId)==calendar_google_reminder_source(record) &&
+            row.uid==key.uid && lower(row.organizer)==lower(key.organizer) && sameStart {
+            if found is .Some(_) {s.notice="Multiple matching events. Open the event from the calendar.";return}
+            found=.Some(i)
+        }
+    }
+    if found is .Some(i) {event_form(mut s,i)} else {s.notice="The reminder event is no longer available on this day."}
 }
 
 fn calendar_google_reminder_option(mut s: State, option: str) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
@@ -244,20 +375,9 @@ fn calendar_google_reminder_option(mut s: State, option: str) -> bool needs {std
     }
     if action=="open" {
         let day=try {std.time.parse_date(record.date)?} catch { _ => return true }
+        s.calendarReminders.openRecord=.Some(record.clone())
         calendar_open(mut s,day,"day")
-        let key=try {std.json.decode<CalendarGoogleReminderKey>(record.key)?} catch { _ => return true }
-        let found=Option<u64>.None
-        for j in 0..s.month.rows.len() {
-            let row=s.month.rows[j]
-            let sameStart=row.startMs==.Some(key.startMs) || (row.allDay && record.time.is_empty() && row.date==record.date)
-            if google_calendar_id(row.sourceId) is .Some(id) && lower(id.account)==lower(record.account) &&
-                google_calendar_source_id(id.account,id.calendarId)==calendar_google_reminder_source(record) &&
-                row.uid==key.uid && sameStart {
-                if found is .Some(_) {return true}
-                found=.Some(j)
-            }
-        }
-        if found is .Some(j) {event_form(mut s,j)} else {s.notice="Opened the reminder day. Refresh to see the event."}
+        s.notice="Loading the reminder event."
         return true
     }
     if !calendar_google_reminder_change(record,action,s.month.prefs.snoozeMinutes) {

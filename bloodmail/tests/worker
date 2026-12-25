@@ -20,13 +20,13 @@ cat >"$tmp/run-linux" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$*" in
-    "gmail setup /tmp/test client.json") echo configured >"$XDG_DATA_HOME/client" ;;
+    "gmail replace-client /tmp/test client.json") echo configured >"$XDG_DATA_HOME/client" ;;
     "imap draft") echo '{"saved":true,"id":"","warning":"No UID"}' ;;
     "outlook draft") echo '{"saved":true,"id":"44.83:Drafts","warning":"Could not remove old copy."}' ;;
     "hey draft") echo '{"id":"draft:77"}' ;;
     "hey send") jq -e '(.draftId|not) and .body=="Reviewed"' >/dev/null ;;
     "imap send") jq -e '.body=="Reviewed"' >/dev/null && echo '{"ok":true,"warning":"sent-copy-failed"}' ;;
-    "gmail login") test -e "$XDG_DATA_HOME/client" ;;
+    "gmail login") exit 2 ;;
     "graph login") echo 'Open https://microsoft.com/devicelogin and enter ABC-1234' >&2 ;;
     "gmail --account reader@example.test draft-send draft-7") jq -e '(.draftId|not) and .body=="Reviewed"' >"$XDG_DATA_HOME/accepted" ;;
     "gmail --account reader@example.test sync Label_4") echo '{"messages":[{"id":"abc","readUntil":555,"starUntil":555,"localRead":true,"localStar":true,"localFolder":true,"due":33,"date":"2026-12-23","labelIds":["Label_4"]}]}' ;;
@@ -42,7 +42,7 @@ esac
 MOCK
 printf '/tmp/test client.json' >"$dir/job-4.request"
 "$tmp/worker" 4 login gmail
-[[ -e $dir/job-4.ready && ! -e $dir/job-4.request ]]
+[[ -e $dir/job-4.ready && -e $XDG_DATA_HOME/client && ! -e $dir/job-4.request ]]
 "$tmp/worker" 5 login graph
 [[ $(<"$dir/job-5.code") == ABC-1234 ]]
 for target in imap outlook hey; do
@@ -123,8 +123,7 @@ set -eu
 echo '{"accepted":true}'
 MOCK
 chmod +x "$tmp/providers/bloodmail-provider"
-printf %s 'https://example.test/unsubscribe?id=123' >"$dir/job-14.request"
-"$tmp/worker" 14 unsubscribe imap
+printf "%s\n" "https://example.test/unsubscribe?id=123" | "$tmp/worker" 14 unsubscribe public
 jq -e .accepted "$dir/job-14.ready"
 [[ ! -e $dir/job-14.request ]]
 

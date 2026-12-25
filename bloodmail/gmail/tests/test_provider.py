@@ -284,7 +284,9 @@ def fake_open(url):
                          "https://www.googleapis.com/auth/contacts.other.readonly"])
     assert query["scope"][0].split(" ") == expected
     Path(os.environ["MOCK_CHALLENGE"]).write_text(query["code_challenge"][0])
-    callback = query["redirect_uri"][0] + "?" + urllib.parse.urlencode({"state": query["state"][0], "code": "synthetic-code"})
+    answer = {"state": query["state"][0], "error": "access_denied"} if os.environ.get("MOCK_CANCEL") else {
+        "state": query["state"][0], "code": "synthetic-code"}
+    callback = query["redirect_uri"][0] + "?" + urllib.parse.urlencode(answer)
     subprocess.Popen([sys.executable, str(HERE), "--callback", callback], stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -307,7 +309,7 @@ class ProviderTest(unittest.TestCase):
                         MOCK_LABELS=str(self.root / "labels"))
         self.env.pop("DBUS_SESSION_BUS_ADDRESS", None)
         self.client = self.root / "client.json"
-        self.client.write_text(json.dumps({"installed": {"client_id": "synthetic-client", "client_secret": "synthetic-secret"}}))
+        self.client.write_text(json.dumps({"installed": {"client_id": "123456-synthetic.apps.googleusercontent.com", "client_secret": "synthetic-secret"}}))
         self.client.chmod(0o600)
 
     def cli(self, *args, data=None, ok=True):
@@ -324,6 +326,82 @@ class ProviderTest(unittest.TestCase):
         store = self.root / "state" / "account.json"
         self.assertEqual(store.stat().st_mode & 0o077, 0)
         return store
+
+    def test_replace_client_preserves_linked_accounts_and_canceled_configuration(self):
+        self.connect()
+        self.env["MOCK_EMAIL"] = "second@example.com"
+        self.cli("login")
+        state = self.root / "state"
+        original = {p.name: p.read_bytes() for p in state.glob("*.json")}
+        replacement = self.root / "replacement.json"
+        replacement.write_text(json.dumps({"installed": {"client_id": "654321-replacement.apps.googleusercontent.com",
+                                                         "client_secret": "replacement-secret"}}))
+        replacement.chmod(0o600)
+        self.cli("setup", str(replacement), ok=False)
+        self.env["MOCK_CANCEL"] = "1"
+        canceled = self.cli("replace-client", str(replacement), ok=False)
+        self.assertNotIn("replacement-secret", canceled.stdout + canceled.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in state.glob("*.json")}, original)
+        del self.env["MOCK_CANCEL"]
+        count = len(self.requests())
+        for malformed in ['{', '{"web":{"client_id":"654321-replacement.apps.googleusercontent.com","client_secret":"secret"}}',
+                          '{"installed":{"client_id":"not-a-google-client","client_secret":"secret"}}',
+                          '{"installed":{"client_id":"654321-replacement.apps.googleusercontent.com","client_secret":"bad\\nsecret"}}']:
+            replacement.write_text(malformed)
+            self.cli("replace-client", str(replacement), ok=False)
+            self.assertEqual({p.name: p.read_bytes() for p in state.glob("*.json")}, original)
+        self.assertEqual(len(self.requests()), count)
+        replacement.write_text(json.dumps({"installed": {"client_id": "654321-replacement.apps.googleusercontent.com",
+                                                         "client_secret": "replacement-secret"}}))
+        self.env["MOCK_EMAIL"] = "third@example.com"
+        self.cli("replace-client", str(replacement))
+        self.assertEqual((state / "account-me@example.com.json").read_bytes(), original["account-me@example.com.json"])
+        self.assertEqual((state / "account-second@example.com.json").read_bytes(), original["account-second@example.com.json"])
+        self.assertEqual(set(json.loads(self.cli("accounts").stdout)["accounts"]),
+                         {"me@example.com", "second@example.com", "third@example.com"})
+        self.env["MOCK_EMAIL"] = "me@example.com"
+        self.cli("replace-client", str(replacement))
+        first = json.loads((state / "account-me@example.com.json").read_text())
+        second = json.loads((state / "account-second@example.com.json").read_text())
+        self.assertEqual(first["client_id"], "654321-replacement.apps.googleusercontent.com")
+        self.assertEqual(second["client_id"], "123456-synthetic.apps.googleusercontent.com")
+        second["expires_at"] = 0
+        (state / "account-second@example.com.json").write_text(json.dumps(second))
+        self.cli("--account", "second@example.com", "get", "m1")
+        self.assertIn("client_id=123456-synthetic.apps.googleusercontent.com", self.requests()[-2]["body"])
+
+    def test_desktop_client_without_secret_can_be_verified_and_refreshed(self):
+        self.client.write_text(json.dumps({"installed": {"client_id": "123456-public.apps.googleusercontent.com"}}))
+        self.cli("replace-client", str(self.client))
+        state = self.root / "state" / "account-me@example.com.json"
+        saved = json.loads(state.read_text())
+        self.assertEqual(saved["client_secret"], "")
+        saved["expires_at"] = 0
+        state.write_text(json.dumps(saved))
+        self.cli("--account", "me@example.com", "get", "m1")
+        form = urllib.parse.parse_qs(self.requests()[-2]["body"], keep_blank_values=True)
+        self.assertEqual(form["client_id"], ["123456-public.apps.googleusercontent.com"])
+        self.assertNotIn("client_secret", form)
+
+    def test_canceled_replacement_preserves_keyring(self):
+        tool = self.bin / "secret-tool"
+        tool.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " +
+                        shlex.quote(str(HERE)) + ' --fake-secret "$@"\n')
+        tool.chmod(0o755)
+        keyring = self.root / "keyring"
+        self.env.update(DBUS_SESSION_BUS_ADDRESS="synthetic", MOCK_KEYRING=str(keyring))
+        self.connect()
+        state = self.root / "state"
+        before = {p.name: p.read_bytes() for p in state.glob("*.json")}
+        secrets = {p.name: p.read_bytes() for p in keyring.iterdir()}
+        replacement = self.root / "replacement.json"
+        replacement.write_text(json.dumps({"installed": {"client_id": "654321-replacement.apps.googleusercontent.com",
+                                                         "client_secret": "replacement-secret"}}))
+        replacement.chmod(0o600)
+        self.env["MOCK_CANCEL"] = "1"
+        self.cli("replace-client", str(replacement), ok=False)
+        self.assertEqual({p.name: p.read_bytes() for p in state.glob("*.json")}, before)
+        self.assertEqual({p.name: p.read_bytes() for p in keyring.iterdir()}, secrets)
 
     def test_watch_inbox_uses_metadata_and_rejects_duplicates(self):
         self.connect()

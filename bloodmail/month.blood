@@ -10,7 +10,7 @@ struct MonthEvent {
     eventId: u64, sourceId: str, title: str, date: str, time: str, endTime: str,
     endDate: str, allDay: bool, location: str, description: str, calendar: str,
     recurring: bool, startMs: Option<i64>, uid: str = "", guests:str="", organizer:str="", canEdit:bool=false, canReply:bool=false,
-    canManageGuests:bool=false,canTransfer:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,reminderMode:str="default",reminderMinutes:str=""
+    canManageGuests:bool=false,canTransfer:bool=false,canDrag:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,reminderMode:str="default",reminderMinutes:str=""
 }
 
 struct MonthState {
@@ -470,11 +470,15 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 v.text_box("move-title",if e.recurring {"Move entire series"} else {"Move event"},.Fill,.Hug,hint)
                 v.text_box("move-target","Destination · ${google_calendar_move_label(s,s.month.googleMoveDestination)}",.Fill,.Hug,text)
                 v.text_box("move-help",if e.recurring {"Every occurrence moves to the destination calendar."} else {"The event moves to the destination calendar."},.Fill,.Hug,text)
+                if google_calendar_form_changed(s,e) {
+                    v.text_box("move-changes","Your edits will be saved before the calendar transfer. Google may notify guests for both actions.",.Fill,.Hug,text)
+                    v.button_box("move-notify",if s.month.notifyGuests {"Notify guests: on"} else {"Notify guests: off"},.Fill,.Hug,btn,.CalendarOption("notify-google-guests"))
+                }
                 if s.month.googleMoveSeries is .Some(master) {v.text_box("move-series","Series · ${master.title}",.Fill,.Hug,text)}
                 if s.month.googlePending is .None && (!e.recurring || series) {
                     v.button_box("move-confirm","Confirm move",.Hug,.Hug,active,.CalendarOption("google-move-confirm"))
                 }
-                if s.month.googlePending is .Some(p) && p.job.operation=="move" {
+                if s.month.googlePending is .Some(p) && (p.job.operation=="move" || p.job.operation=="patch-move") {
                     v.text_box("move-wait","Waiting for Google Calendar confirmation.",.Fill,.Hug,hint)
                 } else {v.button_box("move-cancel","Cancel",.Hug,.Hug,btn,.CalendarOption("google-move-cancel"))}
                 if !s.month.error.is_empty() {v.text_box("move-error",s.month.error,.Fill,.Hug,hint)}

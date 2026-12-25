@@ -76,8 +76,9 @@ fn reader_thumbnail_upload(mut s: State, index: u64, path: str, width: u64, heig
     if raw.len()!=width*height*4 {return}
     let w=width
     let h=height
-    if width>=height && width>64 {w=64;h=std.num.max(1u64,height*64/width)}
-    else if height>64 {h=64;w=std.num.max(1u64,width*64/height)}
+    let edge=if s.reader_preview.entries[index].part.contentId.is_empty() {64u64} else {384u64}
+    if width>=height && width>edge {w=edge;h=std.num.max(1u64,height*edge/width)}
+    else if height>edge {h=edge;w=std.num.max(1u64,width*edge/height)}
     let pixels=std.bytes.Bytes.new()
     for y in 0..h {
         for x in 0..w {
@@ -175,7 +176,7 @@ fn poll_reader_preview(mut s: State) needs {std.sys.Fs,std.sys.Clock,std.sys.Env
                 catch {_=>ReaderThumbnailResults {}}
             for item in result.entries {
                 if item.index>=12 || item.index!=s.reader_preview.entries.len() || !reader_picture(item.part) {continue}
-                let cache=if item.width>0 && item.height>0 && item.width<=64 && item.height<=64 {"${job}.thumb-${item.index}"} else {""}
+                let cache=if item.width>0 && item.height>0 && item.width<=384 && item.height<=384 {"${job}.thumb-${item.index}"} else {""}
                 s.reader_preview.entries.push(ReaderThumbnail {part:item.part.clone(),cache,width:item.width,height:item.height})
             }
             if s.reader_preview.entries.is_empty() {s.reader_preview.failed=true}
@@ -249,7 +250,7 @@ fn reader_preview_accept(mut s: State) needs {std.sys.Fs,ui.WindowHost} {
     }
 }
 
-fn reader_thumbnails(s: State, mut v: ui.View<Msg>, m: Letter) {
+fn reader_thumbnails(s: State, mut v: ui.View<Msg>, m: Letter,embedded:Vec<u64>) {
     let p=s.theme
     let hint=ink(mut v,blend(p.text,p.bg,0.25),13.0,false)
     let tile=control(mut v,p,false)
@@ -283,11 +284,14 @@ fn reader_thumbnails(s: State, mut v: ui.View<Msg>, m: Letter) {
         return
     }
     let per_row=std.num.max(1u64,((v.width()+6.0)/70.0).to_u64())
-    let count=s.reader_preview.entries.len()
+    let gallery=Vec.new<u64>()
+    for i in 0..s.reader_preview.entries.len() {if !embedded.contains(i) {gallery.push(i)}}
+    let count=gallery.len()
     let line=0u64
     while line<count {
         v.row("thumbnails-${line}",ui.Box {w:.Fill,gap:6.0}) {mut v =>
-            for i in line..std.num.min(count,line+per_row) {
+            for slot in line..std.num.min(count,line+per_row) {
+                let i=gallery[slot]
                 let item=s.reader_preview.entries[i]
                 let group=v.open_col("tile-${i}",ui.Box {w:.Fixed {pt:64.0},h:.Fixed {pt:64.0},style:tile,align:.Center,gap:2.0})
                 v.on_click(.Preview(.ReaderOpen(i)))

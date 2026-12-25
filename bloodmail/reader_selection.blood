@@ -1,0 +1,177 @@
+namespace bloodmail
+
+struct ReaderSelection {
+    text:ui.TextField=ui.TextField {}
+    full:str=""
+    source:str=""
+    truncated:bool=false
+}
+
+enum ReaderSelectionMsg { Open(u64), Change(ui.FieldChange), Page(u64), All, Copy, CopyAll }
+
+fn reader_selection_text(s:State,item:Letter) -> str {
+    if item.html.is_empty() || s.body_mode=="Plain text" || defer_rich(s,item) {return reader_plain_text(item.body)}
+    let blocks=parse_mail_blocks(item.html,s.body_mode=="Original",false)
+    let text=""
+    let previous:Option<MailBlock>=.None
+    for block in blocks {
+        if block.text.is_empty() {continue}
+        if !text.is_empty() {
+            let same_row=if previous is .Some(prior) {prior.kind==5 && block.kind==5 && prior.row==block.row} else {false}
+            text.push(if same_row {"\t"} else {"\n"})
+        }
+        text.push(block.text)
+        previous=.Some(block.clone())
+    }
+    text
+}
+
+fn reader_selection_open(mut s:State,index:u64) -> bool {
+    if s.selected>=s.rows.len() || index>=s.mail.messages.len() {return false}
+    if !reader_sequence(s).contains(index) {return false}
+    let item=s.mail.messages[index]
+    let full=reader_selection_text(s,item)
+    if full.is_empty() {s.notice="This message has no selectable text.";return false}
+    let end=full.floor_char_boundary(std.num.min(full.len(),65536u64))
+    let lines=0u64
+    for i in 0..end {
+        if full.byte(i)==10 {lines+=1}
+        if lines>=2048 {end=i;break}
+    }
+    let text=ui.TextField {}
+    assistant_question_set(mut text,full[0..end].clone())
+    text.select(text.value.len(),0)
+    let truncated=end<full.len()
+    s.reader_selection=ReaderSelection {text,full,source:merge_key(item),truncated}
+    s.panel="Select message text"
+    true
+}
+
+fn reader_selection_copy(mut s:State,all:bool) needs {ui.WindowHost} {
+    if s.panel!="Select message text" {return}
+    let value=if all {s.reader_selection.full.clone()} else {s.reader_selection.text.selected()}
+    if value.is_empty() {s.notice="Select text to copy.";return}
+    s.notice=if ui.engine.host_clipboard_write(s.image_host,value) {"Message text copied."} else {"Clipboard unavailable."}
+}
+
+fn reader_selection_handle(mut s:State,move action:ReaderSelectionMsg,move cmds:ui.Cmds<Msg>) -> ui.Cmds<Msg> needs {ui.WindowHost} {
+    match move action {
+        .Open(index) => {
+            if reader_selection_open(mut s,index) {
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("reader-text").child("line-reader"))
+            }
+        }
+        .Change(c) => {
+            if s.panel!="Select message text" || !(c.operation is .Select) {return move cmds}
+            assistant_question_apply(mut s.reader_selection.text,c)
+            cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("reader-text").child("line-reader"))
+        }
+        .All => {
+            if s.panel!="Select message text" {return move cmds}
+            s.reader_selection.text.select_all()
+            cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("reader-text").child("line-reader"))
+        }
+        .Page(pos) => {
+            if s.panel!="Select message text" || pos>s.reader_selection.text.value.len() {return move cmds}
+            s.reader_selection.text.select(pos,pos)
+            let dialog=ui.key("window").child("shade").child("center").child("dialog")
+            cmds.animate(dialog.child("reader-text"),.Scroll,-1000000.0,ui.motion.SWIFT)
+            cmds.focus(dialog.child("reader-text").child("line-reader"))
+        }
+        .Copy => reader_selection_copy(mut s,false)
+        .CopyAll => reader_selection_copy(mut s,true)
+    }
+    move cmds
+}
+
+fn reader_selection_keys(s:State,mut v:ui.View<Msg>) {
+    v.key(.Char {ch:97},ui.Mods {cmd:true},.ReaderSelection(.All))
+    if !s.reader_selection.text.selection.empty() {v.key(.Char {ch:99},ui.Mods {cmd:true},.ReaderSelection(.Copy))}
+}
+
+fn reader_selection_event(f:ui.TextField,offset:u64,c:ui.FieldChange) -> Msg {
+    if c.operation is .Select && c.text.starts_with("paragraph-hit:") {return .ReaderSelection(.Change(c.clone()))}
+    let sel=paragraph_selection(f,offset,c)
+    .ReaderSelection(.Change(ui.FieldChange {selection:sel,operation:c.operation,text:c.text.clone(),basis:c.basis,time_ns:c.time_ns}))
+}
+
+fn reader_selection_vertical(f:ui.TextField,rows:Vec<AssistantQuestionRow>,index:u64,down:bool,extend:bool) -> Msg {
+    let target=if down {std.num.min(index+1,rows.len()-1)} else if index>0 {index-1} else {0}
+    let here=rows[index]
+    let there=rows[target]
+    let column=std.num.min(f.selection.caret-here.start,there.end-there.start)
+    let caret=there.start+column
+    let anchor=if extend {f.selection.anchor} else {caret}
+    .ReaderSelection(.Change(ui.FieldChange {operation:.Select,selection:f.selection,text:"assistant-caret:${anchor}:${caret}"}))
+}
+
+fn reader_selection_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let f=s.reader_selection.text
+    let font=ui.Font {size_pt:reader_points(s.zoom)}
+    let row_style=v.style(ui.Style {bg:.Some(s.theme.bg),color:.Some(s.theme.text),text_align:.Some(.Left),pad:ui.Insets.xy(2.0,0.0),font})
+    let width=std.num.max(80.0f32,v.width()-64.0f32)
+    let rows=assistant_question_rows(mut v,f.value,font,width)
+    let active=0u64
+    for i in 0..rows.len() {
+        let row=rows[i]
+        if f.selection.caret>=row.start && (f.selection.caret<row.end || (row.hard_end && f.selection.caret==row.end)) {active=i;break}
+    }
+    v.text_box("help","Select text with the mouse or keyboard. Ctrl+A selects all. Ctrl+C copies the selection.",.Fill,.Hug,hint)
+    if s.reader_selection.truncated {v.text_box("limit","The selection view shows up to 65,536 bytes or 2,048 lines. Copy all includes the complete message text.",.Fill,.Hug,hint)}
+    v.scroll("reader-text",ui.Box {w:.Fill,h:.Fill,style:field,gap:0.0}) {mut v =>
+        for i in 0..rows.len() {
+            if i/128!=active/128 {continue}
+            let row=rows[i]
+            let part=paragraph_row(f,row.start,row.end)
+            part.clause.caret=row.start
+            if i==active {part.marked_line=f.value.clone()}
+            let key=if i==active {"line-reader"} else {"wrap-reader-${row.start}"}
+            v.text_field(key,"",part,ui.FieldSpec {style:row_style,h:.Fixed {pt:std.num.max(23.0f32,reader_points(s.zoom)*1.5)}},{move c => reader_selection_event(f,row.start,c)})
+            if i==active {
+                for extend in [false,true] {
+                    let mods=ui.Mods {shift:extend}
+                    v.on_key(.Up,mods,reader_selection_vertical(f,rows,i,false,extend))
+                    v.on_key(.Down,mods,reader_selection_vertical(f,rows,i,true,extend))
+                }
+            }
+        }
+    }
+    v.row("copy-actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+        v.button_box("all","Select all",.Hug,.Hug,btn,.ReaderSelection(.All))
+        if !f.selection.empty() {v.button_box("copy","Copy selection",.Hug,.Hug,primary,.ReaderSelection(.Copy))}
+        v.button_box("copy-all","Copy all",.Hug,.Hug,btn,.ReaderSelection(.CopyAll))
+    }
+    if rows.len()>128 {
+        let page=active/128
+        v.row("pages",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+            if page>0 {
+                let pos=rows[(page-1)*128].start
+                v.button_box("previous","Previous page",.Hug,.Hug,btn,.ReaderSelection(.Page(pos)))
+            }
+            v.text_box("page","Page ${page+1} of ${(rows.len()+127)/128}",.Hug,.Hug,hint)
+            if (page+1)*128<rows.len() {
+                let pos=rows[(page+1)*128].start
+                v.button_box("next","Next page",.Hug,.Hug,btn,.ReaderSelection(.Page(pos)))
+            }
+        }
+    }
+}
+
+test "reader selection extracts displayed text without active or hidden HTML" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    let m=Letter {id:"one",sender:"sender",subject:"Test",body:"Plain",html:"<p>One <b>word</b></p><script>secret()</script><p>Two</p>"}
+    assert reader_selection_text(s,m)=="One word\nTwo"
+    s.body_mode="Plain text"
+    assert reader_selection_text(s,m)=="Plain"
+}
+
+test "reader selection rejects edits and preserves cross-line selection" {
+    let f=ui.TextField {}
+    assistant_question_set(mut f,"First\n雪 second")
+    f.select_all()
+    let edit=ui.FieldChange {operation:.Paste,selection:f.selection,text:"changed"}
+    assert !(edit.operation is .Select)
+    let select=ui.FieldChange {operation:.Select,selection:f.selection,text:"paragraph-hit:2:9"}
+    assistant_question_apply(mut f,select)
+    assert f.selected()=="rst\n雪"
+}

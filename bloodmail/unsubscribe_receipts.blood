@@ -1,0 +1,78 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct UnsubscribeIdentity {account:str,message:str}
+
+enum UnsubscribeAttempt {None, Attempted, Accepted}
+
+fn unsubscribe_attempt_path(dir:str,m:Letter) -> Option<str> {
+    if !dir.starts_with("/") || m.account.is_empty() || m.id.is_empty() ||
+        m.account.len()>512 || m.id.len()>4096 {return .None}
+    let identity=std.json.encode(UnsubscribeIdentity {account:m.account.clone(),message:m.id.clone()})
+    let digest=std.crypto.sha256(std.bytes.of_str(identity))
+    let hex=""
+    for byte in digest {std.text.push_hex_u64(mut hex,byte.to_u64(),2)}
+    .Some(std.path.join(dir,"unsubscribe-${hex}.attempt"))
+}
+
+fn unsubscribe_attempt_at(dir:str,m:Letter) -> UnsubscribeAttempt needs {std.sys.Fs} {
+    let .Some(path)=unsubscribe_attempt_path(dir,m) else {return .Attempted}
+    let exists=try {std.sys.Fs.exists(path)?} catch {_=>true}
+    if !exists {return .None}
+    let accepted=try {
+        let data=std.sys.Fs.read_regular_bounded_nofollow("${path}/accepted",32)?
+        data.to_str()?=="accepted"
+    } catch {_=>false}
+    if accepted {.Accepted} else {.Attempted}
+}
+
+fn unsubscribe_attempt(m:Letter) -> UnsubscribeAttempt needs {std.sys.Env,std.sys.Fs} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .Attempted}
+    unsubscribe_attempt_at(dir,m)
+}
+
+fn unsubscribe_attempt_begin_at(dir:str,m:Letter) -> bool needs {std.sys.Fs} {
+    let .Some(path)=unsubscribe_attempt_path(dir,m) else {return false}
+    // Directory creation is exclusive across windows and processes.
+    try {std.sys.Fs.create_dir_mode(path,448u32)?;true} catch {_=>false}
+}
+
+fn unsubscribe_attempt_begin(m:Letter) -> bool needs {std.sys.Env,std.sys.Fs} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return false}
+    unsubscribe_attempt_begin_at(dir,m)
+}
+
+fn unsubscribe_attempt_cancel(m:Letter) needs {std.sys.Env,std.sys.Fs} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
+    let .Some(path)=unsubscribe_attempt_path(dir,m) else {return}
+    // Only called when the worker could not be started.
+    try {std.sys.Fs.remove_tree(path)?} catch {_=>{}}
+}
+
+fn unsubscribe_attempt_accept_at(dir:str,m:Letter) needs {std.sys.Fs} {
+    let .Some(path)=unsubscribe_attempt_path(dir,m) else {return}
+    try {std.sys.Fs.write_atomic("${path}/accepted",std.bytes.of_str("accepted"))?} catch {_=>{}}
+}
+
+fn unsubscribe_attempt_accept(m:Letter) needs {std.sys.Env,std.sys.Fs} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
+    unsubscribe_attempt_accept_at(dir,m)
+}
+
+test "Unsubscribe attempts are exclusive and scoped to the account and message" {
+    provide {std.sys.Host} {
+    let tmp=std.r#test.TempDir.with_prefix("bloodmail-unsubscribe")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir=tmp.path()
+    let m=Letter {id:"id",account:"gmail:one@example.org",sender:"",subject:"",body:""}
+    let other=Letter {account:"gmail:two@example.org",..m.clone()}
+    assert unsubscribe_attempt_at(dir,m) is .None
+    assert unsubscribe_attempt_begin_at(dir,m)
+    assert !(unsubscribe_attempt_begin_at(dir,m))
+    assert unsubscribe_attempt_at(dir,m) is .Attempted
+    assert unsubscribe_attempt_at(dir,other) is .None
+    unsubscribe_attempt_accept_at(dir,m)
+    assert unsubscribe_attempt_at(dir,m) is .Accepted
+    assert !(unsubscribe_attempt_begin_at(dir,m))
+    }
+}

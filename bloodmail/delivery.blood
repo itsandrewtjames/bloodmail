@@ -28,9 +28,6 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
             client:if op=="calendar-login" {s.access.client.value.trim().clone()} else {""}}
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(data)))?} catch {_=>return false}
     }
-    if op=="unsubscribe" {
-        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(s.url))?} catch { _ => return false }
-    }
     if op=="rsvp" {
         let .Some(reply)=s.rsvp else {return false}
         if account!=reply.account || !mail_rsvp_current(s,reply) {return false}
@@ -95,7 +92,20 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
         std.sys.arg(mut cmd,"consent")
     }
     std.sys.timeout(mut cmd,2000000000u64)
-    let started = try {let res=std.sys.Process.run(cmd)?; !res.timed_out && (res.status is .Code {code:0})} catch { _ => false }
+    let started = if op=="unsubscribe" {
+        // Keep the destination out of command arguments and files. The newline
+        // frames the request so a partial write cannot initiate a POST.
+        let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return false}
+        let wrote=try {child.write_all(std.bytes.of_str("${s.url}\n"))?;true} catch {_=>false}
+        child.close_stdin()
+        let started=try {let res=child.close()?;wrote && !res.timed_out && (res.status is .Code {code:0})} catch {_=>false}
+        // A spawned worker may have received the request even if its launcher
+        // failed. Retain the attempt and report an unconfirmed result.
+        if !started {try {std.sys.Fs.write_atomic("${path}.failed",std.bytes.of_str("failed"))?} catch {_=>{}}}
+        true
+    } else {
+        try {let res=std.sys.Process.run(cmd)?; !res.timed_out && (res.status is .Code {code:0})} catch { _ => false }
+    }
     if !started {
         if attempt {try {std.sys.Fs.remove("${path}.attempt")?} catch {_=>{}}}
         try { std.sys.Fs.remove("${path}.request")? } catch { _ => {} }
@@ -177,6 +187,12 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     }
     if microsoft_login_pending(s) {try {std.sys.Fs.remove("${s.job}.attempt")?} catch {_=>{}}}
     if device {try {std.sys.Fs.remove("${s.job}.code")?} catch { _ => {} }}
+    let imap_disabled=false
+    if s.job_op=="login" && is_outlook(s.job_account) {
+        let marker="${s.job}.imap-disabled"
+        imap_disabled=try {std.sys.Fs.exists(marker)?} catch {_=>false}
+        if imap_disabled {try {std.sys.Fs.remove(marker)?} catch {_=>{}}}
+    }
     s.job = ""
     if s.job_op=="watch-inbox" {
         let account=s.job_account.clone()
@@ -201,9 +217,9 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     else if s.job_op=="create-label" {finish_create_label(mut s,ok,ready)}
     else if s.job_op=="send-as" {finish_senders(mut s,ready,ok)}
     else if s.job_op=="logout" {finish_disconnect(mut s,ok,ready)}
-    else if s.job_op=="unsubscribe" {finish_unsubscribe(mut s,ok)}
+    else if s.job_op=="unsubscribe" {finish_unsubscribe_record(mut s,ok)}
     else if s.job_op=="setup" {finish_setup(mut s,ok)}
-    else if s.job_op=="login" {finish_login(mut s,ok)}
+    else if s.job_op=="login" {finish_login(mut s,ok,imap_disabled)}
     else if s.job_op=="graph-login" || s.job_op=="graph-logout" {
         s.device_code=""
         let target=s.job_account.clone()

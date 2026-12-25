@@ -325,10 +325,12 @@ fn microsoft_finish(auth:GraphAuth,reply:OAuthReply) -> u8 needs {std.sys.Env,st
             return 4
         }
     } else if auth.outlook {
-        if outlook_mail(auth,access,["mailboxes"],"").is_none() {
+        let .Some(check)=outlook_mail(auth,access,["verify-outlook"],"") else {
             std.sys.Stdio.eprintln("Outlook mailbox verification failed.")
             return 4
         }
+        if check.trim()=="{\"error\":\"outlook-imap-disabled\"}" {return 7}
+        if check.trim()!="{\"verified\":true}" {return 4}
     } else {
         if !graph_identity_matches(access,auth.account) {
             std.sys.Stdio.eprintln("The signed-in Graph account does not match the configured address.")

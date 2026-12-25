@@ -78,7 +78,7 @@ def fake_program():
     if name == "bloodmail-imap":
         assert os.environ["BLOODMAIL_IMAP_USER"] == "me@example.org"
         assert os.environ["BLOODMAIL_IMAP_PASSWORD"] == "fake-access"
-        print('{"messages":[]}')
+        print('{"verified":true}' if sys.argv[1] == "verify-outlook" else '{"messages":[]}')
         return
     if name == "curl":
         assert not any(k.startswith("BLOODMAIL_") for k in os.environ)

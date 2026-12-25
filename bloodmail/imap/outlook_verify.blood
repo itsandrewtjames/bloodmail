@@ -1,0 +1,27 @@
+namespace bloodmail_imap
+
+fn verify_outlook_command() -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
+    if setting("BLOODMAIL_MAIL_AUTH","")!="xoauth2" {return 2}
+    let connection=imap_connect_result(setting("BLOODMAIL_IMAP_HOST",""),port_setting("BLOODMAIL_IMAP_PORT",993),
+        setting("BLOODMAIL_IMAP_USER",""),setting("BLOODMAIL_IMAP_PASSWORD",""))
+    if connection is .Disabled {
+        output("{\"error\":\"outlook-imap-disabled\"}\n")
+        return 7
+    }
+    let .Connected(handle)=connection else {return failure("Outlook mailbox verification failed.")}
+    defer Transport.close(handle)
+    let .Some(capabilities)=imap_capabilities(handle) else {return failure("Outlook mailbox verification failed.")}
+    if mailbox_list(handle,capabilities).is_none() {return failure("Outlook mailbox verification failed.")}
+    output("{\"verified\":true}\n")
+    0
+}
+
+test "Only an explicit tagged IMAP refusal identifies disabled access" {
+    assert imap_disabled_refusal("B001 NO [AUTHENTICATIONFAILED] IMAP access is disabled for this mailbox")
+    assert imap_disabled_refusal("B001 NO IMAP is not enabled for this account")
+    assert imap_disabled_refusal("B001 NO IMAP has been disabled by your administrator")
+    assert !imap_disabled_refusal("B001 NO AUTHENTICATE failed.")
+    assert !imap_disabled_refusal("B001 NO [AUTHENTICATIONFAILED] Invalid credentials")
+    assert !imap_disabled_refusal("* OK IMAP access is disabled")
+    assert !imap_disabled_refusal("B001 BAD IMAP is disabled")
+}

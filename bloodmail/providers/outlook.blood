@@ -26,6 +26,10 @@ fn outlook_mail(auth:GraphAuth,access:str,args:Vec<str>,input:str) -> Option<str
         let result=try {std.sys.run_bytes(cmd,67108864)?} catch { _ => return .None }
         if result.truncated || result.timed_out {return .None}
         if !(result.status is .Code {code:0}) {
+            if args.len()==1 && args[0]=="verify-outlook" && (result.status is .Code {code:7}) {
+                let raw=try {std.bytes.to_str(result.stdout)?.trim()} catch {_=>return .None}
+                if raw=="{\"error\":\"outlook-imap-disabled\"}" {return .Some(raw.clone())}
+            }
             if (args.len()==2 && (args[0]=="archive" || args[0]=="trash" || args[0]=="restore" || args[0]=="spam" || args[0]=="unspam")) ||
                (args.len()==3 && args[0]=="move") {
                 let raw=try {std.bytes.to_str(result.stdout)?.trim()} catch { _ => return .None }

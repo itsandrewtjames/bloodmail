@@ -283,7 +283,7 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
             s.attachments.uncertain=true
             s.attachments.responseNote="Response unconfirmed. Check Google Calendar before retrying."
         } else {s.month.error="Google Calendar operation unconfirmed. Refresh before retrying."}
-        if pending.job.operation=="move" {
+        if pending.job.operation=="move" || pending.job.operation=="patch-move" || pending.job.operation=="drag" {
             s.month.googleMoveDestination=""
             s.month.googleMoveSeries=.None
             google_calendar_invalidate(pending.identity)
@@ -310,7 +310,8 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
     }
     if !result.ok {
         let message=if result.error.is_empty() {"Google Calendar operation failed. Refresh before retrying."} else {result.error.clone()}
-        if pending.job.operation=="move" && message.contains("unconfirmed") {
+        if (pending.job.operation=="move" || pending.job.operation=="patch-move" || pending.job.operation=="drag") &&
+            (lower(message).contains("unconfirmed") || lower(message).contains("changes were saved")) {
             s.month.googleMoveDestination=""
             s.month.googleMoveSeries=.None
             google_calendar_invalidate(pending.identity)
@@ -319,6 +320,18 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
         if pending.origin=="sync" || google_calendar_editing(s,pending.identity) ||
             (pending.origin=="create" && s.panel=="New event" && s.month.googleCreateId==pending.identity) {s.month.error=message}
         else {s.notice=message}
+        return
+    }
+    if pending.origin=="drag" {
+        google_calendar_invalidate(pending.identity)
+        if s.panel=="Month" {
+            let day=s.month.day
+            let mode=s.month.mode.clone()
+            calendar_open(mut s,day,mode)
+        } else {
+            s.notice="Google Calendar confirmed the time change."
+            google_calendar_refresh_cache(mut s)
+        }
         return
     }
     if pending.origin=="move-series" {
@@ -365,6 +378,7 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
         if s.panel=="Month" {
             s.month.error=""
             google_calendar_apply(mut s,cache,accounts)
+            calendar_google_reminder_focus(mut s,cache.from,cache.to)
         } else if s.panel=="Calendar settings" {
             s.month.sources=calendar_sources(s)
             s.month.destinations=calendar_destinations()
@@ -396,6 +410,17 @@ fn google_calendar_event_job(event: MonthEvent, operation: str) -> Option<Google
     let .Some(id)=google_calendar_id(event.sourceId) else {return .None}
     if event.uid.is_empty() || event.organizer.is_empty() {return .None}
     .Some(GoogleCalendarJob {operation:operation.clone(),account:id.account,calendarId:id.calendarId,eventId:id.eventId,etag:id.etag,uid:event.uid.clone(),organizer:event.organizer.clone()})
+}
+
+fn google_calendar_drag_submit(mut s:State,before:MonthEvent,after:MonthEvent) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    if !before.canDrag || before.sourceId!=after.sourceId || !calendar_drag_allowed(before) {return}
+    let .Some(job)=google_calendar_event_job(before,"drag") else {s.month.error="Cannot identify this Google event.";return}
+    job.details=.Some(GoogleCalendarDetails {title:after.title.clone(),date:after.date.clone(),time:after.time.clone(),
+        endTime:after.endTime.clone(),endDate:after.endDate.clone(),location:after.location.clone(),description:after.description.clone()})
+    job.updateGuests=false
+    job.notify=.Some(false)
+    if google_calendar_start(mut s,job,"drag",0,before.sourceId.clone()) {s.month.error="Waiting for Google Calendar confirmation."}
+    else if s.month.error.is_empty() {s.month.error="Cannot start the Google Calendar change."}
 }
 
 test "Google Calendar source identities and duplicate sources are scoped" {
@@ -563,10 +588,19 @@ fn google_calendar_move_label(s:State,target:str) -> str {
     "Unavailable calendar"
 }
 
+fn google_calendar_form_changed(s:State,event:MonthEvent) -> bool {
+    if s.calendarReminders.formMode!="keep" ||
+        (event.canManageGuests && s.month.fields.len()>7 && s.month.fields[7].value!=event.guests) {return true}
+    for i in 0..7u64 {
+        if i<s.month.fields.len() && i<s.month.baseline.len() && s.month.fields[i].value!=s.month.baseline[i] {return true}
+    }
+    false
+}
+
 fn google_calendar_move_option(mut s:State,option:str) -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
     if option!="google-move-confirm" && option!="google-move-cancel" && !option.starts_with("google-move|") {return false}
     if option=="google-move-cancel" {
-        if s.month.googlePending is .Some(p) && p.job.operation=="move" {return true}
+        if s.month.googlePending is .Some(p) && (p.job.operation=="move" || p.job.operation=="patch-move") {return true}
         s.month.googleMoveDestination=""
         s.month.googleMoveSeries=.None
         s.month.error=""
@@ -581,6 +615,11 @@ fn google_calendar_move_option(mut s:State,option:str) -> bool needs {std.sys.En
         for choice in s.month.destinations {if choice.id==target && google_calendar_move_allowed(event,choice) {allowed=true}}
         if !allowed {s.month.error="The destination is unavailable.";return true}
         let .Some((_,calendar))=google_calendar_target(target) else {return true}
+        if google_calendar_form_changed(s,event) {
+            if event.recurring {s.month.error="Save the occurrence edits before moving the series.";return true}
+            google_calendar_submit(mut s,target)
+            return true
+        }
         let moving=if event.recurring {
             let .Some(master)=s.month.googleMoveSeries else {s.month.error="Load the entire series first.";return true}
             master
@@ -594,13 +633,8 @@ fn google_calendar_move_option(mut s:State,option:str) -> bool needs {std.sys.En
     }
     let i=try {std.num.parse_u64(option[12..option.len()])?} catch {_=>return true}
     if i>=s.month.destinations.len() || !google_calendar_move_allowed(event,s.month.destinations[i]) {return true}
-    let changed= s.calendarReminders.formMode!="keep" ||
-        (event.canManageGuests && s.month.fields.len()>7 && s.month.fields[7].value!=event.guests)
-    for j in 0..7u64 {
-        if j<s.month.fields.len() && j<s.month.baseline.len() && s.month.fields[j].value!=s.month.baseline[j] {changed=true}
-    }
-    if changed {
-        s.month.error="Save or discard your edits before moving the event."
+    if event.recurring && google_calendar_form_changed(s,event) {
+        s.month.error="Save the occurrence edits before moving the series."
         return true
     }
     s.month.googleMoveDestination=s.month.destinations[i].id.clone()
@@ -627,9 +661,18 @@ fn google_calendar_delete_option(mut s: State, option: str) -> bool needs {std.s
 }
 
 fn google_calendar_save(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    google_calendar_submit(mut s,"")
+}
+
+fn google_calendar_submit(mut s:State,moveTarget:str) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
     if s.month.selected>=s.month.rows.len() {return}
     let e=s.month.rows[s.month.selected]
-    let operation=if s.panel=="Confirm RSVP" {"respond"} else if s.month.deleting {"delete"} else {"patch"}
+    let operation=if !moveTarget.is_empty() {"patch-move"} else if s.panel=="Confirm RSVP" {"respond"} else if s.month.deleting {"delete"} else {"patch"}
+    if operation=="patch-move" {
+        let allowed=false
+        for choice in s.month.destinations {if choice.id==moveTarget && google_calendar_move_allowed(e,choice) {allowed=true}}
+        if !allowed || e.recurring {s.month.error="The event or destination cannot be moved.";return}
+    }
     if operation=="delete" {
         let target=s.month.googleDeleteSeries ?? e.clone()
         if !target.canDelete {return}
@@ -640,6 +683,10 @@ fn google_calendar_save(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
         return
     }
     let .Some(job)=google_calendar_event_job(e,operation) else {s.month.error="Cannot identify this Google event.";return}
+    if operation=="patch-move" {
+        let .Some((_,calendar))=google_calendar_target(moveTarget) else {return}
+        job.destination=calendar
+    }
     if operation=="respond" {
         if !e.canReply || (s.month.answer!="yes" && s.month.answer!="maybe" && s.month.answer!="no") {return}
         job.answer=s.month.answer.clone()

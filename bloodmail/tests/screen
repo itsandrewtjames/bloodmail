@@ -45,6 +45,29 @@ case ${DATA:-demo} in
         mkdir -p "$BLOODMAIL_DIR"
         cp tests/demo.json "$tmp/mail.json" ;;
     demo) cp tests/demo.json "$tmp/mail.json" ;;
+    inline-picture)
+        export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_DIR"
+        python3 - <<'PY'
+from email.message import EmailMessage
+from pathlib import Path
+import json,struct,zlib
+def chunk(kind,data):
+    return struct.pack(">I",len(data))+kind+data+struct.pack(">I",zlib.crc32(kind+data))
+home=Path.home()
+source=home/"studio.eml"
+mail=EmailMessage()
+html='<p>The first color study is ready.</p><img src="cid:study"><p>Let me know which shade you prefer.</p>'
+mail.set_content(html,subtype="html")
+rows=(b"\0"+b"\x89\xb4\xfa"*96+b"\xa6\xe3\xa1"*96+b"\xfa\xb3\x87"*96)*88
+png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",288,88,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(rows))+chunk(b"IEND",b"")
+mail.add_related(png,maintype="image",subtype="png",cid="<study>",filename="study.png",disposition="inline")
+source.write_bytes(mail.as_bytes())
+m=json.loads(Path("tests/demo.json").read_text())["messages"][0]
+m.update(account="Local",id="local:"+str(source),hasAttachments=True,html=html,body="Color study")
+(home/"mail.json").write_text(json.dumps({"messages":[m]}))
+PY
+        ;;
     ms-login)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         export BLOODMAIL_GRAPH_CLIENT_ID=11111111-2222-3333-4444-555555555555
@@ -82,7 +105,18 @@ MS
         ./run-linux import "$PWD/imap/fixtures/invitation.eml"
         cp "$BLOODMAIL_DIR/mail.json" "$tmp/mail.json" ;;
     unsubscribe)
-        jq '.messages[0].listUnsubscribe="<mailto:leave@example.test?subject=Stop&body=Remove%20me>, <https://example.test/unsubscribe>" | .messages[0].listUnsubscribePost="List-Unsubscribe=One-Click"' tests/demo.json > "$tmp/mail.json" ;;
+        export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_ROOT/providers" "$BLOODMAIL_DIR"
+        cp worker "$BLOODMAIL_ROOT"
+        cat >"$BLOODMAIL_ROOT/providers/bloodmail-provider" <<'FIXTURE'
+#!/bin/bash
+set -eu
+[[ $# == 1 && $1 == unsubscribe && $(cat) == https://example.org/unsubscribe ]]
+echo attempted >> "$HOME/attempts"
+echo '{"accepted":true}'
+FIXTURE
+        chmod +x "$BLOODMAIL_ROOT/providers/bloodmail-provider"
+        jq '.messages|=map(.account="graph") | .messages[0].listUnsubscribe="<mailto:leave@example.test?subject=Stop&body=Remove%20me>, <https://example.org/unsubscribe>" | .messages[0].listUnsubscribePost="List-Unsubscribe=One-Click"' tests/demo.json > "$tmp/mail.json" ;;
     email-link)
         jq '.messages[0].html="<a href=\"mailto:studio@example.org?subject=Review&amp;body=Hello&amp;cc=team@example.org\">Write to us</a>"' tests/demo.json >"$tmp/mail.json" ;;
     links)
@@ -105,7 +139,7 @@ set -eu
 jq -e '.url=="https://example.test/session" and .identity=="reader@example.test" and .port=="" and .smtpPort=="" and (has("disabled")|not) and (.password|not) and (.token|not)' > "$HOME/verified"
 MOCK
         chmod +x "$BLOODMAIL_ROOT/account-helper" ;;
-    mock|cloud|profiles|hydrate)
+    mock|cloud|profiles|hydrate|forward)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
         cp worker "$BLOODMAIL_ROOT/"
@@ -130,7 +164,7 @@ case "$*" in
       if [[ -e "$HOME/hold-files" ]]; then touch "$HOME/retry-needed"; exit 2; fi
       echo '{"attachments":[{"part":"part-1","name":"review.txt","size":5,"contentType":"application/octet-stream"}]}' ;;
   'graph attachment draft-files part-1 '*)
-      [[ $5 == "$HOME"/data/bloodmail/draftfiles-*/0/review.txt ]]
+      [[ $5 == "$HOME"/data/bloodmail/draftfiles-*/0/review.txt || $5 == "$HOME"/data/bloodmail/forward-*/0/review.txt ]]
       printf 'proof' > "$5"; echo '{}' ;;
   'imap draft'|'outlook draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted" || exit 2; echo '{"id":"44.83:Drafts","saved":true,"warning":""}' ;;
   'hey draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted" || exit 2; echo '{"id":"draft:77"}' ;;
@@ -177,6 +211,7 @@ case "$*" in
           exit
       fi
       echo '[{"email":"writer@example.test","displayName":"Studio","replyToAddress":"replies@example.test"}]' ;;
+  "gmail --account reader@example.test read a1") [[ -f $HOME/read-test ]] || exit 2; touch "$HOME/read-a1"; sleep 1.8 ;;
   'gmail --account reader@example.test read b') sleep 1.4; touch "$HOME/read-b" ;;
   'gmail --account reader@example.test archive b'|'gmail --account reader@example.test unarchive b') echo "$*" >> "$HOME/actions" ;;
   'gmail --account reader@example.test archive c') exit 6 ;;
@@ -216,11 +251,12 @@ MOCK
             printf '%s\n' '#!/bin/bash' '[[ "$*" == "forget reader@example.test" ]] && touch "$HOME/forgot"' > "$BLOODMAIL_ROOT/contacts/google"
             chmod +x "$BLOODMAIL_ROOT"/{gmail/bloodmail-gmail,contacts/google}
         fi
-        if [[ $DATA == hydrate ]]; then
+        if [[ $DATA == hydrate || $DATA == forward ]]; then
             mkdir -p "$BLOODMAIL_ROOT/imap"
             cp imap/parts-worker "$BLOODMAIL_ROOT/imap/"
             touch "$HOME/hold-files"
             jq '.messages=[.messages[0]+{account:"graph",folder:"Drafts",id:"draft-files",draftId:"draft-files",draftNeedsFiles:true,hasAttachments:true,body:"Review",recipient:"reader@example.test"}]' tests/demo.json >"$tmp/mail.json"
+            if [[ $DATA == forward ]]; then jq '.messages[0] |= (.folder="Inbox" | del(.draftNeedsFiles,.draftId))' "$tmp/mail.json" >"$tmp/forward"; mv "$tmp/forward" "$tmp/mail.json"; fi
         elif [[ $DATA == profiles ]]; then
             for key in 1111111111111111 2222222222222222; do
                 printf '{"fromAddress":"inbox%s@example.test","smtpHost":"smtp.example.test"}\n' "${key:0:1}" >"$BLOODMAIL_DIR/imap:$key.profile"
@@ -291,6 +327,11 @@ if [[ ${WATCH_CASE:-} == oversized ]]; then
 printf '%s|%s|%s|%s\n' "$@" >> "$HOME/notices"
 MOCK
     chmod +x "$BLOODMAIL_ROOT/desktop/notify-worker"
+fi
+if [[ ${READER_COPY:-} == 1 ]]; then
+    [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+    jq '.messages[0] |= (.body="First line\nSecond line" | .html="")' "$tmp/mail.json" > "$tmp/input"
+    mv "$tmp/input" "$tmp/mail.json"
 fi
 if [[ ${DATA:-} == mailto ]]; then
     "$PREFIX/bin/bloodmail" 'mailto:reader@example.test?subject=Review&body=First%0ASecond' &
@@ -363,6 +404,11 @@ for k in "${@:2}"; do
             ./bloodmail "$tmp/mail.json" &
             pid=$!
             sleep 1 ;;
+        account-find) wtype -s 260 -M alt -k a -m alt -s 350 -d 70 "inbox2" -s 350 ;;
+        account-choose)
+            wtype -s 180 -k Return -s 600
+            jq -e '.selectedAccount=="imap:2222222222222222"' "$tmp/mail.json.settings" ;;
+        agenda-day) wtype -s 250 -M alt -k c -m alt -s 400 -k d -s 900 ;;
         second-profile) wtype -s 200 -M alt -k 2 -m alt -s 400 ;;
         zoom-restart)
             wtype -s 200 -M ctrl -k equal -m ctrl -s 450
@@ -373,7 +419,7 @@ for k in "${@:2}"; do
             sleep 1
             wtype -s 200 -M ctrl -k equal -m ctrl -s 450
             jq -e ".bodyPercent == 120" "$tmp/mail.json.settings" ;;
-        preferences) wtype -s 200 -M ctrl -M shift -k comma -m shift -m ctrl -s 300 ;;
+        preferences) wtype -s 200 -M ctrl -k comma -m ctrl -s 300 ;;
         light) wtype -s 150 -k 3 -s 300; jq -e ' .appearance=="Light"' "$tmp/mail.json.settings" ;;
         suggest-servers) wtype -s 150 -d 45 "alex@icloud.com" -s 180 -M alt -k s -m alt -s 400 ;;
         disable-notices) wtype -s 180 -k space -s 400; jq -e ".newMail==false" "$BLOODMAIL_DIR/notification-settings.json" ;;
@@ -388,12 +434,58 @@ for k in "${@:2}"; do
             "$POINTER" ${k#shift-click:}
             wait "$modifier" ;;
         no-browser) test ! -e "$tmp/opened-url" ;;
-        list-browser) grep -Fxq "https://example.test/unsubscribe" "$tmp/opened-url" ;;
+        list-send)
+            [[ $DATA == unsubscribe && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 230 -k Return -s 320 -M alt -k u -m alt -s 300 -k 2 -s 400
+            test ! -f "$HOME/attempts"
+            wtype -s 160 -M ctrl -k Return -m ctrl -s 2400
+            [[ $(wc -l < "$HOME/attempts") == 1 ]]
+            kill -KILL "$pid";wait "$pid" 2>/dev/null || true
+            ./bloodmail "$tmp/mail.json" &
+            pid=$!
+            sleep 1.2
+            wtype -s 230 -k Return -s 320 -M alt -k u -m alt -s 300 -k 2 -s 350 -M ctrl -k Return -m ctrl -s 1300
+            [[ $(wc -l < "$HOME/attempts") == 1 && ! -e $HOME/opened-url ]] ;;
+        list-prepare)
+            [[ $DATA == unsubscribe && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 230 -k Return -s 300 -M alt -k u -m alt -s 320 -k 1 -s 320 -M ctrl -k Return -m ctrl -s 450 -M ctrl -k s -m ctrl -s 550
+            [[ ! -e $HOME/attempts && ! -e $HOME/opened-url ]]
+            jq -e '.messages[0] | .folder=="Drafts" and .recipient=="leave@example.test" and .body=="Remove me"' "$HOME/mail.json" ;;
+        list-browser) grep -Fxq "https://example.org/unsubscribe" "$tmp/opened-url" ;;
+        reader-copy)
+            [[ $READER_COPY == 1 && $DATA == mock ]]
+            wtype -s 220 -k Return -s 400 -M ctrl -k a -m ctrl -s 600 -M ctrl -k c -m ctrl -s 600
+            timeout 3 wl-paste -n > "$tmp/copied"
+            printf 'First line\nSecond line' > "$tmp/expected"
+            cmp "$tmp/copied" "$tmp/expected"
+            wtype -s 200 -k Home -s 200 -M shift -k Right -s 130 -k Right -s 130 -k Right -s 130 -k Right -s 130 -k Right -m shift -s 400 -M ctrl -k c -m ctrl -s 500
+            timeout 3 wl-paste -n > "$tmp/copied"
+            printf First > "$tmp/expected"
+            cmp "$tmp/copied" "$tmp/expected" ;;
+
+        read-pending)
+            [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            touch "$HOME/read-test"
+            wtype -s 200 -k u -s 350 -M ctrl -k 2 -m ctrl -s 300
+            test ! -f "$HOME/read-a1"
+            wtype -s 200 -k Return -s 250 -k j -s 350
+            test -f "$HOME/read-a1"
+            for _ in {1..80}; do
+                if jq -e '.messages[0].unread==false and .messages[1].unread==false' "$tmp/mail.json" >/dev/null; then break; fi
+                sleep .15
+            done
+            test -f "$HOME/read-b"
+            jq -e '.messages[0].unread==false and .messages[1].unread==false' "$tmp/mail.json" ;;
+        web-folder)
+            [[ $DATA == cloud ]]
+            wtype -s 250 -M shift -k b -m shift -s 550
+            grep -Fxq 'https://mail.google.com/mail/u/0/#search/in%3Ainbox' "$tmp/opened-url" ;;
         web-message)
             [[ $DATA == cloud ]]
             wtype -s 200 -k b -s 450
             grep -Fxq 'https://mail.google.com/mail/u/0/#all/a1' "$tmp/opened-url" ;;
         quote-off) wtype -s 150 -M alt -k q -m alt -s 200 ;;
+        picture-ready) wtype -s 250 -k Return -s 3500 ;;
         ms-cancel)
             [[ $DATA == ms-login && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 280 -k m -s 450 -d 60 "reader@example.test" -k Tab -s 200 -d 60 "work.example.test" -M ctrl -k Return -m ctrl -s 650
@@ -406,6 +498,31 @@ for k in "${@:2}"; do
             test -f "$HOME/login.cancelled"
             test ! -e "$BLOODMAIL_DIR/graph.profile"
             ! compgen -G "$BLOODMAIL_DIR/*.attempt" >/dev/null ;;
+        forward-retry)
+            [[ $DATA == forward && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 300 -k f -s 380 -d 60 "recipient@example.test" -s 1700
+            test -e "$HOME/retry-needed"
+            wtype -s 220 -M ctrl -k s -m ctrl -s 500
+            jq -e '.messages[0] | .forwardOrigin.id=="draft-files" and .recipient=="recipient@example.test"' "$tmp/mail.json"
+            rm "$HOME/hold-files"
+            wtype -s 220 -M ctrl -k 5 -m ctrl -s 300 -k Return -s 400 -d 65 "Update" -s 3500
+            wtype -s 240 -M ctrl -k s -m ctrl -s 550
+            file=$(jq -er '.messages[0]|select(.forwardOrigin==null and (.body|contains("Update")) and (.body|contains("Review")) and .recipient=="recipient@example.test")|.localFiles[0]' "$tmp/mail.json")
+            [[ $file == "$BLOODMAIL_DIR"/forward-*/0/review.txt && $(cat "$file") == proof ]] ;;
+        assistant-multiline)
+            [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            mkdir -p "$BLOODMAIL_ROOT/assistant"
+            cat >"$BLOODMAIL_ROOT/assistant/worker" <<'MOCK'
+#!/bin/bash
+set -eu
+jq -e '.consent and .question=="First\nSecond"' "$1.request" >"$HOME/sent-question"
+echo '{"answer":"Done"}' >"$1.ready"
+MOCK
+            chmod +x "$BLOODMAIL_ROOT/assistant/worker"
+            wtype -s 220 -M alt -k g -m alt -s 400 -d 60 First -s 180 -M shift -k Return -m shift -s 250 -d 60 Second -s 400
+            test ! -e "$HOME/sent-question"
+            wtype -s 180 -k Return -s 2400
+            grep -Fxq true "$HOME/sent-question" || { grim "$1";exit 1; } ;;
         hydrate-fail)
             [[ $DATA == hydrate ]]
             wtype -s 260 -M ctrl -k 5 -m ctrl -s 320 -k Return -s 1650 -M ctrl -k s -m ctrl -s 300
@@ -457,7 +574,7 @@ SIGNATURE
             [[ $DATA == links ]]
             wtype -s 180 -k l -s 200 -k Return -s 300
             test ! -e "$tmp/opened-url" ;;
-        accounts) wtype -s 200 -M ctrl -k comma -m ctrl -s 250 ;;
+        accounts) wtype -s 200 -M ctrl -M shift -k comma -m shift -m ctrl -s 250 ;;
         new-folder)
             wtype -s 200 -M ctrl -M shift -k n -m shift -m ctrl -s 400 -d 65 "Work plans" -s 220
             test ! -e "$HOME/created-folder"

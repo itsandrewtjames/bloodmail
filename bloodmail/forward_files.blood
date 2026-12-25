@@ -4,7 +4,12 @@ enum ForwardPhase { Empty, Choosing, Review }
 
 struct ForwardAdded { index: u64, path: str }
 
+@derive(std.Json)
+struct ForwardOrigin {account:str,id:str}
+
 struct ForwardFiles {
+    origin:Option<ForwardOrigin>=.None
+    start:bool=false
     identity: str = ""
     account: str = ""
     inline_ids: Vec<str> = []
@@ -31,7 +36,7 @@ struct ForwardResult {
 @derive(std.Json)
 struct ForwardSelection { attachments: Vec<AttachmentPart> }
 
-enum ForwardFilesMsg { Open, Close, Toggle(u64), Load, Choose, Attach }
+enum ForwardFilesMsg { Retry, Omit, Open, Close, Toggle(u64), Load, Choose, Attach }
 
 fn forward_begin(mut s: State, m: Letter) {
     s.forward_files=ForwardFiles {}
@@ -40,6 +45,10 @@ fn forward_begin(mut s: State, m: Letter) {
     s.forward_files.identity=if m.account.starts_with("gmail:") {"gmail:${m.id}"} else {m.id.clone()}
     s.forward_files.account=m.account.clone()
     s.forward_files.inline_ids=inline_cid_sources(m.html)
+    if m.hasAttachments {
+        s.forward_files.origin=.Some(ForwardOrigin {account:m.account.clone(),id:m.id.clone()})
+        s.forward_files.start=true
+    }
 }
 
 fn forward_visible_parts(items: Vec<AttachmentPart>, inline_ids: Vec<str>) -> Vec<AttachmentPart> {
@@ -105,6 +114,16 @@ fn forward_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std
 
 fn handle_forward_files(mut s: State, move msg: ForwardFilesMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     match move msg {
+        .Retry => {
+            if s.forward_files.origin.is_some() && s.forward_files.job.is_empty() {s.forward_files.start=true}
+        }
+        .Omit => {
+            if s.forward_files.origin.is_some() {
+                s.forward_files=ForwardFiles {}
+                s.notice="Original attachments omitted."
+                s.dirty=true
+            }
+        }
         .Open => {
             if s.forward_files.identity.is_empty() {return}
             s.panel="Forward files"
@@ -174,8 +193,18 @@ fn poll_forward_files(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
         let result=try {
             let data=std.sys.Fs.read_regular_bounded_nofollow(ready,1048576)?
             std.json.decode<ForwardResult>(data.to_str()?)?
-        } catch { _ => ForwardResult {} }
+        } catch { _ => {
+            s.forward_files.job=""
+            s.forward_files.notice="Could not read the file list."
+            return
+        }}
         if s.forward_files.operation=="forward-list" {
+            if result.attachments.is_empty() && s.forward_files.origin.is_some() {
+                s.forward_files.notice="The original file list was empty. Retry or omit the files."
+                s.forward_files.job=""
+                try {std.sys.Fs.remove(ready)?} catch {_=>{}}
+                return
+            }
             s.forward_files.items=forward_visible_parts(result.attachments,s.forward_files.inline_ids)
             s.forward_files.phase=.Choosing
             s.forward_files.notice=if s.forward_files.items.is_empty() {"No original attachments found."} else {""}
@@ -184,7 +213,7 @@ fn poll_forward_files(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
             if valid {
                 for i in 0..result.paths.len() {
                     let index=s.forward_files.selected[i]
-                    if index>=s.forward_files.items.len() || result.paths[i]!="${s.forward_files.stage}/${i}/${s.forward_files.items[index].name}" {
+                    if index>=s.forward_files.items.len() || result.sizes[i]!=s.forward_files.items[index].size || result.paths[i]!="${s.forward_files.stage}/${i}/${s.forward_files.items[index].name}" {
                         s.forward_files.notice="Could not verify the loaded files."
                         s.forward_files.job=""
                         return
@@ -238,5 +267,66 @@ fn forward_files_view(s: State, mut v: ui.View<Msg>) {
             v.button_box("retry","Load original attachment names",.Hug,.Hug,active,.ForwardFiles(.Open))
         }
         v.button_box("back","Back to compose",.Hug,.Hug,btn,.ForwardFiles(.Close))
+    }
+}
+
+fn resume_forward(mut s:State,m:Letter) {
+    if !m.localEdits {return}
+    let .Some(origin)=m.forwardOrigin else {return}
+    let found:Option<Letter>=.None
+    for item in s.mail.messages {
+        if item.account==origin.account && item.id==origin.id && item.folder!="Drafts" {found=.Some(item.clone());break}
+    }
+    if found is .Some(original) {forward_begin(mut s,original)}
+    s.forward_files.origin=.Some(origin.clone())
+    s.forward_files.start=true
+}
+
+fn forward_progress(s:State,mut v:ui.View<Msg>,hint:ui.StyleId,button:ui.StyleId) {
+    let running=s.forward_files.start || !s.forward_files.job.is_empty()
+    v.text_box("file-progress",if running {"Loading original attachments…"} else {s.forward_files.notice.clone()},.Fill,.Hug,hint)
+    v.row("file-actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+        if !running {v.button_box("retry","Retry   Alt R",.Hug,.Hug,button,.ForwardFiles(.Retry))}
+        v.button_box("omit","Omit original files",.Hug,.Hug,button,.ForwardFiles(.Omit))
+    }
+}
+
+fn forward_tick(mut s:State) needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if s.forward_files.origin.is_none() {poll_forward_files(mut s);return}
+    if s.panel!="Compose" && !editing_draft(s) {return}
+    if s.forward_files.start {
+        s.forward_files.start=false
+        s.forward_files.phase=.Empty
+        s.forward_files.selected=[]
+        if s.forward_files.identity.is_empty() || s.offline.contains(s.forward_files.account) ||
+            !forward_launch(mut s,"forward-list") {s.forward_files.notice="Original message unavailable. Reconnect or refresh the mailbox."}
+        return
+    }
+    if s.forward_files.job.is_empty() {return}
+    let listing=s.forward_files.operation=="forward-list"
+    poll_forward_files(mut s)
+    if !s.forward_files.job.is_empty() {return}
+    if (s.forward_files.phase is .Choosing) && listing {
+        if s.forward_files.items.is_empty() {
+            // A CID-only message has no standalone files to forward.
+            s.forward_files.origin=.None
+            return
+        }
+        let size=0u64
+        for part in s.forward_files.items {size+=part.size}
+        if s.forward_files.items.len()>10 || size>2097152 {
+            s.forward_files.notice="The original files exceed the limit of 10 files or 2 MiB."
+            return
+        }
+        for i in 0..s.forward_files.items.len() {s.forward_files.selected.push(i)}
+        if !forward_launch(mut s,"forward-fetch") {s.forward_files.notice="Could not load original attachments."}
+    } else if s.forward_files.phase is .Review {
+        let panel=s.panel.clone()
+        let dirty=s.dirty
+        handle_forward_files(mut s,.Attach)
+        s.panel=panel
+        s.dirty=dirty
+        s.forward_files.origin=.None
+        s.notice="Original files attached. Review or remove them in Files."
     }
 }

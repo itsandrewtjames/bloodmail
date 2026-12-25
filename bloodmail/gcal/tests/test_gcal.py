@@ -103,7 +103,9 @@ def fake_curl():
             if os.environ.get("MOCK_INVITE_DUP_INSTANCE"):
                 result["items"].append(instance)
         elif method == "POST" and path.path.endswith("/events/event_1/move"):
-            if f'If-Match: {event.get("etag")}' not in headers:
+            if os.environ.get("MOCK_MOVE_FAIL"):
+                status = int(os.environ["MOCK_MOVE_FAIL"])
+            elif f'If-Match: {event.get("etag")}' not in headers:
                 status = 412
             else:
                 result = dict(event, etag='"moved"')
@@ -160,6 +162,12 @@ def fake_curl():
                 if payload.get("attendeesOmitted"):
                     event["attendees"][0]["responseStatus"] = payload["attendees"][0]["responseStatus"]
                 else:
+                    for boundary in ("start", "end"):
+                        value = payload.get(boundary, {})
+                        if value.get("timeZone") and len(value.get("dateTime", "")) == 19:
+                            from zoneinfo import ZoneInfo
+                            value["dateTime"] = datetime.fromisoformat(value["dateTime"]).replace(
+                                tzinfo=ZoneInfo(value["timeZone"])).isoformat()
                     event.update(payload)
                 event["etag"] = '"next"'
                 event_path.write_text(json.dumps(event))
@@ -295,10 +303,79 @@ class CalendarTests(unittest.TestCase):
         (self.root / "event").write_text(json.dumps(self.event))
         self.assertFalse(self.job(request, 5)["ok"])
         self.event.pop("recurringEventId")
-        self.event["organizer"]["self"] = False
+        self.event["eventType"] = "fromGmail"
         (self.root / "event").write_text(json.dumps(self.event))
         self.assertFalse(self.job(request, 6)["ok"])
-        self.assertEqual(len([e for e in self.log() if e["method"] == "POST" and "/move?" in e["url"]]), 1)
+        self.event.pop("eventType")
+        (self.root / "event").write_text(json.dumps(self.event))
+        self.assertTrue(self.job(request, 7)["ok"])
+        self.event["organizer"]["self"] = False
+        (self.root / "event").write_text(json.dumps(self.event))
+        self.assertFalse(self.job(request, 8)["ok"])
+        self.assertEqual(len([e for e in self.log() if e["method"] == "POST" and "/move?" in e["url"]]), 2)
+
+    def test_edit_and_transfer_preflights_and_uses_updated_revision(self):
+        self.enable_discovery()
+        request = {"operation": "patch-move", "account": "reader@example.test", "calendarId": "primary",
+                   "destination": "team@example.test", "eventId": "event_1", "etag": '"rev1"',
+                   "uid": "uid@example.test", "organizer": "reader@example.test", "updateGuests": False,
+                   "notify": True, "details": {"title": "Updated", "date": "2026-12-25", "time": "09:00",
+                       "endTime": "10:00", "endDate": "", "location": "Room", "description": ""}}
+        self.assertFalse(self.job(dict(request, destination="read@example.test"), 1)["ok"])
+        self.assertFalse([e for e in self.log() if e["method"] in ("PATCH", "POST") and "/calendar/v3/" in e["url"]])
+        self.assertTrue(self.job(request, 2)["ok"])
+        writes = [e for e in self.log() if "/calendar/v3/" in e["url"] and e["method"] in ("PATCH", "POST")]
+        self.assertEqual([e["method"] for e in writes], ["PATCH", "POST"])
+        self.assertIn('If-Match: "next"', writes[1]["headers"])
+        self.assertIn("sendUpdates=all", writes[0]["url"])
+        self.assertIn("sendUpdates=all", writes[1]["url"])
+
+    def test_edit_and_transfer_reports_partial_success_and_refuses_series(self):
+        self.enable_discovery()
+        request = {"operation": "patch-move", "account": "reader@example.test", "calendarId": "primary",
+                   "destination": "team@example.test", "eventId": "event_1", "etag": '"rev1"',
+                   "uid": "uid@example.test", "organizer": "reader@example.test", "updateGuests": False,
+                   "notify": False, "details": {"title": "Updated", "date": "2026-12-25", "time": "09:00",
+                       "endTime": "10:00", "endDate": "", "location": "Room", "description": ""}}
+        series = dict(self.event, recurrence=["RRULE:FREQ=WEEKLY"])
+        (self.root / "event").write_text(json.dumps(series))
+        self.assertFalse(self.job(request, 1)["ok"])
+        self.assertFalse([e for e in self.log() if e["method"] == "PATCH"])
+        (self.root / "event").write_text(json.dumps(self.event))
+        self.env["MOCK_MOVE_FAIL"] = "503"
+        result = self.job(request, 2)
+        self.assertFalse(result["ok"])
+        self.assertIn("Changes were saved", result["error"])
+        self.assertIn("unconfirmed", result["error"])
+        self.assertEqual(json.loads((self.root / "event").read_text())["summary"], "Updated")
+
+    def test_drag_guards_scope_revision_and_timezone(self):
+        self.login()
+        request = {"operation": "drag", "account": "reader@example.test", "eventId": "event_1",
+                   "etag": '"rev1"', "uid": "uid@example.test", "organizer": "reader@example.test",
+                   "updateGuests": False, "notify": False, "details": {"title": "Review", "date": "2026-12-26",
+                       "time": "09:30", "endTime": "10:30", "endDate": "", "location": "Room", "description": ""}}
+        (self.root / "event").write_text(json.dumps(dict(self.event, recurrence=["RRULE:FREQ=DAILY"])))
+        self.assertFalse(self.job(request, 1)["ok"])
+        (self.root / "event").write_text(json.dumps(dict(self.event, recurringEventId="series_1")))
+        self.assertTrue(self.job(request, 2)["ok"])
+        writes = [e for e in self.log() if e["method"] == "PATCH"]
+        self.assertEqual(len(writes), 1)
+        self.assertIn("sendUpdates=none", writes[0]["url"])
+        self.assertEqual(set(json.loads(writes[0]["body"])), {"start", "end"})
+        self.assertFalse(self.job(request, 3)["ok"])
+        named = dict(self.event, start={"dateTime": "2026-03-07T01:30:00-05:00", "timeZone": "America/New_York"},
+                     end={"dateTime": "2026-03-07T03:30:00-05:00", "timeZone": "America/New_York"})
+        (self.root / "event").write_text(json.dumps(named))
+        dst = dict(request, details=dict(request["details"], date="2026-03-08", time="02:30", endTime="04:30"))
+        self.assertFalse(self.job(dst, 4)["ok"])
+        dst = dict(request, details=dict(request["details"], date="2026-11-01", time="01:30", endTime="03:30"))
+        self.assertFalse(self.job(dst, 5)["ok"])
+        self.assertEqual(len([e for e in self.log() if e["method"] == "PATCH"]), 1)
+        valid = dict(request, details=dict(request["details"], date="2026-03-09", time="01:30", endTime="03:30"))
+        self.assertTrue(self.job(valid, 6)["ok"])
+        saved = json.loads((self.root / "event").read_text())
+        self.assertEqual(saved["start"]["dateTime"], "2026-03-09T01:30:00-04:00")
 
     def test_discovery_failure_and_revoked_write_role_do_not_write(self):
         self.enable_discovery()
@@ -699,6 +776,55 @@ class CalendarTests(unittest.TestCase):
         settings.write_text(json.dumps({"reminders": False}))
         self.assertTrue(self.job({"operation": "remind"}, 3)["ok"])
         self.assertFalse((self.root / "notify").exists())
+
+    def test_reminder_source_override_respects_hidden_explicit_none_and_decline(self):
+        self.login()
+        start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=7)
+        event = dict(self.event, start={"dateTime": start.isoformat().replace("+00:00", "Z")},
+                     end={"dateTime": (start + timedelta(hours=1)).isoformat().replace("+00:00", "Z")})
+        (self.root / "event").write_text(json.dumps(event))
+        settings = self.root / "app" / "calendar-settings.json"
+        settings.write_text(json.dumps({"reminders": True, "hidden": [{"id": "gcal:reader@example.test", "name": "Hidden"}],
+            "reminderOverrides": [{"id": "gcal:reader@example.test", "minutes": 7}]}))
+        self.assertTrue(self.job({"operation": "remind"}, 1)["ok"])
+        self.assertEqual(len((self.root / "notify").read_text().splitlines()), 1)
+        ledger = json.loads((self.root / "app" / "google-reminder-ledger.json").read_text())
+        self.assertEqual(json.loads(ledger["records"][0]["key"])["lead"], 7)
+        cache = self.root / "app" / "google-reminder-events.json"
+        cache.unlink()
+        event["reminders"] = {"useDefault": False, "overrides": []}
+        (self.root / "event").write_text(json.dumps(event))
+        self.assertTrue(self.job({"operation": "remind"}, 2)["ok"])
+        self.assertEqual(len((self.root / "notify").read_text().splitlines()), 1)
+        cache.unlink()
+        event["reminders"] = {"useDefault": True}
+        event["attendees"][0]["responseStatus"] = "declined"
+        (self.root / "event").write_text(json.dumps(event))
+        self.assertTrue(self.job({"operation": "remind"}, 3)["ok"])
+        self.assertEqual(len((self.root / "notify").read_text().splitlines()), 1)
+
+    def test_recurring_reminder_uses_original_identity_and_redelivers_after_reschedule(self):
+        self.login()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        original = now + timedelta(days=1)
+        self.env["MOCK_DEFAULTS"] = json.dumps([{"method": "popup", "minutes": 5}])
+        def occurrence(start):
+            return dict(self.event, recurringEventId="series_1",
+                originalStartTime={"dateTime": original.isoformat().replace("+00:00", "Z")},
+                start={"dateTime": start.isoformat().replace("+00:00", "Z")},
+                end={"dateTime": (start + timedelta(hours=1)).isoformat().replace("+00:00", "Z")})
+        (self.root / "event").write_text(json.dumps(occurrence(now + timedelta(minutes=4, seconds=35))))
+        self.assertTrue(self.job({"operation": "remind"}, 1)["ok"])
+        ledger = self.root / "app" / "google-reminder-ledger.json"
+        first = json.loads(ledger.read_text())["records"][0]
+        (self.root / "app" / "google-reminder-events.json").unlink()
+        (self.root / "event").write_text(json.dumps(occurrence(now + timedelta(minutes=4, seconds=50))))
+        self.assertTrue(self.job({"operation": "remind"}, 2)["ok"])
+        records = json.loads(ledger.read_text())["records"]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["key"], first["key"])
+        self.assertNotEqual(records[0]["startMs"], first["startMs"])
+        self.assertEqual(len((self.root / "notify").read_text().splitlines()), 2)
 
     def test_reminder_setting_is_private_and_validated(self):
         self.login()

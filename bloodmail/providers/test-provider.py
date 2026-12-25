@@ -1249,7 +1249,7 @@ print("302" if (root / "redirect").exists() else "204", end="")
             imap = root / "imap" / "bloodmail-imap"
             imap.write_text("#!/usr/bin/python3\nimport pathlib,sys\n"
                             "if sys.argv[1]=='send': pathlib.Path(__file__).with_name('smtp-sent').touch()\n"
-                            "print('{}')\n")
+                            "print('{\"verified\":true}' if sys.argv[1]=='verify-outlook' else '{}')\n")
             imap.chmod(0o755)
             for name, source in [("curl", FAKE_CURL), ("secret-tool", (ROOT / "fake-secret-tool.py").read_text())]:
                 path = root / name
@@ -1324,13 +1324,19 @@ print("302" if (root / "redirect").exists() else "204", end="")
             (root / "imap").mkdir()
             imap = root / "imap" / "bloodmail-imap"
             imap.write_text("""#!/usr/bin/python3
-import sys,os,json
+import sys,os,json,pathlib
 assert os.environ["BLOODMAIL_IMAP_HOST"]=="outlook.office365.com"
 assert os.environ["BLOODMAIL_MAIL_AUTH"]=="xoauth2"
 assert os.environ["BLOODMAIL_IMAP_USER"]=="me@example.org"
-assert os.environ["BLOODMAIL_SMTP_HOST"]=="smtp-mail.outlook.com"
+assert os.environ["BLOODMAIL_SMTP_HOST"] in ("smtp-mail.outlook.com", "smtp.office365.com")
 assert "BLOODMAIL_GRAPH_TOKEN" not in os.environ
-assert os.environ["BLOODMAIL_IMAP_PASSWORD"] in (("access-login", "access-rotated") if sys.argv[1]=="mailboxes" else ("access-rotated",))
+assert os.environ["BLOODMAIL_IMAP_PASSWORD"] in (("access-login", "access-rotated") if sys.argv[1]=="verify-outlook" else ("access-rotated",))
+if sys.argv[1]=="verify-outlook":
+    if pathlib.Path(__file__).with_name("disabled").exists():
+        print('{"error":"outlook-imap-disabled"}')
+        sys.exit(7)
+    print('{"verified":true}')
+    sys.exit()
 if sys.argv[1]=="send":
     assert json.load(sys.stdin)["body"]=="synthetic"
 if sys.argv[1]=="search":
@@ -1356,6 +1362,13 @@ print('{"messages":[]}')
             env = dict(PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_ROOT=tmp,
                        BLOODMAIL_OUTLOOK_CLIENT_ID="12345678-1234-1234-1234-123456789abc",
                        BLOODMAIL_OUTLOOK_ACCOUNT="me@example.org", BLOODMAIL_GRAPH_TOKEN="different")
+            (root / "imap" / "disabled").touch()
+            for work in ("0", "1"):
+                result = self.run_cli(["outlook", "login"], dict(env, BLOODMAIL_OUTLOOK_WORK=work))
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertFalse((root / "outlook-keyring-token").exists())
+                self.assertNotIn("access-login", result.stdout + result.stderr)
+            (root / "imap" / "disabled").unlink()
             for op in ["login", "sync", "send"]:
                 result = self.run_cli(["outlook",op], env, '{"body":"synthetic"}' if op=="send" else None)
                 self.assertEqual(result.returncode, 0, (op, result.stderr))
@@ -1424,7 +1437,7 @@ print('{"messages":[]}')
             imap.write_text("#!/usr/bin/python3\nimport sys,os\n"
                             "assert os.environ['BLOODMAIL_IMAP_USER']=='me@example.org'\n"
                             "assert os.environ['BLOODMAIL_IMAP_PASSWORD'] in ('access-login','access-rotated')\n"
-                            "print('{\"messages\":[]}')\n")
+                            "print('{\"verified\":true}' if sys.argv[1]=='verify-outlook' else '{\"messages\":[]}')\n")
             imap.chmod(0o755)
             for name, source in [("curl", FAKE_CURL),
                                  ("secret-tool", (ROOT / "fake-secret-tool.py").read_text())]:

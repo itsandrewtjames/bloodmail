@@ -24,7 +24,7 @@ For a local file, close the normal mailbox window, run `./run-linux import /abso
 
 Accounts → Gmail accepts an absolute path to a desktop client JSON file or reuses a configured client. Accounts → Microsoft displays a sign-in code when the Graph client ID and account environment variables are configured.
 
-On first launch choose a provider, or open Accounts with Ctrl+, later. Gmail uses a Google desktop OAuth client. Outlook uses IMAP and SMTP with XOAUTH2, while Microsoft 365 uses Graph. Both Microsoft options need a public client application ID and your sign-in address. Use browser sign-in with a loopback redirect or choose a device code. For a single-tenant work application, enter the tenant ID or domain. The mailbox keeps that tenant for later token refreshes. After connecting an Outlook work account you can separately authorize Graph sending. BloodMail checks the account address before enabling that route. HEY uses the official HEY CLI and its browser login. A different active CLI identity blocks access to a linked mailbox.
+On first launch choose a provider, or open Accounts with Ctrl+Shift+, later. Gmail uses a Google desktop OAuth client. Outlook uses IMAP and SMTP with XOAUTH2, while Microsoft 365 uses Graph. Both Microsoft options need a public client application ID and your sign-in address. Use browser sign-in with a loopback redirect or choose a device code. For a single-tenant work application, enter the tenant ID or domain. The mailbox keeps that tenant for later token refreshes. After connecting an Outlook work account you can separately authorize Graph sending. BloodMail checks the account address before enabling that route. HEY uses the official HEY CLI and its browser login. A different active CLI identity blocks access to a linked mailbox.
 
 The IMAP and JMAP forms use a graphical pinentry prompt and Secret Service via `secret-tool`. For IMAP, enter your address and press Alt+S for suggested servers. Check their names before entering a password. IMAP and SMTP use the same login. Leave the outgoing server blank to receive mail only. For JMAP, enter an email address for discovery or provide a trusted HTTPS session URL. Choose Auto, Password or Token. A mail-only account appears as read only. A disconnected account retains its nonsecret profile and cached mail. Gmail, IMAP, JMAP, Outlook and Microsoft 365 support multiple profiles. HEY uses the account in its CLI.
 
@@ -63,7 +63,7 @@ Press / and type to filter cached mail. Ctrl+Enter searches the selected account
 
 BloodMail remembers the last selected account. Automatic refresh starts off. When enabled it defaults to two minutes, with checks staggered across accounts at least 15 seconds apart. While the app is open, automatic refresh checks up to 50 unread inbox messages per account for notifications before the full refresh. The first check establishes a baseline. A failed refresh may leave a notified message unavailable in the reader.
 
-Ctrl+Shift+, opens Preferences. Choose Omarchy for the current desktop palette, System for the desktop light or dark preference, or a fixed Light or Dark theme. Reader size, plain text, sidebar visibility and undo time are saved locally.
+Ctrl+, opens Preferences. Choose Omarchy for the current desktop palette, System for the desktop light or dark preference, or a fixed Light or Dark theme. Reader size, plain text, sidebar visibility and undo time are saved locally.
 
 ## Reading and replying
 

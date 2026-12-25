@@ -10,7 +10,7 @@ fn connect_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.StyleI
         v.text_box("about","Use a Google desktop OAuth client with the Gmail API enabled.",.Fill,.Hug,text)
         v.text_box("path-label","Client JSON path",.Fill,.Hug,hint)
         v.text_field("path","Leave blank to use your configured client",s.client_path,ui.FieldSpec {style:field},{move c => Msg.ClientPath(move c)})
-        v.text_box("privacy","A new path replaces the configured client. Google will open in your browser for approval.",.Fill,.Hug,text)
+        v.text_box("privacy","Google opens in your browser. A new client becomes the default after sign-in. Existing mailboxes stay connected.",.Fill,.Hug,text)
         v.button_box("sign-in","Continue with Google",.Hug,.Hug,btn,.Login("gmail"))
     } else {
         let outlook=s.panel=="Connect Outlook"
@@ -31,6 +31,10 @@ fn connect_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.StyleI
         if outlook {v.button_box("type",if s.ms_work {"Account type   ·   Work or school"} else {"Account type   ·   Personal"},.Fill,.Hug,field,.MicrosoftWork)}
         if !outlook || s.ms_work {
             v.text_field("tenant","Tenant ID or domain (optional)",s.ms_tenant,ui.FieldSpec {style:field},{move c => Msg.MicrosoftTenant(move c)})
+        }
+        if outlook && !s.ms_work {
+            v.text_box("imap-info","In Outlook.com, open Settings › Mail › Forwarding and IMAP. Enable IMAP and save.",.Fill,.Hug,hint)
+            v.button_box("imap-help","Microsoft IMAP help",.Hug,.Hug,field,.OutlookHelp)
         }
         if s.job.is_empty() {
             if !named_profile(provider) && s.accounts.contains(provider) {v.button_box("additional","Add another mailbox",.Fill,.Hug,field,.AdditionalProfile)}
@@ -73,8 +77,12 @@ fn check_device_code(mut s: State) needs {std.sys.Fs} {
     s.device_code=code.trim().clone()
 }
 
-fn finish_login(mut s: State, ok: bool) needs {std.sys.Fs,std.sys.Process,std.sys.Env} {
+fn finish_login(mut s: State, ok: bool,imap_disabled:bool) needs {std.sys.Fs,std.sys.Process,std.sys.Env} {
     s.device_code=""
+    if !ok && imap_disabled && is_outlook(s.job_account) {
+        s.notice=if s.ms_work {"IMAP is disabled. Ask your administrator to enable IMAP or connect using Microsoft 365."} else {"IMAP is disabled. Enable it in Outlook.com, then sign in again."}
+        return
+    }
     if !ok && s.job_account=="hey" {s.notice="Check the HEY CLI and sign in with the account linked to this mailbox.";return}
     if !ok && microsoft_profile(s.job_account) && !s.ms_device {s.notice="Browser sign-in failed. Check the redirect URI or use a device code.";return}
     if !ok {s.notice="Sign-in unconfirmed. Check your client settings and keyring.";return}

@@ -1,0 +1,132 @@
+namespace bloodmail
+
+struct AccountPicker {
+    query:ui.TextField=ui.TextField {}
+    cursor:u64=0
+}
+
+enum AccountPickerMsg { Open, Query(ui.FieldChange), Step(i64), Choose(u64) }
+
+fn account_picker_label(s:State, slot:u64) -> str {
+    if slot==0 {return "All accounts"}
+    if slot>s.accounts.len() {return ""}
+    account_title(s,s.accounts[slot-1])
+}
+
+fn account_picker_rows(s:State) -> Vec<u64> {
+    let rows=Vec.new<u64>()
+    let query=lower(s.account_picker.query.value.trim())
+    if s.accounts.len()>1 && query.is_empty() {rows.push(0)}
+    for i in 0..s.accounts.len() {
+        let id=s.accounts[i]
+        let name=lower(account_picker_label(s,i+1))
+        let address=lower(mailbox_name(id))
+        let profile_address=""
+        for profile in s.profile_names {if profile.id==id {profile_address=lower(profile.address);break}}
+        if query.is_empty() || name.contains(query) || address.contains(query) || profile_address.contains(query) {rows.push(i+1)}
+    }
+    rows
+}
+
+fn account_picker_handle(mut s:State, move action:AccountPickerMsg, move cmds:ui.Cmds<Msg>) -> ui.Cmds<Msg> needs {std.sys.Fs} {
+    match move action {
+        .Open => {
+            if s.detached {return move cmds}
+            s.account_picker=AccountPicker {}
+            let rows=account_picker_rows(s)
+            for i in 0..rows.len() {
+                let slot=rows[i]
+                if (slot==0 && s.account.is_empty()) || (slot>0 && s.accounts[slot-1]==s.account) {
+                    s.account_picker.cursor=i
+                    break
+                }
+            }
+            s.panel="Switch account"
+            cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("account-query"))
+        }
+        .Query(change) => {
+            if s.panel!="Switch account" {return move cmds}
+            let _=s.account_picker.query.apply_change(change)
+            s.account_picker.cursor=0
+        }
+        .Step(delta) => {
+            if s.panel!="Switch account" {return move cmds}
+            let rows=account_picker_rows(s)
+            if !rows.is_empty() {
+                let count=rows.len().to_i64()
+                let pos=((s.account_picker.cursor.to_i64()+delta)%count+count)%count
+                s.account_picker.cursor=pos.to_u64()
+            }
+        }
+        .Choose(slot) => {
+            if s.panel!="Switch account" || !account_picker_rows(s).contains(slot) || slot>s.accounts.len() {return move cmds}
+            s.panel=""
+            s.pages=ServerPages {}
+            s.account=if slot==0 {""} else {s.accounts[slot-1].clone()}
+            remember_account(mut s)
+            if !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
+            s.online=false
+            reload_rows(mut s)
+        }
+    }
+    move cmds
+}
+
+fn account_picker_keys(s:State,mut v:ui.View<Msg>) {
+    v.key(.Down,ui.Mods {},.AccountPicker(.Step(1)))
+    v.key(.Up,ui.Mods {},.AccountPicker(.Step(-1)))
+    for ch in [106u32,110u32] {v.key(.Char {ch},ui.Mods {cmd:true},.AccountPicker(.Step(1)))}
+    for ch in [107u32,112u32] {v.key(.Char {ch},ui.Mods {cmd:true},.AccountPicker(.Step(-1)))}
+    let rows=account_picker_rows(s)
+    if s.account_picker.cursor<rows.len() {
+        v.key(.Enter,ui.Mods {},.AccountPicker(.Choose(rows[s.account_picker.cursor])))
+    }
+}
+
+fn account_picker_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    v.text_field("account-query","Type a name or address",s.account_picker.query,ui.FieldSpec {style:field},{move c => Msg.AccountPicker(.Query(move c))})
+    let rows=account_picker_rows(s)
+    let page=s.account_picker.cursor/8
+    v.col("accounts",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+        if rows.is_empty() {v.text_box("empty","No matching accounts.",.Fill,.Hug,hint)}
+        for i in 0..rows.len() {
+            if i/8!=page {continue}
+            let slot=rows[i]
+            v.button_box("account-${slot}",account_picker_label(s,slot),.Fill,.Hug,if i==s.account_picker.cursor {primary} else {btn},.AccountPicker(.Choose(slot)))
+        }
+    }
+    if rows.len()>8 {
+        v.row("pages",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+            v.button_box("previous","Previous",.Hug,.Hug,btn,.AccountPicker(.Step(-8)))
+            v.button_box("next","Next",.Hug,.Hug,btn,.AccountPicker(.Step(8)))
+        }
+    }
+}
+
+test "account picker filters names and addresses and hides unified while searching" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},accounts:["gmail:ada@example.test","imap:1234567890abcdef"],
+        profile_names:[ProfileName {id:"imap:1234567890abcdef",title:"Work · IMAP",address:"work@example.test"}]}
+    assert account_picker_rows(s)==[0u64,1u64,2u64]
+    s.account_picker.query.set("WORK@")
+    assert account_picker_rows(s)==[2u64]
+    s.account_picker.query.set("ada")
+    assert account_picker_rows(s)==[1u64]
+    s.account_picker.query.set("missing")
+    assert account_picker_rows(s).is_empty()
+}
+
+test "account picker wraps and rejects stale choices" {
+    provide {std.sys.Host} {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},accounts:["imap","jmap"],account:"imap"}
+    let cmds=ui.Cmds.new<Msg>()
+    cmds=account_picker_handle(mut s,.Open,move cmds)
+    assert s.panel=="Switch account" && s.account_picker.cursor==1
+    cmds=account_picker_handle(mut s,.Step(-2),move cmds)
+    assert s.account_picker.cursor==2
+    let change=ui.FieldChange {operation:.Type,selection:ui.FieldSelection {},text:"jmap"}
+    cmds=account_picker_handle(mut s,.Query(change),move cmds)
+    assert s.account_picker.cursor==0 && account_picker_rows(s)==[2u64]
+    cmds=account_picker_handle(mut s,.Choose(1),move cmds)
+    assert s.panel=="Switch account" && s.account=="imap"
+    }
+}

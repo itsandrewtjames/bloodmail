@@ -23,6 +23,11 @@ fn finish_unsubscribe(mut s:State,ok:bool) {
     s.list_message=.Some(m)
 }
 
+fn finish_unsubscribe_record(mut s:State,ok:bool) needs {std.sys.Env,std.sys.Fs} {
+    if ok && s.list_message is .Some(m) {unsubscribe_attempt_accept(m)}
+    finish_unsubscribe(mut s,ok)
+}
+
 fn list_action(mut s:State,action:ListAction) needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} {
     if action is .Options(index) {
         if index>=s.mail.messages.len() {return}
@@ -31,11 +36,18 @@ fn list_action(mut s:State,action:ListAction) needs {std.sys.Env,std.sys.Process
         if s.list_message.clone() is .Some(previous) && previous.id==current.id && previous.account==current.account {
             current=previous
         }
+        let attempt=unsubscribe_attempt(current)
+        if attempt is .Accepted {
+            s.links=[]
+            s.notice="The list already accepted an unsubscribe request."
+            return
+        }
+        if attempt is .Attempted {current.listUnsubscribePost=""}
         s.list_message=.Some(current.clone())
         s.links=unsubscribe_options(current)
         if s.links.is_empty() {s.notice="This unsubscribe action has already been opened or completed.";return}
         s.url=""
-        s.notice=""
+        s.notice=if attempt is .Attempted {"An unsubscribe was already attempted. Choose another method if needed."} else {""}
         s.panel="Unsubscribe"
         return
     }
@@ -53,8 +65,17 @@ fn list_action(mut s:State,action:ListAction) needs {std.sys.Env,std.sys.Process
             s.notice="Cannot submit this request right now."
             return
         }
+        if !unsubscribe_attempt_begin(m) {
+            m.listUnsubscribePost=""
+            s.list_message=.Some(m)
+            s.notice="An unsubscribe was already attempted or could not be recorded. Choose another method."
+            return
+        }
         if launch(mut s,"unsubscribe","public") {s.panel="";s.notice="Submitting unsubscribe request…"}
-        else {s.notice="Cannot start the unsubscribe request."}
+        else {
+            unsubscribe_attempt_cancel(m)
+            s.notice="Cannot start the unsubscribe request."
+        }
     } else if action is .Browser {
         if !unsubscribe_web_host(s.url).is_empty() && open_suite(s.url) {
             m.listUnsubscribe=""
@@ -93,7 +114,7 @@ fn list_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint
             for i in 0..s.links.len() {
                 let url=s.links[i]
                 let label=if unsubscribe_mailto(url) is .Some(mail) {"Email   ·   ${mail.recipient}"} else {"Website   ·   ${unsubscribe_web_host(url)}"}
-                v.button_box("method-${i}",clipped(label,60),.Fill,.Hug,field,.ListAction(.Review(i)))
+                v.button_box("method-${i}",if i<9 {"${i+1}    ${clipped(label,52)}"} else {clipped(label,60)},.Fill,.Hug,field,.ListAction(.Review(i)))
             }
         }
     } else {
@@ -103,10 +124,10 @@ fn list_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint
         v.scroll("address",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
             v.text_box("destination",s.url,.Fill,.Hug,field)
         }
-        if one_click {v.button_box("submit","Send unsubscribe request",.Fill,.Hug,primary,.ListAction(.Request))}
-        if by_mail && list_can_mail(s,m) {v.button_box("compose","Prepare email",.Fill,.Hug,primary,.ListAction(.Mail))}
+        if one_click {v.button_box("submit","Send unsubscribe request    Ctrl Enter",.Fill,.Hug,primary,.ListAction(.Request))}
+        if by_mail && list_can_mail(s,m) {v.button_box("compose","Prepare email    Ctrl Enter",.Fill,.Hug,primary,.ListAction(.Mail))}
         else if by_mail {v.text_box("unavailable","This mailbox cannot send email.",.Fill,.Hug,hint)}
-        else {v.button_box("website","Open list website",.Fill,.Hug,field,.ListAction(.Browser))}
+        else {v.button_box("website","Open list website    B",.Fill,.Hug,field,.ListAction(.Browser))}
     }
     if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
 }
@@ -132,4 +153,21 @@ test "Accepted unsubscribe closes available actions" {
     let .Some(done)=s.list_message else {assert false;return}
     assert unsubscribe_options(done).is_empty() && s.links.is_empty()
     assert s.notice.contains("accepted")
+}
+
+fn list_keys(s:State,mut v:ui.View<Msg>) {
+    if s.panel=="Unsubscribe" {
+        for i in 0..std.num.min(9u64,s.links.len()) {
+            v.key(.Char {ch:49+i.to_u32()},ui.Mods {},.ListAction(.Review(i)))
+        }
+    } else if s.panel=="Review unsubscribe" && s.list_message is .Some(m) {
+        if unsubscribe_mailto(s.url).is_some() && list_can_mail(s,m) {
+            v.key(.Enter,ui.Mods {cmd:true},.ListAction(.Mail))
+        } else if !unsubscribe_web_host(s.url).is_empty() {
+            if m.account!="Demo" && unsubscribe_one_click(m,s.url) {
+                v.key(.Enter,ui.Mods {cmd:true},.ListAction(.Request))
+            }
+            v.key(.Char {ch:98},ui.Mods {},.ListAction(.Browser))
+        }
+    }
 }

@@ -35,3 +35,46 @@ test "web message links use only supported provider origins and encoded message 
         assert web_message(Letter {account:account.clone(),..m.clone()}).is_empty()
     }
 }
+
+fn gmail_web_query(s:State) -> str {
+    if !search_source(s).starts_with("gmail:") {return ""}
+    let query=s.query.value.trim()
+    if !query.is_empty() {
+        if query.len()>2048 || query.contains("\r") || query.contains("\n") {return ""}
+        return query.clone()
+    }
+    match s.folder {
+        "Inbox"=>"in:inbox"
+        "All mail"=>"in:anywhere -in:spam -in:trash"
+        "Unread"=>"in:inbox is:unread -category:promotions -category:social -category:forums"
+        "Starred"=>"is:starred"
+        "Drafts"=>"in:drafts"
+        "Sent"=>"in:sent"
+        "Spam"=>"in:spam"
+        "Trash"=>"in:trash"
+        "Archive"=>"in:archive"
+        _=>{
+            if !s.folder.starts_with("Gmail label ") {return ""}
+            let name=folder_title(s,s.folder)
+            if name==s.folder || name.contains("\"") || name.contains("\n") || name.contains("\r") {return ""}
+            "label:\"${name}\""
+        }
+    }
+}
+
+fn web_mailbox(s:State) -> str {
+    let query=gmail_web_query(s)
+    if query.is_empty() {return ""}
+    "https://mail.google.com/mail/u/0/#search/${url_segment(query)}"
+}
+
+test "web inbox uses a supported account and encodes the active search on the Gmail origin" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},accounts:["gmail:ada@example.test"],folder:"Inbox"}
+    assert web_mailbox(s)=="https://mail.google.com/mail/u/0/#search/in%3Ainbox"
+    s.query.set("from:a@example.org #1")
+    assert web_mailbox(s)=="https://mail.google.com/mail/u/0/#search/from%3Aa%40example.org%20%231"
+    s.accounts.push("imap")
+    assert web_mailbox(s).is_empty()
+    s.account="imap"
+    assert web_mailbox(s).is_empty()
+}

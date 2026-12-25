@@ -13,12 +13,16 @@ struct CalendarInvitationTarget { mailbox: str, target: str }
 struct CalendarSourceColor { id:str,key:str }
 
 @derive(std.Json)
+struct CalendarGoogleReminderOverride {id:str,minutes:i64}
+
+@derive(std.Json)
 struct CalendarPreferences {
     hidden: Vec<CalendarSource> = []
     reminders: bool = true
     snoozeMinutes: i64 = 5
     dismissed: Vec<str> = []
     reminderDisabled:Vec<str> = []
+    reminderOverrides:Vec<CalendarGoogleReminderOverride> = []
     defaults:Vec<CalendarDefault> = []
     invitationTargets:Vec<CalendarInvitationTarget> = []
     colors:Vec<CalendarSourceColor> = []
@@ -51,7 +55,7 @@ fn calendar_preferences_read() -> CalendarPreferences needs { std.sys.Fs, std.sy
         if !std.sys.Fs.exists(path)? {return CalendarPreferences {}}
         let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,262144)?
         let prefs=std.json.decode<CalendarPreferences>(bytes.to_str()?)?
-        prefs.snoozeMinutes=std.num.clamp(prefs.snoozeMinutes,1i64,60i64)
+        prefs.snoozeMinutes=std.num.clamp(prefs.snoozeMinutes,1i64,1440i64)
         prefs
     } catch { _ => CalendarPreferences {} }
 }
@@ -313,6 +317,7 @@ fn calendar_reminder_unique(rows: Vec<CalendarReminder>, index: u64) -> bool {
 fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     if ms_calendar_option(mut s,option) {return true}
     if calendar_dav_setup_option(mut s,option) {return true}
+    if calendar_google_reminder_settings_option(mut s,option) {return true}
     if calendar_google_reminder_option(mut s,option) {return true}
     if option=="settings" {
         s.calendarDav.colorSource=.None
@@ -414,7 +419,7 @@ fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.P
             } else {prefs.reminderDisabled.push(id.clone())}
         } else if option.starts_with("snooze-minutes|") {
             let n=try {std.num.parse_i64(option[15..option.len()])?} catch { _ => return true }
-            if n<1 || n>60 {return true}
+            if n<1 || n>1440 {return true}
             prefs.snoozeMinutes=n
         } else {
             let i=try {std.num.parse_u64(option[8..option.len()])?} catch { _ => return true }
@@ -538,18 +543,7 @@ fn calendar_settings_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, act
         v.button_box("enabled",if s.month.prefs.reminders {"BloodMail reminders: on"} else {"BloodMail reminders: off"},.Fill,.Hug,button,.CalendarOption("reminders-enabled"))
         v.text_box("delivery","Google reminders are delivered while BloodMail is open. BloodCal manages its own desktop reminders.",.Fill,.Hug,field)
         if !s.calendarReminders.error.is_empty() {v.text_box("reminder-error",s.calendarReminders.error,.Fill,.Hug,hint)}
-        for i in 0..s.month.sources.len() {
-            let source=s.month.sources[i]
-            if !source.id.starts_with("gcal:") {continue}
-            let enabled= !s.month.prefs.reminderDisabled.contains(source.id)
-            v.button_box("reminder-source-${i}","${if enabled {"Remind"} else {"Silent"}} · ${source.name}",.Fill,.Hug,if enabled {active} else {button},.CalendarOption("reminder-source|${i}"))
-        }
-        v.text_box("snooze","Snooze duration",.Fill,.Hug,hint)
-        v.row("duration",ui.Box {w:.Fill,gap:4.0}) {mut v =>
-            for minutes in [5i64,15i64,30i64,60i64] {
-                v.button_box("minutes-${minutes}","${minutes} min",.Hug,.Hug,if s.month.prefs.snoozeMinutes==minutes {active} else {button},.CalendarOption("snooze-minutes|${minutes}"))
-            }
-        }
+        calendar_google_reminder_settings_view(s,mut v,button,active,field,hint)
         if !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}
         v.button_box("back","Back to calendar",.Fill,.Hug,button,.CalendarOption("settings-back"))
     }

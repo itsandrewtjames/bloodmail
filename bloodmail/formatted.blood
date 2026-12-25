@@ -2,6 +2,7 @@ namespace bloodmail
 
 struct MailSpan { anchor:u64=0, text: str, flags: u64 }
 struct MailBlock {
+    picture:Option<InlinePicture>=.None
     source:str=""
     sender:SenderStyle=SenderStyle {}
     text: str
@@ -268,6 +269,11 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
 }
 
 fn parse_mail_blocks(html:str,original:bool,signature:bool) -> Vec<MailBlock> {
+    parse_reader_blocks(html,original,signature,[])
+}
+
+fn parse_reader_blocks(html:str,original:bool,signature:bool,pictures:Vec<InlinePicture>) -> Vec<MailBlock> {
+    let placed=0u64
     let flow=MailFlow {}
     let hidden=""
     let hidden_depth=0u64
@@ -307,6 +313,20 @@ fn parse_mail_blocks(html:str,original:bool,signature:bool) -> Vec<MailBlock> {
             name=="form" || name=="textarea" || name=="canvas" || name=="title" ||
             name=="select" || name=="button" || name=="audio" || name=="video" || name=="picture") {
             if !tag.ends_with("/") {hidden=name;hidden_depth=1}
+            continue
+        }
+        if !closing && name=="img" && !signature {
+            if pictures.is_empty() || flow.cell || placed>=24 || offset>120000 {continue}
+            let .Some(id)=visible_content_id(tag) else {continue}
+            for picture in pictures {
+                if picture.id!=id {continue}
+                mail_flush(mut flow)
+                if flow.blocks.len()<512 {
+                    flow.blocks.push(MailBlock {kind:6,text:"",picture:.Some(picture.clone())})
+                    placed+=1
+                }
+                break
+            }
             continue
         }
         if !closing {
@@ -584,24 +604,27 @@ fn formatted_body_direction(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,
     let viewport=v.width()
     let width=std.num.max(100.0f32,std.num.min(480.0f32,viewport -
         (if viewport>=990.0 {552.0} else if viewport>=670.0 {218.0} else {60.0})))
-    formatted_body_width_direction(mut v,html,theme,zoom,width,false,mode,"")
+    let _=formatted_body_width_direction(mut v,html,theme,zoom,width,false,mode,"",[])
 }
 
 fn formatted_body_width(mut v: ui.View<Msg>, html: str, theme: ui.Theme, zoom: i64, available: f32, original:bool) {
-    formatted_body_width_direction(mut v,html,theme,zoom,available,original,"Auto","")
+    let _=formatted_body_width_direction(mut v,html,theme,zoom,available,original,"Auto","",[])
 }
 
-fn formatted_body_width_direction(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,available:f32,original:bool,mode:str,source:str) {
+fn formatted_body_width_direction(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,available:f32,original:bool,mode:str,source:str,pictures:Vec<InlinePicture>) -> Vec<u64> {
     let size=reader_points(zoom)
     let limit=if original {800.0f32} else {size*36.4}
     let width=std.num.max(100.0f32,std.num.min(limit,available-12.0))
-    let blocks=styled_blocks(html,original)
+    let blocks=parse_reader_blocks(html,original,false,pictures)
+    let embedded=Vec.new<u64>()
+    for block in blocks {if block.picture is .Some(pic) {embedded.push(pic.index)}}
     let paragraphs=Vec.new<str>()
     for i in 0..blocks.len() {blocks[i].source=source.clone();paragraphs.push(blocks[i].text.clone())}
     let rtl=resolve_body_rtl(std.text.join(paragraphs,"\n"),mode)
     v.col("formatted-body",ui.Box {w:.Fixed {pt:width},gap:0.0}) {mut v =>
         render_blocks(mut v,blocks,theme,size,width,rtl)
     }
+    embedded
 }
 
 fn render_blocks(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,theme:ui.Theme,size:f32,width:f32,root_rtl:bool) {
@@ -612,7 +635,10 @@ fn render_blocks(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,theme:ui.Theme,size:f3
     let i=0u64
     while i<blocks.len() {
         let block=blocks[i]
-        if block.kind==5 {
+        if block.picture is .Some(picture) {
+            inline_picture(mut v,picture,width,i)
+            i+=1
+        } else if block.kind==5 {
             let end=i+1
             while end<blocks.len() && blocks[end].kind==5 && blocks[end].row==block.row {end+=1}
             let count=end-i

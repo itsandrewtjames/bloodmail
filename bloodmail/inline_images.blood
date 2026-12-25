@@ -66,13 +66,8 @@ fn inline_cid_sources(html: str) -> Vec<str> {
             depth = 1
             continue
         }
-        if name != "img" || remote_image_hidden(tag) ||
-            remote_image_small(remote_image_attr(tag, "width") ?? "") ||
-            remote_image_small(remote_image_attr(tag, "height") ?? "") { continue }
-        let style = lower(remote_image_attr(tag, "style") ?? "").replace(" ", "").replace("\t", "")
-        if style.contains("width:0px") || style.contains("width:1px") || style.contains("width:2px") ||
-            style.contains("height:0px") || style.contains("height:1px") || style.contains("height:2px") { continue }
-        let .Some(id) = inline_cid_value(remote_image_attr(tag, "src") ?? "") else { continue }
+        if name != "img" {continue}
+        let .Some(id)=visible_content_id(tag) else {continue}
         if !ids.contains(id) { ids.push(id) }
     }
     ids
@@ -119,4 +114,57 @@ test "CID decoding preserves case and rejects malformed escapes and controls" {
     assert inline_cid_value("cid:one%0Atwo").is_none()
     assert inline_cid_value("cid:bad%xx").is_none()
     assert inline_cid_value("https://example.org/image.png").is_none()
+}
+
+fn visible_content_id(tag:str) -> Option<str> {
+    if remote_image_hidden(tag) ||
+        remote_image_small(remote_image_attr(tag, "width") ?? "") ||
+        remote_image_small(remote_image_attr(tag, "height") ?? "") { return .None }
+    let style = lower(remote_image_attr(tag, "style") ?? "").replace(" ", "").replace("\t", "")
+    if style.contains("width:0px") || style.contains("width:1px") || style.contains("width:2px") ||
+        style.contains("height:0px") || style.contains("height:1px") || style.contains("height:2px") { return .None }
+    inline_cid_value(remote_image_attr(tag, "src") ?? "")
+}
+
+struct InlinePicture {
+    id:str
+    index:u64
+    image:ui.ImageId
+    width:u64
+    height:u64
+}
+
+// Rendering only consumes already decoded images for the active account and message.
+fn approved_pictures(s:State,m:Letter) -> Vec<InlinePicture> {
+    let out=Vec.new<InlinePicture>()
+    if !reader_preview_matches(s,m) || s.reader_preview.entries.is_empty() {return out}
+    let parts=Vec.new<AttachmentPart>()
+    for entry in s.reader_preview.entries {parts.push(entry.part.clone())}
+    for i in inline_image_indices(m,parts) {
+        let item=s.reader_preview.entries[i]
+        if item.image.is_none() || item.width==0 || item.height==0 {continue}
+        out.push(InlinePicture {id:item.part.contentId.clone(),index:i,image:item.image,width:item.width,height:item.height})
+    }
+    out
+}
+
+fn inline_picture(mut v:ui.View<Msg>,pic:InlinePicture,width:f32,index:u64) {
+    let scale=std.num.min(1.0f32,width/pic.width.to_f32())
+    let w=pic.width.to_f32()*scale
+    let h=pic.height.to_f32()*scale
+    let tile=v.open_col("inline-${index}",ui.Box {w:.Fixed {pt:w},h:.Fixed {pt:h}})
+    v.on_click(.Preview(.ReaderOpen(pic.index)))
+    v.image("image",ui.Size {w,h},pic.image)
+    v.end(move tile)
+}
+
+test "approved inline pictures stay between paragraphs and omit hidden and external references" {
+    let html="<p>Before</p><img src='cid:test%40mail'><img hidden src='cid:test%40mail'><img src='https://example.org/pixel'><img src='cid:unknown'><p>After</p>"
+    assert styled_blocks(html,false).len()==2
+    let pics:Vec<InlinePicture>=[InlinePicture {id:"test@mail",index:1,image:ui.ImageId {raw:1},width:64,height:48}]
+    for original in [true,false] {
+        let blocks=parse_reader_blocks(html,original,false,pics)
+        assert blocks.len()==3 && blocks[0].text=="Before" && blocks[2].text=="After"
+        assert blocks[1].picture.is_some()
+    }
 }

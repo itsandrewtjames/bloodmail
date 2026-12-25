@@ -95,6 +95,8 @@ class TLSFixture:
         self.reject_move = False
         self.drop_move = False
         self.reject_delete = False
+        self.oauth_reply = b"B001 OK logged in\r\n"
+        self.oauth_challenge = False
         self.folders = [("\\HasNoChildren", "/", "Inbox"), ("\\Archive", "/", "Archive"), ("\\Trash", "/", "Trash")]
         self.hide_created = False
         self.commands = []
@@ -160,7 +162,11 @@ class TLSFixture:
                 connection.sendall(b"+ \r\n")
                 if base64.b64decode(stream.readline()) != b"user=ada@example.test\x01auth=Bearer synthetic\x01\x01":
                     raise ValueError("invalid XOAUTH2")
-                connection.sendall(b"B001 OK logged in\r\n")
+                if self.oauth_challenge:
+                    connection.sendall(b"+ eyJzdGF0dXMiOiI0MDEifQ==\r\n")
+                    if stream.readline() != b"\r\n":
+                        raise ValueError("invalid XOAUTH2 challenge response")
+                connection.sendall(self.oauth_reply)
             elif command.startswith("B001 LOGIN "):
                 connection.sendall(b"B001 OK logged in\r\n")
             elif command in ('B001 EXAMINE "Inbox"', 'B001 EXAMINE "Archive"', 'B001 SELECT "Inbox"',
@@ -238,6 +244,30 @@ class TLSFixture:
             raise self.errors[0]
 
 class NetworkTests(unittest.TestCase):
+    def test_outlook_disabled_requires_explicit_server_refusal(self):
+        cases = [(b"B001 NO [AUTHENTICATIONFAILED] IMAP access is disabled for this mailbox\r\n", False, 7),
+                 (b"B001 NO IMAP is not enabled for this account\r\n", True, 7),
+                 (b"B001 NO AUTHENTICATE failed.\r\n", True, 1),
+                 (b"B001 NO [AUTHENTICATIONFAILED] Invalid credentials\r\n", False, 1),
+                 (b"B001 OK logged in\r\n", False, 0)]
+        for reply, challenge, expected in cases:
+            with self.subTest(reply=reply, challenge=challenge), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap")
+                server.oauth_reply, server.oauth_challenge = reply, challenge
+                env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_MAIL_AUTH="xoauth2",
+                           BLOODMAIL_IMAP_HOST="localhost", BLOODMAIL_IMAP_PORT=str(server.port),
+                           BLOODMAIL_IMAP_USER="ada@example.test", BLOODMAIL_IMAP_PASSWORD="synthetic")
+                result = subprocess.run([BINARY, "verify-outlook"], env=env, capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 7:
+                    self.assertEqual(json.loads(result.stdout), {"error":"outlook-imap-disabled"})
+                elif expected == 0:
+                    self.assertEqual(json.loads(result.stdout), {"verified":True})
+                else:
+                    self.assertEqual(result.stdout, "")
+                self.assertNotIn("synthetic", result.stdout + result.stderr)
+
     def test_xoauth2_mail_protocols(self):
         for protocol, action in [("imap", "sync"), ("smtp", "send")]:
             with self.subTest(protocol=protocol), tempfile.TemporaryDirectory() as directory:
