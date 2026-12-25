@@ -1,0 +1,36 @@
+namespace bloodmail_imap
+
+test "Draft identifiers require a single tagged append UID" {
+    assert draft_append_uid("B002 OK [APPENDUID 42 8] appended","Drafts")=="42.8:Drafts"
+    assert draft_append_uid("B002 OK appended [APPENDUID 42 8]","Drafts")==""
+    assert draft_append_uid("B002 NO [APPENDUID 42 8] failed","Drafts")==""
+    assert draft_append_uid("B002 OK [APPENDUID 42 8:9] appended","Drafts")==""
+    assert draft_append_uid("B002 OK [APPENDUID 0 8] appended","Drafts")==""
+    assert draft_append_uid("B002 OK [APPENDUID 42 8] [APPENDUID 42 7]","Drafts")==""
+}
+
+test "Draft mailbox requires an unambiguous existing folder" {
+    let boxes=Vec.new<Mailbox>()
+    boxes.push(Mailbox {name:"Work/Drafts",role:"drafts",delimiter:"/"})
+    boxes.push(Mailbox {name:"Drafts",role:"",delimiter:"/"})
+    assert draft_mailbox(boxes.clone())==.Some("Work/Drafts")
+    boxes.push(Mailbox {name:"Other/Drafts",role:"drafts",delimiter:"/"})
+    assert draft_mailbox(boxes).is_none()
+    let fallback=Vec.new<Mailbox>()
+    fallback.push(Mailbox {name:"Mail/Drafts",role:"",delimiter:"/"})
+    assert draft_mailbox(fallback)==.Some("Mail/Drafts")
+}
+
+test "Drafts preserve Bcc and refuse editing remote attachments" {
+    let raw="From: ada@example.test\r\nTo: bob@example.test\r\nBcc: hidden@example.test\r\nContent-Type: multipart/alternative; boundary=abc\r\n\r\n--abc\r\nContent-Type: text/plain\r\n\r\nHello\r\n--abc\r\nContent-Type: text/html\r\n\r\n<p>Hello</p>\r\n--abc--\r\n"
+    let mail=parse_mail(raw,"42.7:Drafts","Drafts",false,false)
+    mark_draft(mut mail,std.bytes.of_str(raw))
+    assert mail.draftId=="42.7:Drafts"
+    assert mail.bcc=="hidden@example.test"
+    assert !mail.draftUnsafe
+    let attached="Content-Type: multipart/related; boundary=abc\r\n\r\n--abc\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:a\">\r\n--abc\r\nContent-Type: image/png\r\nContent-ID: <a>\r\n\r\nx\r\n--abc--\r\n"
+    assert draft_has_files(std.bytes.of_str(attached),0)
+    let named="Content-Type: text/plain; name=notes.txt\r\n\r\nNotes"
+    assert draft_has_files(std.bytes.of_str(named),0)
+    assert draft_has_files(std.bytes.of_str("Content-Type: multipart/mixed; boundary=x\r\n\r\nbroken"),0)
+}

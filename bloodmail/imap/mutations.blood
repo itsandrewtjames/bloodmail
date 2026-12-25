@@ -74,6 +74,7 @@ fn role_target(boxes:Vec<Mailbox>,role:str) -> Option<str> {
         }
         let matches=if role=="archive" {name=="archive" || name=="archives"}
             else if role=="trash" {name=="trash" || name=="deleted items" || name=="deleted messages"}
+            else if role=="junk" {name=="junk" || name=="junk email" || name=="spam"}
             else {false}
         if !matches {continue}
         if found.is_some() {return .None}
@@ -101,7 +102,10 @@ fn mutation_command(action: str, raw_id: str, destination: str) -> u8 needs { Tr
     } else {
         let .Some(capabilities) = imap_capabilities(handle) else { return failure("IMAP capabilities unavailable.") }
         let target = destination.clone()
-        if action == "archive" || action == "trash" {
+        if action == "spam" {
+            let .Some(boxes)=mailbox_list(handle,capabilities) else {return failure("IMAP mailbox listing failed.")}
+            target=role_target(boxes,"junk") ?? ""
+        } else if action == "archive" || action == "trash" {
             let configured = if action == "archive" { setting("BLOODMAIL_IMAP_ARCHIVE", "") }
                 else { setting("BLOODMAIL_IMAP_TRASH", "") }
             if !configured.is_empty() { target = configured }
@@ -117,6 +121,8 @@ fn mutation_command(action: str, raw_id: str, destination: str) -> u8 needs { Tr
                     }
                 }
             }
+        } else if action == "unspam" {
+            target="INBOX"
         } else if action == "restore" && target.is_empty() {
             target = setting("BLOODMAIL_IMAP_RESTORE", "INBOX")
         }

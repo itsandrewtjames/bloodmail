@@ -59,6 +59,32 @@ fn has_capability(lines: Vec<str>, capability: str) -> bool {
     false
 }
 
+fn junk_name(name:str) -> bool {
+    let value=lower(name)
+    value=="junk" || value=="junk email" || value=="spam"
+}
+
+fn mark_junk_fallback(mut boxes:Vec<Mailbox>) {
+    for box in boxes {if box.role=="junk" {return}}
+    let candidate:Option<u64> = .None
+    for i in 0..boxes.len() {
+        if !junk_name(boxes[i].name) {continue}
+        if candidate.is_some() {return}
+        candidate=.Some(i)
+    }
+    if candidate.is_none() {
+        for i in 0..boxes.len() {
+            let box=boxes[i]
+            if box.delimiter.is_empty() {continue}
+            let parts=box.name.split(box.delimiter)
+            if parts.len()<2 || !junk_name(parts[parts.len()-1]) {continue}
+            if candidate.is_some() {return}
+            candidate=.Some(i)
+        }
+    }
+    if candidate is .Some(index) {boxes[index].role="junk"}
+}
+
 fn list_mailboxes_mode(handle: i64, special: bool, include_parents: bool) -> Option<Vec<Mailbox>> needs { Transport } {
     let request = if special { "LIST \"\" \"*\" RETURN (SPECIAL-USE)" } else { "LIST \"\" \"*\"" }
     if !write_wire(handle, "B001 ${request}\r\n") { return .None }
@@ -66,7 +92,9 @@ fn list_mailboxes_mode(handle: i64, special: bool, include_parents: bool) -> Opt
     for _ in 0..10000 {
         let .Some(line) = read_line(handle) else { return .None }
         if line.starts_with("B001 ") {
-            return if line.starts_with("B001 OK") { .Some(boxes) } else { .None }
+            if !line.starts_with("B001 OK") {return .None}
+            if !include_parents {mark_junk_fallback(mut boxes)}
+            return .Some(boxes)
         }
         if !lower(line).starts_with("* list ") { continue }
         let open = position(line, "(")

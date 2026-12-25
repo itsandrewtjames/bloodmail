@@ -1,0 +1,147 @@
+namespace bloodmail_provider
+
+fn outlook_header_text(value: str, limit: u64) -> bool {
+    if value.len() > limit { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+fn outlook_subject(subject: str) -> str {
+    let out = ""
+    let at = 0u64
+    while at < subject.len() {
+        let end = if subject.len() - at > 42 { at + 42 } else { subject.len() }
+        while end > at && !subject.is_char_boundary(end) { end -= 1 }
+        if !out.is_empty() { out.push("\r\n ") }
+        out.push("=?UTF-8?B?")
+        out.push(std.enc.base64_str(std.bytes.of_str(subject[at..end]), .Standard))
+        out.push("?=")
+        at = end
+    }
+    out
+}
+
+fn outlook_binary(data: [u8]) -> str {
+    let encoded = std.enc.base64_str(data, .Standard)
+    let out = ""
+    let at = 0u64
+    while at < encoded.len() {
+        let end = if encoded.len() - at > 76 { at + 76 } else { encoded.len() }
+        out.push(encoded[at..end])
+        out.push("\r\n")
+        at = end
+    }
+    if out.is_empty() { out.push("\r\n") }
+    out
+}
+
+fn outlook_text_part(kind: str, body: str) -> str {
+    let normal = body.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    let part = "Content-Type: text/${kind}; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    part.push(outlook_binary(std.bytes.of_str(normal)))
+    part
+}
+
+fn outlook_filename(name: str) -> str {
+    let encoded = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        encoded.push("%")
+        encoded.push(std.text.from_utf8_lossy([std.enc.hex_digit_upper((c / 16).to_u64()), std.enc.hex_digit_upper((c % 16).to_u64())]))
+    }
+    encoded
+}
+
+fn outlook_address_header(message: str, label: str, addresses: str) -> str {
+    if addresses.is_empty() { return message.clone() }
+    let entries = Vec.new<str>()
+    for entry in addresses.replace(";", ",").split(",") { entries.push(entry.trim()) }
+    let out = message.clone()
+    out.push("${label}: ${std.text.join(entries, ", ")}\r\n")
+    out
+}
+
+fn outlook_graph_mime(input: SendInput, auth: GraphAuth, files: Vec<Attachment>) -> Option<str>
+    needs { std.sys.Clock, std.sys.Random } {
+    if !auth.outlook || !valid_address(auth.account) ||
+        (!input.fromAddress.is_empty() && std.text.ascii_lower_str(input.fromAddress) != auth.account) ||
+        !outlook_header_text(input.subject, 8192) || !outlook_header_text(input.inReplyTo, 960) ||
+        !outlook_header_text(input.references, 960) || graph_recipients(input.replyTo).is_none() { return .None }
+    let random = try { std.rand.below(1000000000)? } catch { _ => return .None }
+    let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
+    let date = std.time.format_civil(std.time.utc(stamp), "%a, %d %b %Y %H:%M:%S +0000")
+    let message = "From: <${auth.account}>\r\n"
+    message = outlook_address_header(message, "To", input.recipient)
+    message = outlook_address_header(message, "Cc", input.cc)
+    message = outlook_address_header(message, "Bcc", input.bcc)
+    message = outlook_address_header(message, "Reply-To", input.replyTo)
+    if !input.inReplyTo.is_empty() { message.push("In-Reply-To: ${input.inReplyTo}\r\n") }
+    if !input.references.is_empty() { message.push("References: ${input.references}\r\n") }
+    message.push("Subject: ${outlook_subject(input.subject)}\r\nDate: ${date}\r\n")
+    message.push("Message-ID: <${stamp.ns}.${random}@bloodmail.local>\r\nMIME-Version: 1.0\r\n")
+    let body = ""
+    if input.htmlBody.is_empty() {
+        body = outlook_text_part("plain", input.body)
+    } else {
+        let alt = "=_bloodmail_alt_${stamp.ns}_${random}"
+        body.push("Content-Type: multipart/alternative; boundary=\"${alt}\"\r\n\r\n")
+        body.push("--${alt}\r\n")
+        body.push(outlook_text_part("plain", input.body))
+        body.push("--${alt}\r\n")
+        body.push(outlook_text_part("html", input.htmlBody))
+        body.push("--${alt}--\r\n")
+    }
+    if files.is_empty() {
+        message.push(body)
+    } else {
+        let mixed = "=_bloodmail_mixed_${stamp.ns}_${random}"
+        message.push("Content-Type: multipart/mixed; boundary=\"${mixed}\"\r\n\r\n")
+        message.push("--${mixed}\r\n")
+        message.push(body)
+        for file in files {
+            if !outlook_header_text(file.mime, 255) { return .None }
+            message.push("--${mixed}\r\nContent-Type: ${file.mime}\r\n")
+            message.push("Content-Disposition: attachment; filename*=UTF-8''${outlook_filename(file.name)}\r\n")
+            message.push("Content-Transfer-Encoding: base64\r\n\r\n")
+            message.push(outlook_binary(file.bytes))
+        }
+        message.push("--${mixed}--\r\n")
+    }
+    .Some(message)
+}
+
+fn outlook_graph_submit(token: str, message: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if !safe_token(token) { return false }
+    let encoded = std.enc.base64_str(std.bytes.of_str(message), .Standard)
+    let config = std.text.join([
+        "url = \"https://graph.microsoft.com/v1.0/me/sendMail\"\nrequest = \"POST\"\nsilent\nmax-time = 30\nwrite-out = \"\\n%{http_code}\"\n",
+        "header = ", std.json.encode("Authorization: Bearer ${token}"), "\n",
+        "header = \"Content-Type: text/plain\"\ndata-binary = ", std.json.encode(encoded), "\n"
+    ], "")
+    let cmd = std.sys.command("curl")
+    let environment = Vec.new<str>()
+    for key in ["PATH", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"] {
+        if std.sys.Env.var(key) is .Some(value) { environment.push(std.text.join([key.clone(), "=", value], "")) }
+    }
+    cmd.env = .Some(environment)
+    for arg in ["-q", "--globoff", "--proto", "=https", "--config", "-"] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 35000000000)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => return false }
+    let wrote = try { child.write_all(std.bytes.of_str(config))?; true } catch { _ => false }
+    child.close_stdin()
+    let result = try { child.close()? } catch { _ => return false }
+    wrote && !result.timed_out && (result.status is .Code { code: 0 }) && result.stdout == "\n202"
+}
+
+fn outlook_graph_send(auth: GraphAuth, input: SendInput, files: Vec<Attachment>) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let .Some(message) = outlook_graph_mime(input, auth, files) else { return 2 }
+    let .Some(token) = microsoft_refresh(auth) else { std.sys.Stdio.eprintln("Graph sign-in is unavailable."); return 4 }
+    if !graph_identity_matches(token, auth.account) { std.sys.Stdio.eprintln("Graph account does not match Outlook."); return 4 }
+    if outlook_graph_submit(token, message) { return emit("{\"accepted\":true}") }
+    std.sys.Stdio.eprintln("Send unconfirmed. Check Sent Items before retrying.")
+    6
+}

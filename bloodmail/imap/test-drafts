@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import tempfile
+import unittest
+from email import policy
+from email.parser import BytesParser
+
+HERE = Path(__file__).resolve().parent
+TLSFixture = runpy.run_path(str(HERE / "test-cli"))["TLSFixture"]
+BINARY = HERE / "bloodmail-imap"
+
+
+class DraftServer(TLSFixture):
+    def __init__(self, directory, mode="success", capabilities="IMAP4rev1 SPECIAL-USE UIDPLUS"):
+        self.mode = mode
+        self.message = b""
+        super().__init__(directory, "imap", capabilities)
+
+    def serve_imap(self, connection, stream):
+        while line := stream.readline():
+            command = line.decode().strip()
+            self.commands.append(command)
+            if command.startswith("B001 LOGIN "):
+                connection.sendall(b"B001 OK logged in\r\n")
+            elif command == "B001 CAPABILITY":
+                connection.sendall(f"* CAPABILITY {self.capabilities}\r\nB001 OK capability\r\n".encode())
+            elif command == 'B001 LIST "" "*" RETURN (SPECIAL-USE)':
+                connection.sendall(b'* LIST (\\Drafts) "/" "Drafts"\r\nB001 OK list\r\n')
+            elif command == 'B001 LIST "" "*"':
+                connection.sendall(b'* LIST (\\Drafts) "/" "Drafts"\r\nB001 OK list\r\n')
+            elif command.startswith('B002 APPEND "Drafts" (\\Draft) '):
+                size = int(re.search(r"\{(\d+)\}$", command).group(1))
+                if self.mode == "reject":
+                    connection.sendall(b"B002 NO rejected\r\n")
+                    continue
+                connection.sendall(b"* OK notice\r\n+ continue\r\n")
+                self.message = stream.read(size)
+                if stream.read(2) != b"\r\n":
+                    raise AssertionError("invalid literal terminator")
+                if self.mode == "drop":
+                    return
+                uid = "" if self.mode == "no_uid" else "[APPENDUID 42 8] "
+                connection.sendall(f"B002 OK {uid}appended\r\n".encode())
+            elif command == 'B001 SELECT "Drafts"':
+                validity = 43 if self.mode == "stale" else 42
+                connection.sendall(f"* OK [UIDVALIDITY {validity}] stable\r\nB001 OK selected\r\n".encode())
+            elif command == "B001 UID FETCH 7 (UID FLAGS)":
+                flag = "" if self.mode == "not_draft" else "\\Draft"
+                connection.sendall(f"* 1 FETCH (UID 7 FLAGS ({flag}))\r\nB001 OK fetched\r\n".encode())
+            elif command in ("B001 UID STORE 7 +FLAGS.SILENT (\\Deleted)", "B001 UID EXPUNGE 7"):
+                connection.sendall(b"B001 OK changed\r\n")
+            elif command == 'B001 EXAMINE "Drafts"':
+                connection.sendall(b"* OK [UIDVALIDITY 42] stable\r\nB001 OK selected\r\n")
+            elif command == "B001 UID SEARCH ALL":
+                connection.sendall(b"* SEARCH 7\r\nB001 OK search\r\n")
+            elif command == "B001 UID FETCH 7 (UID FLAGS BODY.PEEK[])":
+                body = (b"From: ada@example.test\r\nBcc: hidden@example.test\r\n"
+                        b"Content-Type: multipart/mixed; boundary=x\r\n\r\n"
+                        b"--x\r\nContent-Type: text/plain\r\n\r\nHello\r\n"
+                        b"--x\r\nContent-Type: application/pdf\r\n"
+                        b"Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--x--\r\n")
+                connection.sendall(b"* 1 FETCH (UID 7 FLAGS (\\Draft) BODY[] {" +
+                                   str(len(body)).encode() + b"}\r\n" + body + b")\r\nB001 OK fetched\r\n")
+            else:
+                raise AssertionError(command)
+
+
+class DraftTests(unittest.TestCase):
+    def run_draft(self, mode="success", old="42.7:Drafts", capabilities="IMAP4rev1 SPECIAL-USE UIDPLUS"):
+        with tempfile.TemporaryDirectory() as directory:
+            server = DraftServer(directory, mode, capabilities)
+            env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_IMAP_HOST="localhost",
+                       BLOODMAIL_IMAP_PORT=str(server.port), BLOODMAIL_IMAP_USER="ada",
+                       BLOODMAIL_IMAP_PASSWORD="synthetic", BLOODMAIL_SMTP_FROM="ada@example.test")
+            outgoing = dict(fromAddress="ada@example.test", replyTo="reply@example.test",
+                            recipient="bob@example.test", cc="cc@example.test", bcc="hidden@example.test",
+                            subject="Draft ✓", body="Hello", htmlBody="<p>Hello</p>", draftId=old,
+                            inReplyTo="<old@example.test>", references="<old@example.test>")
+            result = subprocess.run([BINARY, "draft"], input=json.dumps(outgoing), env=env,
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            return result, server
+
+    def test_save_and_remove_only_verified_old_draft(self):
+        result, server = self.run_draft()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"saved": True, "id": "42.8:Drafts", "warning": ""})
+        message = BytesParser(policy=policy.default).parsebytes(server.message)
+        self.assertEqual(message["Bcc"], "hidden@example.test")
+        self.assertEqual(message["Reply-To"], "reply@example.test")
+        self.assertEqual(message["Subject"], "Draft ✓")
+        self.assertEqual(message["In-Reply-To"], "<old@example.test>")
+        self.assertEqual(message.get_content_type(), "multipart/alternative")
+        self.assertIn("B001 UID STORE 7 +FLAGS.SILENT (\\Deleted)", server.commands)
+        self.assertIn("B001 UID EXPUNGE 7", server.commands)
+        self.assertFalse(any(command == "B001 EXPUNGE" for command in server.commands))
+
+    def test_unverified_old_copies_are_preserved(self):
+        for mode, caps in [("no_uid", "IMAP4rev1 SPECIAL-USE UIDPLUS"),
+                           ("stale", "IMAP4rev1 SPECIAL-USE UIDPLUS"),
+                           ("not_draft", "IMAP4rev1 SPECIAL-USE UIDPLUS"),
+                           ("success", "IMAP4rev1 SPECIAL-USE")]:
+            with self.subTest(mode=mode, caps=caps):
+                result, server = self.run_draft(mode, capabilities=caps)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                receipt = json.loads(result.stdout)
+                self.assertTrue(receipt["saved"])
+                self.assertTrue(receipt["warning"])
+                self.assertFalse(any("UID STORE" in c or "EXPUNGE" in c for c in server.commands))
+
+    def test_no_id_and_invalid_old_id_do_not_delete(self):
+        result, server = self.run_draft("no_uid", old="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["id"], "")
+        self.assertTrue(json.loads(result.stdout)["warning"])
+        result, server = self.run_draft(old="42.7:Inbox")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["warning"])
+        self.assertFalse(any("UID STORE" in c or "EXPUNGE" in c for c in server.commands))
+
+    def test_rejected_or_unconfirmed_append_never_removes_old(self):
+        for mode in ("reject", "drop"):
+            with self.subTest(mode=mode):
+                result, server = self.run_draft(mode)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any("UID STORE" in c or "EXPUNGE" in c for c in server.commands))
+                if mode == "reject":
+                    self.assertEqual(server.message, b"")
+                else:
+                    self.assertIn("unconfirmed", result.stderr)
+
+    def test_fetch_marks_remote_attachments_and_keeps_bcc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = DraftServer(directory)
+            env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_IMAP_HOST="localhost",
+                       BLOODMAIL_IMAP_PORT=str(server.port), BLOODMAIL_IMAP_USER="ada",
+                       BLOODMAIL_IMAP_PASSWORD="synthetic")
+            result = subprocess.run([BINARY, "sync-box", "Drafts"], env=env,
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            mail = json.loads(result.stdout)["messages"][0]
+            self.assertEqual(mail["draftId"], "42.7:Drafts")
+            self.assertTrue(mail["draftUnsafe"])
+            self.assertEqual(mail["bcc"], "hidden@example.test")
+
+
+if __name__ == "__main__":
+    unittest.main()

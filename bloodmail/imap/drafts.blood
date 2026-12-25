@@ -1,0 +1,150 @@
+namespace bloodmail_imap
+
+@derive(std.Json)
+struct DraftReceipt { saved: bool, id: str, warning: str }
+
+struct DraftAppend { status: str, id: str = "" }
+
+fn draft_mailbox(boxes: Vec<Mailbox>) -> Option<str> {
+    let selected=Option<str>.None
+    for box in boxes {
+        if box.role!="drafts" {continue}
+        if selected.is_some() {return .None}
+        selected=.Some(box.name.clone())
+    }
+    if selected.is_some() {return selected}
+    for box in boxes {
+        let leaf=lower(box.name)
+        if !box.delimiter.is_empty() {
+            let parts=box.name.split(box.delimiter)
+            leaf=lower(parts[parts.len()-1])
+        }
+        if leaf!="drafts" && leaf!="draft" {continue}
+        if selected.is_some() {return .None}
+        selected=.Some(box.name.clone())
+    }
+    selected
+}
+
+fn draft_append_uid(line: str, folder: str) -> str {
+    if !lower(line).starts_with("b002 ok [appenduid ") {return ""}
+    let at=8u64
+    let end=from_position(line,"]",at+11)
+    if end==line.len() {return ""}
+    if position(lower(line[(end+1)..].clone()),"[appenduid ")!=line.len()-(end+1) {return ""}
+    let content=line[(at+11)..end].clone()
+    let fields=content.split(" ")
+    if fields.len()!=2 {return ""}
+    let .Some(validity)=decimal(fields[0]) else {return ""}
+    let .Some(uid)=decimal(fields[1]) else {return ""}
+    if validity==0 || validity>4294967295 || uid==0 || uid>4294967295 {return ""}
+    "${validity}.${uid}:${folder}"
+}
+
+fn append_draft(handle: i64, folder: str, message: str) -> DraftAppend needs { Transport } {
+    let .Some(quoted)=quoted_imap(folder) else {return DraftAppend {status:"rejected"}}
+    if !write_wire(handle,"B002 APPEND ${quoted} (\\Draft) {${message.len()}}\r\n") {
+        return DraftAppend {status:"rejected"}
+    }
+    let continued=false
+    for _ in 0..1000 {
+        let .Some(line)=read_line(handle) else {return DraftAppend {status:"rejected"}}
+        if line=="+" || line.starts_with("+ ") {continued=true;break}
+        if !line.starts_with("* ") || lower(line).starts_with("* bye") {return DraftAppend {status:"rejected"}}
+    }
+    if !continued {return DraftAppend {status:"rejected"}}
+    if !write_wire(handle,message) || !write_wire(handle,"\r\n") {return DraftAppend {status:"unknown"}}
+    for _ in 0..1000 {
+        let .Some(line)=read_line(handle) else {return DraftAppend {status:"unknown"}}
+        let folded=lower(line)
+        if folded=="b002 ok" || folded.starts_with("b002 ok ") {
+            return DraftAppend {status:"saved",id:draft_append_uid(line,folder)}
+        }
+        if folded.starts_with("b002 no") || folded.starts_with("b002 bad") {return DraftAppend {status:"rejected"}}
+        if !line.starts_with("* ") || folded.starts_with("* bye") {return DraftAppend {status:"unknown"}}
+    }
+    DraftAppend {status:"unknown"}
+}
+
+fn select_existing_draft(handle: i64, id: RemoteId) -> bool needs { Transport } {
+    let .Some(folder)=quoted_imap(id.folder) else {return false}
+    let .Some(selection)=imap_request(handle,"SELECT ${folder}") else {return false}
+    if (uid_validity(selection) ?? 0)!=id.validity {return false}
+    for line in selection {if lower(line).contains("[read-only]") {return false}}
+    let .Some(rows)=imap_request(handle,"UID FETCH ${id.uid} (UID FLAGS)") else {return false}
+    let found=false
+    for row in rows {
+        if !lower(row).contains(" fetch ") || (fetch_uid(row) ?? 0)!=id.uid {continue}
+        let flags=lower(row).replace("("," ").replace(")"," ").split(" ")
+        let draft=false
+        for flag in flags {
+            if flag=="\\deleted" {return false}
+            if flag=="\\draft" {draft=true}
+        }
+        if !draft || found {return false}
+        found=true
+    }
+    found
+}
+
+fn remove_previous_draft(handle: i64, old_id: str, new_id: str, folder: str, capabilities: Vec<str>) -> bool needs { Transport } {
+    if !has_capability(capabilities,"uidplus") && !has_capability(capabilities,"imap4rev2") {return false}
+    let .Some(old)=remote_id(old_id) else {return false}
+    let .Some(new)=remote_id(new_id) else {return false}
+    if old.folder!=folder || new.folder!=folder || old.validity!=new.validity || new.uid<=old.uid {return false}
+    if !select_existing_draft(handle,old.clone()) {return false}
+    if imap_request(handle,"UID STORE ${old.uid} +FLAGS.SILENT (\\Deleted)").is_none() {return false}
+    imap_request(handle,"UID EXPUNGE ${old.uid}").is_some()
+}
+
+fn draft_header(value: str) -> bool {
+    value.len()<=8192 && no_controls(value)
+}
+
+fn draft_message(outgoing: Outgoing, sender: str) -> Option<str> needs { std.sys.Clock, std.sys.Random, Transport } {
+    if !address_valid(sender) || !draft_header(outgoing.subject) || !draft_header(outgoing.recipient) ||
+        !draft_header(outgoing.cc) || !draft_header(outgoing.bcc) || !draft_header(outgoing.replyTo) ||
+        outgoing.body.len()+outgoing.htmlBody.len()>16777216 {return .None}
+    if !outgoing.replyTo.is_empty() && (addresses(outgoing.replyTo,true) is .None) {return .None}
+    let to=Vec.new<str>()
+    let cc=Vec.new<str>()
+    if !outgoing.recipient.trim().is_empty() {to.push(outgoing.recipient.clone())}
+    if !outgoing.cc.trim().is_empty() {cc.push(outgoing.cc.clone())}
+    let .Some(files)=load_files(outgoing.attachments.clone()) else {return .None}
+    let .Some(raw)=compose(outgoing.clone(),sender,to,cc,files) else {return .None}
+    let message=""
+    if !outgoing.bcc.is_empty() {message.push("Bcc: ${outgoing.bcc}\r\n")}
+    if !outgoing.replyTo.is_empty() {message.push("Reply-To: ${outgoing.replyTo}\r\n")}
+    message.push(raw)
+    .Some(message)
+}
+
+fn draft_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let input=try {std.sys.Stdio.read_all_bytes(20971520)?} catch { _ => return failure("Cannot read draft.") }
+    let json=try {input.to_str()?} catch { _ => return failure("Draft must be UTF-8 JSON.") }
+    let outgoing=try {std.json.decode<Outgoing>(json)?} catch { _ => return failure("Invalid draft JSON.") }
+    let sender=if !outgoing.fromAddress.is_empty() {outgoing.fromAddress.clone()}
+        else {setting("BLOODMAIL_SMTP_FROM",setting("BLOODMAIL_IMAP_USER",""))}
+    let .Some(message)=draft_message(outgoing.clone(),sender) else {
+        return failure("Invalid draft or unreadable attachments.")
+    }
+    let handle=imap_from_settings()
+    if handle==0 {return failure("IMAP connection or authentication failed.")}
+    defer Transport.close(handle)
+    let .Some(capabilities)=imap_capabilities(handle) else {return failure("IMAP capabilities unavailable.")}
+    let .Some(boxes)=mailbox_list(handle,capabilities.clone()) else {return failure("IMAP mailbox listing failed.")}
+    let .Some(folder)=draft_mailbox(boxes) else {return failure("No unambiguous Drafts mailbox is available.")}
+    let result=append_draft(handle,folder,message)
+    if result.status=="unknown" {return failure("Draft save unconfirmed. Check Drafts before retrying.")}
+    if result.status!="saved" {return failure("IMAP rejected the draft.")}
+    let warning=""
+    if result.id.is_empty() {
+        warning="missing-uid"
+    }
+    if !outgoing.draftId.is_empty() &&
+        (result.id.is_empty() || !remove_previous_draft(handle,outgoing.draftId,result.id,folder,capabilities)) {
+        warning="older-copy"
+    }
+    output("${std.json.encode(DraftReceipt {saved:true,id:result.id,warning})}\n")
+    0
+}

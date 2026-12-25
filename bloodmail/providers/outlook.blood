@@ -24,7 +24,7 @@ fn outlook_mail(auth:GraphAuth,access:str,args:Vec<str>,input:str) -> Option<str
         let result=try {std.sys.run_bytes(cmd,67108864)?} catch { _ => return .None }
         if result.truncated || result.timed_out {return .None}
         if !(result.status is .Code {code:0}) {
-            if (args.len()==2 && (args[0]=="archive" || args[0]=="trash" || args[0]=="restore")) ||
+            if (args.len()==2 && (args[0]=="archive" || args[0]=="trash" || args[0]=="restore" || args[0]=="spam" || args[0]=="unspam")) ||
                (args.len()==3 && args[0]=="move") {
                 let raw=try {std.bytes.to_str(result.stdout)?.trim()} catch { _ => return .None }
                 if raw=="{\"ok\":false,\"uncertain\":true}" {
@@ -43,15 +43,35 @@ fn outlook_mail(auth:GraphAuth,access:str,args:Vec<str>,input:str) -> Option<str
     .Some(result.stdout.clone())
 }
 
-fn outlook_cli(args:Vec<str>) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock} {
+fn outlook_cli(args:Vec<str>) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random,std.sys.Fs,std.os.Libc} {
     let .Some(auth)=outlook_auth() else {return 2}
     if args.len()==2 && args[1]=="login" {return microsoft_login(auth)}
-    if args.len()==2 && args[1]=="logout" {return microsoft_logout(auth)}
+    if args.len()==2 && args[1]=="logout" {
+        let graph=auth.clone()
+        graph.graph_consent=true
+        if keyring_read(graph).is_some() && !microsoft_clear(graph) {return failed()}
+        return microsoft_logout(auth)
+    }
     let op=args[1]
-    if !((args.len()==2 && (op=="sync" || op=="send" || op=="mailboxes")) ||
-         (args.len()==3 && ((valid_action(op) && op!="spam" && op!="unspam") || op=="parts" || op=="invitation" || op=="search" || op=="sync-box")) ||
+    let graph=auth.clone()
+    graph.graph_consent=true
+    let work=std.sys.Env.var("BLOODMAIL_OUTLOOK_WORK")==.Some("1")
+    if args.len()==2 && op=="graph-logout" {return microsoft_logout(graph)}
+    if args.len()==2 && (op=="graph-login" || op=="graph-probe") {
+        if !work {return 2}
+        if op=="graph-login" {return microsoft_login(graph)}
+        return emit(if microsoft_refresh(graph).is_some() {"{\"granted\":true}"} else {"{\"granted\":false}"})
+    }
+    if !((args.len()==2 && (op=="sync" || op=="send" || op=="draft" || op=="mailboxes")) ||
+         (args.len()==3 && (valid_action(op) || op=="parts" || op=="invitation" || op=="search" || op=="sync-box")) ||
          (args.len()==4 && (op=="move" || op=="create-folder")) || (args.len()==5 && op=="attachment")) {return 2}
-    let input=if op=="send" {
+    let graph_mode=std.sys.Env.var("BLOODMAIL_OUTLOOK_GRAPH") ?? "0"
+    if op=="send" && graph_mode!="0" && graph_mode!="1" {return 2}
+    if op=="send" && graph_mode=="1" {
+        if !work {return 2}
+        return graph_send_using(.Some(graph))
+    }
+    let input=if op=="send" || op=="draft" {
         let raw=try {std.sys.Stdio.read_all_bytes(20971520)?} catch { _ => return 2 }
         if raw.len()==0 {return 2}
         try {raw.to_str()?.clone()} catch { _ => return 2 }

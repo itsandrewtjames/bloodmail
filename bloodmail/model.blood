@@ -72,7 +72,7 @@ fn folder_match(m: Letter, box: str) -> bool {
     }
     match box {
         "Unread" => m.unread && m.folder == "Inbox"
-        "Starred" => m.starred && m.folder != "Trash"
+        "Starred" => m.starred && m.folder != "Trash" && (!is_graph(m.account) || m.folder=="Inbox")
         "All mail" => m.folder != "Trash" && m.folder != "Spam"
         _ => m.folder == box
     }
@@ -82,8 +82,28 @@ fn matches(m: Letter, query: str) -> bool {
     search_matches(m,query)
 }
 
+// These providers expose individual messages even when the server also
+// supplies a conversation identifier. Drafts remain independently editable.
+fn threaded(m:Letter) -> bool {
+    !m.thread.is_empty() && m.folder!="Drafts" && !is_imap(m.account) && !is_graph(m.account) && !is_outlook(m.account)
+}
+
 fn related(a: Letter, b: Letter) -> bool {
-    a.account == b.account && (a.id == b.id || (!a.thread.is_empty() && a.thread == b.thread))
+    a.account == b.account && (a.id == b.id || (threaded(a) && threaded(b) && a.thread == b.thread))
+}
+
+fn reader_member(root:Letter,item:Letter) -> bool {
+    related(root,item) && (item.folder==root.folder || (item.folder!="Trash" && item.folder!="Spam"))
+}
+
+fn conversation_rows(mail:Mailbox,rows:Vec<u64>) -> Vec<u64> {
+    let seen=Set.new<str>()
+    let result=Vec.new<u64>()
+    for i in chronological_rows(mail,rows) {
+        let m=mail.messages[i]
+        if !threaded(m) || seen.insert("${m.account.len()}:${m.account}${m.thread}") {result.push(i)}
+    }
+    result
 }
 
 fn visible(mail: Mailbox, box: str, query: str, account: str) -> Vec<u64> {
@@ -91,7 +111,6 @@ fn visible(mail: Mailbox, box: str, query: str, account: str) -> Vec<u64> {
 }
 
 fn visible_with_read(mail:Mailbox,box:str,query:str,account:str,kept:Set<str>) -> Vec<u64> {
-    let seen = Set.new<str>()
     let out = Vec.new<u64>()
     let .Some(words)=search_words(query) else {return out}
     for i in 0..mail.messages.len() {
@@ -103,14 +122,9 @@ fn visible_with_read(mail:Mailbox,box:str,query:str,account:str,kept:Set<str>) -
             if (m.folder=="Spam" || m.folder=="Trash") && box!=m.folder && !search_scope_allows(words,m.folder) {continue}
             if !search_matches_words(m,words) {continue}
         }
-        if !m.thread.is_empty() {
-            let key = "${m.account.len()}:${m.account}${m.thread}"
-            if seen.contains(key) { continue }
-            seen.insert(key)
-        }
         out.push(i)
     }
-    out
+    conversation_rows(mail,out)
 }
 
 fn read_box(path: str) -> Option<Mailbox> needs { std.sys.Fs } {
@@ -151,4 +165,59 @@ test "query searches archived mail but requires explicit Trash scope" {
     let mail=Mailbox {messages:[m.clone(),Letter {id:"2",folder:"Trash",..m.clone()}]}
     assert visible(mail,"Inbox","subject:status to:team is:read","").len()==1
     assert visible(mail,"Inbox","in:trash status","")[0]==1
+}
+
+test "provider conversation policy keeps Microsoft and IMAP message actions separate" {
+    for account in ["graph","outlook","imap","graph:0123456789abcdef","outlook:0123456789abcdef"] {
+        let m=Letter {id:"a",account:account.clone(),thread:"same",sender:"Ada",subject:"One",body:""}
+        let next=Letter {id:"b",..m.clone()}
+        assert !related(m,next)
+        assert visible(Mailbox {messages:[m,next]},"Inbox","","").len()==2
+    }
+    let m=Letter {id:"a",account:"gmail:ada@example.test",thread:"same",sender:"Ada",subject:"One",body:""}
+    assert !reader_member(m,Letter {id:"b",folder:"Spam",..m.clone()})
+    assert !related(m,Letter {id:"b",folder:"Drafts",..m.clone()})
+    assert reader_member(m,Letter {id:"b",folder:"Sent",..m.clone()})
+    assert !folder_match(Letter {starred:true,account:"graph",folder:"Archive",..m.clone()},"Starred")
+}
+
+// A row represents its members in the current folder. Starring acts on the
+// selected message. Unstarring, reading and filing act on the row.
+fn action_members(mail:Mailbox,selected:u64,checked:Vec<u64>,verb:str) -> Set<u64> {
+    let targets=Set.new<u64>()
+    let groups=Set.new<str>()
+    let roots=if checked.is_empty() {let one=Vec.new<u64>();one.push(selected);one} else {checked.clone()}
+    for index in roots {
+        if index>=mail.messages.len() {continue}
+        let m=mail.messages[index]
+        let _=targets.insert(index)
+        if threaded(m) && verb!="star" {
+            let _=groups.insert("${m.account.len()}:${m.account}${m.folder.len()}:${m.folder}${m.thread}")
+        }
+    }
+    if !groups.is_empty() {
+        for i in 0..mail.messages.len() {
+            let m=mail.messages[i]
+            if threaded(m) && groups.contains("${m.account.len()}:${m.account}${m.folder.len()}:${m.folder}${m.thread}") {let _=targets.insert(i)}
+        }
+    }
+    targets
+}
+
+test "bulk filing expands selected conversation rows while starring selects a message" {
+    let m=Letter {id:"a",sender:"Ada",subject:"Hello",body:"",thread:"T",account:"gmail:one@example.test"}
+    let mail=Mailbox {messages:[m.clone(),Letter {id:"b",..m.clone()},Letter {id:"c",thread:"U",..m.clone()},
+        Letter {id:"d",folder:"Spam",..m.clone()},Letter {id:"e",account:"gmail:two@example.test",..m.clone()}]}
+    let files=action_members(mail,4,[0,2],"archive")
+    assert files.len()==3 && files.contains(0) && files.contains(1) && files.contains(2)
+    assert action_members(mail,0,[],"star").len()==1
+    assert action_members(mail,0,[],"unstar").len()==2
+}
+
+test "unified mailbox chooses the newest member and sorts across accounts" {
+    let m=Letter {id:"1",account:"gmail:ada@example.test",sender:"Ada",subject:"Hello",body:"",date:"2026-12-20 10:05",thread:"a"}
+    let mail=Mailbox {messages:[m.clone(),Letter {id:"1",account:"graph",date:"2026-12-21T18:25:00Z",..m.clone()},
+        Letter {id:"2",date:"Tue, 22 Dec 2026 08:00:00 +0100",..m.clone()}]}
+    let rows=visible(mail,"Inbox","","")
+    assert rows.len()==2 && rows[0]==2 && rows[1]==1
 }

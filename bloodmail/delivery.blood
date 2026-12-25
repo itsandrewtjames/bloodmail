@@ -4,7 +4,7 @@ namespace bloodmail
 struct Envelope { fromAddress:str="", replyTo:str="", htmlBody:str = "", recipient: str, subject: str, body: str, cc: str, bcc: str, threadId: str = "", inReplyTo: str = "", references: str = "", draftId: str = "", attachments: Vec<str> = [] }
 
 fn cloud_drafts(source:str) -> bool {
-    source.starts_with("gmail:") || is_graph(source) || is_jmap(source)
+    can_send(source)
 }
 
 fn envelope(m:Letter) -> str {
@@ -132,11 +132,12 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     let failed = "${s.job}.failed"
     let ok = try { std.sys.Fs.exists(ready)? } catch { _ => false }
     let bad = try { std.sys.Fs.exists(failed)? } catch { _ => false }
-    if !ok && !bad && now - s.job_start < (if s.job_op=="login" {1000} else if s.job_op=="batch" {3600} else {240}) {
-        if s.job_op=="login" {check_device_code(mut s)}
+    let device=s.job_op=="login" || s.job_op=="graph-login"
+    if !ok && !bad && now - s.job_start < (if device {1000} else if s.job_op=="batch" {3600} else {240}) {
+        if device {check_device_code(mut s)}
         return
     }
-    if s.job_op=="login" {try {std.sys.Fs.remove("${s.job}.code")?} catch { _ => {} }}
+    if device {try {std.sys.Fs.remove("${s.job}.code")?} catch { _ => {} }}
     s.job = ""
     if s.job_op=="labels" || s.job_op=="label" {finish_labels(mut s,ready,ok)}
     else if s.job_op=="check-release" {release_result(mut s,ok,ready)}
@@ -152,6 +153,12 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     }
     else if s.job_op=="setup" {finish_setup(mut s,ok)}
     else if s.job_op=="login" {finish_login(mut s,ok)}
+    else if s.job_op=="graph-login" || s.job_op=="graph-logout" {
+        s.device_code=""
+        let target=s.job_account.clone()
+        if s.panel=="Connect Outlook" && s.ms_target==target {microsoft_form(mut s,target)}
+        s.notice=if !ok {"Sending method unchanged. Check your Microsoft consent and account."} else if s.job_op=="graph-login" {"Graph sending enabled."} else {"Sending via SMTP."}
+    }
     else if s.job_op=="draft" {
         s.notice="Upload unconfirmed. Check Drafts before retrying. Local copy kept."
         if ok && s.uploading is .Some(m) {
@@ -159,14 +166,23 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
                 let bytes=std.sys.Fs.read_regular_bounded_nofollow(ready,65536)?
                 .Some(std.json.decode<DraftReceipt>(bytes.to_str()?)?)
             } catch { _ => .None }
-            if result is .Some(receipt) && !receipt.id.is_empty() {
+            if result is .Some(receipt) && receipt.saved && receipt.id.is_empty() {
+                s.notice="Saved online without an ID. Refresh Drafts before editing again. Local copy kept."
+            } else if result is .Some(receipt) && !receipt.id.is_empty() {
                 let old=s.mail.clone()
                 for i in 0..s.mail.messages.len() {
                     let x=s.mail.messages[i]
                     if x.account!=m.account || x.id!=m.id || x.folder!="Drafts" {continue}
+                    if is_imap(m.account) || is_outlook(m.account) {
+                        if !receipt.saved || !valid_moved_id(receipt.id) {break}
+                        s.mail.messages[i].id=receipt.id.clone()
+                    }
                     s.mail.messages[i].draftId=receipt.id.clone()
                     s.mail.messages[i].localEdits= !m.localFiles.is_empty() || !m.html.is_empty()
-                    if persist(mut s,old) {s.notice="Saved online";s.undo=.None}
+                    if persist(mut s,old) {
+                        s.notice=if receipt.warning=="older-copy" {"Saved online. The previous draft may still be in Drafts."} else {"Saved online"}
+                        s.undo=.None
+                    }
                     break
                 }
             }
@@ -232,7 +248,7 @@ fn background_sync(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Env, std.
 }
 
 @derive(std.Json)
-struct DraftReceipt {id: str}
+struct DraftReceipt {id:str,saved:bool=false,warning:str=""}
 
 fn merge_key(m: Letter) -> str {
     if !m.draftId.is_empty() {return "${m.account.len()}:${m.account}draft:${m.draftId}"}

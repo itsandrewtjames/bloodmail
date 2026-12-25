@@ -8,9 +8,11 @@ export BLOODMAIL_NOTIFICATIONS=0
 python3 cli/test_cli.py
 python3 cli/test_worker_batch.py
 python3 imap/test-sent-filing
+python3 imap/test-drafts
 ./gmail/test-provider
 ./assistant/test-assistant
 ./providers/test
+BLOODMAIL_PROVIDER="$PWD/providers/bloodmail-provider.bin" python3 providers/test-jmap-identities.py
 python3 tests/mailto-test.py
 ./desktop/test-install
 ./desktop/test-default
@@ -56,12 +58,17 @@ DATA=rich ./tests/screen "$out/assistant.png" assistant
 VERIFY='.messages[0].includeQuote and (.messages[0].body|contains("> Hi Alex"))' ./tests/screen "$out/reply.png" r save
 VERIFY='(.messages[0].includeQuote|not) and .messages[0].body==""' ./tests/screen "$out/no-quote.png" r quote-off save
 DATA=cloud VERIFY='.messages[0].fromAddress=="writer@example.test" and .messages[0].replyTo=="replies@example.test"' ./tests/screen "$out/sender.png" c sender alias save
+DATA=cloud CLOUD_ACCOUNT=jmap VERIFY='.messages[0].fromAddress=="writer@example.test" and .messages[0].replyTo=="replies@example.test"' ./tests/screen "$out/jmap-sender.png" c sender alias save
 DATA=links ./tests/screen "$out/link-review.png" review-link
 DATA=cloud ./tests/screen "$out/web-mail.png" web-message
 DATA=rich ./tests/screen "$out/formatted.png"
 DATA=cloud VERIFY='.messages[1].folder=="Inbox" and .reverse.items==[]' ./tests/screen "$out/remote-undo.png" batch undo-restart
 DATA=cloud VERIFY='.messages[0].recipient=="maya@example.test"' ./tests/screen "$out/completion.png" completion
 DATA=cloud VERIFY='.messages[0].draftId=="draft-7" and .messages[0].body=="First\nSecond"' ./tests/screen "$out/cloud.png" paragraphs cloud-save
+for account in imap outlook; do
+    DATA=cloud CLOUD_ACCOUNT=$account VERIFY='.messages[0].draftId=="44.83:Drafts" and .messages[0].id=="44.83:Drafts"' ./tests/screen "$out/$account-save.png" paragraphs cloud-save
+done
+DATA=cloud CLOUD_ACCOUNT=hey VERIFY='.messages[0].draftId=="draft:77"' ./tests/screen "$out/hey-save.png" paragraphs cloud-save
 for account in graph jmap; do
     DATA=cloud CLOUD_ACCOUNT=$account VERIFY='.messages[0].draftId=="draft-7"' ./tests/screen "$out/$account-save.png" paragraphs cloud-save
 done
@@ -85,6 +92,8 @@ DATA=empty ./tests/screen "$out/outlook.png" accounts o
 DATA=mailto ./tests/screen "$out/mailto.png" save-link
 DATA=invite ./tests/screen "$out/invitation.png" parts
 DATA=extreme MODE=375x650 ./tests/screen "$out/narrow.png" Return
+DATA=extreme MODE=375x650 ./tests/screen "$out/reader-scroll.png" Return read-down
+DATA=extreme MODE=375x650 ./tests/screen "$out/reader-return.png" Return read-down read-up
 DATA=empty MODE=1000x650 ./tests/screen "$out/setup.png"
 MODE=3408x2122 SCALE=2 ./tests/screen "$out/desktop.png"
 MODE=480x640 ./tests/screen "$out/compose.png" c

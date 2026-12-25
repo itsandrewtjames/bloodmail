@@ -5,6 +5,9 @@ struct Mail {
     id: str
     recipient: str = ""
     cc: str = ""
+    bcc: str = ""
+    draftId: str = ""
+    draftUnsafe: bool = false
     replyTo: str = ""
     messageId: str = ""
     references: str = ""
@@ -28,6 +31,10 @@ struct MailList { messages: Vec<Mail> }
 
 @derive(std.Json)
 struct Outgoing {
+    fromAddress: str = ""
+    replyTo: str = ""
+    draftId: str = ""
+    threadId: str = ""
     recipient: str
     subject: str
     body: str
@@ -301,6 +308,37 @@ fn first_message_id(s: str) -> str {
 
 fn parse_mail(raw: str, id: str, folder: str, unread: bool, starred: bool) -> Mail {
     parse_mail_bytes(std.bytes.of_str(raw), id, folder, unread, starred)
+}
+
+fn draft_has_files(raw: [u8], depth: u64) -> bool {
+    if depth>16 {return true}
+    let .Some(sep)=mime_separator(raw) else {return true}
+    let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
+    let content=header_value(headers,"content-type")
+    let kind=lower(content.split(";")[0].trim())
+    let disposition=header_value(headers,"content-disposition")
+    if lower(disposition.split(";")[0].trim())=="attachment" ||
+        !parameter(disposition,"filename").is_empty() || !parameter(disposition,"filename*").is_empty() ||
+        !parameter(content,"name").is_empty() || !parameter(content,"name*").is_empty() {return true}
+    if kind.starts_with("multipart/") {
+        let boundary=parameter(content,"boundary")
+        if boundary.is_empty() {return true}
+        let body=raw[sep.1..]
+        let ranges=multipart_ranges(body,boundary)
+        if ranges.is_empty() {return true}
+        for range in ranges {if draft_has_files(body[range.0..range.1],depth+1) {return true}}
+        return false
+    }
+    !kind.is_empty() && kind!="text/plain" && kind!="text/html"
+}
+
+fn mark_draft(mut mail: Mail, raw: [u8]) {
+    mail.draftId=mail.id.clone()
+    mail.draftUnsafe=draft_has_files(raw,0)
+    if mime_separator(raw) is .Some(sep) {
+        let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
+        mail.bcc=decode_words(header_value(headers,"bcc"))
+    }
 }
 
 fn parse_mail_bytes(raw: [u8], id: str, folder: str, unread: bool, starred: bool) -> Mail {

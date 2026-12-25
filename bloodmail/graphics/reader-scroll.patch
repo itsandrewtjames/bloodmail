@@ -1,0 +1,24 @@
+--- step.blood
++++ step.blood
+@@ -1462,6 +1462,21 @@
+             }
+         }
+         ui.Effect.Animate { key, prop, to, token } => {
++            // A Scroll command on a native scroll container moves its actual
++            // viewport, sharing the wheel's current position and bounds.
++            if prop is .Scroll {
++                for hit in w.slab.out.hits {
++                    if hit.id!=key || !(hit.kind is .Scroll) {continue}
++                    let i=hit.node.to_u64()
++                    let height=ui.engine.scroll_viewport_h(w.slab.v.decl,i,w.slab.laid.target[i])
++                    let limit=ui.nonneg_f32(ui.engine.content_h_laid(w.slab.v.decl,i,w.slab.laid.target)-height)
++                    if height>0.0 && w.eph.scroll_by(key,to,limit,w.now_ns) {
++                        w.scroll_moved=true
++                        w.pending=w.pending.join(.Paint)
++                    }
++                    return
++                }
++            }
+             let from = if w.motion.has_track(key, prop) { w.motion.at(key, prop, w.now_ns) }
+                 else { shown_prop_pose(w.slab.shown, key, prop) }
+             w.motion.animate(key, prop, from, to, w.now_ns, .Curve(token.enter))

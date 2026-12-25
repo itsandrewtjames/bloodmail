@@ -96,14 +96,14 @@ class Peer:
         command = self.command(stream)
         match = re.fullmatch(r'B002 APPEND "Mail/Sent Items" \(\\Seen\) \{(\d+)\}', command)
         assert match, command
-        if self.reject:
+        if self.reject == "before":
             conn.sendall(b"B002 NO refused\r\n")
             return
         conn.sendall(b"+ send literal\r\n")
         self.data = stream.read(int(match[1]))
         assert len(self.data) == int(match[1])
         assert stream.readline() == b"\r\n"
-        conn.sendall(b"B002 OK appended\r\n")
+        conn.sendall(b"B002 NO refused\r\n" if self.reject == "after" else b"B002 OK appended\r\n")
 
     def finish(self):
         self.thread.join(12)
@@ -157,11 +157,13 @@ class SentFiling(unittest.TestCase):
         self.assertNotIn(b"bcc@example.test", imap.data)
 
     def test_append_failure_keeps_accepted_send(self):
-        smtp, imap = Peer(self.context, "smtp"), Peer(self.context, "imap", reject=True)
-        result = self.send(smtp, imap)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), '{"ok":true,"warning":"sent-copy-failed"}')
-        self.assertIsNotNone(smtp.data)
+        for rejection in ("before", "after"):
+            with self.subTest(rejection=rejection):
+                smtp, imap = Peer(self.context, "smtp"), Peer(self.context, "imap", reject=rejection)
+                result = self.send(smtp, imap)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), '{"ok":true,"warning":"sent-copy-failed"}')
+                self.assertIsNotNone(smtp.data)
 
     def test_no_imap_context_skips_filing(self):
         smtp = Peer(self.context, "smtp")

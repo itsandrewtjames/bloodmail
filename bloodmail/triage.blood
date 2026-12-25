@@ -14,7 +14,7 @@ struct Applied {indexes:Vec<u64>,moves:Vec<Moved> = [],uncertain:Vec<u64> = []}
 
 fn imap_move_change(change:Change) -> bool {
     (is_imap(change.account) || is_outlook(change.account)) &&
-        (change.verb=="archive" || change.verb=="trash" || change.verb=="restore")
+        (change.verb=="archive" || change.verb=="trash" || change.verb=="restore" || change.verb=="spam" || change.verb=="unspam")
 }
 
 fn valid_moved_id(id:str) -> bool {
@@ -54,10 +54,9 @@ fn valid_applied(applied:Applied,changes:Changes) -> bool {
 fn change_for(m:Letter,op:str) -> Option<Change> {
     if !can_send(m.account) || m.id.starts_with("local-") || m.folder=="Drafts" {return .None}
     if m.account=="hey" && (op=="star" || op=="unstar" || op=="archive" || (op=="restore" && m.folder!="Trash")) {return .None}
-    if op=="spam" && (is_imap(m.account) || is_outlook(m.account)) {return .None}
     let verb=op.clone()
     if op=="restore" && m.account.starts_with("gmail:") && m.folder!="Trash" {verb=if m.folder=="Spam" {"unspam"} else {"unarchive"}}
-    if op=="restore" && m.folder=="Spam" && (is_graph(m.account) || is_jmap(m.account)) {verb="unspam"}
+    if op=="restore" && m.folder=="Spam" && (is_graph(m.account) || is_jmap(m.account) || is_imap(m.account) || is_outlook(m.account)) {verb="unspam"}
     let inverse=match verb {
         "spam" => if m.folder=="Spam" {return .None} else {""}
         "unspam" => if m.folder!="Spam" {return .None} else {""}
@@ -228,4 +227,14 @@ test "IMAP reconciliation preserves refusals and removes uncertain or unmapped m
     assert unmapped.stale && unmapped.mail.messages.len()==3
     let invalid=reconcile_batch(move mail,move Applied {indexes:[99]})
     assert !invalid.stale && invalid.mail.messages.len()==4
+}
+
+test "IMAP junk filing and restoration require destination identifiers" {
+    for account in ["imap","outlook"] {
+        let m=Letter {account:account.clone(),id:"21.23:Inbox",sender:"A",subject:"",body:""}
+        let .Some(spam)=change_for(m,"spam") else {assert false;return}
+        assert imap_move_change(spam) && spam.verb=="spam"
+        let .Some(back)=change_for(Letter {folder:"Spam",id:"3.42:Junk",..m.clone()},"restore") else {assert false;return}
+        assert imap_move_change(back) && back.verb=="unspam"
+    }
 }

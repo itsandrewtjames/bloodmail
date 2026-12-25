@@ -1,7 +1,7 @@
 namespace bloodmail
 
 enum Msg {
-    Appearance(str), ReadPlain(bool), EventScan(str), SuggestEvent(bool), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64,f32), ScrollRows(f32,f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
+    Appearance(str), ReadPlain(bool), EventScan(str), SuggestEvent(bool), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
     Paragraph(u64,u64,ui.FieldChange), ToggleHtml, CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str)
 }
 
@@ -16,6 +16,7 @@ struct State {
     ms_client:ui.TextField = ui.TextField {}
     ms_address:ui.TextField = ui.TextField {}
     ms_work:bool=false
+    ms_saved:Option<MicrosoftProfile> = .None
     sender:SenderChoice = SenderChoice {}
     managed:str=""
     moving:FolderMove = FolderMove {}
@@ -116,13 +117,13 @@ fn refresh(mut s: State) {
     s.anchor=.None
     s.checked = []
     if s.online && s.searching {
-        s.rows=[]
-        let threads=Set.new<str>()
+        let hits=Vec.new<u64>()
         for i in 0..s.mail.messages.len() {
             let m=s.mail.messages[i]
             if !s.hits.contains(merge_key(m)) {continue}
-            if m.thread.is_empty() || threads.insert("${m.account.len()}:${m.account}${m.thread}") {s.rows.push(i)}
+            hits.push(i)
         }
+        s.rows=conversation_rows(s.mail,hits)
     } else {s.rows = visible_with_read(s.mail, s.folder, s.query.value, s.account,s.kept_read)}
     if s.selected >= s.rows.len() { s.selected = if s.rows.is_empty() { 0 } else { s.rows.len()-1 } }
     if s.rows.is_empty() { s.reading = false }
@@ -173,7 +174,7 @@ fn compose(mut s: State, kind: str) {
             s.reply_thread = m.thread.clone()
             s.parent=m.inReplyTo.clone()
             s.refs=m.references.clone()
-            if m.account.starts_with("gmail:") {
+            if m.account.starts_with("gmail:") || is_jmap(m.account) {
                 s.sender.alias=m.fromAddress.clone()
                 s.sender.reply.set(m.replyTo)
             }
@@ -309,15 +310,14 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
         "Archive" | "Trash" => if target.folder==op {"restore"} else {lower(op)}
         _ => ""
     }
+    let targets=action_members(before,index,s.checked,verb)
     let online=false
     let offline=false
     for i in 0..s.mail.messages.len() {
         let m = before.messages[i]
-        if s.checked.is_empty() {
-            if !related(m,target) || m.folder != target.folder { continue }
-        } else if !s.checked.contains(i) { continue }
+        if !targets.contains(i) {continue}
         if !m.sendToken.is_empty() || m.id==s.window_id && m.folder=="Drafts" {continue}
-        if !verb.is_empty() && (op!="Spam" || (!is_imap(m.account) && !is_outlook(m.account))) && can_send(m.account) && m.folder!="Snoozed" && !m.id.starts_with("local-") && m.folder!="Drafts" {
+        if !verb.is_empty() && can_send(m.account) && m.folder!="Snoozed" && !m.id.starts_with("local-") && m.folder!="Drafts" {
             online=true
             if change_for(m,verb) is .Some(change) {changes.items.push(change.clone())}
             continue
@@ -473,6 +473,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .MicrosoftEdit(client,c) => {
             if client {let _=s.ms_client.apply_change(c)} else {let _=s.ms_address.apply_change(c)}
         }
+        .GraphSending(enable) => graph_sending(mut s,enable)
         .MicrosoftWork => {s.ms_work= !s.ms_work}
         .ClientPath(c) => {let _=s.client_path.apply_change(c)}
         .Login(provider) => start_login(mut s,provider)
@@ -492,6 +493,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Member(delta) => member(mut s,delta)
         .Suggest(delta) => {if !s.suggestions.is_empty() {s.suggestion=std.num.clamp(s.suggestion.to_i64()+delta,0i64,s.suggestions.len().to_i64()-1).to_u64()}}
         .Complete(i) => complete_recipient(mut s,i)
+        .ReadScroll(delta) => {
+            if s.panel.is_empty() && !s.searching && !s.rows.is_empty() {
+                let key=ui.key("window").child("base").child("content").child("reader").child("message-${s.rows[s.selected]}")
+                cmds.animate(key,.Scroll,delta,ui.motion.SWIFT)
+            }
+        }
         .Pick(pos) => {
             if pos<s.rows.len() && s.panel.is_empty() {consider_event(mut s,pos)}
             open_row(mut s,pos)
@@ -720,6 +727,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 s.suggestions=if i==0 || i==3 || i==4 {contact_recipient_matches(s,s.source,s.fields[i].value)} else {[]}
             } } }
         .CloudSave => {
+            if s.offline.contains(s.source) {s.notice="Reconnect the account before saving online.";return move cmds}
+            if is_jmap(s.source) && s.receive_only.contains(s.source) {s.notice="This JMAP account is read only. Save the draft locally.";return move cmds}
             if !sender_valid(s) {s.notice="Check the Reply-To address.";return move cmds}
             if s.detached {s.notice="Save online from the main window.";return move cmds}
             if !cloud_drafts(s.source) || !s.job.is_empty() || s.pending.is_some() {

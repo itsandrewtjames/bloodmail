@@ -53,13 +53,14 @@ fn member(mut s: State, delta: i64) {
     let pos=0u64
     for i in 0..s.mail.messages.len() {
         let other=s.mail.messages[i]
-        if !related(m,other) || (other.folder=="Trash" && m.folder!="Trash") {continue}
-        if i==index {pos=members.len()}
+        if !reader_member(m,other) {continue}
         members.push(i)
     }
     if members.is_empty() {return}
+    let ordered=chronological_rows(s.mail,members)
+    for i in 0..ordered.len() {if ordered[i]==index {pos=i;break}}
     let next=std.num.clamp(pos.to_i64()+delta,0i64,members.len().to_i64()-1).to_u64()
-    s.rows[s.selected]=members[next]
+    s.rows[s.selected]=ordered[next]
     s.reading=true
     s.notice="Message ${next+1} of ${members.len()}"
 }
@@ -155,7 +156,7 @@ fn keyboard_guide(s: State, mut v: ui.View<Msg>, heading: ui.StyleId) {
     let groups=["Inbox","Conversation","Compose","Calendar","General"]
     let entries: Vec<Vec<str>>=[
         ["J / K|Next or previous conversation","Enter / O|Open selection","Space / X|Select message","Shift ↑ / ↓|Extend selection","Ctrl A|Select all","/|Search cached mail","Ctrl Enter|Search current server","Ctrl 1–9|Switch folder","Alt 1–9|Switch account","Alt 0|All accounts","Alt A|Cycle accounts","Shift F5|Refresh folders","Ctrl Shift N|Create IMAP folder"],
-        ["N / P|Next or previous message","R / A|Reply or reply all","F|Forward","I|Attachments and invitations","Shift I / U|Mark read or unread","E|Archive or restore","S|Star or unstar","D|Trash or restore","Z|Undo last change","B|Open web message","L|Review links","V|Gmail labels","M|Server actions","Alt G|Ask assistant","Ctrl + / −|Adjust text size","Ctrl 0|Reset text size"],
+        ["N / P|Next or previous message","Shift J / K|Scroll the open message","R / A|Reply or reply all","F|Forward","I|Attachments and invitations","Shift I / U|Mark read or unread","E|Archive or restore","S|Star or unstar","D|Trash or restore","Z|Undo last change","B|Open web message","L|Review links","V|Gmail labels","M|Server actions","Alt G|Ask assistant","Ctrl + / −|Adjust text size","Ctrl 0|Reset text size"],
         ["C|Compose","Enter|Split paragraph","Ctrl J|Join with previous paragraph","Alt ↑ / ↓|Edit adjacent paragraph","Ctrl O|Attach files","Alt D|Detach composer","Alt P|Pick a contact","Alt S|Sender and Reply-To","Alt G|Ask about this draft","Alt Q|Toggle original","Alt F|Format and signature","Ctrl B|Bold paragraph","Ctrl S|Save locally","Ctrl Shift S|Save online","Ctrl Enter|Review, then confirm","Alt Z|Cancel pending send"],
         ["Alt C|Agenda","Alt M|Month view","D / W / M|Day, week or month","H / L|Previous or next period","J / K|Next or previous event","Enter|Open selected event","Ctrl + / −|Adjust hour height","T|Today","C|Create an event"],
         ["Ctrl ,|Accounts","Ctrl Shift ,|Preferences","F5|Refresh","[|Toggle sidebar","Ctrl K|Commands","Esc|Back or close"]

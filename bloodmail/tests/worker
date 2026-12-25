@@ -21,6 +21,10 @@ cat >"$tmp/run-linux" <<'MOCK'
 set -euo pipefail
 case "$*" in
     "gmail setup /tmp/test client.json") echo configured >"$XDG_DATA_HOME/client" ;;
+    "imap draft") echo '{"saved":true,"id":"","warning":"No UID"}' ;;
+    "outlook draft") echo '{"saved":true,"id":"44.83:Drafts","warning":"Could not remove old copy."}' ;;
+    "hey draft") echo '{"id":"draft:77"}' ;;
+    "hey send") jq -e '(.draftId|not) and .body=="Reviewed"' >/dev/null ;;
     "imap send") jq -e '.body=="Reviewed"' >/dev/null && echo '{"ok":true,"warning":"sent-copy-failed"}' ;;
     "gmail login") test -e "$XDG_DATA_HOME/client" ;;
     "graph login") echo 'Open https://microsoft.com/devicelogin and enter ABC-1234' >&2 ;;
@@ -39,6 +43,18 @@ printf '/tmp/test client.json' >"$dir/job-4.request"
 [[ -e $dir/job-4.ready && ! -e $dir/job-4.request ]]
 "$tmp/worker" 5 login graph
 [[ $(<"$dir/job-5.code") == ABC-1234 ]]
+for target in imap outlook hey; do
+    echo '{"body":"Reviewed"}' >"$dir/job-806.request"
+    "$tmp/worker" 806 draft "$target"
+    case $target in
+        imap) jq -e '.saved and .id=="" and .warning=="no-uid"' "$dir/job-806.ready" ;;
+        outlook) jq -e '.id=="44.83:Drafts" and .warning=="older-copy"' "$dir/job-806.ready" ;;
+        hey) jq -e '.id=="draft:77"' "$dir/job-806.ready" ;;
+    esac
+done
+echo '{"body":"Reviewed","draftId":"draft:77"}' >"$dir/job-807.request"
+"$tmp/worker" 807 send hey
+jq -e '.messages==[]' "$dir/job-807.ready"
 echo '{"body":"Reviewed"}' >"$dir/job-805.request"
 "$tmp/worker" 805 send imap
 jq -e '.warning=="sent-copy-failed" and .messages==[]' "$dir/job-805.ready"

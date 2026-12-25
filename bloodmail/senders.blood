@@ -26,12 +26,12 @@ fn sender_action(mut s:State,move action:SenderAction) needs {std.sys.Fs,std.sys
         .Show => {s.panel="Sender";s.notice=""}
         .Fetch => {
             let account=s.source.clone()
-            if !account.starts_with("gmail:") || !launch(mut s,"send-as",account) {s.notice="Wait for the current mailbox operation."}
+            if (!account.starts_with("gmail:") && !is_jmap(account)) || !launch(mut s,"send-as",account) {s.notice="Wait for the current mailbox operation."}
         }
         .Select(i) => {
             if i<s.sender.aliases.len() {
                 let choice=s.sender.aliases[i].clone()
-                s.sender.alias=if choice.isPrimary {""} else {choice.email.clone()}
+                s.sender.alias=if choice.isPrimary && !is_jmap(s.source) {""} else {choice.email.clone()}
                 s.sender.reply.set(choice.replyToAddress)
                 s.dirty=true
                 s.notice=""
@@ -47,7 +47,7 @@ fn sender_action(mut s:State,move action:SenderAction) needs {std.sys.Fs,std.sys
 
 fn finish_senders(mut s:State,ready:str,ok:bool) needs {std.sys.Fs} {
     if s.source!=s.job_account || s.panel!="Sender" {return}
-    s.notice="Could not load aliases. Check Gmail permissions."
+    s.notice="Could not load aliases. Check your mailbox permissions."
     if !ok {return}
     let values=try {
         let data=std.sys.Fs.read_regular_bounded_nofollow(ready,262144)?
@@ -62,10 +62,10 @@ fn senders_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,prima
     if s.accounts.len()>1 && s.provider_draft.is_empty() {
         v.button_box("cycle","Switch mailbox",.Fill,.Hug,btn,.Source)
     }
-    if s.source.starts_with("gmail:") {
+    if s.source.starts_with("gmail:") || is_jmap(s.source) {
         v.text_box("reply","Reply-To",.Fill,.Hug,hint)
         v.text_field("address","Same as sender",s.sender.reply,ui.FieldSpec {style:field},{move c => Msg.SenderAction(.Reply(move c))})
-        v.button_box("list","Load Gmail sending addresses",.Fill,.Hug,btn,.SenderAction(.Fetch))
+        v.button_box("list",if is_jmap(s.source) {"Load JMAP sending identities"} else {"Load Gmail sending addresses"},.Fill,.Hug,btn,.SenderAction(.Fetch))
         v.scroll("aliases",ui.Box {w:.Fill,h:.Fill,gap:5.0}) {mut v =>
             for i in 0..s.sender.aliases.len() {
                 let alias=s.sender.aliases[i]

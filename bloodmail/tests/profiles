@@ -23,6 +23,17 @@ case "$1" in
     jmap) [[ $TEST_PROFILE == "$EXPECTED" ]] ;;
     *) exit 3 ;;
 esac
+if [[ $1 == outlook && $2 == graph-* ]]; then
+    [[ $BLOODMAIL_OUTLOOK_WORK == 1 ]]
+    case $2 in
+        graph-login) echo "Open https://microsoft.com/devicelogin and enter ABC-1234" >&2 ;;
+        graph-probe) echo "{\"granted\":${PROBE:-false}}" ;;
+        graph-logout) [[ $BLOODMAIL_OUTLOOK_GRAPH == 1 ]] ;;
+        *) exit 3 ;;
+    esac
+    exit 0
+fi
+if [[ $1 == outlook && -n ${EXPECT_GRAPH:-} ]]; then [[ $BLOODMAIL_OUTLOOK_GRAPH == "$EXPECT_GRAPH" ]]; fi
 [[ $2 == sync ]]
 echo '{"messages":[{"id":"shared","subject":"Test","body":"Local","sender":"Ada","date":""}]}'
 MOCK
@@ -57,3 +68,17 @@ printf '%s\n' '#!/bin/bash' '[[ "$*" == "forget imap:1111111111111111" ]] && tou
 chmod +x "$tmp/contacts/carddav"
 "$tmp/worker" 45 logout imap:1111111111111111
 test -f "$HOME/forgot"
+
+export EXPECTED=outlook:1111111111111111
+if "$tmp/worker" 407 graph-login "$EXPECTED"; then exit 1; fi
+echo '{"client":"fake","account":"work@example.test","work":true}' >"$dir/$EXPECTED.profile"
+if "$tmp/worker" 408 graph-login "$EXPECTED"; then exit 1; fi
+jq -e '.graph!=true' "$dir/$EXPECTED.profile" >/dev/null
+PROBE=true "$tmp/worker" 409 graph-login "$EXPECTED"
+jq -e '.graph==true' "$dir/$EXPECTED.profile" >/dev/null
+grep -Fxq ABC-1234 "$dir/job-409.code"
+EXPECT_GRAPH=1 "$tmp/run-linux" "$EXPECTED" sync >/dev/null
+EXPECTED=outlook:2222222222222222 EXPECT_GRAPH=0 BLOODMAIL_OUTLOOK_GRAPH=1 "$tmp/run-linux" outlook:2222222222222222 sync >/dev/null
+"$tmp/worker" 410 graph-logout "$EXPECTED"
+EXPECT_GRAPH=0 "$tmp/run-linux" "$EXPECTED" sync >/dev/null
+echo "Outlook work-only Graph consent is isolated and requires a successful probe."

@@ -24,6 +24,13 @@ fn connect_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.StyleI
         } else {
             if !named_profile(provider) && s.accounts.contains(provider) {v.button_box("additional","Add another mailbox",.Fill,.Hug,field,.AdditionalProfile)}
             v.button_box("sign-in","Request Microsoft sign-in code",.Hug,.Hug,btn,.Login(provider))
+            if outlook && s.ms_work {
+                if current_work_mailbox(s) && s.ms_saved is .Some(saved) {
+                    v.text_box("sending",if saved.graph {"Sending via Graph. Incoming mail still uses IMAP."} else {"Sending via SMTP. If your organization blocks SMTP, authorize Graph to verify your account and send mail."},.Fill,.Hug,hint)
+                    v.button_box("graph",if saved.graph {"Renew Graph access"} else {"Authorize Graph sending"},.Fill,.Hug,field,.GraphSending(true))
+                    if saved.graph {v.button_box("smtp","Use SMTP and forget Graph access",.Fill,.Hug,field,.GraphSending(false))}
+                } else {v.text_box("sending","Sign in first. You can then authorize Graph sending here.",.Fill,.Hug,hint)}
+            }
         }
     }
     v.text_box("status",s.notice,.Fill,.Hug,hint)
@@ -84,7 +91,7 @@ fn mail_default(action:str) -> str needs {std.sys.Env,std.sys.Process} {
 }
 
 @derive(std.Json)
-struct MicrosoftProfile {client:str,account:str,work:bool=false}
+struct MicrosoftProfile {client:str,account:str,work:bool=false,graph:bool=false,disabled:bool=false}
 
 fn microsoft_form(mut s:State,provider:str) needs {std.sys.Env,std.sys.Fs} {
     s.ms_target=provider.clone()
@@ -98,4 +105,21 @@ fn microsoft_form(mut s:State,provider:str) needs {std.sys.Env,std.sys.Fs} {
     s.ms_client.set(data.client)
     s.ms_address.set(data.account)
     s.ms_work=data.work
+    s.ms_saved=if is_outlook(provider) && data.work && !data.disabled && s.accounts.contains(provider) && !s.offline.contains(provider) {.Some(data.clone())} else {.None}
+}
+
+fn current_work_mailbox(s:State) -> bool {
+    let .Some(saved)=s.ms_saved else {return false}
+    s.panel=="Connect Outlook" && is_outlook(s.ms_target) && s.ms_work && saved.work && !saved.disabled &&
+        saved.client==s.ms_client.value.trim() && saved.account==s.ms_address.value.trim() &&
+        !s.offline.contains(s.ms_target) && s.accounts.contains(s.ms_target)
+}
+
+fn graph_sending(mut s:State,enable:bool) needs {std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Fs} {
+    if !current_work_mailbox(s) || !s.job.is_empty() || s.pending.is_some() {return}
+    s.device_code=""
+    let target=s.ms_target.clone()
+    if launch(mut s,if enable {"graph-login"} else {"graph-logout"},target) {
+        s.notice=if enable {"Waiting for separate Graph consent…"} else {"Switching to SMTP…"}
+    } else {s.notice="Could not change the sending method."}
 }

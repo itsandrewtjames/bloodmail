@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import base64
+import email
+import email.policy
 import http.server
 import json
 import os
@@ -89,6 +91,9 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
             rows = [self.server.draft_records[i] for i in ids if i in self.server.draft_records]
             data = {"state":str(self.server.draft_version), "list":rows,
                     "notFound":[i for i in ids if i not in self.server.draft_records]}
+        elif method == "Email/get" and "blobId" in args["properties"] and "textBody" not in args["properties"]:
+            data = {"state":"state1", "list":[{"id":"draft1", "blobId":"blob1",
+                    "mailboxIds":{"dr":True}, "keywords":{"$draft":True}}], "notFound":[]}
         elif method == "Email/set" and getattr(self.server, "draft_mode", False):
             state = str(self.server.draft_version)
             if "ifInState" in args and args["ifInState"] != state:
@@ -481,7 +486,7 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 self.assertEqual(json.loads(result.stdout), {"accepted": True})
                 calls = [call[2]["methodCalls"][0] for call in server.calls if len(call) == 3]
                 self.assertEqual([call[0] for call in calls],
-                                 ["Mailbox/get", "Identity/get", "Email/set", "EmailSubmission/set"])
+                                 ["Mailbox/get", "Identity/get", "Email/set", "Email/get", "EmailSubmission/set"])
                 draft = calls[2][1]["create"]["c"]
                 self.assertEqual(draft["mailboxIds"], {"dr": True})
                 self.assertEqual(draft["keywords"], {"$draft": True})
@@ -492,7 +497,7 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 self.assertEqual(draft["bodyValues"]["body"]["value"], "Hello 雪")
                 self.assertEqual(draft["textBody"], [{"partId":"body", "type":"text/plain"}])
                 self.assertNotIn("htmlBody", draft)
-                submission = calls[3][1]
+                submission = calls[4][1]
                 self.assertEqual(submission["create"]["s"], {"emailId":"draft1", "identityId":"ident"})
                 self.assertEqual(submission["onSuccessUpdateEmail"]["#s"],
                                  {"keywords/$draft":None, "mailboxIds/dr":None, "mailboxIds/se":True})
@@ -795,6 +800,76 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertEqual(result.returncode, 6)
             self.assertEqual(len(calls_path.read_text().splitlines()), 1)
 
+    def test_hey_drafts_replies_and_attachment_capabilities(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            hey = root / "hey"
+            hey.write_text(FAKE_HEY)
+            hey.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+            log = root / "hey-calls.jsonl"
+            attachment = root / "report.txt"
+            attachment.write_text("synthetic attachment")
+            payload = {"recipient":"a@example.org", "cc":"b@example.org", "subject":"Hello",
+                       "body":"Private body\nsecond line", "attachments":[str(attachment)]}
+
+            def calls():
+                result = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+                if log.exists():
+                    log.unlink()
+                return result
+
+            result = self.run_cli(["hey", "draft"], env, json.dumps(payload))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"id":"draft:82"})
+            recorded = calls()
+            self.assertEqual(recorded[0]["args"], ["compose", "--help"])
+            self.assertIn("--draft", recorded[1]["args"])
+            self.assertIn(str(attachment), recorded[1]["args"])
+            self.assertEqual(recorded[1]["body"], payload["body"])
+            self.assertNotIn(payload["body"], recorded[1]["args"])
+
+            result = self.run_cli(["hey", "draft"], env, json.dumps(dict(payload, draftId="draft:81", attachments=[])))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"id":"draft:81"})
+            recorded = calls()
+            self.assertEqual(recorded[0]["args"], ["draft", "edit", "--help"])
+            self.assertEqual(recorded[1]["args"][:3], ["draft", "edit", "81"])
+            self.assertEqual(recorded[1]["body"], payload["body"])
+            (root / "hey-no-stdin").touch()
+            result = self.run_cli(["hey", "draft"], env, json.dumps(dict(payload, draftId="draft:81", attachments=[])))
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual([c["args"] for c in calls()], [["draft", "edit", "--help"]])
+            (root / "hey-no-stdin").unlink()
+
+            result = self.run_cli(["hey", "send"], env, json.dumps(dict(payload, threadId="12:34")))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"accepted":True})
+            recorded = calls()
+            self.assertEqual(recorded[0]["args"], ["reply", "--help"])
+            self.assertEqual(recorded[1]["args"][:2], ["reply", "34"])
+            self.assertEqual(recorded[1]["body"], payload["body"])
+            (root / "hey-no-attach").touch()
+            result = self.run_cli(["hey", "send"], env, json.dumps(payload))
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual([c["args"] for c in calls()], [["compose", "--help"]])
+            (root / "hey-no-attach").unlink()
+            (root / "hey-no-draft").touch()
+            result = self.run_cli(["hey", "draft"], env, json.dumps(dict(payload, attachments=[])))
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual([c["args"] for c in calls()], [["compose", "--help"]])
+
+            link = root / "link"
+            link.symlink_to(attachment)
+            large = root / "large"
+            with large.open("wb") as f:
+                f.truncate(20 * 1024 * 1024 + 1)
+            for changes in ({"attachments":[str(link)]}, {"attachments":[str(large)]},
+                            {"draftId":"draft:--bad"}, {"threadId":"12:bad"}):
+                result = self.run_cli(["hey", "draft"], env, json.dumps(dict(payload, **changes)))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(calls(), [])
+
     def test_hey_mailboxes_and_folder_routes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -819,8 +894,8 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 if box == "drafts":
                     self.assertEqual((message["body"], message["recipient"], message["cc"], message["bcc"]),
                                      ("Draft body", "to@example.org", "cc@example.org", "bcc@example.org"))
-                    self.assertTrue(message["draftUnsafe"])
-                    self.assertNotIn("draftId", message)
+                    self.assertFalse(message.get("draftUnsafe", False))
+                    self.assertEqual(message["draftId"], "draft:81")
             calls_path = root / "hey-calls.jsonl"
             calls = [json.loads(line)["args"] for line in calls_path.read_text().splitlines()]
             self.assertIn(["labels", "--json", "--all"], calls)
@@ -1028,6 +1103,82 @@ print("302" if (root / "redirect").exists() else "204", end="")
                                           json.dumps(dict(payload, attachments=[str(path)])))
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertFalse(calls.exists())
+
+    def test_outlook_graph_consent_is_separate_and_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "imap").mkdir()
+            imap = root / "imap" / "bloodmail-imap"
+            imap.write_text("#!/usr/bin/python3\nimport pathlib,sys\n"
+                            "if sys.argv[1]=='send': pathlib.Path(__file__).with_name('smtp-sent').touch()\n"
+                            "print('{}')\n")
+            imap.chmod(0o755)
+            for name, source in [("curl", FAKE_CURL), ("secret-tool", (ROOT / "fake-secret-tool.py").read_text())]:
+                path = root / name
+                path.write_text(source)
+                path.chmod(0o755)
+            env = {key:value for key, value in os.environ.items() if not key.startswith("BLOODMAIL_")}
+            env.update(PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_ROOT=tmp,
+                       BLOODMAIL_OUTLOOK_CLIENT_ID="12345678-1234-1234-1234-123456789abc",
+                       BLOODMAIL_OUTLOOK_ACCOUNT="me@example.org", BLOODMAIL_OUTLOOK_WORK="1",
+                       BLOODMAIL_OUTLOOK_GRAPH="1", BLOODMAIL_MS_PROFILE="outlook:" + "a" * 16)
+            attachment = root / "synthetic.txt"
+            attachment.write_text("attachment content")
+            payload = json.dumps({"fromAddress":"me@example.org", "recipient":"to@example.org",
+                                  "cc":"cc@example.org", "bcc":"blind@example.org", "replyTo":"reply@example.org",
+                                  "inReplyTo":"<original@example.org>", "references":"<older@example.org> <original@example.org>",
+                                  "subject":"Résumé", "body":"Synthetic", "htmlBody":"<p>Synthetic</p>",
+                                  "attachments":[str(attachment)]})
+            def call(op, data=None, custom=env):
+                return self.run_cli(["outlook", op], custom, data)
+            def requests():
+                return [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+            self.assertEqual(call("login").returncode, 0)
+            self.assertEqual(json.loads(call("graph-probe").stdout), {"granted":False})
+            self.assertNotEqual(call("send", payload).returncode, 0)
+            self.assertFalse((root / "imap" / "smtp-sent").exists())
+            (root / "wrong-account").touch()
+            self.assertNotEqual(call("graph-login").returncode, 0)
+            (root / "wrong-account").unlink()
+            (root / "missing-graph-scope").touch()
+            self.assertNotEqual(call("graph-login").returncode, 0)
+            (root / "missing-graph-scope").unlink()
+            result = call("graph-login")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(call("graph-probe").stdout), {"granted":True})
+            result = call("send", payload)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sends = [r for r in requests() if r["url"].endswith("/me/sendMail")]
+            self.assertEqual(len(sends), 1)
+            self.assertIn("Content-Type: text/plain", sends[0]["headers"])
+            message = email.message_from_bytes(base64.b64decode(sends[0]["body"]), policy=email.policy.default)
+            for header, value in {"From":"me@example.org", "To":"to@example.org", "Cc":"cc@example.org",
+                                  "Bcc":"blind@example.org", "Reply-To":"reply@example.org", "Subject":"Résumé",
+                                  "In-Reply-To":"<original@example.org>",
+                                  "References":"<older@example.org> <original@example.org>"}.items():
+                self.assertEqual(str(message[header]), value)
+            self.assertEqual(message.get_body(preferencelist=("plain",)).get_content().strip(), "Synthetic")
+            self.assertEqual(message.get_body(preferencelist=("html",)).get_content().strip(), "<p>Synthetic</p>")
+            files = list(message.iter_attachments())
+            self.assertEqual([(f.get_filename(), f.get_payload(decode=True)) for f in files],
+                             [("synthetic.txt", b"attachment content")])
+            for invalid in [{"fromAddress":"other@example.org"}, {"references":"bad\r\nBcc: x@example.org"}]:
+                self.assertNotEqual(call("send", json.dumps(dict(json.loads(payload), **invalid))).returncode, 0)
+            (root / "wrong-account").touch()
+            self.assertNotEqual(call("send", payload).returncode, 0)
+            (root / "wrong-account").unlink()
+            self.assertEqual(len([r for r in requests() if r["url"].endswith("/me/sendMail")]), 1)
+            self.assertIn("Mail.Send", (root / "device-scope").read_text())
+            self.assertTrue(any("IMAP.AccessAsUser.All" in r["body"] for r in requests()))
+            self.assertTrue(all("/organizations/" in r["url"] for r in requests() if "login.microsoftonline.com" in r["url"]))
+            (root / "reject").touch()
+            self.assertNotEqual(call("send", payload).returncode, 0)
+            self.assertFalse((root / "imap" / "smtp-sent").exists())
+            self.assertNotEqual(call("send", payload, dict(env, BLOODMAIL_OUTLOOK_WORK="0")).returncode, 0)
+            other = dict(env, BLOODMAIL_MS_PROFILE="outlook:" + "b" * 16)
+            self.assertEqual(json.loads(call("graph-probe", custom=other).stdout), {"granted":False})
+            self.assertEqual(call("logout").returncode, 0)
+            self.assertEqual(json.loads(call("graph-probe").stdout), {"granted":False})
 
     def test_outlook_device_login_and_mail_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:

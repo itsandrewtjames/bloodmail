@@ -76,6 +76,28 @@ case "$2" in
         ./account-helper setup "$account" < "$path.request"
         rm -f "$path.request"
         printf '{}' > "$path.tmp" ;;
+    graph-login|graph-logout)
+        profile="$dir/$account.profile"
+        [[ $kind == outlook && -f $profile && ! -L $profile ]] || exit 2
+        jq -e '.work==true and .disabled!=true and (.client|length)>0 and (.account|length)>0' "$profile" >/dev/null
+        cp "$profile" "$path.request"
+        selected=false
+        if [[ $2 == graph-login ]]; then
+            "${provider[@]}" graph-login 2>&1 | while IFS= read -r line; do
+                if [[ $line =~ ^Open\ https://microsoft.com/devicelogin\ and\ enter\ ([A-Za-z0-9-]{4,32})$ ]]; then
+                    printf '%s' "${BASH_REMATCH[1]}" >"$path.code"
+                fi
+            done
+            "${provider[@]}" graph-probe | jq -e '.granted==true' >/dev/null
+            selected=true
+        else
+            "${provider[@]}" graph-logout >/dev/null
+        fi
+        cmp -s "$profile" "$path.request" || exit 2
+        jq --argjson selected "$selected" '.graph=$selected' "$path.request" > "$path.tmp"
+        mv "$path.tmp" "$profile"
+        rm "$path.request"
+        printf '{}' > "$path.tmp" ;;
     login)
         if [[ $account == gmail ]]; then
             client=$(<"$path.request")
@@ -104,11 +126,17 @@ case "$2" in
                     printf '%s' "${BASH_REMATCH[1]}" >"$path.code"
                 fi
             done
-            if [[ -s $path.request ]]; then mv "$path.request" "$dir/$account.profile"; fi
+            if [[ -s $path.request ]]; then
+                if [[ $kind == outlook && -f $dir/$account.profile ]] && jq -e '.work==true and .graph==true and .disabled!=true' "$dir/$account.profile" >/dev/null; then
+                    jq '.graph=true' "$path.request" > "$path.tmp"
+                    mv "$path.tmp" "$path.request"
+                fi
+                mv "$path.request" "$dir/$account.profile"
+            fi
         else exit 2; fi
         printf '{}' >"$path.tmp" ;;
     send-as)
-        [[ $account == gmail:* ]] || exit 2
+        [[ $account == gmail:* || $kind == jmap ]] || exit 2
         "${provider[@]}" send-as | jq -ce 'select(type=="array")' > "$path.tmp" ;;
     create-label)
         [[ $account == gmail:* && -s $path.request ]] || exit 2
@@ -192,7 +220,7 @@ case "$2" in
                 graph|graph:*|jmap|jmap:*|hey) action=("$source" action) ;;
                 *) continue ;;
             esac
-            if [[ ${source%%:*} =~ ^(imap|outlook)$ && $verb =~ ^(archive|restore|trash)$ ]]; then
+            if [[ ${source%%:*} =~ ^(imap|outlook)$ && $verb =~ ^(archive|restore|trash|spam|unspam)$ ]]; then
                 status=0
                 result=$(./run-linux "${action[@]}" "$verb" "$id" </dev/null) || status=$?
                 if ((status==0)) &&
@@ -211,13 +239,20 @@ case "$2" in
             '{indexes:.,moves:$moves,uncertain:$uncertain}' >"$path.tmp"
         rm -f "$path.request" ;;
     draft)
-        [[ $account == gmail:* || $kind == graph || $kind == jmap ]] || exit 2
-        "${provider[@]}" draft <"$path.request" | jq -ce 'if (.id|type)=="string" and (.id|length)>0 then {id} else error("Missing draft id") end' >"$path.tmp"
+        if [[ $kind == imap || $kind == outlook ]]; then
+            "${provider[@]}" draft <"$path.request" | jq -ce '
+                select(.saved==true and (.id|type)=="string") |
+                {id, saved:true, warning: (if .id=="" then "no-uid" elif (.warning // "")!="" then "older-copy" else "" end)}
+            ' >"$path.tmp"
+        else
+            [[ $account == gmail:* || $kind == graph || $kind == jmap || $account == hey ]] || exit 2
+            "${provider[@]}" draft <"$path.request" | jq -ce 'if (.id|type)=="string" and (.id|length)>0 then {id} else error("Missing draft id") end' >"$path.tmp"
+        fi
         rm -f "$path.request" ;;
     send)
         warning=""
         draft=$(jq -r '.draftId // ""' "$path.request")
-        if [[ -n $draft ]]; then
+        if [[ -n $draft && $kind != imap && $kind != outlook && $account != hey ]]; then
             [[ $account == gmail:* || $kind == graph || $kind == jmap ]] || exit 2
             jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" draft-send "$draft" >/dev/null
         elif [[ $kind == imap || $kind == outlook ]]; then

@@ -248,6 +248,7 @@ fn graph_sync_box(id: str) -> Option<Messages> needs { std.sys.Env, std.sys.Proc
 
 @derive(std.Json)
 struct SendInput {
+    fromAddress:str="",replyTo:str="",inReplyTo:str="",references:str="",threadId:str="",
     recipient: str = "", subject: str = "", body: str = "", htmlBody: str = "", cc: str = "", bcc: str = "",
     attachments: Vec<str> = [], draftId: str = ""
 }
@@ -272,7 +273,11 @@ fn graph_recipients(raw: str) -> Option<str> {
     .Some(std.text.join(["[", std.text.join(out, ","), "]"], ""))
 }
 
-fn graph_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+fn graph_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    graph_send_using(.None)
+}
+
+fn graph_send_using(auth:Option<GraphAuth>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
     let bytes = std.bytes.Bytes.new()
     loop {
         let n = try { std.sys.Stdio.read_in(mut bytes)? } catch { _ => return 2 }
@@ -285,7 +290,9 @@ fn graph_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.s
     let .Some(cc) = graph_recipients(input.cc) else { return 2 }
     let .Some(bcc) = graph_recipients(input.bcc) else { return 2 }
     let .Some(files) = load_attachments(input.attachments) else { std.sys.Stdio.eprintln("Invalid or oversized attachment."); return 2 }
-    let .Some(token) = graph_token() else { std.sys.Stdio.eprintln("Graph sign-in is unavailable."); return 4 }
+    if auth is .Some(outlook) { return outlook_graph_send(outlook, input, files) }
+    let token=if auth is .Some(outlook) {microsoft_refresh(outlook)} else {graph_token()}
+    let .Some(token) = token else { std.sys.Stdio.eprintln("Graph sign-in is unavailable."); return 4 }
     let content_type = if input.htmlBody.is_empty() { "Text" } else { "HTML" }
     let content = if input.htmlBody.is_empty() { input.body } else { input.htmlBody }
     let body = std.text.join([

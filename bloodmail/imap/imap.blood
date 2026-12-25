@@ -81,10 +81,12 @@ fn imap_fetch_raw(handle: i64, uid: u64) -> Option<Fetched> needs { Transport } 
     .None
 }
 
-fn imap_fetch(handle: i64, uid: u64, validity: u64, folder: str) -> Option<Mail> needs { Transport } {
+fn imap_fetch(handle: i64, uid: u64, validity: u64, folder: str, key: str) -> Option<Mail> needs { Transport } {
     let .Some(fetched) = imap_fetch_raw(handle, uid) else { return .None }
-    .Some(parse_mail_bytes(fetched.raw, "${validity}.${uid}:${folder}", folder,
-        fetched.unread, fetched.starred))
+    let message=parse_mail_bytes(fetched.raw.clone(), "${validity}.${uid}:${folder}", folder,
+        fetched.unread, fetched.starred)
+    if key=="Drafts" {mark_draft(mut message,fetched.raw)}
+    .Some(message)
 }
 
 fn search_criteria(query:str) -> Option<str> {
@@ -148,7 +150,7 @@ fn sync_folder(handle: i64, criteria: str, folder: str, key: str) -> u8 needs { 
     let .Some(uids) = search_uids(search) else { return failure("IMAP returned invalid UIDs.") }
     let messages = Vec.new<Mail>()
     for uid in uids {
-        let .Some(message) = imap_fetch(handle, uid, validity, folder) else { return failure("IMAP message retrieval failed.") }
+        let .Some(message) = imap_fetch(handle, uid, validity, folder, key) else { return failure("IMAP message retrieval failed.") }
         message.folder = key.clone()
         messages.push(message)
     }

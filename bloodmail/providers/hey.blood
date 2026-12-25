@@ -199,38 +199,12 @@ fn hey_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
     .Some(Messages { messages: messages })
 }
 
-fn hey_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let bytes = std.bytes.Bytes.new()
-    loop {
-        let n = try { std.sys.Stdio.read_in(mut bytes)? } catch { _ => return 2 }
-        if bytes.len() > 4194304 { return 2 }
-        if n == 0 { break }
-    }
-    let input = try { std.json.decode<SendInput>(bytes.to_str()?)? } catch { _ => return 2 }
-    if !input.htmlBody.is_empty() { std.sys.Stdio.eprintln("HEY HTML composition is unsupported."); return 2 }
-    if !input.attachments.is_empty() { std.sys.Stdio.eprintln("HEY attachments are unsupported."); return 2 }
-    if input.recipient.is_empty() || input.subject.starts_with("-") || input.subject.contains("\r") || input.subject.contains("\n") { return 2 }
-    if graph_recipients(input.recipient).is_none() || graph_recipients(input.cc).is_none() || graph_recipients(input.bcc).is_none() { return 2 }
-    let cmd = std.sys.command("hey")
-    cmd.env = .Some(hey_environment())
-    std.sys.timeout(mut cmd, 60000000000)
-    for arg in ["compose", "--to", input.recipient.clone(), "--subject", input.subject.clone()] { std.sys.arg(mut cmd, arg.clone()) }
-    if !input.cc.is_empty() { std.sys.arg(mut cmd, "--cc"); std.sys.arg(mut cmd, input.cc.clone()) }
-    if !input.bcc.is_empty() { std.sys.arg(mut cmd, "--bcc"); std.sys.arg(mut cmd, input.bcc.clone()) }
-    std.sys.arg(mut cmd, "--json")
-    let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => return failed() }
-    let wrote = try { child.write_all(std.bytes.of_str(input.body))?; true } catch { _ => false }
-    child.close_stdin()
-    let output = try { child.close()? } catch { _ => return 6 }
-    if wrote && !output.timed_out && output.status is .Code { code: 0 } {
-        let raw = output.stdout
-        let data = std.bytes.of_str(raw)
-        let cursor = std.json.Cursor.new(data)
-        let ok = try { cursor.opt_bool("ok")? } catch { _ => .None }
-        if ok ?? false { return emit("{\"accepted\":true}") }
-    }
-    std.sys.Stdio.eprintln("Send unconfirmed. Check Sent before retrying.")
-    6
+fn hey_send() -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Fs,std.os.Libc} {
+    hey_compose(false)
+}
+
+fn hey_save_draft() -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Fs,std.os.Libc} {
+    hey_compose(true)
 }
 
 fn hey_find(query: str, trash: bool) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
@@ -374,10 +348,11 @@ fn hey_drafts() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
             let subject = hey_field(draft, "subject")
             let date = hey_field(draft, "updated_at")
             messages.push(Message {
-                id: std.text.join(["draft:", id], ""), sender: "Draft", subject: subject,
+                id: std.text.join(["draft:", id.clone()], ""), sender: "Draft", subject: subject,
                 body: hey_field(draft, "body"), date: date, unread: false, starred: false,
                 folder: "Drafts", thread: "", recipient: hey_addresses(draft, "to"),
-                cc: hey_addresses(draft, "cc"), bcc: hey_addresses(draft, "bcc"), draftUnsafe: true,
+                cc: hey_addresses(draft, "cc"), bcc: hey_addresses(draft, "bcc"),
+                draftId: std.text.join(["draft:",id],""), draftUnsafe: hey_attachment_metadata(draft),
                 hasAttachments:hey_attachment_metadata(draft)
             })
         }

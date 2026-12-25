@@ -6,10 +6,20 @@ import sys
 
 root = pathlib.Path(__file__).resolve().parent
 args = sys.argv[1:]
-body = sys.stdin.read() if args[0] == "compose" else ""
+body = sys.stdin.read() if "--help" not in args and (args[0] in ("compose", "reply") or args[:2] == ["draft", "edit"]) else ""
 with (root / "hey-calls.jsonl").open("a") as log:
     log.write(json.dumps({"args": args, "body": body,
                           "leaked": any(k.startswith("BLOODMAIL_") for k in os.environ)}) + "\n")
+if "--help" in args:
+    flags = []
+    if not (root / "hey-no-draft").exists():
+        flags.append("--draft")
+    if not (root / "hey-no-attach").exists():
+        flags.append("--attach <PATH>")
+    if args[:2] == ["draft", "edit"] and not (root / "hey-no-stdin").exists():
+        flags.append("Read body from stdin")
+    print(" ".join(flags))
+    sys.exit()
 if args[0] == "box":
     postings = []
     if args[1] == "imbox" and "--page" not in args:
@@ -54,8 +64,10 @@ elif args[:2] == ["threads", "34"]:
     data = [{"body":"First"}, {"body":"Second"}]
     if (root / "hey-attachment").exists():
         data[1]["attachments"] = [{"filename":"report.pdf"}]
-elif args[0] == "compose":
-    data = {}
+elif args[:2] == ["draft", "edit"]:
+    data = {"id": int(args[2])}
+elif args[0] in ("compose", "reply"):
+    data = {"id": 82} if "--draft" in args else {}
 elif args[0] in ("seen", "unseen", "trash", "spam", "move"):
     data = {}
 else:

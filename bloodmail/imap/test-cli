@@ -163,7 +163,8 @@ class TLSFixture:
                 connection.sendall(b"B001 OK logged in\r\n")
             elif command.startswith("B001 LOGIN "):
                 connection.sendall(b"B001 OK logged in\r\n")
-            elif command in ('B001 EXAMINE "Inbox"', 'B001 EXAMINE "Archive"', 'B001 SELECT "Inbox"', 'B001 SELECT "Archive"'):
+            elif command in ('B001 EXAMINE "Inbox"', 'B001 EXAMINE "Archive"', 'B001 SELECT "Inbox"',
+                             'B001 SELECT "Archive"', 'B001 SELECT "Unwanted"', 'B001 SELECT "Junk Email"'):
                 connection.sendall(f"* OK [UIDVALIDITY {self.validity}] stable\r\nB001 OK selected\r\n".encode())
             elif command == "B001 CAPABILITY":
                 connection.sendall(f"* CAPABILITY {self.capabilities}\r\nB001 OK capability\r\n".encode())
@@ -394,6 +395,51 @@ class NetworkTests(unittest.TestCase):
                     self.assertEqual(json.loads(result.stdout), {"ok": False, "uncertain": True})
                 else:
                     self.assertEqual(result.stdout, "")
+
+    def test_spam_and_unspam_move_to_discovered_folders(self):
+        for flags, name in (("\\Junk", "Unwanted"), ("", "Junk Email")):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap")
+                server.folders = [("", "/", "Inbox"), (flags, "/", name)]
+                server.copyuid = "[COPYUID 55 7 99]"
+                result = subprocess.run([BINARY, "spam", "42.7:Inbox"], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"ok":True, "id":f"55.99:{name}"})
+                self.assertIn(f'B001 UID MOVE 7 "{name}"', server.commands)
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "imap", "IMAP4rev1 UIDPLUS")
+            server.folders = [("", "/", "Inbox"), ("\\Junk", "/", "Unwanted")]
+            server.copyuid = "[COPYUID 55 7 99]"
+            result = subprocess.run([BINARY, "unspam", "42.7:Unwanted"], env=self.imap_env(server),
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"ok":True, "id":"55.99:INBOX"})
+            self.assertIn('B001 UID COPY 7 "INBOX"', server.commands)
+            self.assertIn("B001 UID EXPUNGE 7", server.commands)
+        for folders in ([("", "/", "Inbox")],
+                        [("", "/", "Inbox"), ("", "/", "Junk Email"), ("", "/", "Spam")]):
+            with self.subTest(folders=folders), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap")
+                server.folders = folders
+                result = subprocess.run([BINARY, "spam", "42.7:Inbox"], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any("UID MOVE" in c or "UID COPY" in c for c in server.commands))
+
+    def test_junk_name_fallback_is_listed_as_spam(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "imap")
+            server.folders = [("", "/", "Inbox"), ("", "/", "Junk Email")]
+            result = subprocess.run([BINARY, "mailboxes"], env=self.imap_env(server),
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            boxes = json.loads(result.stdout)["mailboxes"]
+            self.assertEqual((boxes[1]["role"], boxes[1]["folder"]), ("junk", "Spam"))
 
     def test_folder_browse_and_scoped_move(self):
         with tempfile.TemporaryDirectory() as directory:

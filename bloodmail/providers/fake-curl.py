@@ -18,6 +18,8 @@ with open(os.environ["TEST_UNUSED"] if "TEST_UNUSED" in os.environ else os.path.
     f.write(json.dumps({"url":url,"method":method,"headers":headers,"body":body,
                         "leaked":any(k.startswith("BLOODMAIL_") for k in os.environ)})+"\n")
 if url.endswith("/oauth2/v2.0/devicecode"):
+    scopes = parse_qs(body)["scope"][0]
+    (root / "device-scope").write_text(scopes)
     result = {"device_code":"device-secret","user_code":"ABCD-1234",
               "verification_uri":"https://microsoft.com/devicelogin","expires_in":60,"interval":1}
 elif url.endswith("/oauth2/v2.0/token"):
@@ -28,11 +30,14 @@ elif url.endswith("/oauth2/v2.0/token"):
             pending.touch()
             sys.stdout.write('{"error":"authorization_pending"}\n400')
             sys.exit()
-        result = {"access_token":"access-login","refresh_token":"refresh-login"}
+        scopes = (root / "device-scope").read_text()
+        result = {"access_token":"access-login","refresh_token":"refresh-login","scope":scopes}
+        if (root / "missing-graph-scope").exists() and "graph.microsoft.com/Mail.Send" in scopes:
+            result["scope"] = "User.Read"
     else:
         if form["refresh_token"][0] not in ("refresh-login", "refresh-rotated"):
             sys.exit(1)
-        result = {"access_token":"access-rotated","refresh_token":"refresh-rotated"}
+        result = {"access_token":"access-rotated","refresh_token":"refresh-rotated","scope":form["scope"][0]}
 elif "/me?$select=mail,userPrincipalName" in url:
     result = {"mail":"wrong@example.org" if (root / "wrong-account").exists() else "me@example.org",
               "userPrincipalName":"wrong@example.org" if (root / "wrong-account").exists() else "me@example.org"}

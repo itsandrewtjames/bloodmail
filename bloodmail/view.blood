@@ -63,7 +63,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="New Gmail label" {v.key(.Enter,plain,.LabelSave)}
     if s.panel=="Sender" {
         v.key(.Enter,ui.Mods {cmd:true},.SenderAction(.Done))
-        if s.source.starts_with("gmail:") {
+        if s.source.starts_with("gmail:") || is_jmap(s.source) {
             v.key(.Char {ch:114},ui.Mods {cmd:true},.SenderAction(.Fetch))
             for i in 0..std.num.min(s.sender.aliases.len(),9u64) {
                 v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.SenderAction(.Select(i)))
@@ -149,6 +149,10 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Down,plain,.Step(1,viewport))
     v.key(.Enter,plain,.Pick(s.selected))
     if s.searching {v.key(.Enter,ui.Mods {cmd:true},.OnlineSearch); return}
+    if s.reading || v.width()>=990.0 {
+        for ch in [106u32,74u32] {v.key(.Char {ch},ui.Mods {shift:true},.ReadScroll(154.0))}
+        for ch in [107u32,75u32] {v.key(.Char {ch},ui.Mods {shift:true},.ReadScroll(-154.0))}
+    }
     v.key(.Char {ch:98},plain,.WebMessage)
     if !s.rows.is_empty() {v.key(.Char {ch:108},plain,.Links(s.rows[s.selected]))}
     v.key(.Char {ch:118},plain,.Labels)
@@ -374,7 +378,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                 for offset in 0..s.mail.messages.len() {
                     let i=(s.rows[s.selected]+offset)%s.mail.messages.len()
                     let item = s.mail.messages[i]
-                    if !related(m,item) || (item.folder=="Trash" && m.folder!="Trash") { continue }
+                    if !reader_member(m,item) { continue }
                     v.col("message-${i}",ui.Box {w:.Fill,gap:8.0}) { mut v =>
                         v.text_box("from",item.sender,.Fill,.Hug,label)
                         v.text_box("date","${item.date}    ·    ${account_title(s,item.account)}",.Fill,.Hug,detail)
@@ -441,7 +445,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     v.button_box("close","Esc",.Hug,.Hug,btn,.Close)
                 }
                 if s.panel=="Compose" {
-                    if s.source.starts_with("gmail:") || (s.accounts.len()>1 && s.provider_draft.is_empty()) {v.button_box("account","From    ${sender_name(s)}    ·    Edit",.Fill,.Hug,field,.SenderAction(.Show))}
+                    if s.source.starts_with("gmail:") || is_jmap(s.source) || (s.accounts.len()>1 && s.provider_draft.is_empty()) {v.button_box("account","From    ${sender_name(s)}    ·    Edit",.Fill,.Hug,field,.SenderAction(.Show))}
                     else { v.text_box("sender",if can_send(s.source) {"From    ${account_title(s,s.source)}"} else {"Offline draft"},.Fill,.Hug,hint) }
                     let titles=["To","Subject","Message","Cc","Bcc"]
                     for i in [0u64,1u64] {
@@ -629,7 +633,10 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         let names = ["Compose","Reply","Reply all","Forward","Archive","Star","Trash","Read","Unread","Snooze","Spam","Inbox","Undo","Assistant","Server actions"]
                         let hints = ["C","R","A","F","E","S","D","U","Shift U","1h","","","Z","","M"]
                         for i in 0..names.len() {
-                            v.button_box("action-${i}","${names[i]}     ${hints[i]}",.Fill,.Hug,field,.Act(names[i].clone()))
+                            let action=if names[i]=="Spam" {
+                                if !s.rows.is_empty() && s.mail.messages[s.rows[s.selected]].folder=="Spam" {"Move to Inbox"} else {"Move to Spam"}
+                            } else {names[i].clone()}
+                            v.button_box("action-${i}","${action}     ${hints[i]}",.Fill,.Hug,field,.Act(names[i].clone()))
                         }
                     }
                 }

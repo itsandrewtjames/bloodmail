@@ -83,12 +83,14 @@ fn poll_outbox(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env} {
             continue
         }
         if ok {
+            let separate= !m.draftId.is_empty() && (m.account=="hey" || is_imap(m.account) || is_outlook(m.account))
+            if separate {s.mail.messages[i].id="local-sent-${m.sendToken}"}
             s.mail.messages[i].draftId=""
             s.mail.messages[i].localEdits=false
             s.mail.messages[i].folder="Sent"
             s.mail.messages[i].date="Sent"
             receipts.push("${path}.ready")
-            s.notice=if filing_failed("${path}.ready") {"Sent. The server copy could not be saved. Do not resend."} else {"Sent"}
+            s.notice=if filing_failed("${path}.ready") {"Sent. The server copy could not be saved. Do not resend."} else if separate {"Sent. The online draft may still be in Drafts."} else {"Sent"}
         } else {
             receipts.push("${path}.failed")
             s.notice="Delivery unconfirmed. Check Sent before retrying. Draft saved."
