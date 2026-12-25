@@ -35,15 +35,27 @@ fn update_folders(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
     } catch {_ => return}
     if decoded.mailboxes.is_empty() {return}
     let seen=Set.new<str>()
+    let ids=Set.new<str>()
     for box in decoded.mailboxes {
-        if box.id.is_empty() || box.id.len()>4096 || box.folder.is_empty() || !seen.insert(box.folder.clone()) || box.name.trim().is_empty() {return}
+        if box.id.is_empty() || box.id.len()>4096 || !ids.insert(box.id.clone()) || box.folder.is_empty() || !seen.insert(box.folder.clone()) || box.name.trim().is_empty() {return}
     }
     let before=s.mail.clone()
+    if search_source(s)==s.job_account {
+        for index in before.indexes {
+            if index.account!=s.job_account {continue}
+            for old in index.boxes {
+                if old.folder!=s.folder {continue}
+                let current="Inbox"
+                for box in decoded.mailboxes {if box.id==old.id {current=box.folder.clone();break}}
+                s.folder=current
+            }
+        }
+    }
     let indexes=Vec.new<FolderIndex>()
     for index in before.indexes {if index.account!=s.job_account {indexes.push(index.clone())}}
     indexes.push(FolderIndex {account:s.job_account.clone(),boxes:decoded.mailboxes.clone()})
     s.mail.indexes=move indexes
-    if !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
+    if search_source(s)==s.job_account && !mailbox_folders(s).contains(s.folder) {s.folder="Inbox"}
     if persist(mut s,before) {s.notice="Updated folders.";s.undo=.None}
 }
 
@@ -59,7 +71,7 @@ fn mailbox_folders(s:State) -> Vec<str> {
             }
             let names:Vec<str> = ["Inbox","Unread","Starred","Snoozed","Drafts"]
             for box in index.boxes {if !names.contains(box.folder) {names.push(box.folder.clone())}}
-            names.push("All mail")
+            if !names.contains("All mail") {names.push("All mail")}
             return names
         }
         return folders()

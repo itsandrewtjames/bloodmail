@@ -3,11 +3,13 @@ namespace bloodmail
 fn assistant_context(s:State) -> Option<Letter> {
     if s.editor_context is .Some(draft) {return .Some(draft.clone())}
     if s.rows.is_empty() || s.selected>=s.rows.len() {return .None}
-    .Some(s.mail.messages[s.rows[s.selected]].clone())
+    .Some(s.mail.messages[reader_index(s)].clone())
 }
 
 fn ask_about_draft(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Clock} {
     if s.panel!="Compose" || !s.assistant.job.is_empty() {s.notice="Wait for the assistant to finish.";return}
+    s.assistant.selection=[]
+    s.assistant.selection_account=""
     if s.draft.is_empty() {s.draft="local-${std.time.wall_ns()}"}
     s.editor_context=.Some(Letter {id:"compose-${s.draft}",account:s.source.clone(),sender:"My draft",
         subject:s.fields[1].value.clone(),body:body_text(s)})
@@ -19,6 +21,8 @@ fn ask_about_draft(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Clock} {
 fn close_assistant(mut s:State) {
     s.panel=if s.editor_context.is_some() {"Compose"} else {""}
     s.editor_context=.None
+    s.assistant.selection=[]
+    s.assistant.selection_account=""
     s.notice=""
 }
 

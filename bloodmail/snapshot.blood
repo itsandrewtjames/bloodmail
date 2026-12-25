@@ -1,0 +1,49 @@
+namespace bloodmail
+
+struct SnapshotScope { account:str="",folder:str="" }
+
+// Only providers whose successful sync exhausts the requested scope may
+// retire cached messages. Search, filtered lists and partial fetches merge.
+fn verified_scope(fresh:Mailbox,account:str,operation:str) -> SnapshotScope {
+    let full=operation=="sync" && (is_graph(account) || is_jmap(account))
+    let folder=(operation=="sync" || operation=="sync-box") && (is_imap(account) || is_outlook(account)) && !fresh.completeFolder.is_empty()
+    if !full && !folder {return SnapshotScope {}}
+    let ids=Set.new<str>()
+    for m in fresh.messages {
+        if m.account!=account || m.id.is_empty() || !ids.insert(m.id.clone()) ||
+            (folder && m.folder!=fresh.completeFolder) {return SnapshotScope {}}
+    }
+    SnapshotScope {account:account.clone(),folder:if folder {fresh.completeFolder.clone()} else {""}}
+}
+
+fn snapshot_supersedes(scope:SnapshotScope,m:Letter,now:i64) -> bool {
+    if scope.account.is_empty() || scope.account!=m.account || (!scope.folder.is_empty() && m.folder!=scope.folder) {return false}
+    if m.id.starts_with("local-") || m.localEdits || m.localFolder || m.localRead || m.localStar ||
+        !m.localFiles.is_empty() || !m.sendToken.is_empty() || m.due>0 || m.readUntil>now || m.starUntil>now {return false}
+    true
+}
+
+test "complete provider snapshots retire missing server rows without losing local work" {
+    let m=Letter {id:"a",account:"graph",sender:"",subject:"",body:""}
+    let old=Mailbox {messages:[m.clone(),Letter {id:"b",localEdits:true,..m.clone()},
+        Letter {id:"c",sendToken:"pending",..m.clone()},Letter {id:"d",readUntil:130,..m.clone()},
+        Letter {account:"jmap",..m.clone()},Letter {id:"local-123",folder:"Drafts",..m.clone()}]}
+    let empty=Mailbox {}
+    assert merge_snapshot(old,empty,100,"graph","sync").messages.len()==5
+    assert merge_snapshot(old,empty,130,"graph","sync").messages.len()==4
+    assert merge_snapshot(old,empty,100,"graph","search").messages.len()==6
+    assert merge_snapshot(old,empty,100,"graph","sync-box").messages.len()==6
+    assert merge_snapshot(old,empty,100,"jmap","sync").messages.len()==5
+    assert verified_scope(Mailbox {messages:[m.clone(),m.clone()]},"graph","sync").account.is_empty()
+    assert verified_scope(Mailbox {messages:[m]},"jmap","sync").account.is_empty()
+}
+
+test "a folder refresh requires an explicit complete IMAP receipt even for an empty folder" {
+    let m=Letter {id:"42.1:Inbox",account:"imap",sender:"",subject:"",body:""}
+    let old=Mailbox {messages:[m.clone(),Letter {id:"53.3:Sent",folder:"Sent",..m.clone()}]}
+    let fresh=Mailbox {completeFolder:"Inbox"}
+    let kept=merge_snapshot(old,fresh,100,"imap","sync-box")
+    assert kept.messages.len()==1 && kept.messages[0].folder=="Sent" && kept.completeFolder.is_empty()
+    assert merge_snapshot(old,Mailbox {},100,"imap","sync").messages.len()==2
+    assert merge_snapshot(old,fresh,100,"imap","search").messages.len()==2
+}

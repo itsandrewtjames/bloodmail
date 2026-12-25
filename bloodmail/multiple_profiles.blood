@@ -1,6 +1,6 @@
 namespace bloodmail
 
-struct ProfileName {id:str,title:str}
+struct ProfileName {id:str,title:str,address:str=""}
 
 fn named_profile(id:str) -> bool {
     let start=if id.starts_with("imap:") || id.starts_with("jmap:") {5u64} else if id.starts_with("outlook:") {8u64} else if id.starts_with("graph:") {6u64} else {return false}
@@ -25,17 +25,17 @@ fn account_title(s:State,id:str) -> str {
 }
 
 fn remember_profile(mut s:State,id:str,p:Profile) {
-    if !is_imap(id) && !is_jmap(id) && !microsoft_profile(id) {return}
+    if id!="hey" && !is_imap(id) && !is_jmap(id) && !microsoft_profile(id) {return}
     if (is_imap(id) && p.smtpHost.is_empty()) || (is_jmap(id) && !p.canSend) {let _=s.receive_only.insert(id.clone())}
     else {let _=s.receive_only.remove(id)}
-    let provider=if is_imap(id) {"IMAP"} else if is_graph(id) {"365"} else if is_outlook(id) {"Outlook"} else {"JMAP"}
-    let address=if microsoft_profile(id) {p.account.clone()} else if is_imap(id) {p.fromAddress.clone()} else if !p.identityEmail.is_empty() {p.identityEmail.clone()} else if !p.identity.is_empty() {p.identity.clone()} else {p.user.clone()}
+    let provider=if id=="hey" {"HEY"} else if is_imap(id) {"IMAP"} else if is_graph(id) {"365"} else if is_outlook(id) {"Outlook"} else {"JMAP"}
+    let address=if microsoft_profile(id) || id=="hey" {p.account.clone()} else if is_imap(id) {p.fromAddress.clone()} else if !p.identityEmail.is_empty() {p.identityEmail.clone()} else if !p.identity.is_empty() {p.identity.clone()} else {p.user.clone()}
     let base=if address.is_empty() {mailbox_name(id)} else {"${address} · ${provider}"}
     let title=if s.receive_only.contains(id) {"${base} · Read only"} else {base}
     for i in 0..s.profile_names.len() {
-        if s.profile_names[i].id==id {s.profile_names[i].title=title.clone();return}
+        if s.profile_names[i].id==id {s.profile_names[i].title=title.clone();s.profile_names[i].address=address.clone();return}
     }
-    s.profile_names.push(ProfileName {id:id.clone(),title})
+    s.profile_names.push(ProfileName {id:id.clone(),title,address:address.clone()})
 }
 
 fn load_named_profiles(mut s:State) needs {std.sys.Env,std.sys.Fs} {

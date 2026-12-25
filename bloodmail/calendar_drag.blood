@@ -6,11 +6,13 @@ struct CalendarDragInput {
     minuteOffset: i64
     over: bool
     event: ui.DragEvent
+    edge: str = ""
 }
 
 struct CalendarDrag {
     index: u64
     original: MonthEvent
+    edge: str = ""
     active: bool = false
     preview: Option<MonthEvent> = .None
 }
@@ -68,6 +70,35 @@ fn calendar_drag_shift(e: MonthEvent, days: i64, minutes: i64) -> Option<MonthEv
         endDate:if end_day==start_day && e.endDate.is_empty() {""} else {std.time.format_date(end_date)},..e.clone()})
 }
 
+fn calendar_drag_resize(e: MonthEvent, minutes: i64, edge: str) -> Option<MonthEvent> {
+    if !calendar_drag_allowed(e) || e.allDay || minutes< -1440 || minutes>1440 ||
+        (edge!="start" && edge!="end") {return .None}
+    let first=try {std.time.parse_date(e.date)?} catch { _ => return .None }
+    let last=if e.endDate.is_empty() {first} else {
+        try {std.time.parse_date(e.endDate)?} catch { _ => return .None }
+    }
+    let span=std.time.days_from_civil(last)-std.time.days_from_civil(first)
+    if span<0 || span>3660 {return .None}
+    let start=calendar_minute(e.time)
+    let end=span*1440+calendar_minute(e.endTime)
+    if end-start<15 {return .None}
+    if edge=="start" {start=std.num.min(start+minutes,end-15)}
+    else {end=std.num.max(end+minutes,start+15)}
+    let start_day=calendar_drag_floor(start.to_f32()/1440.0)
+    let end_day=calendar_drag_floor(end.to_f32()/1440.0)
+    let date=std.time.format_date(std.time.add_days(first,start_day))
+    let last_date=std.time.format_date(std.time.add_days(first,end_day))
+    .Some(MonthEvent {date,time:calendar_drag_clock(start-start_day*1440),
+        endTime:calendar_drag_clock(end-end_day*1440),
+        endDate:if start_day==end_day && e.endDate.is_empty() {""} else {last_date},..e.clone()})
+}
+
+fn calendar_resize_edge(ev: ui.DragEvent) -> str {
+    let y=ev.start_y-ev.rect.y
+    let margin=std.num.min(9.0,ev.rect.h/2.0)
+    if y<margin {"start"} else if y>ev.rect.h-margin {"end"} else {""}
+}
+
 fn calendar_drag_args(before: MonthEvent, after: MonthEvent) -> Option<Vec<str>> {
     if !calendar_drag_allowed(before) || !calendar_drag_allowed(after) ||
         before.eventId!=after.eventId || before.allDay!=after.allDay {return .None}
@@ -111,20 +142,26 @@ fn calendar_drag(mut s: State, input: CalendarDragInput) needs {std.sys.Process,
         if s.panel!="Month" || input.index>=s.month.rows.len() {return}
         let row=s.month.rows[input.index]
         if calendar_drag_allowed(row) {
-            s.month.drag=.Some(CalendarDrag {index:input.index,original:row.clone()})
+            s.month.drag=.Some(CalendarDrag {index:input.index,original:row.clone(),edge:input.edge.clone()})
         }
         return
     }
     let .Some(drag)=s.month.drag.clone() else {return}
     if s.panel!="Month" || drag.index!=input.index {s.month.drag=.None;return}
     let moved=drag.active || calendar_drag_moved(ev.dx,ev.dy)
-    let preview: Option<MonthEvent>=if moved && input.over {calendar_drag_shift(drag.original,input.dayOffset,input.minuteOffset)} else {.None}
+    let preview: Option<MonthEvent>=if moved && input.over {
+        if drag.edge.is_empty() {calendar_drag_shift(drag.original,input.dayOffset,input.minuteOffset)}
+        else {calendar_drag_resize(drag.original,input.minuteOffset,drag.edge)}
+    } else {.None}
     if !(ev.kind is .End) {
         s.month.drag=.Some(CalendarDrag {active:moved,preview,..drag})
         return
     }
     s.month.drag=.None
-    if !moved {return}
+    if !moved {
+        event_form(mut s,drag.index)
+        return
+    }
     let .Some(after)=preview else {return}
     let .Some(args)=calendar_drag_args(drag.original,after) else {return}
     let data=calendar_call(["events","show","${drag.original.eventId}"])
@@ -157,7 +194,14 @@ fn calendar_drag_preview(s: State, mut v: ui.View<Msg>, hint: ui.StyleId) {
     if s.month.drag is .Some(drag) {
         if drag.active && drag.preview is .Some(row) {
             let time=if row.allDay {"All day"} else {"${row.time} - ${row.endTime}"}
-            label="Moving ${row.title} to ${row.date}  ${time}. Release to save."
+            let action=if drag.edge.is_empty() {"Moving"} else {"Resizing"}
+            label="${action} ${row.title} to ${row.date}  ${time}. Release to save."
+        }
+    }
+    if s.month.slot is .Some(slot) {
+        if slot.active && slot.valid {
+            let (start,end)=calendar_slot_range(slot.first,slot.minute,true)
+            label="Create on ${slot.day}  ${calendar_drag_clock(start)} - ${calendar_drag_clock(end%1440)}. Release to edit."
         }
     }
     v.text_box("drag-preview",label,.Fill,.Fixed {pt:24.0},hint)

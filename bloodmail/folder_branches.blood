@@ -1,0 +1,28 @@
+namespace bloodmail
+
+fn folder_branches(s:State,mut v:ui.View<Msg>,dialog:bool) {
+    let tree=mailbox_rail_tree(s)
+    if tree.is_empty() {return}
+    let p=s.theme
+    let hint=ink(mut v,blend(p.text,p.bg,0.26),12.0,false)
+    v.text("folder-title","  FOLDERS",hint)
+    let disclosure=v.style(ui.Style {bg:.Some(p.surface),color:.Some(p.text),font:ui.Font {size_pt:15.0},radius:6.0,
+        text_align:.Some(.Center),hover_bg:.Some(blend(p.surface,p.text,0.15))})
+    for i in 0..tree.len() {
+        let item=tree[i]
+        let indent=std.num.min(4u64,item.depth).to_f32()*8.0
+        let active=item.folder==s.folder
+        let style=v.style(ui.Style {bg:.Some(if active {blend(p.bg,p.accent,0.18)} else {if dialog {p.bg} else {blend(p.bg,p.surface,0.55)}}),
+            color:.Some(if active {p.accent} else {p.text}),font:ui.Font {size_pt:14.0},
+            pad:ui.Insets.xy(8.0,6.0),text_align:.Some(.Left),radius:6.0,hover_bg:.Some(p.surface)})
+        let label=clipped(item.name,if dialog {28u64} else if item.hasChildren {12u64} else {16u64})
+        v.row("folder-${i}",ui.Box {w:.Fill,align:.Center,gap:3.0}) {mut v =>
+            if indent>0.0 {v.spacer("indent",.Fixed {pt:indent},.Hug)}
+            if item.hasChildren {
+                v.button_box("toggle",if item.expanded {"−"} else {"+"},.Fixed {pt:30.0},.Fixed {pt:32.0},disclosure,.FoldBranch(item.key.clone()))
+            }
+            let action=if item.selectable {Msg.Box(item.folder.clone())} else {Msg.FoldBranch(item.key.clone())}
+            v.button_box("folder",label,.Fill,.Fixed {pt:32.0},style,move action)
+        }
+    }
+}

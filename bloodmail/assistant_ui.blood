@@ -1,5 +1,9 @@
 namespace bloodmail
 
+fn agent_title(agent:str,compact:bool) -> str {
+    if agent=="system" {if compact {"System"} else {"System default"}} else if agent=="opencode" {"OpenCode"} else if agent=="codex" {"Codex"} else {"Claude"}
+}
+
 @derive(std.Json)
 struct AssistantTurn { role: str, text: str }
 
@@ -38,6 +42,8 @@ struct AssistantRecord {
 struct AssistantIdentity { account: str, message_id: str }
 
 struct AssistantState {
+    selection: Vec<AssistantSelectedMessage> = []
+    selection_account: str = ""
     command_index:u64=0
     agent: str = "opencode"
     model: str = ""
@@ -205,7 +211,10 @@ fn assistant_matches(record: AssistantRecord, m: Letter) -> bool {
 fn open_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     if !s.assistant.job.is_empty() {return}
     if !load_assistant_preferences(mut s) {s.notice="Assistant settings are unavailable.";return}
-    let .Some(m)=assistant_context(s) else {return}
+    let .Some(m)=assistant_target(s) else {
+        if !s.assistant.selection.is_empty() {s.notice="Selection changed. Reopen the assistant for these messages."}
+        return
+    }
     if s.assistant.record is .Some(record) {
         if assistant_matches(record, m) { return }
     }
@@ -301,7 +310,7 @@ fn assistant_history_compatible(chat: AssistantChat, s: State) -> bool {
 fn assistant_resume_history(mut s: State) needs {std.sys.Env,std.sys.Fs} {
     if !s.assistant.job.is_empty() || s.assistant.page!="history-chat" {return}
     let .Some(record)=s.assistant.record else {return}
-    let .Some(m)=assistant_context(s) else {return}
+    let .Some(m)=assistant_target(s) else {return}
     if !assistant_matches(record,m) || s.assistant.history_index>=record.chats.len() {return}
     let chat=record.chats[s.assistant.history_index]
     if !assistant_history_compatible(chat,s) {return}
@@ -344,7 +353,7 @@ fn ask_mail(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
     }
     if assistant_command(mut s, question) { return }
     let .Some(record) = s.assistant.record else { s.notice = "Assistant history is unavailable."; return }
-    let .Some(m)=assistant_context(s) else {return}
+    let .Some(m)=assistant_target(s) else {return}
     if !assistant_matches(record, m) { s.notice = "Select the original message first."; return }
     let .Some(provider)=assistant_provider(s.assistant.agent) else {
         s.notice="System default is unsupported. Choose OpenCode, Codex or Claude."
@@ -402,8 +411,10 @@ fn poll_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
                 next.chats[last].turns.push(AssistantTurn { role: "user", text: s.assistant.pending_question.clone() })
                 next.chats[last].turns.push(AssistantTurn { role: "assistant", text: answer.answer.clone() })
                 s.assistant.record = .Some(next.clone())
-                s.assistant.draft = answer.draft.clone()
-                if answer.event is .Some(event) && candidate_valid(event) {s.assistant.event=.Some(event.clone())}
+                if s.assistant.selection.is_empty() {
+                    s.assistant.draft = answer.draft.clone()
+                    if answer.event is .Some(event) && candidate_valid(event) {s.assistant.event=.Some(event.clone())}
+                }
                 let saved = if assistant_dir() is .Some(dir) { write_assistant_record(dir, next) } else { false }
                 s.notice = if saved { "Assistant replied." } else { "Assistant replied, but private history could not be saved." }
             }
@@ -420,9 +431,10 @@ fn poll_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
 }
 
 fn apply_assistant_draft(mut s: State) {
+    if !s.assistant.selection.is_empty() {return}
     let .Some(draft) = s.assistant.draft else { return }
     let .Some(record) = s.assistant.record else { return }
-    let .Some(m)=assistant_context(s) else {return}
+    let .Some(m)=assistant_target(s) else {return}
     if !assistant_matches(record, m) {
         s.notice = "Select the original message to review its draft."
         return
@@ -441,19 +453,28 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
     let btn = control(mut v, p, false)
     let selected = control(mut v, p, true)
     let field = v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),text_align:.Some(.Left),radius:7.0,pad:ui.Insets.xy(12.0,7.0),font:ui.Font {size_pt:14.0}})
-    v.text_box("privacy",if s.editor_context.is_some() {"Sending shares your subject, typed body and chat with the selected CLI. Attachments and quoted history stay out."} else {"Sending shares the selected message and chat with the chosen CLI provider."},.Fill,.Hug,hint)
+    v.text_box("privacy",if !s.assistant.selection.is_empty() {"Sending shares the sender, subject and body of these ${s.assistant.selection.len()} messages and the chat with the selected CLI. Attachments stay out."} else if s.editor_context.is_some() {"Sending shares your subject, typed body and chat with the selected CLI. Attachments and quoted history stay out."} else {"Sending shares the selected message and chat with the chosen CLI provider."},.Fill,.Hug,hint)
     if s.editor_context.is_none() && (s.rows.is_empty() || s.selected >= s.rows.len()) {
         v.text_box("empty","Select a message first.",.Fill,.Hug,text)
         return
     }
-    let .Some(m)=assistant_context(s) else {return}
-    v.text_box("source",clipped("${m.sender} · ${m.subject}",if v.width()<500.0 {65} else {132}),.Fill,.Hug,text)
+    let .Some(m)=assistant_target(s) else {return}
+    if s.assistant.selection.is_empty() {
+        v.text_box("source",clipped("${m.sender} · ${m.subject}",if v.width()<500.0 {65} else {132}),.Fill,.Hug,text)
+    } else {
+        v.scroll("sources",ui.Box {w:.Fill,h:.Fixed {pt:90.0},gap:4.0}) {mut v =>
+            for i in 0..s.assistant.selection.len() {
+                let item=s.assistant.selection[i]
+                v.text_box("source-${i}","${item.sender} · ${item.subject}",.Fill,.Hug,text)
+            }
+        }
+    }
     let compact=v.width()<500.0
     let agent_btn=v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),font:ui.Font {size_pt:13.0},pad:ui.Insets.xy(4.0,8.0),text_align:.Some(.Center),radius:6.0,hover_bg:.Some(blend(p.bg,p.text,0.1))})
     let agent_selected=v.style(ui.Style {bg:.Some(p.accent),color:.Some(p.bg),font:ui.Font {size_pt:13.0},pad:ui.Insets.xy(4.0,8.0),text_align:.Some(.Center),radius:6.0})
     v.row("agents",ui.Box {w:.Fill,gap:4.0}) { mut v =>
         for agent in ["system", "opencode", "codex", "claude"] {
-            let name=if agent=="system" {if compact {"System"} else {"System default"}} else if agent=="opencode" {"OpenCode"} else if agent=="codex" {"Codex"} else {"Claude"}
+            let name=agent_title(agent,compact)
             v.button_box(agent,name,.Fill,.Hug,if s.assistant.agent == agent {agent_selected} else {agent_btn},.AssistantAgent(agent.clone()))
         }
     }
@@ -510,7 +531,7 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
-    v.text_field("question",if s.editor_context.is_some() {"Ask about this draft"} else {"Ask about this message"},s.assistant.question,ui.FieldSpec {style:field,h:.Fixed {pt:56.0}},{move c => Msg.AssistantEdit(move c)})
+    v.text_field("question",if !s.assistant.selection.is_empty() {"Ask about these messages"} else if s.editor_context.is_some() {"Ask about this draft"} else {"Ask about this message"},s.assistant.question,ui.FieldSpec {style:field,h:.Fixed {pt:56.0}},{move c => Msg.AssistantEdit(move c)})
     if s.assistant.job.is_empty() {
         if s.assistant.page=="history-chat" {
             v.row("history-actions",ui.Box {w:.Fill,gap:7.0}) {mut v =>
@@ -525,18 +546,19 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
         } else if !s.assistant.page.is_empty() && s.assistant.question.value.is_empty() {
             v.button_box("back","Back to chat",.Fill,.Hug,btn,.AssistantAsk)
         } else {
-            let label = if s.assistant.question.value.trim().starts_with("/") { "Run local command" } else if s.editor_context.is_some() {"Share draft with ${s.assistant.agent}"} else { "Send selected message to ${s.assistant.agent}" }
+            let name=agent_title(s.assistant.agent,false)
+            let label = if s.assistant.question.value.trim().starts_with("/") { "Run local command" } else if !s.assistant.selection.is_empty() {"Share ${s.assistant.selection.len()} messages with ${name}"} else if s.editor_context.is_some() {"Share draft with ${name}"} else { "Share message with ${name}" }
             v.button_box("ask",label,.Fill,.Hug,selected,.AssistantAsk)
         }
         if s.assistant.record is .Some(record) {
-            if assistant_matches(record,m) && s.editor_context.is_none() && s.assistant.page.is_empty() {
+            if assistant_matches(record,m) && s.editor_context.is_none() && s.assistant.selection.is_empty() && s.assistant.page.is_empty() {
                 if s.assistant.event is .Some(event) {
                     v.button_box("review-event","Review event    ${event.date}    ${clipped(event.title,30)}",.Fill,.Hug,btn,.SuggestEvent(true))
                 } else if s.assistant.question.value.is_empty() {
                     v.button_box("suggest-event","Ask about a calendar event…",.Fill,.Hug,btn,.SuggestEvent(false))
                 }
             }
-            if assistant_matches(record, m) && s.assistant.draft.is_some() {
+            if assistant_matches(record, m) && s.assistant.selection.is_empty() && s.assistant.draft.is_some() {
                 v.button_box("draft","Review proposed draft",.Fill,.Hug,btn,.AssistantApply)
             }
         }

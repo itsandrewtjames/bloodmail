@@ -1,0 +1,155 @@
+namespace bloodmail
+
+struct AssistantSelectedMessage {
+    id: str
+    sender: str
+    subject: str
+    body: str
+}
+
+@derive(std.Json)
+struct AssistantSelectionContent { sender: str, subject: str, body: str }
+
+fn assistant_selection(mail: Mailbox, indices: Vec<u64>) -> Option<Vec<AssistantSelectedMessage>> {
+    if indices.is_empty() || indices.len()>20 {return .None}
+    let account=""
+    let ids=Set.new<str>()
+    let selected=Vec.new<AssistantSelectedMessage>()
+    for i in indices {
+        if i>=mail.messages.len() {return .None}
+        let m=mail.messages[i]
+        if m.account.is_empty() || m.id.is_empty() {return .None}
+        if account.is_empty() {account=m.account.clone()}
+        if account!=m.account {return .None}
+        if !ids.insert(m.id.clone()) {continue}
+        let count=0u64
+        for other in mail.messages {if other.account==account && other.id==m.id {count+=1}}
+        if count!=1 {return .None}
+        selected.push(AssistantSelectedMessage {id:m.id.clone(),sender:m.sender.clone(),subject:m.subject.clone(),body:m.body.clone()})
+    }
+    if selected.is_empty() {return .None}
+    selected.sort_by(|a,b| std.text.cmp(a.id,b.id))
+    .Some(selected)
+}
+
+fn assistant_selection_id(account: str, selected: Vec<AssistantSelectedMessage>) -> str {
+    let identities=Vec.new<AssistantIdentity>()
+    for item in selected {identities.push(AssistantIdentity {account:account.clone(),message_id:item.id.clone()})}
+    let digest=std.crypto.sha256(std.bytes.of_str(std.json.encode(identities)))
+    let hex=""
+    for byte in digest {std.text.push_hex_u64(mut hex,byte.to_u64(),2)}
+    "selection-${hex}"
+}
+
+fn assistant_target(s: State) -> Option<Letter> {
+    if s.assistant.selection.is_empty() {return assistant_context(s)}
+    if s.editor_context.is_some() || s.assistant.selection_account.is_empty() {return .None}
+    let content=Vec.new<AssistantSelectionContent>()
+    for item in s.assistant.selection {
+        let count=0u64
+        for m in s.mail.messages {
+            if m.account!=s.assistant.selection_account || m.id!=item.id {continue}
+            if m.sender!=item.sender || m.subject!=item.subject || m.body!=item.body {return .None}
+            count+=1
+        }
+        if count!=1 {return .None}
+        content.push(AssistantSelectionContent {sender:item.sender.clone(),subject:item.subject.clone(),body:item.body.clone()})
+    }
+    let body=std.json.encode(content)
+    if body.len()>200000 {return .None}
+    .Some(Letter {id:assistant_selection_id(s.assistant.selection_account,s.assistant.selection),
+        account:s.assistant.selection_account.clone(),sender:"Selected messages",subject:"${content.len()} selected messages",body})
+}
+
+fn open_assistant_selection(mut s: State) needs {std.sys.Env,std.sys.Fs} {
+    if !s.assistant.job.is_empty() {s.notice="Wait for the current assistant request.";return}
+    if s.checked.is_empty() {
+        s.assistant.selection=[]
+        s.assistant.selection_account=""
+        s.panel="Assistant"
+        open_assistant(mut s)
+        return
+    }
+    for i in s.checked {
+        if !s.rows.contains(i) {s.notice="Selection changed. Select messages again.";return}
+    }
+    let .Some(selected)=assistant_selection(s.mail,s.checked) else {
+        s.notice="Select up to 20 messages from one mailbox at a time."
+        return
+    }
+    if selected.len()==1 {
+        let index=s.checked[0]
+        for pos in 0..s.rows.len() {if s.rows[pos]==index {s.selected=pos;break}}
+        s.focused_member=.None
+        s.assistant.selection=[]
+        s.assistant.selection_account=""
+        s.panel="Assistant"
+        open_assistant(mut s)
+        return
+    }
+    let account=s.mail.messages[s.checked[0]].account.clone()
+    let old_selection=s.assistant.selection.clone()
+    let old_account=s.assistant.selection_account.clone()
+    s.assistant.selection=selected
+    s.assistant.selection_account=account
+    if assistant_target(s).is_none() {
+        s.assistant.selection=old_selection
+        s.assistant.selection_account=old_account
+        s.notice="Selected messages exceed the assistant limit or changed."
+        return
+    }
+    s.panel="Assistant"
+    s.notice=""
+    open_assistant(mut s)
+}
+
+test "assistant selection isolates accounts and rejects ambiguous or stale messages" {
+    let m=Letter {id:"a",account:"work",sender:"A",subject:"One",body:"First",bcc:"private@example.test"}
+    let mail=Mailbox {messages:[m.clone(),Letter {id:"b",subject:"Two",body:"Second",..m.clone()},Letter {account:"home",..m.clone()}]}
+    assert assistant_selection(mail,[0,2]) is .None
+    let .Some(selected)=assistant_selection(mail,[1,0,1]) else {assert false;return}
+    assert selected.len()==2 && selected[0].id=="a" && selected[1].id=="b"
+    let s=State {theme:dark_palette(),path:"",mail}
+    s.assistant.selection=selected
+    s.assistant.selection_account="work"
+    let .Some(target)=assistant_target(s) else {assert false;return}
+    assert target.body.contains("First") && target.body.contains("Second") && !target.body.contains("private@example.test")
+    s.mail.messages[0].body="Changed"
+    assert assistant_target(s) is .None
+    s.mail.messages[0]=m.clone()
+    s.mail.messages.push(m)
+    assert assistant_target(s) is .None
+    assert assistant_selection(s.mail,[0]) is .None
+}
+
+test "opening checked messages pins the reviewed selection and rejects mixed accounts" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bloodmail_assistant_selection")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide {std.sys.Env.Test} {
+            std.sys.Env.Test.set("BLOODMAIL_DIR",tmp.path())
+            let m=Letter {id:"a",account:"work",sender:"A",subject:"One",body:"First"}
+            let mail=Mailbox {messages:[m.clone(),Letter {id:"b",body:"Second",..m.clone()},Letter {account:"home",..m.clone()}]}
+            let s=State {theme:dark_palette(),path:"unused",mail,rows:[0,1,2],checked:[0,2]}
+            open_assistant_selection(mut s)
+            assert s.panel!="Assistant" && s.assistant.selection.is_empty()
+            s.checked=[1]
+            open_assistant_selection(mut s)
+            assert s.panel=="Assistant" && s.selected==1 && s.assistant.selection.is_empty()
+            close_assistant(mut s)
+            s.checked=[1,0]
+            open_assistant_selection(mut s)
+            assert s.panel=="Assistant" && s.assistant.selection.len()==2
+            let .Some(first)=assistant_target(s) else {assert false;return}
+            close_assistant(mut s)
+            s.checked=[0,1]
+            open_assistant_selection(mut s)
+            let .Some(second)=assistant_target(s) else {assert false;return}
+            assert first.id==second.id && first.account=="work"
+            s.mail.messages[1].body="Changed"
+            s.assistant.question.set("Summarize")
+            ask_mail(mut s)
+            assert s.assistant.job.is_empty()
+        }
+    }
+}

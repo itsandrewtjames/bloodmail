@@ -163,6 +163,14 @@ elif "/in/messages?" in url:
             {"name":"List-Unsubscribe", "value":"<https://news.example.org/leave>"},
             {"name":"List-Unsubscribe", "value":"<mailto:leave@example.org>"},
             {"name":"List-Unsubscribe-Post", "value":"List-Unsubscribe=One-Click"}]
+    if (root / "reply-metadata").exists():
+        result["value"][0].update({
+            "replyTo":[{"emailAddress":{"address":"reply@example.org"}},{"emailAddress":{"address":"team@example.org"}}],
+            "toRecipients":[{"emailAddress":{"address":"to@example.org"}}],
+            "ccRecipients":[{"emailAddress":{"address":"cc@example.org"}}],
+            "internetMessageId":"<current@example.org>",
+            "internetMessageHeaders":[{"name":"In-Reply-To","value":"<parent@example.org>"},
+                {"name":"References","value":"<first@example.org>\r\n <parent@example.org>"}]})
 elif "/child/messages?" in url:
     result = {"value":[]}
     if (root / "folder-mode").exists():

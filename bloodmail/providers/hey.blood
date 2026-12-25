@@ -32,6 +32,46 @@ fn hey_field(cursor: std.json.Cursor, key: str) -> str {
     } catch { _ => "" }
 }
 
+fn hey_email(value: str) -> bool {
+    if value.is_empty() || value.len() > 254 || value.starts_with("@") || value.ends_with("@") { return false }
+    let ats = 0u64
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == 64 { ats += 1 }
+        else if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+                  c == 46 || c == 45 || c == 95 || c == 43) { return false }
+    }
+    ats == 1
+}
+
+fn hey_profile_email() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let .Some(raw) = hey_read(["accounts", "list", "--json"]) else { return .None }
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let data = try { root.field("data")? } catch { _ => return .None }
+    if (try { data.kind()? } catch { _ => .Null }) != .Array { return .None }
+    for i in 0..1000 {
+        let row = try { data.index(i)? } catch { _ => return .None }
+        if hey_field(row, "id") == "all" { continue }
+        let email = hey_field(row, "email")
+        if email.is_empty() { continue }
+        return if hey_email(email) { .Some(email) } else { .None }
+    }
+    .None
+}
+
+fn hey_account_matches() -> bool needs { std.sys.Env, std.sys.Process } {
+    let expected = std.sys.Env.var("BLOODMAIL_HEY_ACCOUNT") ?? ""
+    if expected.is_empty() { return true }
+    if !hey_email(expected) { return false }
+    let .Some(actual) = hey_profile_email() else { return false }
+    std.text.ascii_lower_str(actual) == std.text.ascii_lower_str(expected)
+}
+
+fn hey_profile() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(email) = hey_profile_email() else { return failed() }
+    emit(std.text.join(["{\"email\":", std.json.encode(email), "}"], ""))
+}
+
 fn hey_topic(url: str) -> Option<str> {
     let start = try { url.find("/topics/")? } catch { _ => return .None }
     let tail = url[start+8..url.len()].clone()

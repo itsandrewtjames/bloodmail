@@ -1,7 +1,7 @@
 namespace bloodmail_provider
 
 @derive(std.Json)
-struct GraphFolder { id: str, displayName: str, childFolderCount: u64 = 0 }
+struct GraphFolder { id: str, displayName: str, childFolderCount: u64 = 0, parentFolderId:str="" }
 
 @derive(std.Json)
 struct FolderPage { value: Vec<GraphFolder> }
@@ -28,7 +28,8 @@ struct GraphMessage {
     receivedDateTime: str = "", isRead: bool = false, flag: Option<GraphFlag> = .None,
     isDraft: Option<bool> = .None, changeKey: str = "", hasAttachments: Option<bool> = .None, parentFolderId: str = "",
     toRecipients: Option<Vec<GraphSender>> = .None, ccRecipients: Option<Vec<GraphSender>> = .None,
-    bccRecipients: Option<Vec<GraphSender>> = .None, internetMessageHeaders: Option<Vec<GraphHeader>> = .None
+    bccRecipients: Option<Vec<GraphSender>> = .None, replyTo: Option<Vec<GraphSender>> = .None,
+    internetMessageId: str = "", internetMessageHeaders: Option<Vec<GraphHeader>> = .None
 }
 
 @derive(std.Json)
@@ -116,16 +117,25 @@ fn graph_message(row: GraphMessage, folder: str, editable: bool) -> Message {
     if row.flag is .Some(flag) { starred = flag.flagStatus == "flagged" }
     let unsubscribe = ""
     let post = ""
+    let reply_to = graph_address_list(row.replyTo)
+    let message_id = unsubscribe_header_join("", row.internetMessageId)
+    let in_reply_to = ""
+    let references = ""
     if row.internetMessageHeaders is .Some(headers) {
         for header in headers {
             let name = std.text.ascii_lower_str(header.name)
             if name == "list-unsubscribe" { unsubscribe = unsubscribe_header_join(unsubscribe, header.value) }
             if name == "list-unsubscribe-post" { post = unsubscribe_header_join(post, header.value) }
+            if name == "reply-to" && reply_to.is_empty() { reply_to = unsubscribe_header_join("", header.value) }
+            if name == "message-id" && message_id.is_empty() { message_id = unsubscribe_header_join("", header.value) }
+            if name == "in-reply-to" && in_reply_to.is_empty() { in_reply_to = unsubscribe_header_join("", header.value) }
+            if name == "references" && references.is_empty() { references = unsubscribe_header_join("", header.value) }
         }
     }
     Message {
         id: row.id.clone(), thread: row.conversationId.clone(), sender: sender,
         recipient: graph_address_list(row.toRecipients), cc: graph_address_list(row.ccRecipients), bcc: graph_address_list(row.bccRecipients),
+        replyTo: reply_to, messageId: message_id, inReplyTo: in_reply_to, references: references,
         listUnsubscribe: unsubscribe, listUnsubscribePost: post,
         draftId: if (row.isDraft ?? false) && !row.changeKey.is_empty() { draft_stamp(row.id, row.changeKey) } else { "" },
         draftUnsafe: ((row.isDraft ?? false) || folder == "Drafts") && !editable,
@@ -135,7 +145,7 @@ fn graph_message(row: GraphMessage, folder: str, editable: bool) -> Message {
     }
 }
 
-fn graph_folders(base: str, token: str, folders: Vec<GraphFolder>) -> Option<Vec<GraphFolder>> needs { std.sys.Env, std.sys.Process } {
+fn graph_folders(base: str, token: str, folders: Vec<GraphFolder>, parent:str) -> Option<Vec<GraphFolder>> needs { std.sys.Env, std.sys.Process } {
     let result = folders.clone()
     let path = base.clone()
     let url = std.text.join([path.clone(), "?$$top=100"], "")
@@ -144,7 +154,9 @@ fn graph_folders(base: str, token: str, folders: Vec<GraphFolder>) -> Option<Vec
         let page = try { std.json.decode<FolderPage>(raw)? } catch { _ => return .None }
         for folder in page.value {
             for existing in result { if existing.id == folder.id { return .None } }
-            result.push(folder.clone())
+            // The traversal establishes the actual parent, including when a
+            // page omits parentFolderId or exposes an invisible root mailbox.
+            result.push(GraphFolder {parentFolderId:parent.clone(),..folder.clone()})
         }
         let .Some(next) = graph_next(raw, path) else { return .Some(result) }
         if next == "invalid" { return .None }
@@ -155,7 +167,7 @@ fn graph_folders(base: str, token: str, folders: Vec<GraphFolder>) -> Option<Vec
 
 fn graph_all_folders(token: str) -> Option<Vec<GraphFolder>> needs { std.sys.Env, std.sys.Process } {
     let root = "https://graph.microsoft.com/v1.0/me/mailFolders"
-    let .Some(folders) = graph_folders(root, token, []) else { return .None }
+    let .Some(folders) = graph_folders(root, token, [],"") else { return .None }
     for i in 0..2048 {
         if i == folders.len() { return .Some(folders) }
         if i > folders.len() { return .None }
@@ -164,7 +176,7 @@ fn graph_all_folders(token: str) -> Option<Vec<GraphFolder>> needs { std.sys.Env
         if folder.childFolderCount > 0 {
             let path = std.text.join([root.clone(), "/", graph_escape(folder.id)], "")
             let children = std.text.join([path.clone(), "/childFolders"], "")
-            let .Some(updated) = graph_folders(children, token, folders) else { return .None }
+            let .Some(updated) = graph_folders(children, token, folders,folder.id) else { return .None }
             folders = updated
         }
     }
@@ -179,7 +191,7 @@ fn graph_folder_messages(token: str, folder: GraphFolder, roles: GraphRoles) -> 
     let visited = Set.new<str>()
     let size = 0u64
         let base = std.text.join([path.clone(), "/messages"], "")
-        let url = std.text.join([base.clone(), "?$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients,internetMessageHeaders"], "")
+        let url = std.text.join([base.clone(), "?$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients,replyTo,internetMessageId,internetMessageHeaders"], "")
         let completed = false
         for _ in 0..1000 {
             if !visited.insert(url.clone()) { return .None }
@@ -230,7 +242,7 @@ fn graph_boxes() -> Option<str> needs { std.sys.Env, std.sys.Process } {
     for folder in folders {
         let key = graph_folder_name(folder.id, folder.displayName, roles)
         let kind = if key.starts_with("Graph folder ") { "folder" } else { "role" }
-        boxes.push(ProviderBox { id: folder.id.clone(), name: folder.displayName.clone(), folder: key, kind: kind })
+        boxes.push(ProviderBox { id: folder.id.clone(), name: folder.displayName.clone(), folder: key, kind: kind, parentId:folder.parentFolderId.clone() })
     }
     .Some(std.json.encode(ProviderBoxes { mailboxes: boxes }))
 }
@@ -487,21 +499,21 @@ fn graph_search(query: str) -> Option<Messages> needs { std.sys.Env, std.sys.Pro
     let .Some(token) = graph_token() else { return .None }
     let .Some(roles) = graph_roles(token) else { return .None }
     let root = "https://graph.microsoft.com/v1.0/me/mailFolders"
-    let .Some(folders) = graph_folders(root, token, []) else { return .None }
+    let .Some(folders) = graph_folders(root, token, [],"") else { return .None }
     for i in 0..2048 {
         if i == folders.len() { break }
         if i > folders.len() { return .None }
         let folder = folders[i]
         if folder.childFolderCount > 0 {
             let path = std.text.join([root.clone(), "/", graph_escape(folder.id), "/childFolders"], "")
-            let .Some(next) = graph_folders(path, token, folders) else { return .None }
+            let .Some(next) = graph_folders(path, token, folders,folder.id) else { return .None }
             folders = next
         }
     }
     if folders.len() >= 2048 { return .None }
     let base = "https://graph.microsoft.com/v1.0/me/messages"
     let url = std.text.join([base.clone(), "?$$search=", graph_escape(phrase),
-        "&$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients,parentFolderId,internetMessageHeaders"], "")
+        "&$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients,replyTo,internetMessageId,parentFolderId,internetMessageHeaders"], "")
     let messages = Vec.new<Message>()
     let size = 0u64
     let seen = Set.new<str>()

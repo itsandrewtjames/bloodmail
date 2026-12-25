@@ -196,6 +196,14 @@ def fake_curl():
                           {"mimeType": "application/octet-stream", "filename": "file.bin", "body": {"attachmentId": "att1", "size": 4}}]
             }
         }
+        if os.environ.get("MOCK_REPLY_METADATA") and not matching:
+            result["payload"]["headers"].extend([
+                {"name":"To", "value":"me@example.com,\r\n other@example.com"},
+                {"name":"Cc", "value":"team@example.com"},
+                {"name":"Reply-To", "value":"backup@example.com"},
+                {"name":"In-Reply-To", "value":"<parent@example.com>"},
+                {"name":"List-Unsubscribe", "value":"<https://example.com/one>"},
+                {"name":"List-Unsubscribe", "value":"<mailto:leave@example.com>"}])
         if mid == "m2" and not matching:
             result["payload"]["headers"].extend([
                 {"name": "List-Unsubscribe", "value": "<mailto:list@example.com>,\r\n <https://example.com/unsubscribe>"},
@@ -332,6 +340,15 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(second["listUnsubscribePost"], "List-Unsubscribe=One-Click")
         synced = json.loads(self.cli("sync").stdout)["messages"]
         self.assertEqual(synced[1]["listUnsubscribe"], second["listUnsubscribe"])
+
+    def test_reply_and_repeated_list_headers_are_preserved(self):
+        self.connect()
+        self.env["MOCK_REPLY_METADATA"] = "1"
+        message = json.loads(self.cli("get", "m1").stdout)
+        self.assertEqual([message[k] for k in ("recipient", "cc", "replyTo", "messageId", "inReplyTo", "references")],
+                         ["me@example.com, other@example.com", "team@example.com", "reply@example.com, backup@example.com",
+                          "<message@example.com>", "<parent@example.com>", "<previous@example.com>"])
+        self.assertEqual(message["listUnsubscribe"], "<https://example.com/one>, <mailto:leave@example.com>")
 
     def test_google_contacts_require_consent_and_stay_bound_to_account(self):
         self.connect()

@@ -57,6 +57,7 @@ fn calendar_grid_option(mut s: State, option: str) -> bool needs { std.sys.Proce
         return true
     }
     if option.starts_with("slot|") {
+        if s.panel!="Month" {return true}
         let parts=option.split("|")
         if parts.len()!=3 {return true}
         let day=try {std.time.parse_date(parts[1])?} catch { _ => return true }
@@ -139,10 +140,7 @@ fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active:
     let date_style=v.style(ui.Style {bg:.Some(s.theme.surface),color:.Some(s.theme.text),hover_bg:.Some(s.theme.border),radius:5.0,pad:ui.Insets.xy(2.0,5.0),font:ui.Font {size_pt:11.0},text_align:.Some(.Center),clip_children:true})
     let selected_date=v.style(ui.Style {bg:.Some(s.theme.accent),color:.Some(s.theme.bg),hover_bg:.Some(s.theme.accent),radius:5.0,pad:ui.Insets.xy(2.0,5.0),font:ui.Font {size_pt:11.0},text_align:.Some(.Center),clip_children:true})
     let blocks=calendar_blocks(s.month.rows,first,days)
-    let base=360i64
-    for block in blocks {
-        if block.start/60*60<base {base=block.start/60*60}
-    }
+    let base=0i64
     calendar_modes(s,mut v,button,active)
     v.row("period",ui.Box {w:.Fill,gap:5.0,align:.Center}) {mut v =>
         let label=if week {
@@ -211,6 +209,10 @@ fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active:
                             let today=std.time.days_from_civil(day)==std.time.days_from_civil(s.month.now)
                             let style=if today && s.month.minute/60==hour.to_i64() {current} else {grid}
                             v.button_box("slot-${column}","",.Fill,.Fill,style,.CalendarOption("slot|${std.time.format_date(day)}|${time}"))
+                            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                                let (first,minute,over)=calendar_slot_pointer(ev,hour.to_i64(),column,days,scale)
+                                .Some(.CalendarSlotDrag(CalendarSlotInput {day:std.time.format_date(day),first,minute,over,event:ev}))
+                            })
                         }
                     }
                 }
@@ -232,8 +234,9 @@ fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active:
                                     v.button_box("event-${block.index}","${e.time} ${e.title}",.Fill,.Fixed {pt:height},if s.month.cursor==.Some(block.index) {active} else {event},.Event(block.index))
                                     if calendar_drag_allowed(e) {
                                         v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                                            let edge=calendar_resize_edge(ev)
                                             let (offset,minutes,over)=calendar_grid_target(ev,column,lane,lanes,days,block.start,base,scale,false)
-                                            .Some(.CalendarDrag(CalendarDragInput {index:block.index,dayOffset:offset,minuteOffset:minutes,over,event:ev}))
+                                            .Some(.CalendarDrag(CalendarDragInput {index:block.index,dayOffset:offset,minuteOffset:minutes,over,event:ev,edge}))
                                         })
                                     }
                                     bottom=top+height

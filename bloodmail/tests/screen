@@ -78,13 +78,14 @@ case "$*" in
   'gmail --account reader@example.test send-as'|'jmap send-as') echo '[{"email":"writer@example.test","displayName":"Studio","replyToAddress":"replies@example.test"}]' ;;
   'gmail --account reader@example.test archive b'|'gmail --account reader@example.test unarchive b') echo "$*" >> "$HOME/actions" ;;
   'gmail --account reader@example.test archive c') exit 6 ;;
-  'graph mailboxes'|'jmap mailboxes') echo '{"mailboxes":[{"id":"plan=7","kind":"custom","name":"Planning","folder":"Graph folder plan=7"}]}' ;;
+  'graph mailboxes'|'jmap mailboxes') echo '{"mailboxes":[{"id":"plan=7","kind":"folder","name":"Planning","folder":"Graph folder plan=7"}]}' ;;
   'graph sync-box plan=7') echo '{"messages":[{"id":"aa","sender":"Maya","subject":"Checkpoint","body":"Read comments","folder":"Graph folder plan=7","date":"2026-12-24"}]}' ;;
   'hey mailboxes') echo '{"mailboxes":[{"id":"label:12","kind":"label","name":"Travel","folder":"HEY label 12"}]}' ;;
   'hey sync-box feedbox') echo '{"messages":[{"id":"78:90","sender":"Maya","subject":"Preview","body":"Hello","folder":"Feed","date":"2026-12-24"}]}' ;;
   'imap create-folder  Work plans') [[ $# == 4 && -z $3 ]] || exit 2; touch "$HOME/created-folder"; echo '{"ok":true,"id":"Work plans"}' ;;
-  'imap mailboxes') echo '{"mailboxes":[{"id":"INBOX","kind":"inbox","name":"Inbox","folder":"Inbox"},{"id":"Projects/Plans","kind":"custom","name":"Plans","folder":"IMAP folder Projects/Plans"}]}' ;;
+  'imap mailboxes') echo '{"mailboxes":[{"id":"INBOX","kind":"inbox","name":"Inbox","folder":"Inbox"},{"id":"Projects/Plans","kind":"folder","name":"Plans","folder":"IMAP folder Projects/Plans"}]}' ;;
   'imap move a1 Projects/Plans') touch "$HOME/moved"; echo '{"ok":true,"id":"33.44:Projects/Plans"}' ;;
+  'imap:1111111111111111 sync') echo '{"messages":[{"id":"a1","sender":"First","subject":"Only mailbox one","body":"First","folder":"Inbox","date":"2026-12-24"}]}' ;;
   'imap:2222222222222222 sync') echo '{"messages":[{"id":"a1","sender":"Second","subject":"Only mailbox two","body":"Second","folder":"Inbox","date":"2026-12-24"}]}' ;;
   'imap sync') jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
   'imap send') jq -e '.recipient=="mail@example.test" and .subject=="News" and .body=="Hello"' >> "$HOME/submitted" ;;
@@ -141,6 +142,15 @@ kill -0 "$pid"
 export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
+        actions) wtype -s 180 -M shift -k F10 -m shift -s 300 ;;
+        empty-review) wtype -s 180 -k c -s 300 -d 65 "mail@example.test" -k Tab -s 160 "Empty" -k Tab -s 150 -M ctrl -k Return -m ctrl -s 350 -M ctrl -k s -m ctrl -s 450 ;;
+        all-refresh)
+            [[ $DATA == profiles ]]
+            wtype -s 180 -M alt -k 0 -m alt -s 200 -k F5
+            for i in {1..60}; do
+                if jq -e '[.messages[].subject]|sort==["Only mailbox one","Only mailbox two"]' "$tmp/mail.json" >/dev/null; then break; fi
+                sleep .2
+            done ;;
         second-profile) wtype -s 200 -M alt -k 2 -m alt -s 400 ;;
         preferences) wtype -s 200 -M ctrl -M shift -k comma -m shift -m ctrl -s 300 ;;
         light) wtype -s 150 -k 3 -s 300; jq -e ' .appearance=="Light"' "$tmp/mail.json.settings" ;;
@@ -187,7 +197,7 @@ for k in "${@:2}"; do
             wtype -s 180 -M ctrl -k Return -m ctrl -s 2400
             test -e "$HOME/moved" ;;
         folders) wtype -s 200 -M shift -k F5 -m shift -s 2300 ;;
-        planning) wtype -s 200 -M ctrl -k 6 -m ctrl -s 400 ;;
+        planning) wtype -s 200 -M ctrl -k 7 -m ctrl -s 400 ;;
         feed) wtype -s 200 -M ctrl -k 5 -m ctrl -s 400 ;;
         new-label)
             wtype -s 200 -k v -s 1500 -k n -s 250 -d 60 "Work plans" -k Return -s 1400

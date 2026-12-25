@@ -83,22 +83,3 @@ fn mailbox_address(raw: str) -> str {
     if parts.len()==2 && parts[1].contains(">") { return parts[1].split(">")[0].trim().clone() }
     raw.trim().clone()
 }
-
-fn reply_copies(m: Letter, dest: str) -> str {
-    let copies=Vec.new<str>()
-    let seen=Set.new<str>()
-    let _=seen.insert(lower(dest))
-    let _=seen.insert(lower(m.account.replace("gmail:","")))
-    for list in [m.recipient.clone(),m.cc.clone()] {
-        for entry in list.split(",") {
-            let address=mailbox_address(entry)
-            if address.contains("@") && seen.insert(lower(address)) { copies.push(move address) }
-        }
-    }
-    std.text.join(copies,", ")
-}
-
-test "reply all excludes Gmail identity and repeated recipients" {
-    let m=Letter {id:"id",sender:"a@a.test",subject:"s",body:"",account:"gmail:me@a.test", recipient:"Me <me@a.test>, B <b@a.test>",cc:"b@a.test, A@a.test"}
-    assert reply_copies(m,m.sender)=="b@a.test"
-}

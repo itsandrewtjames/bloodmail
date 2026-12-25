@@ -63,14 +63,14 @@ fn check_device_code(mut s: State) needs {std.sys.Fs} {
 
 fn finish_login(mut s: State, ok: bool) needs {std.sys.Fs,std.sys.Process,std.sys.Env} {
     s.device_code=""
-    if !ok && s.job_account=="hey" {s.notice="Check that the HEY CLI is installed and finish browser sign-in.";return}
+    if !ok && s.job_account=="hey" {s.notice="Check the HEY CLI and sign in with the account linked to this mailbox.";return}
     if !ok {s.notice="Sign-in unconfirmed. Check your client settings and keyring.";return}
     if s.job_account=="gmail" {
         let .Some(known)=known_mailboxes() else {s.notice="Signed in. Reopen to refresh the accounts list.";return}
         for name in known.accounts {let _=s.cleanup.remove(name);let _=s.offline.remove(name);if !s.accounts.contains(name) {s.accounts.push(name.clone())}}
         s.client_path.set("")
     } else if !s.accounts.contains(s.job_account) {s.accounts.push(s.job_account.clone())}
-    if microsoft_profile(s.job_account) && saved_profile(s.job_account) is .Some(saved) {remember_profile(mut s,s.job_account,saved)}
+    if (microsoft_profile(s.job_account) || s.job_account=="hey") && saved_profile(s.job_account) is .Some(saved) {remember_profile(mut s,s.job_account,saved)}
     let _=s.offline.remove(s.job_account)
     if s.panel.starts_with("Connect ") {s.panel="Accounts"}
     s.notice="Signed in. Choose the mailbox to refresh."

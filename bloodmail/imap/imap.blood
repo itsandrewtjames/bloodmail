@@ -142,6 +142,9 @@ fn sync_box_command(folder: str) -> u8 needs { Transport, std.sys.Env, std.sys.S
     sync_folder(handle, "ALL", folder, key)
 }
 
+@derive(std.Json)
+struct FolderSnapshot { messages:Vec<Mail>, completeFolder:str }
+
 fn sync_folder(handle: i64, criteria: str, folder: str, key: str) -> u8 needs { Transport, std.sys.Stdio } {
     let .Some(mailbox) = quoted_imap(folder) else { return failure("Invalid IMAP folder.") }
     let .Some(selection) = imap_request(handle, "EXAMINE ${mailbox}") else { return failure("IMAP folder selection failed.") }
@@ -154,6 +157,8 @@ fn sync_folder(handle: i64, criteria: str, folder: str, key: str) -> u8 needs { 
         message.folder = key.clone()
         messages.push(message)
     }
-    output("${std.json.encode(MailList { messages })}\n")
+    if criteria=="ALL" {
+        output("${std.json.encode(FolderSnapshot {messages,completeFolder:key.clone()})}\n")
+    } else {output("${std.json.encode(MailList {messages})}\n")}
     0
 }

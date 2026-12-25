@@ -44,6 +44,7 @@ cat > "$tmp/imap/bloodmail-imap" <<'MOCK'
 #!/bin/bash
 set -eu
 [[ $TEST_PROFILE == "$EXPECTED" && $1 == sync ]]
+if [[ ${EMPTY_FOLDER:-} == 1 ]]; then echo '{"messages":[],"completeFolder":"Inbox"}'; exit 0; fi
 echo '{"messages":[{"id":"shared","subject":"Test","body":"Local","sender":"Ada","date":""}]}'
 MOCK
 chmod +x "$tmp"/{account-helper,providers/bloodmail-provider,imap/bloodmail-imap}
@@ -65,6 +66,11 @@ key=graph:1111111111111111
 echo '{"client":"different","account":"reader@example.test"}' >"$dir/job-44.request"
 if "$tmp/worker" 44 login "$key"; then exit 1; fi
 [[ $(jq -r .client "$dir/$key.profile") == fake ]]
+jq -n '{messages:[{account:"imap",id:"old",folder:"Inbox"},{account:"imap",id:"keep",folder:"Sent"},
+ {account:"imap",id:"queued",folder:"Inbox",sendToken:"42"},{account:"imap",id:"edited",folder:"Inbox",localEdits:true},
+ {account:"graph",id:"old",folder:"Inbox"}]}' >"$dir/mail.json"
+EXPECTED=imap EMPTY_FOLDER=1 "$tmp/run-linux" sync imap
+jq -e '[.messages[].id]==["keep","queued","edited","old"]' "$dir/mail.json"
 mkdir -p "$tmp/contacts"
 printf '%s\n' '#!/bin/bash' '[[ "$*" == "remove imap:1111111111111111" ]]' >"$tmp/account-helper"
 printf '%s\n' '#!/bin/bash' '[[ "$*" == "forget imap:1111111111111111" ]] && touch "$HOME/forgot"' >"$tmp/contacts/carddav"
@@ -94,3 +100,37 @@ jq '.messages[0] |= (.readUntil=1 | .starUntil=1)' "$dir/mail.json" >"$dir/expir
 mv "$dir/expired" "$dir/mail.json"
 "$tmp/run-linux" sync hey
 jq -e '.messages[0] | .unread and .starred==false and .starUntil==null and .readUntil==null' "$dir/mail.json"
+# A different shared CLI session must never overwrite a connected mailbox.
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/hey" <<'MOCK'
+#!/bin/bash
+case "$*" in
+    'auth status --json') echo '{"data":{"authenticated":true}}' ;;
+    'auth logout') touch "$HOME/logged-out" ;;
+    *) exit 3 ;;
+esac
+MOCK
+cat >"$tmp/providers/bloodmail-provider" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $1 == hey ]]
+if [[ $2 == profile ]]; then jq -n --arg email "$ACTIVE" '{email:$email}'; exit; fi
+[[ $2 == sync && $BLOODMAIL_HEY_ACCOUNT == "$ACTIVE" ]]
+echo '{"messages":[]}'
+MOCK
+chmod +x "$tmp/bin/hey" "$tmp/providers/bloodmail-provider"
+export PATH="$tmp/bin:$PATH" ACTIVE=reader@example.test
+"$tmp/worker" 700 login hey
+jq -e '.account=="reader@example.test" and (.disabled|not)' "$dir/hey.profile"
+"$tmp/run-linux" hey sync >/dev/null
+export ACTIVE=other@example.test
+if "$tmp/worker" 701 login hey || "$tmp/worker" 702 logout hey || "$tmp/run-linux" hey sync; then exit 1; fi
+[[ ! -e $HOME/logged-out ]]
+jq -e '.account=="reader@example.test" and (.disabled|not)' "$dir/hey.profile"
+export ACTIVE=reader@example.test
+"$tmp/worker" 703 logout hey
+[[ -f $HOME/logged-out ]]
+if "$tmp/run-linux" hey sync; then exit 1; fi
+"$tmp/worker" 704 login hey
+"$tmp/run-linux" hey sync >/dev/null
+echo "HEY profile binding and shared CLI sign-out checks passed."

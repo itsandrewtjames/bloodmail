@@ -1,5 +1,16 @@
 namespace bloodmail_imap
 
+test "Reply metadata retains recipients, Reply-To and RFC threading headers" {
+    let raw = "From: sender@example.test\r\nTo: me@example.test,\r\n other@example.test\r\nCc: team@example.test\r\nReply-To: reply@example.test,\r\n backup@example.test\r\nMessage-ID: <current@example.test>\r\nIn-Reply-To: <parent@example.test>\r\nReferences: <first@example.test>\r\n <parent@example.test>\r\n\r\nHello"
+    let mail = parse_mail(raw, "id", "Inbox", false, false)
+    assert mail.recipient == "me@example.test, other@example.test"
+    assert mail.cc == "team@example.test"
+    assert mail.replyTo == "reply@example.test, backup@example.test"
+    assert mail.messageId == "<current@example.test>"
+    assert mail.inReplyTo == "<parent@example.test>"
+    assert mail.references == "<first@example.test> <parent@example.test>"
+}
+
 test "Unsubscribe headers unfold and retain repeated destinations" {
     let mail = parse_mail("From: a@example.test\r\nList-Unsubscribe: <https://news.example.org/one>,\r\n <mailto:leave@example.org>\r\nList-Unsubscribe: <https://news.example.org/two>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nHello", "id", "Inbox", false, false)
     assert mail.listUnsubscribe == "<https://news.example.org/one>, <mailto:leave@example.org>, <https://news.example.org/two>"

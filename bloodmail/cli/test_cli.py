@@ -492,8 +492,41 @@ Path(str(job) + ".ready").write_text(json.dumps(receipt))
         self.cli("list", "--to", "to@example.org", "--json", ok=False)
         self.messages = [dict(self.messages[0], account="hey")]
         self.write_cache()
-        result = self.cli("send", "--to", "to@example.org", "--json", data="body", ok=False)
-        self.assertEqual(json.loads(result.stdout)["error"]["code"], "mail_send_provider_unsupported")
+        self.fake_worker()
+        before = self.cache.read_bytes()
+        preview = self.data("send", "--to", "to@example.org", data="private body")
+        self.assertTrue(preview["dryRun"])
+        self.assertEqual(preview["warning"], "hey-headers-in-process-arguments")
+        self.assertEqual(self.cache.read_bytes(), before)
+        self.assertFalse((self.root / "worker-log").exists())
+        sent = self.data("send", "--to", "to@example.org", "--execute", data="private body")
+        self.assertTrue(sent["executed"])
+        log = json.loads((self.root / "worker-log").read_text())
+        self.assertEqual(log["account"], "hey")
+        self.assertEqual(log["request"]["body"], "private body")
+        self.assertNotIn("private body", " ".join(log["argv"]))
+
+    def test_omamail_envelopes_and_execute_preserve_native_mode(self):
+        self.fake_worker()
+        account = ("--account", "me@example.org")
+        native = self.data("list", *account)
+        compat = self.data("--omamail", "list", *account)
+        self.assertEqual(compat, {"ok": True, "result": native})
+        self.assertEqual(self.data("--omamail", "list", *account, "--query", "budget")["result"]["estimate"], 1)
+        self.assertEqual(self.data("--omamail", "read", "m1", *account)["result"]["message"]["id"], "m1")
+        preview = self.data("--omamail", "mark", "read", "m1", *account)
+        self.assertEqual(preview["result"], {"dryRun": True, "executed": False, "operation": "read",
+                                            "accountId": "gmail:me@example.org", "requestedIds": ["m1"],
+                                            "targetIds": ["m1"]})
+        self.assertFalse((self.root / "worker-log").exists())
+        done = self.data("--omamail", "mark", "read", "m1", *account, "--execute")
+        self.assertEqual(done["result"]["succeededIds"], ["m1"])
+        self.assertFalse(done["result"]["dryRun"])
+        self.extra_env["FAKE_MODE"] = "refused"
+        failed = json.loads(self.cli("--omamail", "trash", "m2", *account, "--execute", "--json", ok=False).stdout)
+        self.assertFalse(failed["ok"])
+        self.assertEqual(failed["error"]["code"], "mail_action_failed")
+        self.assertEqual(failed["result"]["failedIds"], ["m2"])
 
     def test_send_size_limits_and_invalid_named_accounts(self):
         self.fake_worker()

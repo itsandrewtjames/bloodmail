@@ -1,0 +1,236 @@
+namespace bloodmail
+
+struct MailboxRailRow {
+    key: str
+    folder: str
+    name: str
+    depth: u64
+    hasChildren: bool
+    expanded: bool
+    selectable: bool
+}
+
+struct MailboxNode {
+    key: str
+    folder: str
+    name: str
+    parent: str = ""
+}
+
+fn mailbox_node_key(account: str, folder: str) -> str {
+    "Mailbox branch ${account.len()}:${account} folder ${folder}"
+}
+
+fn mailbox_path_key(delimiter: str, path: str) -> str {
+    "${delimiter.len()}:${delimiter}${path}"
+}
+
+fn mailbox_parent_key(account: str, delimiter: str, path: str) -> str {
+    "Mailbox branch ${account.len()}:${account} path ${mailbox_path_key(delimiter,path)}"
+}
+
+fn mailbox_rail_boxes(s: State) -> Vec<ProviderMailbox> {
+    let account=search_source(s)
+    let boxes=Vec.new<ProviderMailbox>()
+    if account=="hey" || account.starts_with("gmail:") {return boxes}
+    for index in s.mail.indexes {
+        if index.account!=account {continue}
+        for box in index.boxes {if box.kind=="folder" {boxes.push(box.clone())}}
+    }
+    boxes
+}
+
+fn mailbox_rail_roots(s: State) -> Vec<str> {
+    let custom=Set.new<str>()
+    for box in mailbox_rail_boxes(s) {let _=custom.insert(box.folder.clone())}
+    let roots=Vec.new<str>()
+    for folder in mailbox_folders(s) {
+        if !custom.contains(folder) && !folder.starts_with("Gmail label ") {roots.push(folder.clone())}
+    }
+    roots
+}
+
+fn mailbox_valid_parent(nodes: Vec<MailboxNode>, positions: std.Map<str,u64>, start: str) -> bool {
+    let seen=Set.new<str>()
+    let key=start.clone()
+    for _ in 0..33 {
+        if key.is_empty() {return true}
+        if !seen.insert(key.clone()) {return false}
+        let .Some(i)=positions.lookup(key) else {return false}
+        key=nodes[i].parent.clone()
+    }
+    false
+}
+
+fn mailbox_nodes(s: State) -> Vec<MailboxNode> {
+    let account=search_source(s)
+    let boxes=mailbox_rail_boxes(s)
+    let nodes=Vec.new<MailboxNode>()
+    let positions=std.Map.new<str,u64>()
+    let by_id=std.Map.new<str,str>()
+    let paths=std.Map.new<str,str>()
+    let ambiguous=Set.new<str>()
+    let imap=is_imap(account) || is_outlook(account)
+    for box in boxes {
+        let key=mailbox_node_key(account,box.folder)
+        positions.insert(key.clone(),nodes.len())
+        by_id.insert(box.id.clone(),key.clone())
+        nodes.push(MailboxNode {key:key.clone(),folder:box.folder.clone(),name:box.name.clone()})
+        if imap {
+            let delimiter=box.delimiter ?? "/"
+            let path=mailbox_path_key(delimiter,box.name)
+            if paths.lookup(path).is_some() {let _=ambiguous.insert(path)}
+            else {paths.insert(path,key)}
+        }
+    }
+    for box in boxes {
+        let key=mailbox_node_key(account,box.folder)
+        let .Some(at)=positions.lookup(key) else {continue}
+        if !imap {
+            if !box.parentId.is_empty() {
+                if by_id.lookup(box.parentId) is .Some(parent) {nodes[at].parent=parent}
+            }
+            continue
+        }
+        let delimiter=box.delimiter ?? "/"
+        if delimiter.is_empty() {continue}
+        let parts=box.name.split(delimiter)
+        if parts.len()<2 {continue}
+        let path=""
+        let valid=true
+        for part in parts {
+            if part.is_empty() {valid=false;break}
+            path=if path.is_empty() {part.clone()} else {"${path}${delimiter}${part}"}
+            if ambiguous.contains(mailbox_path_key(delimiter,path)) {valid=false;break}
+        }
+        if !valid || parts.len()>33 {continue}
+        let path=""
+        let parent=""
+        for i in 0..parts.len()-1 {
+            let part=parts[i]
+            path=if path.is_empty() {part.clone()} else {"${path}${delimiter}${part}"}
+            let path_key=mailbox_path_key(delimiter,path)
+            let next=if paths.lookup(path_key) is .Some(found) {found} else {
+                let virtual=mailbox_parent_key(account,delimiter,path)
+                positions.insert(virtual.clone(),nodes.len())
+                nodes.push(MailboxNode {key:virtual.clone(),folder:"",name:part.clone()})
+                paths.insert(path_key,virtual.clone())
+                virtual
+            }
+            if positions.lookup(next) is .Some(index) {
+                nodes[index].parent=parent.clone()
+                nodes[index].name=part.clone()
+            }
+            parent=next
+        }
+        nodes[at].parent=parent
+        nodes[at].name=parts[parts.len()-1].clone()
+    }
+    for i in 0..nodes.len() {
+        if !mailbox_valid_parent(nodes,positions,nodes[i].key) {nodes[i].parent=""}
+    }
+    nodes.sort_by(|a,b| {
+        let by_name=std.text.cmp(lower(a.name),lower(b.name))
+        if by_name!=.Equal {by_name} else {std.text.cmp(a.key,b.key)}
+    })
+    nodes
+}
+
+fn mailbox_walk(nodes: Vec<MailboxNode>, parent: str, depth: u64, folded: Vec<str>, mut rows: Vec<MailboxRailRow>) {
+    if depth>33 {return}
+    for node in nodes {
+        if node.parent!=parent {continue}
+        let children=false
+        for other in nodes {if other.parent==node.key {children=true;break}}
+        let expanded= !children || !folded.contains(node.key)
+        rows.push(MailboxRailRow {key:node.key.clone(),folder:node.folder.clone(),name:node.name.clone(),depth,
+            hasChildren:children,expanded,selectable: !node.folder.is_empty()})
+        if children && expanded {mailbox_walk(nodes,node.key,depth+1,folded,mut rows)}
+    }
+}
+
+fn mailbox_rail_tree(s: State) -> Vec<MailboxRailRow> {
+    let rows=Vec.new<MailboxRailRow>()
+    mailbox_walk(mailbox_nodes(s),"",0,s.folded,mut rows)
+    rows
+}
+
+fn mailbox_slots(s: State) -> Vec<str> {
+    let slots=mailbox_rail_roots(s)
+    for row in mailbox_rail_tree(s) {if row.selectable {slots.push(row.folder.clone())}}
+    for label in gmail_tree(s) {slots.push(label.folder.clone())}
+    slots
+}
+
+test "IMAP folder tree respects delimiters, missing parents and account folds" {
+    let entries=[
+        ProviderMailbox {id:"in",name:"INBOX",folder:"Inbox",kind:"role",delimiter:.Some(".")},
+        ProviderMailbox {id:"p",name:"Projects",folder:"IMAP folder Projects",kind:"folder",delimiter:.Some(".")},
+        ProviderMailbox {id:"c",name:"Projects.Team",folder:"IMAP folder Projects.Team",kind:"folder",delimiter:.Some(".")},
+        ProviderMailbox {id:"g",name:"Projects.Team.Done",folder:"IMAP folder Projects.Team.Done",kind:"folder",delimiter:.Some(".")},
+        ProviderMailbox {id:"x",name:"ProjectsX",folder:"IMAP folder ProjectsX",kind:"folder",delimiter:.Some(".")},
+        ProviderMailbox {id:"m",name:"Missing.Sub",folder:"IMAP folder Missing.Sub",kind:"folder",delimiter:.Some(".")},
+        ProviderMailbox {id:"f",name:"Flat.With.Dot",folder:"IMAP folder Flat.With.Dot",kind:"folder",delimiter:.Some("")}
+    ]
+    let boxes=Vec.new<ProviderMailbox>()
+    for box in entries {boxes.push(box.clone())}
+    let s=State {theme:dark_palette(),path:"",account:"imap",mail:Mailbox {indexes:[FolderIndex {account:"imap",boxes}]}}
+    let rows=mailbox_rail_tree(s)
+    let parent=""
+    let virtual=0u64
+    let child=0u64
+    let grandchild=0u64
+    for row in rows {
+        if row.folder=="IMAP folder Projects" {parent=row.key.clone();assert row.hasChildren && row.depth==0}
+        if row.name=="Missing" {virtual+=1;assert !row.selectable && row.hasChildren}
+        if row.folder=="IMAP folder Projects.Team" {child+=1;assert row.depth==1}
+        if row.folder=="IMAP folder Projects.Team.Done" {grandchild+=1;assert row.depth==2}
+        if row.name=="Flat.With.Dot" {assert row.depth==0}
+    }
+    assert virtual==1 && child==1 && grandchild==1 && !parent.is_empty()
+    toggle_branch(mut s,parent)
+    assert !mailbox_slots(s).contains("IMAP folder Projects.Team")
+    assert mailbox_slots(s).contains("IMAP folder ProjectsX")
+    assert mailbox_folders(s).contains("IMAP folder Projects.Team")
+    assert mailbox_node_key("imap:0123456789abcdef","IMAP folder Projects")!=parent
+    toggle_branch(mut s,parent)
+    assert mailbox_slots(s).contains("IMAP folder Projects.Team.Done")
+}
+
+test "provider folder parents use IDs and malformed cycles remain browsable" {
+    let entries=[
+        ProviderMailbox {id:"root",name:"Work",folder:"Graph folder root",kind:"folder"},
+        ProviderMailbox {id:"child",name:"Same",folder:"Graph folder child",kind:"folder",parentId:"root"},
+        ProviderMailbox {id:"other",name:"Same",folder:"Graph folder other",kind:"folder",parentId:"missing"},
+        ProviderMailbox {id:"literal",name:"A/B",folder:"Graph folder literal",kind:"folder"},
+        ProviderMailbox {id:"a",name:"Cycle A",folder:"Graph folder a",kind:"folder",parentId:"b"},
+        ProviderMailbox {id:"b",name:"Cycle B",folder:"Graph folder b",kind:"folder",parentId:"a"}
+    ]
+    let boxes=Vec.new<ProviderMailbox>()
+    for box in entries {boxes.push(box.clone())}
+    let s=State {theme:dark_palette(),path:"",account:"graph",mail:Mailbox {indexes:[FolderIndex {account:"graph",boxes}]}}
+    let rows=mailbox_rail_tree(s)
+    assert rows.len()==6
+    for row in rows {
+        if row.folder=="Graph folder child" {assert row.depth==1}
+        if row.folder=="Graph folder other" || row.folder=="Graph folder literal" {assert row.depth==0}
+    }
+}
+
+test "Gmail and HEY retain their existing rail and visible shortcuts" {
+    let account="gmail:one@example.test"
+    let entries=[
+        ProviderMailbox {id:"1",name:"Work",folder:gmail_box(account,"1"),kind:"label"},
+        ProviderMailbox {id:"2",name:"Work/Child",folder:gmail_box(account,"2"),kind:"label"}
+    ]
+    let boxes=Vec.new<ProviderMailbox>()
+    for box in entries {boxes.push(box.clone())}
+    let s=State {theme:dark_palette(),path:"",account:account.clone(),mail:Mailbox {indexes:[FolderIndex {account:account.clone(),boxes}]}}
+    assert mailbox_rail_tree(s).is_empty()
+    assert mailbox_slots(s).contains(gmail_box(account,"2"))
+    toggle_branch(mut s,gmail_box(account,"1"))
+    assert !mailbox_slots(s).contains(gmail_box(account,"2"))
+    s.account="hey"
+    s.mail.heyLabels=[ProviderMailbox {id:"label:12",name:"Work",folder:"HEY label 12",kind:"label"}]
+    assert mailbox_rail_tree(s).is_empty() && mailbox_slots(s).contains("HEY label 12")
+}

@@ -4,7 +4,8 @@ namespace bloodmail_provider
 struct Message {
     id: str, sender: str, subject: str, body: str, date: str,
     unread: bool, starred: bool, folder: str, thread: str, html: str = "",
-    recipient: str = "", cc: str = "", bcc: str = "", listUnsubscribe: str = "", listUnsubscribePost: str = "",
+    recipient: str = "", cc: str = "", bcc: str = "", replyTo: str = "", messageId: str = "",
+    inReplyTo: str = "", references: str = "", listUnsubscribe: str = "", listUnsubscribePost: str = "",
     hasAttachments: bool = false, draftId: str = "", draftUnsafe: bool = false
 }
 
@@ -17,8 +18,9 @@ fn encode_messages(messages: Messages) -> str {
         let row = std.json.encode(message)
         if message.html.is_empty() { row = row.replace(",\"html\":\"\",", ",") }
         if !message.hasAttachments { row = row.replace(",\"hasAttachments\":false,", ",") }
-        for field in ["recipient", "cc", "bcc", "listUnsubscribe", "listUnsubscribePost", "draftId"] {
+        for field in ["recipient", "cc", "bcc", "replyTo", "messageId", "inReplyTo", "references", "listUnsubscribe", "listUnsubscribePost", "draftId"] {
             row = row.replace(std.text.join([",", std.json.encode(field), ":\"\""], ""), "")
+            row = row.replace(std.text.join([std.json.encode(field), ":\"\","], ""), "")
         }
         if !message.draftUnsafe { row = row.replace(",\"draftUnsafe\":false}", "}") }
         rows.push(row)
@@ -31,6 +33,11 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "unsubscribe" { return unsubscribe_post() }
         if args.len() == 2 && args[0] == "public-image" { return public_image(args[1]) }
+        if args.len() == 2 && args[0] == "hey" && args[1] == "profile" { return hey_profile() }
+        if args.len() >= 2 && args[0] == "hey" && !hey_account_matches() {
+            std.sys.Stdio.eprintln("The active HEY account does not match this mailbox. Sign in to the configured account.")
+            return 4
+        }
         if args.len()==2 && args[0]=="jmap" && args[1]=="send-as" {return jmap_send_as()}
         if args.len()>=2 && args[0]=="outlook" {return outlook_cli(args)}
         if args.len() == 3 && (args[0] == "graph" || args[0] == "jmap" || args[0] == "hey") && args[1] == "search" {

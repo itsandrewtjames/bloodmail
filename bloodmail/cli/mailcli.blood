@@ -34,6 +34,17 @@ struct ActionResult {
 }
 
 @derive(std.Json)
+struct ActionPreview {
+    dryRun:bool, executed:bool, operation:str, accountId:str, requestedIds:Vec<str>, targetIds:Vec<str>
+}
+
+@derive(std.Json)
+struct ActionDone {
+    dryRun:bool, executed:bool, operation:str, accountId:str, requestedIds:Vec<str>, targetIds:Vec<str>,
+    succeededIds:Vec<str>, failedIds:Vec<str>
+}
+
+@derive(std.Json)
 struct Outgoing {
     fromAddress:str="", recipient:str="", subject:str="", body:str="", cc:str="", bcc:str="",
     attachments:Vec<str> = []
@@ -109,7 +120,7 @@ struct Options {
     command:str="", positional:Vec<str> = [], account:str="", mailbox:str="inbox", query:str="",
     limit:u64=25, token:str="", cache:str="", json:bool=false, help:bool=false, version:bool=false, confirm:bool=false,
     to:Vec<str> = [], cc:Vec<str> = [], bcc:Vec<str> = [], from:str="", subject:str="", attach:Vec<str> = [],
-    sendOptions:bool=false
+    sendOptions:bool=false, omamail:bool=false
 }
 
 fn lower(s:str) -> str {
@@ -133,7 +144,8 @@ fn parse(args:Vec<str>) -> Option<Options> {
     while i<args.len() {
         let arg=args[i]
         if arg=="--json" {o.json=true}
-        else if arg=="--confirm" {o.confirm=true}
+        else if arg=="--confirm" || arg=="--execute" {o.confirm=true}
+        else if arg=="--omamail" {o.omamail=true}
         else if arg=="--help" || arg=="-h" {o.help=true}
         else if arg=="--version" || arg=="-V" {o.version=true}
         else if arg=="--account" || arg=="--mailbox" || arg=="--query" || arg=="--limit" || arg=="--page-token" || arg=="--cache" ||
@@ -324,6 +336,7 @@ fn list_page(snap:Snapshot,account:str,o:Options) -> Option<Page> {
         if o.query.is_empty() {
             if !folder_matches(m,o.mailbox) {continue}
         } else {
+            if o.omamail && o.command=="list" && !folder_matches(m,o.mailbox) {continue}
             if (m.folder=="Spam" || m.folder=="Trash") && !lower(o.query).contains("in:") &&
                 lower(m.folder)!=o.mailbox {continue}
             if !matches(m,o.query) {continue}
@@ -393,6 +406,14 @@ fn emit(s:str) -> bool needs {std.sys.Stdio} {
     try {std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))?;true} catch { _ => false }
 }
 
+fn emit_task(raw:str,omamail:bool) -> bool needs {std.sys.Stdio} {
+    if omamail {emit(std.text.join(["{\"ok\":true,\"result\":",raw.clone(),"}"],""))} else {emit(raw)}
+}
+
+fn emit_task_failure(raw:str,code:str) -> bool needs {std.sys.Stdio} {
+    emit(std.text.join(["{\"ok\":false,\"error\":{\"code\":",std.json.encode(code),"},\"result\":",raw.clone(),"}"],""))
+}
+
 fn cli_error(json:bool,code:str) -> u8 needs {std.sys.Stdio} {
     if json {let _=emit("{\"ok\":false,\"error\":{\"code\":\"${code}\"}}")}
     else {std.sys.Stdio.eprintln("bloodmail cli: ${code}")}
@@ -400,7 +421,7 @@ fn cli_error(json:bool,code:str) -> u8 needs {std.sys.Stdio} {
 }
 
 fn help_text() -> str {
-    "BloodMail cached mail CLI\n\nCommands\n  info | version                 Show CLI information\n  providers list                 List supported mail providers\n  accounts list                  List accounts found in the cache\n  mailboxes list                 List system mailboxes\n  list [--query TEXT]            List cached messages\n  search TEXT                    Search cached messages\n  read ID | show ID              Read a cached message without changing it\n  mark STATE ID...               Preview read, unread, star or unstar\n  archive ID... | trash ID... | spam ID...   Preview mailbox changes\n  send --to ADDRESS [OPTIONS]    Preview a message with UTF-8 body on stdin\n\nOptions\n  --account ID                   Select a cached account\n  --mailbox NAME                 inbox, unread, starred, sent, drafts, archive, spam, trash\n  --limit N                      Page size, 1 to 100 (default 25)\n  --page-token TOKEN             Continue a previous page\n  --cache PATH                   Absolute path to a mailbox cache\n  --to ADDRESS | --cc ADDRESS | --bcc ADDRESS   Repeat for additional recipients\n  --from ADDRESS                 Gmail sender alias, verified by the provider on send\n  --subject TEXT                 Message subject\n  --attach PATH                  Absolute regular-file path, repeat for more files\n  --confirm                      Apply a reviewed change or send the message\n  --json                         Print JSON\n  --help                         Show help\n  --version                      Show version\n\nReads use the local cache only. Confirmed changes use the mailbox worker. Close BloodMail if the cache is busy. Check Sent before retrying any unconfirmed send."
+    "BloodMail cached mail CLI\n\nCommands\n  info | version                 Show CLI information\n  providers list                 List supported mail providers\n  accounts list                  List accounts found in the cache\n  mailboxes list                 List system mailboxes\n  list [--query TEXT]            List cached messages\n  search TEXT                    Search cached messages\n  read ID | show ID              Read a cached message without changing it\n  mark STATE ID...               Preview read, unread, star or unstar\n  archive ID... | trash ID... | spam ID...   Preview mailbox changes\n  send --to ADDRESS [OPTIONS]    Preview a message with UTF-8 body on stdin\n\nOptions\n  --account ID                   Select a cached account\n  --mailbox NAME                 inbox, unread, starred, sent, drafts, archive, spam, trash\n  --limit N                      Page size, 1 to 100 (default 25)\n  --page-token TOKEN             Continue a previous page\n  --cache PATH                   Absolute path to a mailbox cache\n  --to ADDRESS | --cc ADDRESS | --bcc ADDRESS   Repeat for additional recipients\n  --from ADDRESS                 Gmail sender alias, verified by the provider on send\n  --subject TEXT                 Message subject\n  --attach PATH                  Absolute regular-file path, repeat for more files\n  --confirm | --execute          Apply a reviewed change or send the message\n  --omamail                      Use Omamail-style JSON task envelopes\n  --json                         Print JSON\n  --help                         Show help\n  --version                      Show version\n\nReads use the local cache only. Confirmed changes use the mailbox worker. Close BloodMail if the cache is busy. Check Sent before retrying any unconfirmed send."
 }
 
 fn can_change(account:str) -> bool {
@@ -519,8 +540,22 @@ fn plan_action(cache:Cache,account:str,o:Options,op:str) -> Option<ActionPlan> {
     .Some(ActionPlan {changes,result})
 }
 
-fn report_action(result:ActionResult,json:bool) -> u8 needs {std.sys.Stdio} {
-    if json {let _=emit(std.json.encode(result))}
+fn report_action(result:ActionResult,o:Options) -> u8 needs {std.sys.Stdio} {
+    if o.json && o.omamail {
+        let ids=Vec.new<str>()
+        let start=if o.command=="mark" {1u64} else {0u64}
+        for i in start..o.positional.len() {ids.push(o.positional[i].clone())}
+        let raw=if result.executed && !result.pending {
+            std.json.encode(ActionDone {dryRun:false,executed:true,operation:result.operation.clone(),
+                accountId:result.accountId.clone(),requestedIds:ids,targetIds:result.plannedIds.clone(),
+                succeededIds:result.succeededIds.clone(),failedIds:result.failedIds.clone()})
+        } else if result.pending {std.json.encode(result)}
+        else {std.json.encode(ActionPreview {dryRun:true,executed:false,operation:result.operation.clone(),
+            accountId:result.accountId.clone(),requestedIds:ids,targetIds:result.plannedIds.clone()})}
+        if result.pending || !result.failedIds.is_empty() {let _=emit_task_failure(raw,"mail_action_failed")}
+        else {let _=emit_task(raw,true)}
+    }
+    else if o.json {let _=emit(std.json.encode(result))}
     else {
         let status=if result.pending {"Unconfirmed"} else if result.executed {"Confirmed"} else {"Preview"}
         let _=emit("${status}: ${result.operation} on ${printable(result.accountId)}")
@@ -529,7 +564,7 @@ fn report_action(result:ActionResult,json:bool) -> u8 needs {std.sys.Stdio} {
         if result.executed {let _=emit("Succeeded: ${result.succeededIds.len()}, unconfirmed or failed: ${result.failedIds.len()}")}
         if !result.refreshRequiredIds.is_empty() {let _=emit("Refresh affected folders to reconcile ${result.refreshRequiredIds.len()} messages.")}
         if result.pending {let _=emit("Refresh the mailbox before retrying.")}
-        else if !result.executed {let _=emit("Add --confirm to apply these changes.")}
+        else if !result.executed {let _=emit("Add --execute or --confirm to apply these changes.")}
     }
     if result.pending || !result.failedIds.is_empty() {1} else {0}
 }
@@ -680,13 +715,19 @@ fn send_cache_update(path:str,plan:str,token:str,finish:bool) -> bool needs {std
     valid && write_private(path,result.stdout)
 }
 
-fn report_send(report:SendReport,json:bool) -> u8 needs {std.sys.Stdio} {
-    if json {let _=emit(std.json.encode(report))}
+fn report_send(report:SendReport,o:Options) -> u8 needs {std.sys.Stdio} {
+    if o.json && o.omamail {
+        let raw=std.json.encode(report)
+        if report.pending {let _=emit_task_failure(raw,"outbox_delivery_unknown")}
+        else {let _=emit_task(raw,true)}
+    }
+    else if o.json {let _=emit(std.json.encode(report))}
     else if report.dryRun {
         let _=emit("Preview for ${printable(report.accountId)}")
         if !report.from.is_empty() {let _=emit("From: ${printable(report.from)}")}
         else {let _=emit("From: account default (resolved by provider on send)")}
         if report.senderVerificationRequired {let _=emit("Sender alias will be verified by Gmail on send.")}
+        if report.warning=="hey-headers-in-process-arguments" {let _=emit("HEY exposes recipient and subject arguments to local process inspection during sending.")}
         let _=emit("To: ${std.text.join(report.to, ", ")}")
         if !report.cc.is_empty() {let _=emit("Cc: ${std.text.join(report.cc, ", ")}")}
         if !report.bcc.is_empty() {let _=emit("Bcc: ${std.text.join(report.bcc, ", ")}")}
@@ -694,7 +735,7 @@ fn report_send(report:SendReport,json:bool) -> u8 needs {std.sys.Stdio} {
         for file in report.attachments {let _=emit("Attachment: ${printable(file.name)} (${file.size} bytes)")}
         let _=emit("")
         let _=emit(printable_body(report.body))
-        let _=emit("Add --confirm and provide the body on stdin to send.")
+        let _=emit("Add --execute or --confirm and provide the body on stdin to send.")
     } else if report.pending {
         let _=emit("Delivery unconfirmed. Check Sent before retrying. Local draft: ${report.localId}")
     } else if report.warning=="sent-copy-failed" {
@@ -761,20 +802,19 @@ fn execute_send(path:str,o:Options,account:str,mut report:SendReport) -> u8 need
     for arg in [token.clone(),"send",account.clone()] {std.sys.arg(mut cmd,arg.clone())}
     std.sys.timeout(mut cmd,3600000000000u64)
     let _=try {std.sys.Process.run(cmd)?;true} catch { _ => false }
-    let raw=try {std.sys.Fs.read_regular_bounded_nofollow("${job}.ready",65536)?.to_str()?} catch { _ => return report_send(report,o.json) }
-    let ack=try {std.json.decode<SendAck>(raw)?} catch { _ => return report_send(report,o.json) }
-    if !ack.messages.is_empty() || !send_cache_update(path,plan,token,true) {return report_send(report,o.json)}
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow("${job}.ready",65536)?.to_str()?} catch { _ => return report_send(report,o) }
+    let ack=try {std.json.decode<SendAck>(raw)?} catch { _ => return report_send(report,o) }
+    if !ack.messages.is_empty() || !send_cache_update(path,plan,token,true) {return report_send(report,o)}
     report.pending=false
     if ack.warning=="sent-copy-failed" {report.warning=ack.warning.clone()}
     for suffix in [".request",".ready",".failed",".tmp",".draft"] {remove_file("${job}${suffix}")}
-    report_send(report,o.json)
+    report_send(report,o)
 }
 
 fn send_message(path:str,o:Options,snap:Snapshot,account:str) -> u8 needs {
     std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Stdio
 } {
     if !o.positional.is_empty() || o.to.is_empty() {return cli_error(o.json,"mail_send_no_recipients")}
-    if provider_kind(account)=="hey" {return cli_error(o.json,"mail_send_provider_unsupported")}
     if !o.from.is_empty() && (!email_valid(o.from) || provider_kind(account)!="gmail") {
         return cli_error(o.json,"mail_send_sender_unsupported")
     }
@@ -785,6 +825,7 @@ fn send_message(path:str,o:Options,snap:Snapshot,account:str) -> u8 needs {
     let .Some(files)=attachment_info(o.attach) else {return cli_error(o.json,"mail_send_attachment_unreadable")}
     let .Some(body)=read_send_body() else {return cli_error(o.json,"mail_send_invalid_body")}
     let provider=provider_kind(account)
+    if provider=="hey" && o.subject.starts_with("-") {return cli_error(o.json,"mail_send_invalid_subject")}
     let attachment_total=0u64
     for file in files {
         if provider=="gmail" && file.size>8388608 {return cli_error(o.json,"mail_send_attachment_unreadable")}
@@ -795,14 +836,14 @@ fn send_message(path:str,o:Options,snap:Snapshot,account:str) -> u8 needs {
     let from=if o.from.is_empty() && provider=="gmail" {account[6..].clone()} else {o.from.clone()}
     let verify=provider=="gmail" && !o.from.is_empty() && lower(o.from)!=lower(account[6..])
     let report=SendReport {accountId:account.clone(),from,to,cc,bcc,subject:o.subject.clone(),body,attachments:files,
-        senderVerificationRequired:verify}
+        senderVerificationRequired:verify,warning:if provider=="hey" {"hey-headers-in-process-arguments"} else {""}}
     let outgoing=Outgoing {fromAddress:o.from.clone(),recipient:std.text.join(report.to,", "),
         cc:std.text.join(report.cc,", "),bcc:std.text.join(report.bcc,", "),subject:o.subject.clone(),
         body:report.body.clone(),attachments:o.attach.clone()}
-    let max=if provider=="graph" || provider=="jmap" {4194304u64} else if provider=="gmail" {8388608u64} else {20971520u64}
+    let max=if provider=="graph" || provider=="jmap" || provider=="hey" {4194304u64} else if provider=="gmail" {8388608u64} else {20971520u64}
     if std.json.encode(outgoing).len()+32>max {return cli_error(o.json,"mail_send_invalid_body")}
     if o.confirm {return execute_send(path,o,account,mut report)}
-    report_send(report,o.json)
+    report_send(report,o)
 }
 
 fn execute_action(path:str,o:Options,op:str) -> u8 needs {
@@ -830,7 +871,7 @@ fn execute_action(path:str,o:Options,op:str) -> u8 needs {
     let .Some(account)=resolve_account(snap.cache,o.account) else {return cli_error(o.json,"account_missing_or_ambiguous")}
     let .Some(plan)=plan_action(snap.cache,account,o,op) else {return cli_error(o.json,"invalid_or_missing_message_ids")}
     plan.result.executed=true
-    if plan.changes.items.is_empty() {return report_action(plan.result,o.json)}
+    if plan.changes.items.is_empty() {return report_action(plan.result,o)}
     let random=try {std.rand.below(10000000000000000000u64)?} catch { _ => return cli_error(o.json,"random_unavailable") }
     let token="${std.time.wall_ns()}${random}"
     let job=std.path.join(dir,"job-${token}")
@@ -848,9 +889,9 @@ fn execute_action(path:str,o:Options,op:str) -> u8 needs {
     std.sys.timeout(mut cmd,3600000000000u64)
     let _ = try {std.sys.Process.run(cmd)?;true} catch { _ => false }
     plan.result.pending=true
-    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(ready,4194304)?.to_str()?} catch { _ => return report_action(plan.result,o.json) }
-    let applied=try {std.json.decode<Applied>(raw)?} catch { _ => return report_action(plan.result,o.json) }
-    if !valid_applied(applied,plan.changes) {return report_action(plan.result,o.json)}
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(ready,4194304)?.to_str()?} catch { _ => return report_action(plan.result,o) }
+    let applied=try {std.json.decode<Applied>(raw)?} catch { _ => return report_action(plan.result,o) }
+    if !valid_applied(applied,plan.changes) {return report_action(plan.result,o)}
     let indexes=Set.new<u64>()
     for index in applied.indexes {indexes.insert(index)}
     let moved=std.Map.new<u64,str>()
@@ -875,7 +916,7 @@ fn execute_action(path:str,o:Options,op:str) -> u8 needs {
         }
     }
     if !write_private(confirmed,std.json.encode(succeeded)) || !update_cache(path,confirmed,token,0,true) {
-        return report_action(plan.result,o.json)
+        return report_action(plan.result,o)
     }
     for i in 0..plan.changes.items.len() {
         if indexes.contains(i) {plan.result.succeededIds.push(plan.changes.items[i].id.clone())}
@@ -883,7 +924,7 @@ fn execute_action(path:str,o:Options,op:str) -> u8 needs {
     }
     plan.result.pending=false
     for suffix in [".request",".ready",".failed",".tmp",".confirmed"] {remove_file("${job}${suffix}")}
-    report_action(plan.result,o.json)
+    report_action(plan.result,o)
 }
 
 fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
@@ -936,11 +977,11 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.
     }
     if action is .Some(op) {
         let .Some(plan)=plan_action(snap.cache,account,o,op) else {return cli_error(o.json,"invalid_or_missing_message_ids")}
-        return report_action(plan.result,o.json)
+        return report_action(plan.result,o)
     }
     if reading {
         let .Some(result)=read_message(snap,account,o.positional[0]) else {return cli_error(o.json,"message_missing_or_ambiguous")}
-        if o.json {return if emit(std.json.encode(result)) {0} else {1}}
+        if o.json {return if emit_task(std.json.encode(result),o.omamail) {0} else {1}}
         let m=result.message
         let _=emit("From: ${printable(m.summary.from.display)}")
         let _=emit("Subject: ${printable(m.summary.subject)}")
@@ -949,7 +990,7 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.
         return if emit(printable_body(m.nativeContent.body.text)) {0} else {1}
     }
     let .Some(page)=list_page(snap,account,o) else {return cli_error(o.json,"page_token_invalid_or_stale")}
-    if o.json {return if emit(std.json.encode(page)) {0} else {1}}
+    if o.json {return if emit_task(std.json.encode(page),o.omamail) {0} else {1}}
     for m in page.messages {let _=emit("${printable(m.id)}\t${printable(m.from.display)}\t${printable(m.subject)}")}
     if !page.nextPageToken.is_empty() {let _=emit("Next page: ${page.nextPageToken}")}
     0

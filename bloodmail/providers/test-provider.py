@@ -75,7 +75,7 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
                              {"id": "dr", "name": "Drafts", "role": "drafts"},
                              {"id": "se", "name": "Sent", "role": "sent"}]}
             if getattr(self.server, "folder_mode", False):
-                data["list"].append({"id":"project", "name":"Projects"})
+                data["list"].append({"id":"project", "parentId":"in", "name":"Projects"})
         elif method == "Email/query":
             if getattr(self.server, "folder_mode", False) and args.get("filter", {}).get("inMailbox") == "project":
                 data = {"ids":["m1"] if args["position"] == 0 else [], "queryState":"folder-state"}
@@ -145,8 +145,14 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
                 for row in data["list"]:
                     if row["id"] == "m1": row["mailboxIds"]["project"] = True
             if getattr(self.server, "unsubscribe", False):
-                data["list"][0].update({"header:List-Unsubscribe:asRaw":" <https://news.example.org/leave>",
-                                        "header:List-Unsubscribe-Post:asRaw":" List-Unsubscribe=One-Click"})
+                data["list"][0].update({"header:List-Unsubscribe:asRaw:all":[" <https://news.example.org/leave>", " <mailto:leave@example.org>"],
+                                        "header:List-Unsubscribe-Post:asRaw:all":[" List-Unsubscribe=One-Click"]})
+            if getattr(self.server, "reply_metadata", False):
+                data["list"][0].update({
+                    "to":[{"email":"to@example.org"}], "cc":[{"email":"cc@example.org"}],
+                    "replyTo":[{"email":"reply@example.org"}, {"email":"team@example.org"}],
+                    "messageId":["current@example.org"], "inReplyTo":["parent@example.org"],
+                    "references":["first@example.org", "parent@example.org"]})
             if getattr(self.server, "attachment_flag", False):
                 data["list"][0]["attachments"] = [{"partId":"p2", "type":"application/pdf", "name":"report.pdf"}]
             if getattr(self.server, "search_pages", False):
@@ -424,7 +430,7 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 result = self.run_cli(["jmap", "mailboxes"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)["mailboxes"][-1],
-                                 {"id":"project", "name":"Projects", "folder":"JMAP folder project", "kind":"folder"})
+                                 {"id":"project", "parentId":"in", "name":"Projects", "folder":"JMAP folder project", "kind":"folder"})
                 server.calls.clear()
                 result = self.run_cli(["jmap", "sync-box", "project"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -446,9 +452,17 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 result = self.run_cli(["jmap", "sync"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 first = json.loads(result.stdout)["messages"][0]
-                self.assertEqual(first["listUnsubscribe"], "<https://news.example.org/leave>")
+                self.assertEqual(first["listUnsubscribe"], "<https://news.example.org/leave>, <mailto:leave@example.org>")
                 self.assertEqual(first["listUnsubscribePost"], "List-Unsubscribe=One-Click")
                 server.unsubscribe = False
+                server.reply_metadata = True
+                result = self.run_cli(["jmap", "sync"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                first = json.loads(result.stdout)["messages"][0]
+                self.assertEqual([first[k] for k in ("recipient","cc","replyTo","messageId","inReplyTo","references")],
+                                 ["to@example.org","cc@example.org","reply@example.org, team@example.org",
+                                  "<current@example.org>","<parent@example.org>","<first@example.org> <parent@example.org>"])
+                server.reply_metadata = False
                 server.html_body = True
                 result = self.run_cli(["jmap", "sync"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -714,6 +728,14 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertEqual(first["listUnsubscribe"], "<https://news.example.org/leave>, <mailto:leave@example.org>")
             self.assertEqual(first["listUnsubscribePost"], "List-Unsubscribe=One-Click")
             (root / "unsubscribe").unlink()
+            (root / "reply-metadata").touch()
+            result = self.run_cli(["graph", "sync"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            first = json.loads(result.stdout)["messages"][0]
+            self.assertEqual([first[k] for k in ("recipient","cc","replyTo","messageId","inReplyTo","references")],
+                             ["to@example.org","cc@example.org","reply@example.org, team@example.org",
+                              "<current@example.org>","<parent@example.org>","<first@example.org> <parent@example.org>"])
+            (root / "reply-metadata").unlink()
             calls_path.unlink()
             payload = {"recipient":"a@example.org","cc":"b@example.org","bcc":"c@example.org",
                        "subject":"Hello","body":"Line 1\nLine 2"}
@@ -754,6 +776,30 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertNotEqual(result.returncode, 0)
             calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
             self.assertTrue(all(c["url"].startswith("https://graph.microsoft.com/") for c in calls))
+
+    def test_hey_profile_binding_refuses_a_different_active_account(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            hey = root / "hey"
+            hey.write_text(FAKE_HEY)
+            hey.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+                       BLOODMAIL_HEY_ACCOUNT="OWNER@example.org")
+            result = self.run_cli(["hey", "profile"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"email":"owner@example.org"})
+            self.assertEqual(self.run_cli(["hey", "sync-box", "label:71"], env).returncode, 0)
+            calls = root / "hey-calls.jsonl"
+            calls.unlink()
+            (root / "hey-other-account").touch()
+            for command in (["hey", "mailboxes"], ["hey", "sync"], ["hey", "action", "trash", "12:34"],
+                            ["hey", "send"]):
+                result = self.run_cli(command, env, json.dumps({"recipient":"to@example.org"}))
+                self.assertEqual(result.returncode, 4, result.stderr)
+            self.assertEqual([json.loads(line)["args"] for line in calls.read_text().splitlines()],
+                             [["accounts", "list", "--json"]] * 4)
+            result = self.run_cli(["hey", "profile"], env)
+            self.assertEqual(json.loads(result.stdout), {"email":"other@example.org"})
 
     def test_hey_official_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -986,7 +1032,7 @@ print("302" if (root / "redirect").exists() else "204", end="")
             result = self.run_cli(["graph", "mailboxes"], env)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)["mailboxes"][-1],
-                             {"id":"child", "name":"Projects", "folder":"Graph folder child", "kind":"folder"})
+                             {"id":"child", "parentId":"in", "name":"Projects", "folder":"Graph folder child", "kind":"folder"})
             (root / "folder-pages").touch()
             calls = root / "calls.jsonl"
             calls.unlink()

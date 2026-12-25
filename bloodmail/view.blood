@@ -33,6 +33,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     let plain = ui.Mods {}
     v.key(.Char {ch:122},ui.Mods {opt:true},.UndoSend)
     v.key(.Escape,plain,.Close)
+    if s.panel=="Message actions" {row_menu_keys(s,mut v)}
     if s.panel=="Confirm" { v.key(.Enter,ui.Mods {cmd:true},.Confirm) }
     if !s.panel.is_empty() && s.panel!="Preferences" {
         v.key(.Char {ch:44},ui.Mods {cmd:true},.Act("Preferences"))
@@ -151,7 +152,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
             v.key(.Enter,plain,.CommandStep(0))
             v.key(.Enter,ui.Mods {cmd:true},.CommandStep(0))
         } else {v.key(.Enter,ui.Mods {cmd:true},.AssistantAsk)}
-        if s.editor_context.is_none() {v.key(.Char {ch:101},ui.Mods {opt:true},.SuggestEvent(s.assistant.event.is_some()))}
+        if s.editor_context.is_none() && s.assistant.selection.is_empty() {v.key(.Char {ch:101},ui.Mods {opt:true},.SuggestEvent(s.assistant.event.is_some()))}
     }
     if !s.panel.is_empty() { return }
     let viewport=list_viewport(v.height())
@@ -167,8 +168,8 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         for ch in [107u32,75u32] {v.key(.Char {ch},ui.Mods {shift:true},.ReadScroll(-154.0))}
     }
     v.key(.Char {ch:98},plain,.WebMessage)
-    if !s.rows.is_empty() {v.key(.Char {ch:108},plain,.Links(s.rows[s.selected]))}
-    v.key(.Char {ch:118},plain,.Labels)
+    if !s.rows.is_empty() {v.key(.Char {ch:108},plain,.Links(reader_index(s)))}
+    v.key(.Char {ch:118},plain,.Act("Move to"))
     for i in 0..10u64 {v.key(.Char {ch:48+i.to_u32()},ui.Mods {opt:true},.Switch(i))}
     v.key(.Space,plain,.Mark(false))
     v.key(.Char {ch:111},plain,.Pick(s.selected))
@@ -224,8 +225,9 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:105},plain,.Parts(.Open))
     v.key(.Char {ch:109},plain,.Act("Server actions"))
     v.key(.F {n:1},plain,.Act("Help"))
+    if !s.rows.is_empty() {v.key(.F {n:10},ui.Mods {shift:true},.RowAction(s.selected,"menu"))}
     if can_create_folder(search_source(s)) {v.key(.Char {ch:110},ui.Mods {cmd:true,shift:true},.NewFolder(.Open))}
-    let available=mailbox_folders(s)
+    let available=mailbox_slots(s)
     if supports_folders(search_source(s)) || search_source(s).starts_with("gmail:") {v.key(.F {n:5},ui.Mods {shift:true},.RefreshFolders)}
     for i in 0..std.num.min(9u64,available.len()) {
         v.key(.Char {ch:49+i.to_u32()},ui.Mods {cmd:true},.Box(available[i].clone()))
@@ -246,7 +248,7 @@ fn rail(s: State, mut v: ui.View<Msg>) {
         v.scroll("boxes",ui.Box {w:.Fill,h:.Fill,gap:3.0}) { mut v =>
             if supports_folders(search_source(s)) || search_source(s).starts_with("gmail:") {v.button_box("refresh-folders",if search_source(s)=="hey" || search_source(s).starts_with("gmail:") {"Refresh labels"} else {"Refresh folders"},.Fill,.Hug,control(mut v,p,false),.RefreshFolders)}
             if can_create_folder(search_source(s)) {v.button_box("new-folder","New folder…",.Fill,.Hug,control(mut v,p,false),.NewFolder(.Open))}
-            for box in mailbox_folders(s) {
+            for box in mailbox_rail_roots(s) {
                 if box.starts_with("Gmail label ") {continue}
                 let selected = s.folder == box
                 let style = v.style(ui.Style {bg:.Some(if selected {blend(p.bg,p.accent,0.18)} else {blend(p.bg,p.surface,0.55)}),
@@ -254,6 +256,7 @@ fn rail(s: State, mut v: ui.View<Msg>) {
                     text_align:.Some(.Left),radius:6.0,hover_bg:.Some(p.surface)})
                 v.button_box(box,clipped(folder_title(s,box),18),.Fill,.Fixed {pt:36.0},style,.Box(box.clone()))
             }
+            folder_branches(s,mut v,false)
             let tree=gmail_tree(s)
             let disclosure=v.style(ui.Style {bg:.Some(p.surface),color:.Some(p.text),font:ui.Font {size_pt:15.0},pad:ui.Insets.xy(2.0,3.0),radius:6.0,text_align:.Some(.Center),hover_bg:.Some(blend(p.surface,p.text,0.15))})
             if !tree.is_empty() {v.text("label-title","  LABELS",small)}
@@ -324,6 +327,7 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                 v.end(move card)
                 v.on_input {move e =>
                     if e.kind is .Wheel {dy,..} {return .Send(.ScrollRows(dy,height))}
+                    if e.kind is .Down {button:.Middle,..} {return .Send(.RowAction(pos,"archive"))}
                     if e.kind is .Down {button:.Right,..} {return .Send(.RowAction(pos,"menu"))}
                     if e.kind is .Down {button:.Left,..} {
                         if e.mods.shift {return .Send(.RowAction(pos,"range"))}
@@ -364,8 +368,8 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
             v.text_box("hint","Choose another mailbox or press C to compose.",.Fill,.Hug,detail)
             v.spacer("below",.Fill,.Fill)
         } else {
-            let m = s.mail.messages[s.rows[s.selected]]
-            let flags=row_flags(s,m)
+            let m = s.mail.messages[reader_index(s)]
+            let flags=if s.reading && s.checked.is_empty() {display_flags(s.mail.batch,m)} else {row_flags(s,m)}
             v.row("actions",ui.Box {w:.Fill,gap:6.0,align:.Center}) { mut v =>
                 if !wide { v.button_box("back","Back",.Hug,.Hug,btn,.Close) }
                 if s.offline.contains(m.account) {
@@ -381,7 +385,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                 v.button_box("trash",if m.folder=="Trash" {"Restore"} else {"Trash"},.Hug,.Hug,btn,.Act("Trash"))
                 }
             }
-            v.scroll("message-${s.rows[s.selected]}",ui.Box {w:.Fill,h:.Fill,gap:14.0}) { mut v =>
+            v.scroll("message-${reader_index(s)}",ui.Box {w:.Fill,h:.Fill,gap:14.0}) { mut v =>
                 v.text_box("subject",if m.subject.is_empty() {"(No subject)"} else {m.subject.clone()},.Fill,.Hug,hero)
                 if !s.scans.agent.is_empty() && s.scans.key==merge_key(m) && s.scans.event is .Some(candidate) {
                     v.text_box("suggestion","${candidate.title}    ${candidate.date}  ${candidate.start}",.Fill,.Hug,label)
@@ -390,10 +394,8 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                         v.button_box("dismiss","Dismiss",.Hug,.Hug,btn,.EventScan("dismiss"))
                     }
                 }
-                for offset in 0..s.mail.messages.len() {
-                    let i=(s.rows[s.selected]+offset)%s.mail.messages.len()
+                for i in reader_sequence(s) {
                     let item = s.mail.messages[i]
-                    if !reader_member(m,item) { continue }
                     v.col("message-${i}",ui.Box {w:.Fill,gap:8.0}) { mut v =>
                         v.text_box("from",item.sender,.Fill,.Hug,label)
                         v.text_box("date","${item.date}    ·    ${account_title(s,item.account)}",.Fill,.Hug,detail)
@@ -447,8 +449,8 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
     let inset=if compact && editing {14.0f32} else {22.0f32}
     let bg = v.style(ui.Style {bg:.Some(p.surface),border:.Some(p.border),border_w:1.0,radius:14.0,pad:ui.Insets.all(inset),blocks_input:true})
     let calendar=s.panel=="Month" && s.month.mode!="month"
-    let width=if s.panel=="Image preview" || s.panel=="Remote images" {940.0f32} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
-    let height=if s.panel=="Image preview" || s.panel=="Remote images" {760.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {210.0f32} else {530.0f32}
+    let width=if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {940.0f32} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
+    let height=if s.panel=="Message actions" {if s.checked.len()>1 {320.0f32} else {480.0f32}} else if s.panel=="Image preview" || s.panel=="Remote images" {760.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {210.0f32} else {530.0f32}
     let pad = if s.detached && s.panel=="Compose" {ui.Insets.all(0.0)} else {ui.Insets.xy(panel_margin(v.width(),width),panel_margin(v.height(),height))}
     v.stack("shade",ui.Box {w:.Fill,h:.Fill,style:overlay}) { mut v =>
         v.describe_dialog()
@@ -566,7 +568,11 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         v.button_box("commands","Commands",.Fill,.Hug,field,.Act("Commands"))
                         v.button_box("calendar","BloodCal",.Fill,.Hug,field,.Calendar)
                         if supports_folders(search_source(s)) || search_source(s).starts_with("gmail:") {v.button_box("refresh-folders","Refresh folders",.Fill,.Hug,field,.RefreshFolders)}
-                        for box in mailbox_folders(s) { v.button_box(box,clipped(folder_title(s,box),18),.Fill,.Hug,field,.Box(box.clone())) }
+                        for box in mailbox_rail_roots(s) { v.button_box(box,clipped(folder_title(s,box),24),.Fill,.Hug,field,.Box(box.clone())) }
+                        folder_branches(s,mut v,true)
+                        for label in gmail_tree(s) {
+                            v.button_box(label.folder,clipped(label.name,28),.Fill,.Hug,field,.Box(label.folder.clone()))
+                        }
                     }
                 } else if s.panel.starts_with("Connect ") {connect_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Notification settings" {notification_settings_view(s,mut v,btn,primary,field,hint)
@@ -649,6 +655,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         v.button_box("more","+",.Hug,.Hug,btn,.Delay(1))
                     }
                     v.button_box("send","Send message",.Hug,.Hug,primary,.Confirm)
+                } else if s.panel=="Message actions" {row_menu(s,mut v,field,hint)
                 } else if s.panel=="Help" {keyboard_guide(s,mut v,hint)
                 } else {
                     v.scroll("commands",ui.Box {w:.Fill,h:.Fill,gap:5.0}) { mut v =>

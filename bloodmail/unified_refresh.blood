@@ -1,0 +1,75 @@
+namespace bloodmail
+
+struct RefreshGroup {
+    accounts:Vec<str> = []
+    folder:str=""
+    next:u64=0
+    updated:u64=0
+}
+
+fn connected_mailboxes(s:State) -> Vec<str> {
+    let result=Vec.new<str>()
+    for account in s.accounts {
+        if !can_send(account) || s.offline.contains(account) || result.contains(account) {continue}
+        result.push(account.clone())
+    }
+    result
+}
+
+fn advance_refresh(mut s:State) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    while s.group.next<s.group.accounts.len() {
+        let account=s.group.accounts[s.group.next].clone()
+        let folder=s.group.folder.clone()
+        s.group.next+=1
+        let op=if provider_folder(s,account,folder).is_empty() {sync_operation(account,folder)} else {"sync-box"}
+        if launch(mut s,op,account) {
+            s.notice="Checking ${s.group.next} of ${s.group.accounts.len()}  ·  ${account_title(s,account)}"
+            return
+        }
+    }
+    let total=s.group.accounts.len()
+    s.notice=if s.group.updated==total {"Updated ${total} mailboxes."}
+        else {"Updated ${s.group.updated} of ${total} mailboxes. Check the remaining connections."}
+    s.group=RefreshGroup {}
+}
+
+fn start_unified_refresh(mut s:State) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    if !s.job.is_empty() {s.notice="Wait for the current mailbox task.";return}
+    let accounts=connected_mailboxes(s)
+    if accounts.is_empty() {s.panel="Accounts";return}
+    s.group=RefreshGroup {accounts,folder:s.folder.clone()}
+    advance_refresh(mut s)
+}
+
+fn restore_sync_cursor(mut s:State,previous:Letter,member_key:str) {
+    s.selected=0
+    for pos in 0..s.rows.len() {
+        let root=s.mail.messages[s.rows[pos]]
+        if !related(previous,root) {continue}
+        s.selected=pos
+        if s.reading && !member_key.is_empty() {
+            for i in 0..s.mail.messages.len() {
+                let item=s.mail.messages[i]
+                if reader_member(root,item) && member_key==merge_key(item) {s.focused_member=.Some(i);break}
+            }
+        }
+        return
+    }
+    s.reading=false
+    s.scroll_y=0.0
+}
+
+test "unified refresh includes each connected provider once and follows message identity" {
+    let m=Letter {id:"1",account:"graph",sender:"",subject:"",body:""}
+    let other=Letter {account:"jmap",..m.clone()}
+    let s=State {theme:dark_palette(),path:"",accounts:["Local","imap","graph","graph","jmap"],
+        mail:Mailbox {messages:[other.clone(),m.clone()]},rows:[0,1],reading:true}
+    let _=s.offline.insert("imap")
+    let names=connected_mailboxes(s)
+    assert names.len()==2 && names[0]=="graph" && names[1]=="jmap"
+    restore_sync_cursor(mut s,m,"")
+    assert s.selected==1 && s.reading
+    s.rows=[0]
+    restore_sync_cursor(mut s,m,"")
+    assert s.selected==0 && !s.reading
+}

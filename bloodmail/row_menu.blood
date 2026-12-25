@@ -1,0 +1,99 @@
+namespace bloodmail
+
+struct MenuSelection {
+    count:u64=0, allUnread:bool=true, allStarred:bool=true, allTrash:bool=true,
+    allArchive:bool=true,allSpam:bool=true,archive:bool=true,star:bool=true,
+    offline:bool=false,drafts:bool=false
+}
+
+fn menu_selection(s:State) -> MenuSelection {
+    let out=MenuSelection {}
+    if s.selected>=s.rows.len() {return out}
+    let chosen=if s.checked.is_empty() {let one=Vec.new<u64>();one.push(s.rows[s.selected]);one} else {s.checked.clone()}
+    for index in chosen {
+        if index>=s.mail.messages.len() {continue}
+        let m=s.mail.messages[index]
+        let flags=row_flags(s,m)
+        out.count+=1
+        if !flags.unread {out.allUnread=false}
+        if !flags.starred {out.allStarred=false}
+        if m.folder!="Trash" {out.allTrash=false}
+        if m.folder!="Spam" {out.allSpam=false}
+        if m.folder!="Archive" {out.allArchive=false}
+        if m.folder=="Drafts" {out.drafts=true}
+        if m.account=="hey" {out.archive=false;out.star=false}
+        if s.offline.contains(m.account) {out.offline=true}
+    }
+    out
+}
+
+fn row_menu(s:State,mut v:ui.View<Msg>,field:ui.StyleId,hint:ui.StyleId) {
+    let selection=menu_selection(s)
+    if selection.count==0 {v.text_box("missing","This message is no longer in the list.",.Fill,.Hug,hint);return}
+    let m=s.mail.messages[s.rows[s.selected]]
+    let single=selection.count==1
+    v.text_box("target",if single {clipped(m.subject,48)} else {"${selection.count} conversations selected"},.Fill,.Hug,hint)
+    v.scroll("context",ui.Box {w:.Fill,h:.Fill,gap:5.0}) {mut v =>
+        if single && selection.drafts {
+            v.button_box("edit","Continue editing",.Fill,.Hug,field,.Act("Edit"))
+        } else if single {
+            v.button_box("reply","Reply    R",.Fill,.Hug,field,.Act("Reply"))
+            v.button_box("reply-all","Reply all    A",.Fill,.Hug,field,.Act("Reply all"))
+            v.button_box("forward","Forward    F",.Fill,.Hug,field,.Act("Forward"))
+        }
+        if selection.offline {
+            v.text_box("offline","Reconnect offline mailboxes to change these messages.",.Fill,.Hug,hint)
+        } else if !selection.drafts {
+            if selection.archive && !selection.allTrash {
+                v.button_box("archive",if selection.allArchive {"Move to Inbox    E"} else {"Archive    E"},.Fill,.Hug,field,.Act("Archive"))
+            }
+            if single && !selection.allTrash && (movable(m) || m.account.starts_with("gmail:")) {
+                v.button_box("move","Move to…    V",.Fill,.Hug,field,.Act("Move to"))
+            }
+            v.button_box("trash",if selection.allTrash {"Restore    D"} else {"Move to trash    D"},.Fill,.Hug,field,.Act("Trash"))
+            if !selection.allSpam {v.button_box("spam","Move to Spam",.Fill,.Hug,field,.Act("Spam"))}
+            if selection.allUnread {v.button_box("read","Mark as read    Shift I",.Fill,.Hug,field,.Act("Read"))}
+            else {v.button_box("unread","Mark as unread    Shift U",.Fill,.Hug,field,.Act("Unread"))}
+            if selection.star {
+                v.button_box("star",if selection.allStarred {"Unstar    S"} else {"Star    S"},.Fill,.Hug,field,.Act("Star"))
+            }
+        }
+        if !selection.drafts {
+            v.button_box("ask","Ask assistant…",.Fill,.Hug,field,.Act("Assistant"))
+            if single && !web_message(m).is_empty() {v.button_box("web","Open in browser    B",.Fill,.Hug,field,.WebMessage)}
+        }
+    }
+}
+
+test "mixed selection names the action shared by all highlighted messages" {
+    let m=Letter {id:"1",sender:"",subject:"",body:"",folder:"Trash",starred:true}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[m.clone(),Letter {id:"2",folder:"Inbox",unread:false,starred:false,..m.clone()}]},rows:[0,1]}
+    assert menu_selection(s).allStarred && menu_selection(s).allTrash
+    s.checked=[0,1]
+    let mixed=menu_selection(s)
+    assert !mixed.allUnread && !mixed.allStarred && !mixed.allTrash && mixed.count==2
+    s.mail.messages[1].account="hey"
+    assert !menu_selection(s).archive && !menu_selection(s).star
+}
+
+fn row_menu_keys(s:State,mut v:ui.View<Msg>) {
+    let selection=menu_selection(s)
+    if selection.count==0 {return}
+    let plain=ui.Mods {}
+    let m=s.mail.messages[s.rows[s.selected]]
+    if selection.count==1 && !selection.drafts {
+        v.key(.Char {ch:114},plain,.Act("Reply"))
+        v.key(.Char {ch:97},plain,.Act("Reply all"))
+        v.key(.Char {ch:102},plain,.Act("Forward"))
+        if !web_message(m).is_empty() {v.key(.Char {ch:98},plain,.WebMessage)}
+    }
+    if selection.offline || selection.drafts {return}
+    if selection.archive && !selection.allTrash {v.key(.Char {ch:101},plain,.Act("Archive"))}
+    if selection.star {v.key(.Char {ch:115},plain,.Act("Star"))}
+    if selection.count==1 && !selection.allTrash && (movable(m) || m.account.starts_with("gmail:")) {
+        v.key(.Char {ch:118},plain,.Act("Move to"))
+    }
+    v.key(.Char {ch:100},plain,.Act("Trash"))
+    for ch in [105u32,73u32] {v.key(.Char {ch},ui.Mods {shift:true},.Act("Read"))}
+    for ch in [117u32,85u32] {v.key(.Char {ch},ui.Mods {shift:true},.Act("Unread"))}
+}

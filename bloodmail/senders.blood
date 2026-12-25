@@ -23,7 +23,10 @@ fn sender_valid(s:State) -> bool {
 
 fn sender_action(mut s:State,move action:SenderAction) needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process} {
     match move action {
-        .Show => {s.panel="Sender";s.notice=""}
+        .Show => {
+            s.sender.aliases=s.known_senders.get_cloned(s.source) ?? []
+            s.panel="Sender";s.notice=""
+        }
         .Fetch => {
             let account=s.source.clone()
             if (!account.starts_with("gmail:") && !is_jmap(account)) || !launch(mut s,"send-as",account) {s.notice="Wait for the current mailbox operation."}
@@ -53,6 +56,7 @@ fn finish_senders(mut s:State,ready:str,ok:bool) needs {std.sys.Fs} {
         let data=std.sys.Fs.read_regular_bounded_nofollow(ready,262144)?
         std.json.decode<Vec<SenderAlias>>(data.to_str()?)?
     } catch { _ => return }
+    s.known_senders.insert(s.source.clone(),values.clone())
     s.sender.aliases=values.clone()
     s.notice=if values.is_empty() {"No verified addresses found."} else {""}
 }
@@ -76,4 +80,30 @@ fn senders_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,prima
     }
     if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
     v.button_box("done","Done",.Fill,.Hug,primary,.SenderAction(.Done))
+}
+
+fn prepare_reply(mut s:State,m:Letter,all:bool) {
+    let own=Vec.new<str>()
+    if m.account.starts_with("gmail:") {own.push(m.account[6..].clone())}
+    for p in s.profile_names {if p.id==m.account {own.push(p.address.clone())}}
+    let aliases=s.known_senders.get_cloned(m.account) ?? []
+    for a in aliases {own.push(a.email.clone())}
+    let fields=compose_reply_fields(m,own,all)
+    s.fields[0].set(fields.to)
+    s.fields[3].set(fields.cc)
+    if compose_preferred_sender(aliases,m) is .Some(choice) {
+        s.sender.alias=if choice.isPrimary && !is_jmap(m.account) {""} else {choice.email.clone()}
+        s.sender.reply.set(choice.replyToAddress)
+    }
+}
+
+test "reply all chooses the receiving alias and retains other connected accounts" {
+    let m=Letter {id:"1",sender:"other@example.test",subject:"Hello",body:"",account:"gmail:user@example.test",
+        recipient:"info@example.test",cc:"user@example.test, second@example.test"}
+    let s=State {theme:dark_palette(),path:"",rows:[0],mail:Mailbox {messages:[m.clone()]}}
+    s.known_senders.insert(m.account.clone(),[SenderAlias {email:"info@example.test",replyToAddress:"support@example.test"}])
+    s.known_senders.insert("gmail:second@example.test",[SenderAlias {email:"second@example.test"}])
+    compose(mut s,"Reply all")
+    assert s.fields[0].value=="other@example.test" && s.fields[3].value=="second@example.test"
+    assert s.sender.alias=="info@example.test" && s.sender.reply.value=="support@example.test"
 }

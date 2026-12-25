@@ -304,9 +304,27 @@ fn editable_draft(p: Part) -> bool {
 }
 
 fn unfolded_header(p: Part, name: str) -> str {
-    let raw=header(p,name)
-    if raw.len()>8192 {return ""}
-    raw.replace("\r","").replace("\n","").trim().clone()
+    let result = ""
+    for h in p.headers {
+        if lower(h.name) != name { continue }
+        let raw = h.value.replace("\r\n", "\n")
+        if raw.len() > 8192 { return "" }
+        let value = ""
+        for line in raw.split("\n") {
+            if !value.is_empty() && !line.starts_with(" ") && !line.starts_with("\t") { return "" }
+            for i in 0..line.len() {
+                let c = line.byte(i)
+                if (c < 32 && c != 9) || c == 127 { return "" }
+            }
+            if !value.is_empty() { value.push(" ") }
+            value.push(line.trim())
+        }
+        if value.is_empty() { continue }
+        if !result.is_empty() { result.push(", ") }
+        result.push(value)
+        if result.len() > 8192 { return "" }
+    }
+    result
 }
 
 fn views_json(raw: str) -> str {
@@ -363,12 +381,12 @@ fn view(m: Message) -> View {
     View {
         id: m.id.clone(), sender: header(p, "from"),
         fromAddress: if m.labelIds.contains("DRAFT") { sender_address(header(p, "from")) } else { "" },
-        recipient:header(p,"to"),cc:header(p,"cc"),bcc:header(p,"bcc"),replyTo:header(p,"reply-to"),
-        inReplyTo:header(p,"in-reply-to"),
+        recipient:unfolded_header(p,"to"),cc:unfolded_header(p,"cc"),bcc:unfolded_header(p,"bcc"),replyTo:unfolded_header(p,"reply-to"),
+        inReplyTo:unfolded_header(p,"in-reply-to"),
         listUnsubscribe:unfolded_header(p,"list-unsubscribe"),listUnsubscribePost:unfolded_header(p,"list-unsubscribe-post"),
         html: html, hasAttachments: payload_has_attachments(p, lower(html).replace("%40", "@"), 0),
         labelIds:m.labelIds.clone(),draftUnsafe: m.labelIds.contains("DRAFT") && !editable_draft(p),
-        messageId:header(p,"message-id"),references:header(p,"references"),subject: decoded_subject(header(p, "subject")),
+        messageId:unfolded_header(p,"message-id"),references:unfolded_header(p,"references"),subject: decoded_subject(header(p, "subject")),
         body: plain_body(p, 0) ?? m.snippet, date: if m.internalDate.is_empty() { header(p, "date") } else { m.internalDate.clone() },
         unread: m.labelIds.contains("UNREAD"), starred: m.labelIds.contains("STARRED"),
         folder: if m.labelIds.contains("TRASH") { "Trash" }
@@ -1215,9 +1233,9 @@ fn reply_info(store: Store, id: str) -> Option<ReplyInfo> needs { std.sys.Proces
     let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full", store.access_token, "", false) else { return .None }
     let m = try { std.json.decode<Message>(raw)? } catch { _ => return .None }
     let .Some(p) = m.payload else { return .None }
-    let mid = header(p, "message-id")
-    let refs = header(p, "references")
-    let reply_to = header(p, "reply-to")
+    let mid = unfolded_header(p, "message-id")
+    let refs = unfolded_header(p, "references")
+    let reply_to = unfolded_header(p, "reply-to")
     let references = if refs.is_empty() { mid.clone() } else if mid.is_empty() { refs.clone() } else { "${refs} ${mid}" }
     .Some(ReplyInfo {
         threadId: m.threadId.clone(), inReplyTo: mid, references: references,
@@ -1307,7 +1325,7 @@ fn download(store: Store, id: str, attachment: str, dest: str) -> bool needs { s
         try { std.json.decode<PartBody>(raw)? } catch { _ => return false }
     }
     let .Some(data) = body.data else { return false }
-    if data.len() > 22369632 { return false }
+    if attachment.starts_with("inline~") && data.len() > 22369632 { return false }
     let .Some(bytes) = decode64_bytes(data) else { return false }
     let path = std.bytes.Bytes.new()
     path.push_str(dest)

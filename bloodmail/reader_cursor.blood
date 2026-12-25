@@ -1,0 +1,75 @@
+namespace bloodmail
+
+// The list remains anchored to the conversation. Walking its messages changes
+// the reader target, never the row that Archive, Trash or range selection uses.
+fn reader_index(s:State) -> u64 {
+    let root=s.rows[s.selected]
+    if s.reading && s.focused_member is .Some(i) {
+        if i<s.mail.messages.len() && reader_member(s.mail.messages[root],s.mail.messages[i]) {return i}
+    }
+    root
+}
+
+fn reader_members(mail:Mailbox,root:u64) -> Vec<u64> {
+    let members=Vec.new<u64>()
+    let m=mail.messages[root]
+    for i in 0..mail.messages.len() {
+        if reader_member(m,mail.messages[i]) {members.push(i)}
+    }
+    chronological_rows(mail,members)
+}
+
+fn reader_sequence(s:State) -> Vec<u64> {
+    let focus=reader_index(s)
+    let order=Vec.new<u64>()
+    order.push(focus)
+    for i in reader_members(s.mail,s.rows[s.selected]) {
+        if i!=focus {order.push(i)}
+    }
+    order
+}
+
+test "walking messages and starring a member leaves the list anchored" {
+    let m=Letter {id:"a",date:"2026-12-24",sender:"",subject:"",body:"",thread:"t"}
+    let older=Letter {id:"b",date:"2026-12-20",folder:"Sent",..m.clone()}
+    let s=State {theme:dark_palette(),path:"",rows:[0],mail:Mailbox {messages:[m,older]}}
+    member(mut s,1)
+    assert s.rows[0]==0 && reader_index(s)==1 && reader_sequence(s)[1]==0
+    let targets=action_members(s.mail,s.rows[0],[],"archive")
+    assert targets.contains(0) && !targets.contains(1)
+    member(mut s,-1)
+    assert reader_index(s)==0 && s.rows[0]==0
+}
+
+fn queue_open_reads(mut s:State,batch:Changes) {
+    for item in batch.items {
+        if s.offline.contains(item.account) {continue}
+        let duplicate=false
+        for known in s.deferred_reads {
+            if item.account==known.account && item.id==known.id {duplicate=true;break}
+        }
+        if !duplicate && s.deferred_reads.len()<500 {s.deferred_reads.push(item.clone())}
+    }
+}
+
+fn flush_open_reads(mut s:State) needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    if s.deferred_reads.is_empty() || !s.job.is_empty() || s.pending.is_some() {return}
+    let ids=Set.new<str>()
+    for change in s.deferred_reads {let _=ids.insert("${change.account.len()}:${change.account}${change.id}")}
+    s.deferred_reads=[]
+    let batch=Changes {automatic:true}
+    for m in s.mail.messages {
+        if !m.unread || s.offline.contains(m.account) || !ids.contains("${m.account.len()}:${m.account}${m.id}") {continue}
+        if change_for(m,"read") is .Some(change) {batch.items.push(change.clone())}
+    }
+    if !batch.items.is_empty() {start_changes(mut s,batch)}
+}
+
+// Automatic reads do not change message positions or the user's selection.
+fn persist_open_read(mut s:State,before:Mailbox) needs {std.sys.Fs} {
+    if !write_box(s.path,s.mail) {
+        s.mail=before.clone()
+        s.notice="Could not save the read state."
+    }
+    s.conversation_state=conversation_flags(s.mail)
+}

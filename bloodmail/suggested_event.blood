@@ -19,6 +19,7 @@ fn candidate_valid(event:EventCandidate) -> bool {
 }
 
 fn suggest_event(mut s:State,review:bool) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if !s.assistant.selection.is_empty() {return}
     if s.panel!="Assistant" || !s.assistant.job.is_empty() || s.editor_context.is_some() {return}
     let .Some(m)=assistant_context(s) else {return}
     let .Some(record)=s.assistant.record else {return}
@@ -83,7 +84,7 @@ fn event_scan_action(mut s:State,action:str) needs {std.sys.Process,std.sys.Cloc
         save_preferences(mut s)
         return
     }
-    if s.scans.agent.is_empty() || !s.panel.is_empty() || s.rows.is_empty() || s.scans.key!=merge_key(s.mail.messages[s.rows[s.selected]]) {return}
+    if s.scans.agent.is_empty() || !s.panel.is_empty() || s.rows.is_empty() || s.scans.key!=merge_key(s.mail.messages[reader_index(s)]) {return}
     if action=="review" && s.scans.event is .Some(event) {review_candidate(mut s,event)}
     if action=="dismiss" {
         try {std.sys.Fs.remove(s.scans.result)?} catch {_=>{s.notice="Could not dismiss suggestion.";return}}

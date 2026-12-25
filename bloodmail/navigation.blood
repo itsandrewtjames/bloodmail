@@ -5,7 +5,14 @@ fn extend_selection(mut s: State, delta: i64) {
     let target=std.num.clamp(s.selected.to_i64()+delta,0i64,s.rows.len().to_i64()-1).to_u64()
     let anchor=s.anchor ?? s.selected
     s.anchor=.Some(anchor)
-    s.checked=row_range(s.rows,anchor,target)
+    let previous=Set.new<u64>()
+    for index in row_range(s.rows,anchor,s.selected) {let _=previous.insert(index)}
+    let kept=Vec.new<u64>()
+    let seen=Set.new<u64>()
+    for index in s.checked {if !previous.contains(index) && seen.insert(index) {kept.push(index)}}
+    for index in row_range(s.rows,anchor,target) {if seen.insert(index) {kept.push(index)}}
+    s.checked=move kept
+    s.focused_member=.None
     s.selected=target
 }
 
@@ -24,9 +31,7 @@ fn row_action(mut s:State,pos:u64,action:str) {
         s.panel="Message actions"
     } else {
         let range=if action=="range" {row_range(s.rows,s.selected,pos)} else {row_range(s.rows,pos,pos)}
-        let clear=true
-        for i in range {if !s.checked.contains(i) {clear=false}}
-        if clear {
+        if s.checked.contains(index) {
             let keep=Vec.new<u64>()
             for i in s.checked {if !range.contains(i) {keep.push(i)}}
             s.checked=move keep
@@ -35,6 +40,7 @@ fn row_action(mut s:State,pos:u64,action:str) {
         }
     }
     s.anchor=.None
+    s.focused_member=.None
     s.selected=pos
 }
 
@@ -47,22 +53,15 @@ test "anchored range grows and shrinks in displayed order" {
 
 fn member(mut s: State, delta: i64) {
     if s.rows.is_empty() {return}
-    let index=s.rows[s.selected]
-    let m=s.mail.messages[index]
-    let members=Vec.new<u64>()
+    let index=reader_index(s)
+    let ordered=reader_members(s.mail,s.rows[s.selected])
+    if ordered.is_empty() {return}
     let pos=0u64
-    for i in 0..s.mail.messages.len() {
-        let other=s.mail.messages[i]
-        if !reader_member(m,other) {continue}
-        members.push(i)
-    }
-    if members.is_empty() {return}
-    let ordered=chronological_rows(s.mail,members)
     for i in 0..ordered.len() {if ordered[i]==index {pos=i;break}}
-    let next=std.num.clamp(pos.to_i64()+delta,0i64,members.len().to_i64()-1).to_u64()
-    s.rows[s.selected]=ordered[next]
+    let next=std.num.clamp(pos.to_i64()+delta,0i64,ordered.len().to_i64()-1).to_u64()
+    s.focused_member=.Some(ordered[next])
     s.reading=true
-    s.notice="Message ${next+1} of ${members.len()}"
+    s.notice="Message ${next+1} of ${ordered.len()}"
 }
 
 fn recipient_matches(mail: Mailbox, source: str, value: str) -> Vec<str> {
@@ -96,7 +95,7 @@ fn complete_recipient(mut s: State, index: u64) {
 }
 
 @derive(std.Json)
-struct Preferences {eventAgent:str="",eventModel:str="",appearance:str="Omarchy",checkUpdates:bool=false,hourHeight:i64=56,delay:i64=10,signatures:Vec<Signature> = [], zoom:i64=15, sidebar:bool=true, plain:bool=false, autoSync:bool=false}
+struct Preferences {folded:Vec<str> = [],eventAgent:str="",eventModel:str="",appearance:str="Omarchy",checkUpdates:bool=false,hourHeight:i64=56,delay:i64=10,signatures:Vec<Signature> = [], zoom:i64=15, sidebar:bool=true, plain:bool=false, autoSync:bool=false}
 
 fn prefs_file(s:State) -> str {
     if s.detached && s.path.ends_with(".window") {
@@ -107,7 +106,7 @@ fn prefs_file(s:State) -> str {
 }
 
 fn save_preferences(mut s: State) needs { std.sys.Fs } {
-    let data=std.json.encode(Preferences {eventAgent:s.scans.agent.clone(),eventModel:s.scans.model.clone(),appearance:s.appearance.clone(),checkUpdates:s.info.check_on_launch,hourHeight:s.hour_height,delay:s.delay,signatures:s.signatures.clone(),zoom:s.zoom,sidebar:s.sidebar,plain:s.plain,autoSync:s.auto_sync})
+    let data=std.json.encode(Preferences {folded:s.folded.clone(),eventAgent:s.scans.agent.clone(),eventModel:s.scans.model.clone(),appearance:s.appearance.clone(),checkUpdates:s.info.check_on_launch,hourHeight:s.hour_height,delay:s.delay,signatures:s.signatures.clone(),zoom:s.zoom,sidebar:s.sidebar,plain:s.plain,autoSync:s.auto_sync})
     try {std.sys.Fs.write_atomic(prefs_file(s),std.bytes.of_str(data))?} catch { _ => {s.notice="Settings could not be saved."} }
 }
 
@@ -125,6 +124,7 @@ fn load_preferences(mut s: State) needs { std.sys.Fs } {
     s.delay=undo_seconds(prefs.delay)
     s.zoom=std.num.clamp(prefs.zoom,12i64,38i64)
     if appearance_modes().contains(prefs.appearance) {s.appearance=prefs.appearance.clone()}
+    s.folded=prefs.folded.clone()
     s.sidebar=prefs.sidebar
     s.plain=prefs.plain
     s.auto_sync=prefs.autoSync
@@ -156,10 +156,10 @@ fn keyboard_guide(s: State, mut v: ui.View<Msg>, heading: ui.StyleId) {
     let groups=["Inbox","Conversation","Compose","Calendar","General"]
     let entries: Vec<Vec<str>>=[
         ["J / K|Next or previous conversation","Enter / O|Open selection","Space / X|Select message","Shift ↑ / ↓|Extend selection","Ctrl A|Select all","/|Search cached mail","Ctrl Enter|Search current server","Ctrl 1–9|Switch folder","Alt 1–9|Switch account","Alt 0|All accounts","Alt A|Cycle accounts","Shift F5|Refresh folders","Ctrl Shift N|Create IMAP folder"],
-        ["N / P|Next or previous message","Shift J / K|Scroll the open message","R / A|Reply or reply all","F|Forward","I|Attachments and invitations","Shift I / U|Mark read or unread","E|Archive or restore","S|Star or unstar","D|Trash or restore","Z|Undo last change","B|Open web message","L|Review links","V|Gmail labels","M|Server actions","Alt G|Ask assistant","Ctrl + / −|Adjust text size","Ctrl 0|Reset text size"],
+        ["N / P|Next or previous message","Shift J / K|Scroll the open message","R / A|Reply or reply all","F|Forward","I|Attachments and invitations","Shift I / U|Mark read or unread","E|Archive or restore","S|Star or unstar","D|Trash or restore","Z|Undo last change","B|Open web message","L|Review links","V|Gmail labels or move folder","M|Server actions","Alt G|Ask assistant","Ctrl + / −|Adjust text size","Ctrl 0|Reset text size"],
         ["C|Compose","Enter|Split paragraph","Ctrl J|Join with previous paragraph","Alt ↑ / ↓|Edit adjacent paragraph","Ctrl O|Attach files","Alt D|Detach composer","Alt P|Pick a contact","Alt S|Sender and Reply-To","Alt G|Ask about this draft","Alt Q|Toggle original","Alt F|Format and signature","Ctrl B|Bold paragraph","Ctrl S|Save locally","Ctrl Shift S|Save online","Ctrl Enter|Review, then confirm","Alt Z|Cancel pending send"],
         ["Alt C|Agenda","Alt M|Month view","D / W / M|Day, week or month","H / L|Previous or next period","J / K|Next or previous event","Enter|Open selected event","Ctrl + / −|Adjust hour height","T|Today","C|Create an event"],
-        ["Ctrl ,|Accounts","Ctrl Shift ,|Preferences","F5|Refresh","[|Toggle sidebar","Ctrl K|Commands","Esc|Back or close"]
+        ["Ctrl ,|Accounts","Ctrl Shift ,|Preferences","F5|Refresh","[|Toggle sidebar","Ctrl K|Commands","Shift F10|Message actions","Esc|Back or close"]
     ]
     v.scroll("guide",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
         for i in 0..groups.len() {
@@ -173,4 +173,19 @@ fn keyboard_guide(s: State, mut v: ui.View<Msg>, heading: ui.StyleId) {
             }
         }
     }
+}
+
+test "range changes keep separate checks and use the clicked endpoint state" {
+    let s=State {path:"",theme:dark_palette(),mail:Mailbox {},rows:[7,2,5,1,8],checked:[7],selected:2}
+    extend_selection(mut s,1)
+    extend_selection(mut s,1)
+    assert s.checked.len()==4 && s.checked.contains(7) && s.checked.contains(8)
+    extend_selection(mut s,-1)
+    assert s.checked.len()==3 && s.checked.contains(7) && !s.checked.contains(8)
+    row_action(mut s,0,"range")
+    assert s.checked.is_empty()
+    row_action(mut s,2,"range")
+    assert s.checked.len()==3 && s.checked.contains(2)
+    row_action(mut s,1,"toggle")
+    assert !s.checked.contains(2) && s.checked.len()==2
 }

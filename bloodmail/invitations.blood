@@ -45,7 +45,9 @@ fn invite_eligible(event: AttachmentEvent, account: str) -> bool {
     let address=invite_account(account)
     let organizer=invite_address(event.organizer)
     if address.is_empty() || organizer.is_empty() || organizer==address || lower(event.method)!="request" ||
-        lower(event.status)=="cancelled" || event.uid.is_empty() || event.summary.trim().is_empty() ||
+        lower(event.status)=="cancelled" || event.uid.is_empty() || event.uid.len()>1024 ||
+        event.uid.trim()!=event.uid || event.uid.contains("\r") || event.uid.contains("\n") || event.uid.contains("\0") ||
+        event.summary.trim().is_empty() ||
         !event.recurrence.is_empty() || !event.recurrenceId.is_empty() { return false }
     for attendee in event.attendees {
         if invite_address(attendee)==address { return true }
@@ -111,7 +113,7 @@ fn invite_instant(raw: str, zone: str) -> Option<i64> needs { std.sys.Process } 
 
 fn invite_matches(event: AttachmentEvent, account: str, row: MonthEvent, instant: Option<i64>) -> bool {
     if !invite_eligible(event,account) || row.title!=event.summary || row.location!=event.location ||
-        row.recurring || !row.sourceId.starts_with("google:") {return false}
+        row.description!=event.description || row.recurring || !row.sourceId.starts_with("google:") || (!row.uid.is_empty() && row.uid!=event.uid) {return false}
     let parts=row.sourceId.split(":")
     if parts.len()!=5 || lower(parts[1])!=lower(invite_escape(invite_account(account))) ||
         parts[2].is_empty() || parts[3].is_empty() || parts[4].is_empty() {return false}
@@ -126,7 +128,8 @@ fn invite_matches(event: AttachmentEvent, account: str, row: MonthEvent, instant
         }
         return std.time.days_from_civil(date)*1440==start && (std.time.days_from_civil(last)+1)*1440==end
     }
-    if row.allDay || event.end.len()==8 {return false}
+    if row.allDay || event.start.len()!=event.end.len() ||
+        (!event.endTimezone.is_empty() && lower(event.endTimezone)!=lower(event.timezone)) {return false}
     let .Some(rstart)=invite_row_wall(row.date,row.time) else {return false}
     if event.start.len()==15 && event.timezone.is_empty() {
         if rstart!=start {return false}
@@ -139,6 +142,21 @@ fn invite_matches(event: AttachmentEvent, account: str, row: MonthEvent, instant
     rend-rstart==end-start
 }
 
+fn invite_unique(rows: Vec<MonthEvent>, event: AttachmentEvent, account: str, instant: Option<i64>) -> Option<MonthEvent> {
+    let found=Option<MonthEvent>.None
+    for row in rows {
+        if !invite_matches(event,account,row,instant) {continue}
+        if found is .Some(_) {return .None}
+        found=.Some(row.clone())
+    }
+    found
+}
+
+fn invite_identity_note(row: MonthEvent) -> str {
+    if row.uid.is_empty() {"The calendar does not expose the invitation UID. Matched by account, title, description, location and time."}
+    else {"The invitation UID matches the calendar event."}
+}
+
 fn invite_find(event: AttachmentEvent, account: str) -> Option<MonthEvent> needs { std.sys.Process } {
     if !invite_eligible(event,account) {return .None}
     let .Some(_) = invite_wall(event.start) else {return .None}
@@ -146,28 +164,20 @@ fn invite_find(event: AttachmentEvent, account: str) -> Option<MonthEvent> needs
     let instant=if event.start.len()==8 || (event.timezone.is_empty() && event.start.len()==15) {
         Option<i64>.None
     } else {invite_instant(event.start,event.timezone)}
-    // The calendar can display a UTC or named-zone event on a neighboring day.
     let data=calendar_call(["events","list","--from",std.time.format_date(std.time.add_days(date,-1)),
         "--to",std.time.format_date(std.time.add_days(date,1))])
     let .Some(raw)=data else {return .None}
     let rows=try {std.json.decode<Vec<MonthEvent>>(raw)?} catch { _ => return .None }
-    let found=Option<MonthEvent>.None
-    for row in rows {
-        let matched=invite_matches(event,account,row,instant)
-        if matched {
-            if found is .Some(_) {return .None}
-            found=.Some(row.clone())
-        }
-    }
-    found
+    invite_unique(rows,event,account,instant)
 }
 
 fn invite_current(review: InviteReview, event: AttachmentEvent, account: str) -> bool needs { std.sys.Process } {
+    let .Some(found)=invite_find(event,account) else {return false}
+    if !calendar_same_row(found,review.event) {return false}
     let data=calendar_call(["events","show",review.event.sourceId.clone()])
     let .Some(raw)=data else {return false}
     let current=try {std.json.decode<MonthEvent>(raw)?} catch { _ => return false }
-    // Compare all visible fields and the revision-bearing source ID.
-    if std.json.encode(current)!=std.json.encode(review.event) {return false}
+    if !calendar_same_row(current,review.event) {return false}
     let instant=if event.start.len()==8 || (event.timezone.is_empty() && event.start.len()==15) {
         Option<i64>.None
     } else {invite_instant(event.start,event.timezone)}
@@ -194,6 +204,8 @@ test "Invitation matches only the invited Google account and exact event details
     assert !invite_matches(event,"gmail:other@example.test",row,instant)
     assert !invite_matches(event,"outlook",row,instant)
     assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {location:"Room 3",..row.clone()},instant)
+    assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {description:"Different",..row.clone()},instant)
+    assert !invite_matches(AttachmentEvent {end:"20261228T150000",..event.clone()},"gmail:reader@example.test",row,instant)
     assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {endTime:"16:00",..row.clone()},instant)
     assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {recurring:true,..row.clone()},instant)
     assert !invite_matches(event,"gmail:reader@example.test",row,Option<i64>.Some(1798466460000))
@@ -226,4 +238,28 @@ test "Floating invitations match the displayed local wall time" {
         allDay:false,location:"",description:"",calendar:"Work",recurring:false,startMs:.None}
     assert invite_matches(event,"gmail:reader@example.test",row,Option<i64>.None)
     assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {time:"13:00",..row.clone()},Option<i64>.None)
+}
+
+test "Invitation UID and unique revision matching reject ambiguous calendar rows" {
+    let event=AttachmentEvent {uid:"opaque-UID@example.test",method:"REQUEST",summary:"Review",
+        start:"20261228T140000Z",end:"20261228T150000Z",location:"Room",
+        organizer:"mailto:host@example.test",attendees:["mailto:reader@example.test"]}
+    let row=MonthEvent {eventId:0,sourceId:"google:reader%40example.test:primary:event:etag",
+        title:"Review",date:"2026-12-28",time:"14:00",endTime:"15:00",endDate:"",
+        allDay:false,location:"Room",description:"",calendar:"Work",recurring:false,
+        startMs:.Some(1798466400000),uid:"opaque-UID@example.test"}
+    let instant=Option<i64>.Some(1798466400000)
+    assert invite_matches(event,"gmail:reader@example.test",row,instant)
+    assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {uid:"opaque-uid@example.test",..row.clone()},instant)
+    assert !invite_eligible(AttachmentEvent {uid:" ",..event.clone()},"gmail:reader@example.test")
+    let fallback=MonthEvent {uid:"",..row.clone()}
+    assert invite_matches(event,"gmail:reader@example.test",fallback,instant)
+    assert invite_identity_note(fallback).contains("does not expose")
+    assert invite_identity_note(row).contains("UID matches")
+    assert invite_unique([row.clone()],event,"gmail:reader@example.test",instant).is_some()
+    let duplicate=MonthEvent {sourceId:"google:reader%40example.test:primary:another:etag",..row.clone()}
+    assert invite_unique([row.clone(),duplicate],event,"gmail:reader@example.test",instant).is_none()
+    let revision=MonthEvent {sourceId:"google:reader%40example.test:primary:event:new-etag",..row.clone()}
+    assert !calendar_same_row(row,revision)
+    assert !calendar_same_row(row,MonthEvent {uid:"",..row.clone()})
 }

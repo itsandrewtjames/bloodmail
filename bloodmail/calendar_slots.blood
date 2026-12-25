@@ -1,0 +1,99 @@
+namespace bloodmail
+
+struct CalendarSlotInput {
+    day: str
+    first: i64
+    minute: i64
+    over: bool
+    event: ui.DragEvent
+}
+
+struct CalendarSlot {
+    day: str
+    first: i64
+    minute: i64
+    active: bool = false
+    valid: bool = true
+}
+
+fn calendar_slot_range(first: i64, minute: i64, moved: bool) -> (i64,i64) {
+    if !moved {
+        let start=(first/30)*30
+        return (start,start+60)
+    }
+    (std.num.min(first,minute),std.num.max(first,minute)+15)
+}
+
+fn calendar_slot_pointer(ev: ui.DragEvent, hour: i64, column: u64, days: u64, scale: f32) -> (i64,i64,bool) {
+    if scale<=0.0 || ev.rect.w<=0.0 || hour<0 || hour>=24 {return (0,0,false)}
+    let first=hour*60+calendar_drag_floor((ev.start_y-ev.rect.y)*60.0/scale/15.0)*15
+    let top=ev.rect.y-hour.to_f32()*scale
+    let left=ev.rect.x-column.to_f32()*(ev.rect.w+4.0)
+    let right=left+days.to_f32()*(ev.rect.w+4.0)-4.0
+    if ev.y<top || ev.y>=top+24.0*scale || ev.x<left || ev.x>=right {return (first,first,false)}
+    let minute=calendar_drag_floor((ev.y-top)*60.0/scale/15.0)*15
+    (std.num.clamp(first,0i64,1425i64),std.num.clamp(minute,0i64,1425i64),true)
+}
+
+fn calendar_slot_open(mut s: State, date: str, start: i64, end: i64) needs {std.sys.Process} {
+    if s.panel!="Month" || start<0 || start>=1440 || end<=start || end>1500 {return}
+    let day=try {std.time.parse_date(date)?} catch { _ => return }
+    s.month.day=day
+    event_form(mut s,s.month.rows.len())
+    s.month.allDay=false
+    month_field(mut s,2,calendar_drag_clock(start))
+    month_field(mut s,3,calendar_drag_clock(end%1440))
+    if end>=1440 {month_field(mut s,6,std.time.format_date(std.time.add_days(day,end/1440)))}
+}
+
+fn calendar_slot_drag(mut s: State, input: CalendarSlotInput) needs {std.sys.Process} {
+    let ev=input.event
+    if ev.kind is .Cancel {s.month.slot=.None;return}
+    if ev.kind is .Start {
+        s.month.slot=.None
+        if s.panel!="Month" || !input.over || input.first<0 || input.first>=1440 {return}
+        s.month.slot=.Some(CalendarSlot {day:input.day.clone(),first:input.first,minute:input.first})
+        return
+    }
+    let .Some(slot)=s.month.slot.clone() else {return}
+    if s.panel!="Month" || slot.day!=input.day {s.month.slot=.None;return}
+    let distance=if ev.dy<0.0 {-ev.dy} else {ev.dy}
+    let moved=slot.active || distance>=6.0
+    if !(ev.kind is .End) {
+        s.month.slot=.Some(CalendarSlot {active:moved,minute:input.minute,valid:input.over,..slot})
+        return
+    }
+    s.month.slot=.None
+    if !input.over {return}
+    let (start,end)=calendar_slot_range(slot.first,input.minute,moved)
+    calendar_slot_open(mut s,slot.day,start,end)
+}
+
+test "Calendar slot selection snaps clicks and drags without exceeding a day" {
+    let (click_start,click_end)=calendar_slot_range(555,555,false)
+    assert click_start==540 && click_end==600
+    let (down_start,down_end)=calendar_slot_range(555,615,true)
+    assert down_start==555 && down_end==630
+    let (up_start,up_end)=calendar_slot_range(555,510,true)
+    assert up_start==510 && up_end==570
+    let (late_start,late_end)=calendar_slot_range(1425,1425,false)
+    assert late_start==1410 && late_end==1470
+    let rect=ui.Rect {x:100.0,y:120.0,w:40.0,h:60.0}
+    let ev=ui.DragEvent {kind:.Move,x:144.0,y:225.0,start_x:110.0,start_y:137.0,dx:34.0,dy:88.0,rect}
+    let (first,minute,over)=calendar_slot_pointer(ev,2,0,2,60.0)
+    assert over && first==135 && minute==225
+    let (_,_,outside)=calendar_slot_pointer(ui.DragEvent {y:-10.0,..ev},2,0,2,60.0)
+    assert !outside
+}
+
+test "Calendar resize preserves opposite boundary and enforces minimum duration" {
+    let row=MonthEvent {eventId:8,sourceId:"",title:"Review",date:"2026-12-31",time:"23:00",endTime:"23:45",
+        endDate:"",allDay:false,location:"",description:"",calendar:"Local",recurring:false,startMs:.None}
+    let .Some(longer)=calendar_drag_resize(row,30,"end") else {assert false;return}
+    assert longer.date=="2026-12-31" && longer.time=="23:00" && longer.endDate=="2027-01-01" && longer.endTime=="00:15"
+    let .Some(clamped)=calendar_drag_resize(row,60,"start") else {assert false;return}
+    assert clamped.time=="23:30" && clamped.endTime=="23:45"
+    let .Some(earlier)=calendar_drag_resize(row,-90,"start") else {assert false;return}
+    assert earlier.time=="21:30" && earlier.endTime=="23:45"
+    assert calendar_drag_resize(MonthEvent {allDay:true,..row.clone()},15,"end").is_none()
+}

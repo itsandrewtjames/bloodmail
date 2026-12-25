@@ -20,7 +20,10 @@ if "--help" in args:
         flags.append("Read body from stdin")
     print(" ".join(flags))
     sys.exit()
-if args[0] == "box":
+if args[:2] == ["accounts", "list"]:
+    email = "other@example.org" if (root / "hey-other-account").exists() else "owner@example.org"
+    data = [{"id":"all", "email":""}, {"id":1, "email":email}]
+elif args[0] == "box":
     postings = []
     if args[1] == "imbox" and "--page" not in args:
         data = {"postings": [{"id":12, "app_url":"https://app.hey.com/topics/34",
