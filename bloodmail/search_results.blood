@@ -7,8 +7,21 @@ struct ServerPages {
     visited:Set<str>=Set.new<str>()
 }
 
+fn clear_query(mut s:State) {
+    s.searching=false
+    s.online=false
+    s.query.set("")
+    s.hits=Set.new<str>()
+    s.pages=ServerPages {}
+    s.notice=""
+}
+
+fn paged_account(account:str) -> bool {
+    account.starts_with("gmail:") || is_graph(account) || is_jmap(account) || is_imap(account) || is_outlook(account)
+}
+
 fn can_page(s:State) -> bool {
-    if !s.searching || !s.online || s.pages.account!=search_source(s) {return false}
+    if !s.online || s.pages.account!=search_source(s) {return false}
     if s.pages.more is .Some(next) {return next.query==s.query.value}
     false
 }
@@ -18,18 +31,18 @@ fn begin_search(mut s:State) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std
     if source.is_empty() || s.query.value.trim().is_empty() {return}
     if !s.job.is_empty() || s.pending.is_some() {s.notice="Wait for the current operation.";return}
     s.search_query=s.query.value.clone()
-    let gmail=source.starts_with("gmail:")
-    if gmail {
-        if !can_page(s) {s.pages=ServerPages {account:source.clone(),more:search_page_request(s.search_query,"",25)}}
+    let paged=paged_account(source)
+    if paged {
+        if !can_page(s) {s.pages=ServerPages {account:source.clone(),more:search_page_request(s.search_query,"",s.page_size.to_u64())}}
         s.pages.request=s.pages.more.clone()
         if s.pages.request.is_none() {s.notice="Shorten the search and remove line breaks.";return}
     }
-    if !launch(mut s,if gmail {"search-page"} else {"search"},source) {s.notice="Could not start server search."}
+    if !launch(mut s,if paged {"search-page"} else {"search"},source) {s.notice="Could not start server search."}
     else {s.notice="Searching…"}
 }
 
 fn accept_search_page(s:State,request:SearchPageRequest,page:SearchPage) -> bool {
-    if !s.searching || s.pages.account!=s.job_account || search_source(s)!=s.job_account ||
+    if s.pages.account!=s.job_account || search_source(s)!=s.job_account ||
         s.query.value!=request.query || !search_page_valid(request,page) {return false}
     if !request.pageToken.is_empty() && (!s.online || s.pages.visited.contains(request.pageToken)) {return false}
     for m in page.messages {if m.account!=s.job_account {return false}}
@@ -39,7 +52,7 @@ fn accept_search_page(s:State,request:SearchPageRequest,page:SearchPage) -> bool
 fn finish_search_page(mut s:State,path:str,ok:bool,now:i64) needs {std.sys.Fs} {
     let .Some(req)=s.pages.request.clone() else {return}
     s.pages.request=.None
-    if !s.searching || req.query!=s.query.value || search_source(s)!=s.job_account {return}
+    if req.query!=s.query.value || search_source(s)!=s.job_account {return}
     s.notice="Could not load results. Try again."
     if !ok {return}
     let page=try {

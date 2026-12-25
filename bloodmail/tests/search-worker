@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export XDG_DATA_HOME=$tmp/data
+dir=$XDG_DATA_HOME/bloodmail
+mkdir -p "$dir"
+cp worker "$tmp/worker"
+cat >"$tmp/run-linux" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$@" >"$XDG_DATA_HOME/args"
+cat >"$XDG_DATA_HOME/request"
+echo '{"messages":[{"id":"m1","date":""}],"nextPageToken":"next","estimate":2}'
+MOCK
+chmod +x "$tmp/run-linux"
+index=0
+for account in graph jmap imap outlook graph:1111111111111111 jmap:2222222222222222 \
+    imap:3333333333333333 outlook:4444444444444444 gmail:reader@example.test; do
+    index=$((index+1))
+    printf '%s\n' '{"query":"invoice","pageToken":"","pageSize":25}' >"$dir/job-$index.request"
+    "$tmp/worker" "$index" search-page "$account"
+    jq -e --arg account "$account" '.messages[0].account==$account and .nextPageToken=="next" and .estimate==2' "$dir/job-$index.ready" >/dev/null
+    jq -e '.query=="invoice" and .pageToken=="" and .pageSize==25' "$XDG_DATA_HOME/request" >/dev/null
+    if [[ $account == gmail:* ]]; then
+        [[ $(<"$XDG_DATA_HOME/args") == $'gmail\n--account\nreader@example.test\nsearch-page' ]]
+    else
+        [[ $(<"$XDG_DATA_HOME/args") == "$account"$'\nsearch-page' ]]
+    fi
+done
+rm -f "$XDG_DATA_HOME/args"
+printf '%s\n' '{"query":"invoice","pageToken":"bad token","pageSize":25}' >"$dir/job-99.request"
+if "$tmp/worker" 99 search-page graph; then exit 1; fi
+[[ -e $dir/job-99.failed && ! -e $XDG_DATA_HOME/args ]]

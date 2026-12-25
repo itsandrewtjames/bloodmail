@@ -1,0 +1,65 @@
+namespace bloodmail
+
+fn remember_account(mut s:State) needs {std.sys.Fs} {
+    s.remembered_account=s.account.clone()
+    save_preferences(mut s)
+}
+
+fn restore_account(mut s:State) {
+    if s.detached {return}
+    s.account=if s.accounts.contains(s.remembered_account) {s.remembered_account.clone()} else {""}
+}
+
+fn refresh_step(value:i64,delta:i64) -> i64 {
+    let previous=15i64
+    for step in [15i64,30i64,60i64,120i64,300i64,600i64,900i64,1800i64,3600i64,7200i64,14400i64,28800i64,43200i64,86400i64] {
+        if delta>0 && value<step {return step}
+        if delta<0 && value<=step {return previous}
+        previous=step
+    }
+    previous
+}
+
+fn refresh_label(seconds:i64) -> str {
+    if seconds%3600==0 {return "${seconds/3600} h"}
+    if seconds%60==0 {return "${seconds/60} min"}
+    "${seconds} sec"
+}
+
+fn refresh_spacing(seconds:i64,accounts:u64) -> i64 {
+    std.num.max(15i64,seconds/std.num.max(1i64,accounts.to_i64()))
+}
+
+fn mailbox_preferences(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,heading:ui.StyleId,hint:ui.StyleId) {
+    v.text_box("mailboxes","Mailboxes",.Fill,.Hug,heading)
+    v.row("automatic",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+        v.text_box("interval","Refresh every ${refresh_label(s.interval)}",.Fill,.Hug,hint)
+        v.button_box("less","−",.Hug,.Hug,btn,.Interval(-1))
+        v.button_box("more","+",.Hug,.Hug,btn,.Interval(1))
+        v.button_box("toggle",if s.auto_sync {"On"} else {"Off"},.Hug,.Hug,btn,.AutoSync)
+    }
+    v.row("page",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+        v.text_box("size","Search page    ${s.page_size}",.Fill,.Hug,hint)
+        v.button_box("less","−",.Hug,.Hug,btn,.PageSize(-5))
+        v.button_box("more","+",.Hug,.Hug,btn,.PageSize(5))
+    }
+}
+
+test "remember the chosen mailbox only while it is still connected or cached" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},accounts:["imap","outlook"],remembered_account:"outlook"}
+    restore_account(mut s)
+    assert s.account=="outlook"
+    s.accounts=["imap"]
+    restore_account(mut s)
+    assert s.account.is_empty()
+    s.remembered_account=""
+    restore_account(mut s)
+    assert s.account.is_empty()
+}
+
+test "refresh intervals respect bounds and stagger accounts" {
+    assert refresh_step(120,1)==300 && refresh_step(120,-1)==60
+    assert refresh_step(15,-1)==15 && refresh_step(86400,1)==86400
+    assert refresh_spacing(120,2)==60 && refresh_spacing(30,10)==15
+    assert refresh_label(300)=="5 min" && refresh_label(15)=="15 sec" && refresh_label(7200)=="2 h"
+}

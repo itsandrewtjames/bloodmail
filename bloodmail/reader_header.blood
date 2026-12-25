@@ -1,0 +1,73 @@
+namespace bloodmail
+
+fn header_value(item:Letter,kind:str) -> str {
+    match kind {
+        "Subject" => item.subject.clone()
+        "From" => item.sender.clone()
+        "To" => item.recipient.clone()
+        "Cc" => item.cc.clone()
+        "Bcc" => item.bcc.clone()
+        "Reply-To" => item.replyTo.clone()
+        "Message ID" => item.messageId.clone()
+        _ => ""
+    }
+}
+
+fn header_summary(item:Letter) -> str {
+    let groups=Vec.new<str>()
+    for kind in ["To","Cc","Bcc"] {
+        let names=Vec.new<str>()
+        for part in contact_header_parts(header_value(item,kind)) {
+            let name=part.trim().clone()
+            if name.is_empty() {continue}
+            if name.contains("<") {
+                let parts=name.split("<")
+                let display=parts[0].trim().replace("\"","")
+                name=if display.is_empty() {name.replace("<","").replace(">","")} else {display.clone()}
+            }
+            names.push(name.clone())
+        }
+        if !names.is_empty() {groups.push("${kind}: ${std.text.join(names,", ")}")}
+    }
+    std.text.join(groups,"    ·    ")
+}
+
+fn copy_header(mut s:State,key:str,kind:str) needs {ui.WindowHost} {
+    if s.selected>=s.rows.len() {return}
+    for index in reader_sequence(s) {
+        let item=s.mail.messages[index]
+        if merge_key(item)!=key {continue}
+        let value=header_value(item,kind)
+        if value.is_empty() {return}
+        s.notice=if ui.engine.host_clipboard_write(s.image_host,value) {"Copied ${kind}"} else {"Clipboard unavailable."}
+        return
+    }
+}
+
+fn message_header(s:State,mut v:ui.View<Msg>,item:Letter,label:ui.StyleId,detail:ui.StyleId,btn:ui.StyleId,width:f32) {
+    v.row("identity",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+        v.text_box("from",item.sender,.Fill,.Hug,label)
+        v.button_box("details",if s.header_details {"Hide details"} else {"Details"},.Hug,.Hug,btn,.HeaderDetails)
+    }
+    v.text_box("date","${item.date}    ·    ${account_title(s,item.account)}",.Fill,.Hug,detail)
+    if !s.header_details {
+        let summary=header_summary(item)
+        if !summary.is_empty() {v.text_box("recipients",clipped(summary,if width<400.0 {40u64} else {76u64}),.Fill,.Hug,detail)}
+        return
+    }
+    for kind in ["Subject","From","To","Cc","Bcc","Reply-To","Message ID"] {
+        let value=header_value(item,kind)
+        if value.is_empty() {continue}
+        v.row(kind,ui.Box {w:.Fill,align:.Center,gap:7.0}) {mut v =>
+            v.text_box("value","${kind}    ${value}",.Fill,.Hug,detail)
+            v.button_box("copy","Copy",.Hug,.Hug,btn,.CopyHeader(merge_key(item),kind.clone()))
+        }
+    }
+}
+
+test "folded recipients show names while message details preserve full values" {
+    let m=Letter {account:"Demo",id:"1",subject:"Project",sender:"Someone",body:"",recipient:"\"Chen, Maya\" <maya@example.test>, Lee <lee@example.test>",cc:"team@example.test"}
+    assert header_summary(m)=="To: Chen, Maya, Lee    ·    Cc: team@example.test"
+    assert header_value(m,"To")==m.recipient
+    assert header_value(m,"Bcc").is_empty() && header_value(m,"Other").is_empty()
+}

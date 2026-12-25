@@ -2,6 +2,8 @@ namespace bloodmail
 
 struct SenderStyle {
     align:str="left"
+    align_set:bool=false
+    direction:str=""
     foreground:Option<ui.Color>=.None
     background:Option<ui.Color>=.None
 }
@@ -9,6 +11,8 @@ struct SenderStyle {
 fn sender_style(tag:str,parent:SenderStyle) -> SenderStyle {
     let style=parent.clone()
     let align=mail_attr(tag,"align") ?? ""
+    let dir=std.text.ascii_lower_str((mail_attr(tag,"dir") ?? "").trim())
+    let css_dir=""
     let fg=mail_attr(tag,"color") ?? ""
     let bg=mail_attr(tag,"bgcolor") ?? ""
     if mail_attr(tag,"style") is .Some(css) {
@@ -17,15 +21,40 @@ fn sender_style(tag:str,parent:SenderStyle) -> SenderStyle {
             if spec.len()!=2 {continue}
             let property=lower(spec[0].trim())
             if property=="text-align" {align=spec[1].trim().clone()}
+            if property=="direction" {css_dir=lower(spec[1].trim().replace("!important","").trim())}
             if property=="color" {fg=spec[1].trim().clone()}
             if property=="background-color" || property=="background" {bg=spec[1].trim().clone()}
         }
     }
     let side=lower(align)
-    if side=="left" || side=="center" || side=="right" {style.align=side}
+    if side=="left" || side=="center" || side=="right" || side=="start" || side=="end" {
+        style.align=side
+        style.align_set=true
+    } else if side=="middle" || side=="-webkit-center" {
+        style.align="center"
+        style.align_set=true
+    }
+    if dir=="rtl" || dir=="ltr" || dir=="auto" {style.direction=dir}
+    else if css_dir=="rtl" || css_dir=="ltr" {style.direction=css_dir}
     if fg.len()==7 && hex_color("'${fg}'") is .Some(c) {style.foreground=.Some(c)}
     if bg.len()==7 && hex_color("'${bg}'") is .Some(c) {style.background=.Some(c)}
     style
+}
+
+fn sender_rtl(sender:SenderStyle,text:str,root_rtl:bool) -> bool {
+    if sender.direction=="rtl" {true}
+    else if sender.direction=="ltr" {false}
+    else if sender.direction=="auto" {
+        let direction=direction_strong(text)
+        if direction.is_empty() {root_rtl} else {direction=="rtl"}
+    } else {root_rtl}
+}
+
+fn sender_alignment(sender:SenderStyle,rtl:bool) -> str {
+    if !sender.align_set {return if rtl {"right"} else {"left"}}
+    if sender.align=="start" {return if rtl {"right"} else {"left"}}
+    if sender.align=="end" {return if rtl {"left"} else {"right"}}
+    sender.align.clone()
 }
 
 fn sender_contrast(fg:ui.Color,bg:ui.Color) -> bool {

@@ -1,0 +1,532 @@
+namespace bloodmail_imap
+
+@derive(std.Json)
+struct ImapPageRequest { query: str, pageToken: str = "", pageSize: u64 = 25 }
+
+@derive(std.Json)
+struct ImapPage { messages: Vec<Mail>, nextPageToken: str, estimate: u64 }
+
+@derive(std.Json)
+struct ImapPagePosition {
+    version: u64, binding: str, date: i64, folder: str, validity: u64, uid: u64
+}
+
+struct ImapHit { date: i64, folder: str, validity: u64, uid: u64 }
+
+@derive(std.Json)
+struct ImapPageBinding { query: str, host: str, port: u64, user: str }
+
+fn imap_page_token_safe(value: str) -> bool {
+    if value.len() > 8192 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+            (c >= 97 && c <= 122) || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+fn imap_page_request_valid(req: ImapPageRequest) -> bool {
+    !req.query.trim().is_empty() && req.query.len() <= 8192 && no_controls(req.query) &&
+        req.pageSize >= 1 && req.pageSize <= 100 && imap_page_token_safe(req.pageToken)
+}
+
+fn imap_page_base64(data: [u8]) -> str {
+    std.enc.base64_str(data, .Standard).replace("+", "-").replace("/", "_").replace("=", "")
+}
+
+fn imap_page_binding(query: str, host: str, port: u64, user: str) -> str {
+    let fields = std.json.encode(ImapPageBinding { query: query.clone(), host: lower(host), port, user: user.clone() })
+    imap_page_base64(std.crypto.sha256(std.bytes.of_str(fields)))
+}
+
+fn imap_page_position(token: str, binding: str) -> Option<ImapPagePosition> {
+    if token.is_empty() || !imap_page_token_safe(token) { return .None }
+    let padded = token.replace("-", "+").replace("_", "/")
+    while padded.len() % 4 != 0 { padded.push("=") }
+    let .Some(bytes) = base64_bytes(padded) else { return .None }
+    if imap_page_base64(bytes.view_of()) != token { return .None }
+    let value = try { std.json.decode<ImapPagePosition>(bytes.to_str()?)? } catch { _ => return .None }
+    if value.version != 1 || value.binding != binding || value.folder.is_empty() ||
+       value.folder.len() > 1024 || !no_controls(value.folder) ||
+       value.uid == 0 || value.uid > 4294967295 ||
+       value.validity == 0 || value.validity > 4294967295 { return .None }
+    .Some(value)
+}
+
+fn imap_page_token(hit: ImapHit, binding: str) -> str {
+    let value = ImapPagePosition { version: 1, binding: binding.clone(), date: hit.date,
+        folder: hit.folder.clone(), validity: hit.validity, uid: hit.uid }
+    imap_page_base64(std.bytes.of_str(std.json.encode(value)))
+}
+
+fn imap_page_string_order(a: str, b: str) -> i64 {
+    let limit = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..limit {
+        if a.byte(i) < b.byte(i) { return -1 }
+        if a.byte(i) > b.byte(i) { return 1 }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+fn imap_hit_before(a: ImapHit, b: ImapHit) -> bool {
+    if a.date != b.date { return a.date > b.date }
+    let order = imap_page_string_order(a.folder, b.folder)
+    if order != 0 { return order < 0 }
+    a.uid > b.uid
+}
+
+fn imap_page_consider(mut hits: Vec<ImapHit>, hit: ImapHit, limit: u64) {
+    let at = 0u64
+    while at < hits.len() && imap_hit_before(hits[at], hit) { at += 1 }
+    if at >= limit { return }
+    let next = Vec.new<ImapHit>()
+    for i in 0..hits.len() {
+        if i == at { next.push(hit.clone()) }
+        if next.len() < limit { next.push(hits[i].clone()) }
+    }
+    if at == hits.len() && next.len() < limit { next.push(hit.clone()) }
+    hits = move next
+}
+
+struct ImapPageScope { name: str, negative: bool }
+struct ImapPageGroup { criteria: str = "", scopes: Vec<ImapPageScope> = [], attachment: i64 = 0, impossible: bool = false }
+struct ImapPageWord { text: str, field: bool, negative: bool, alternative: bool }
+
+fn imap_page_day(value: str) -> Option<str> {
+    if value.len() != 10 { return .None }
+    for i in 0..10 {
+        let c = value.byte(i)
+        if i == 4 || i == 7 {
+            if c != 45 && c != 47 { return .None }
+        } else if c < 48 || c > 57 { return .None }
+    }
+    let date = try { std.time.parse_date(value.replace("/", "-"))? } catch { _ => return .None }
+    let valid = try { std.time.date(date.year, date.month, date.day)? } catch { _ => return .None }
+    let month = match value[5..7] {
+        "01" => "Jan", "02" => "Feb", "03" => "Mar", "04" => "Apr", "05" => "May", "06" => "Jun",
+        "07" => "Jul", "08" => "Aug", "09" => "Sep", "10" => "Oct", "11" => "Nov", "12" => "Dec", _ => ""
+    }
+    if month.is_empty() { return .None }
+    let _ = valid
+    .Some("${value[8..10]}-${month}-${value[0..4]}")
+}
+
+fn imap_page_words(query: str) -> Option<Vec<ImapPageWord>> {
+    if !no_controls(query) { return .None }
+    let words = Vec.new<ImapPageWord>()
+    let word = ""
+    let quoted = false
+    let escape = false
+    let field = false
+    let negative = false
+    let first_quoted = false
+    let any_quote = false
+    for c in std.text.chars(query) {
+        if escape {
+            if c != 34 && c != 92 { std.text.push_char(mut word, std.text.Char(92)) }
+            std.text.push_char(mut word, c)
+            escape = false
+        } else if quoted && c == 92 { escape = true }
+        else if c == 34 {
+            if word.is_empty() && !quoted { first_quoted = true }
+            quoted = !quoted
+            any_quote = true
+        } else if !quoted && std.text.is_whitespace(c) {
+            if word.is_empty() { continue }
+            let alternative = word == "OR" && !any_quote
+            words.push(ImapPageWord { text: word.clone(), field, negative, alternative })
+            word = ""
+            field = false
+            negative = false
+            first_quoted = false
+            any_quote = false
+        } else {
+            if !quoted && c == 58 && !first_quoted { field = true }
+            if !quoted && c == 45 && word.is_empty() && !first_quoted { negative = true }
+            std.text.push_char(mut word, c)
+        }
+    }
+    if quoted || escape { return .None }
+    if !word.is_empty() {
+        let alternative = word == "OR" && !any_quote
+        words.push(ImapPageWord { text: word, field, negative, alternative })
+    }
+    if words.is_empty() || words.len() > 128 { return .None }
+    .Some(words)
+}
+
+fn imap_page_add_word(mut group: ImapPageGroup, word: ImapPageWord, user: str) -> bool {
+    let term = if word.negative && word.text.len() > 1 { word.text[1..].clone() } else { word.text.clone() }
+    let negative = word.negative && word.text.len() > 1
+    let key = "TEXT"
+    let value = term.clone()
+    if word.field {
+        let colon = position(term, ":")
+        if colon == term.len() || colon == 0 || colon + 1 == term.len() { return false }
+        let field = lower(term[0..colon].clone())
+        value = term[(colon + 1)..].clone()
+        let folded = lower(value)
+        if field == "has" {
+            if folded != "attachment" && folded != "attachments" { return false }
+            let wanted = if negative { -1i64 } else { 1i64 }
+            if group.attachment != 0 && group.attachment != wanted { group.impossible = true }
+            group.attachment = wanted
+            return true
+        }
+        if field == "in" || field == "label" || (field == "is" &&
+            (folded == "sent" || folded == "spam" || folded == "trash" || folded == "inbox" || folded == "archived")) {
+            if folded == "unread" || folded == "starred" {
+                let flag = if folded == "unread" { "UNSEEN" } else { "FLAGGED" }
+                let part = if negative { "NOT ${flag}" } else { flag.clone() }
+                if !group.criteria.is_empty() { group.criteria.push(" ") }
+                group.criteria.push(part)
+            } else if folded == "anywhere" || folded == "all" || folded == "all mail" {
+                if negative { group.impossible = true }
+                else { group.scopes.push(ImapPageScope { name: "anywhere", negative: false }) }
+            } else {
+                group.scopes.push(ImapPageScope { name: folded, negative })
+            }
+            return true
+        }
+        if field == "before" || field == "after" || field == "on" {
+            let .Some(date) = imap_page_day(value) else { return false }
+            let op = if field == "before" { "SENTBEFORE" } else if field == "after" { "SENTSINCE" } else { "SENTON" }
+            let part = "${op} ${date}"
+            if !group.criteria.is_empty() { group.criteria.push(" ") }
+            group.criteria.push(if negative { "NOT ${part}" } else { part })
+            return true
+        }
+        if field == "is" {
+            let flag = match folded {
+                "unread" => "UNSEEN", "read" => "SEEN", "starred" => "FLAGGED",
+                "unstarred" => "UNFLAGGED", "draft" => "DRAFT", "important" => "KEYWORD $$Important", _ => ""
+            }
+            if flag.is_empty() { return false }
+            if !group.criteria.is_empty() { group.criteria.push(" ") }
+            group.criteria.push(if negative { "NOT ${flag}" } else { flag.clone() })
+            return true
+        }
+        key = match field {
+            "from" => "FROM", "to" => "TO", "cc" => "CC", "bcc" => "BCC",
+            "subject" => "SUBJECT", "body" => "BODY", _ => ""
+        }
+        if key.is_empty() { return false }
+        if folded == "me" && (field == "from" || field == "to") {
+            if user.is_empty() { return false }
+            value = user.clone()
+        }
+    }
+    let .Some(quoted) = quoted_imap(value) else { return false }
+    let part = if key == "TO" { "OR TO ${quoted} (OR CC ${quoted} BCC ${quoted})" } else { "${key} ${quoted}" }
+    if !group.criteria.is_empty() { group.criteria.push(" ") }
+    group.criteria.push(if negative { "NOT (${part})" } else { part })
+    true
+}
+
+fn imap_page_groups(query: str, user: str) -> Option<Vec<ImapPageGroup>> {
+    let .Some(words) = imap_page_words(query) else { return .None }
+    let groups = Vec.new<ImapPageGroup>()
+    let group = ImapPageGroup {}
+    let has_word = false
+    for word in words {
+        if word.alternative {
+            if !has_word { return .None }
+            groups.push(group)
+            group = ImapPageGroup {}
+            has_word = false
+            continue
+        }
+        has_word = true
+        if !imap_page_add_word(mut group, word, user) { return .None }
+    }
+    if !has_word { return .None }
+    groups.push(group)
+    .Some(groups)
+}
+
+fn imap_page_month(value: str) -> u64 {
+    match lower(value) {
+        "jan" => 1, "feb" => 2, "mar" => 3, "apr" => 4, "may" => 5, "jun" => 6,
+        "jul" => 7, "aug" => 8, "sep" => 9, "oct" => 10, "nov" => 11, "dec" => 12, _ => 0
+    }
+}
+
+fn imap_page_date(value: str) -> Option<i64> {
+    let parts = std.text.split_whitespace(value)
+    if parts.len() != 3 { return .None }
+    let date = parts[0].split("-")
+    let clock = parts[1].split(":")
+    let zone = parts[2]
+    if date.len() != 3 || clock.len() != 3 || zone.len() != 5 { return .None }
+    let .Some(day) = decimal(date[0]) else { return .None }
+    let month = imap_page_month(date[1])
+    let .Some(year) = decimal(date[2]) else { return .None }
+    let .Some(hour) = decimal(clock[0]) else { return .None }
+    let .Some(minute) = decimal(clock[1]) else { return .None }
+    let .Some(second) = decimal(clock[2]) else { return .None }
+    for i in 1..5 { if zone.byte(i) < 48 || zone.byte(i) > 57 { return .None } }
+    let sign = if zone.byte(0) == 43 { 1i64 } else if zone.byte(0) == 45 { -1i64 } else { return .None }
+    let .Some(zh) = decimal(zone[1..3].clone()) else { return .None }
+    let .Some(zm) = decimal(zone[3..5].clone()) else { return .None }
+    if year < 1900 || year > 9999 || month == 0 || day > 31 || hour > 23 ||
+       minute > 59 || second > 59 || zh > 23 || zm > 59 { return .None }
+    let mm = if month < 10 { "0${month}" } else { "${month}" }
+    let dd = if day < 10 { "0${day}" } else { "${day}" }
+    let parsed = try { std.time.parse_date("${year}-${mm}-${dd}")? } catch { _ => return .None }
+    let civil = try { std.time.date(parsed.year, parsed.month, parsed.day)? } catch { _ => return .None }
+    .Some(std.time.days_from_civil(civil) * 86400 + (hour * 3600 + minute * 60 + second).to_i64() -
+        sign * (zh * 3600 + zm * 60).to_i64())
+}
+
+fn imap_page_internal_date(line: str) -> Option<i64> {
+    let at = position(lower(line), "internaldate ")
+    if at == line.len() { return .None }
+    let .Some(value) = imap_token(line[(at + 13)..].clone()) else { return .None }
+    imap_page_date(value.value)
+}
+
+fn imap_page_inventory(handle: i64) -> Option<Vec<u64>> needs { Transport } {
+    if !write_wire(handle, "B001 UID FETCH 1:* (UID)\r\n") { return .None }
+    let ids = Vec.new<u64>()
+    let seen = Set.new<u64>()
+    for _ in 0..250002 {
+        let .Some(line) = read_line(handle) else { return .None }
+        if line.starts_with("B001 ") {
+            if !line.starts_with("B001 OK") { return .None }
+            ids.sort()
+            return .Some(ids)
+        }
+        if !lower(line).contains(" fetch ") { continue }
+        let .Some(uid) = fetch_uid(line) else { return .None }
+        if uid == 0 || uid > 4294967295 || !seen.insert(uid) { return .None }
+        ids.push(uid)
+    }
+    .None
+}
+
+fn imap_page_dates(handle: i64, ids: Vec<u64>, folder: str, validity: u64,
+                   mut hits: Vec<ImapHit>, after: Option<ImapHit>, limit: u64) -> bool needs { Transport } {
+    if ids.is_empty() { return true }
+    let set = ""
+    for uid in ids {
+        if !set.is_empty() { set.push(",") }
+        set.push("${uid}")
+    }
+    let .Some(lines) = imap_request(handle, "UID FETCH ${set} (UID INTERNALDATE)") else { return false }
+    let seen = Set.new<u64>()
+    let wanted = Set.new<u64>()
+    for uid in ids { wanted.insert(uid) }
+    for line in lines {
+        if !lower(line).contains(" fetch ") { continue }
+        let .Some(uid) = fetch_uid(line) else { return false }
+        if !seen.insert(uid) { return false }
+        if !wanted.contains(uid) { continue }
+        let .Some(date) = imap_page_internal_date(line) else { return false }
+        let hit = ImapHit { date, folder: folder.clone(), validity, uid }
+        if after is .Some(boundary) && !imap_hit_before(boundary, hit) { continue }
+        imap_page_consider(mut hits, hit, limit + 1)
+    }
+    true
+}
+
+fn imap_page_scope_matches(name: str, box: Mailbox, boxes: Vec<Mailbox>) -> bool {
+    if name == "anywhere" { return true }
+    let wanted = match name {
+        "archived" => "archive", "draft" => "drafts", "junk" => "spam", _ => name
+    }
+    let key = listed_folder(box.name, boxes) ?? ""
+    let display = decoded_mailbox(box.name) ?? box.name.clone()
+    lower(key) == wanted || lower(display) == wanted || lower(box.name) == wanted
+}
+
+fn imap_page_group_folder(group: ImapPageGroup, box: Mailbox, boxes: Vec<Mailbox>) -> bool {
+    if group.impossible || box.role == "flagged" { return false }
+    let excluded = box.role == "trash" || box.role == "junk"
+    for name in ["trash", "deleted items", "deleted messages", "junk", "junk email", "spam"] {
+        if lower(box.name) == name { excluded = true }
+    }
+    let allowed_excluded = false
+    for scope in group.scopes {
+        let matched = imap_page_scope_matches(scope.name, box, boxes)
+        if scope.negative && matched { return false }
+        if !scope.negative && !matched { return false }
+        if !scope.negative && matched { allowed_excluded = true }
+    }
+    !excluded || allowed_excluded
+}
+
+fn imap_page_use_all(groups: Vec<ImapPageGroup>) -> bool {
+    for group in groups {
+        for scope in group.scopes { if scope.name != "anywhere" { return false } }
+    }
+    true
+}
+
+fn imap_page_attachment(handle: i64, uid: u64, mut cache: Vec<(u64, bool)>,
+                        mut budget: u64, mut checks: u64) -> Option<bool> needs { Transport } {
+    for entry in cache { if entry.0 == uid { return .Some(entry.1) } }
+    if checks >= 10000 || budget >= 268435456 { return .None }
+    let .Some(fetched) = imap_fetch_raw(handle, uid) else { return .None }
+    budget += fetched.raw.len()
+    checks += 1
+    if budget > 268435456 { return .None }
+    let body = mime_body(fetched.raw.view_of(), 0)
+    let has = mime_has_attachments(fetched.raw.view_of(), body.html, 0)
+    cache.push((uid, has))
+    .Some(has)
+}
+
+fn imap_page_scan_folder(handle: i64, box: Mailbox, boxes: Vec<Mailbox>, groups: Vec<ImapPageGroup>, position: Option<ImapPagePosition>,
+                         mut hits: Vec<ImapHit>, mut count: u64, mut total: u64,
+                         mut budget: u64, mut checks: u64, limit: u64) -> bool needs { Transport } {
+    let .Some(quoted) = quoted_imap(box.name) else { return false }
+    let .Some(selected) = imap_request(handle, "EXAMINE ${quoted}") else { return false }
+    let .Some(validity) = uid_validity(selected) else { return false }
+    let after: Option<ImapHit> = if position is .Some(p) && p.folder == box.name {
+        if p.validity != validity { return false }
+        .Some(ImapHit { date: p.date, folder: p.folder.clone(), validity: p.validity, uid: p.uid })
+    } else if position is .Some(p) {
+        .Some(ImapHit { date: p.date, folder: p.folder.clone(), validity: p.validity, uid: p.uid })
+    } else { .None }
+    let .Some(inventory) = imap_page_inventory(handle) else { return false }
+    total += inventory.len()
+    if total > 1000000 { return false }
+    let start = 0u64
+    while start < inventory.len() {
+        let end = if start + 200 < inventory.len() { start + 200 } else { inventory.len() }
+        let first = inventory[start]
+        let last = inventory[end - 1]
+        let matched = Set.new<u64>()
+        let window = Vec.new<u64>()
+        let cache = Vec.new<(u64, bool)>()
+        for group in groups {
+            if !imap_page_group_folder(group, box, boxes) { continue }
+            let criteria = if group.criteria.is_empty() { "ALL" } else { group.criteria.clone() }
+            let search = if std.text.is_ascii(criteria) {
+                "UID SEARCH UID ${first}:${last} UNDELETED ${criteria}"
+            } else { "UID SEARCH CHARSET UTF-8 UID ${first}:${last} UNDELETED ${criteria}" }
+            let .Some(lines) = imap_request(handle, search) else { return false }
+            let .Some(matches) = search_uids(lines) else { return false }
+            for uid in matches {
+                let exists = false
+                for i in start..end { if inventory[i] == uid { exists = true; break } }
+                if !exists || matched.contains(uid) { continue }
+                if group.attachment != 0 {
+                    let .Some(has) = imap_page_attachment(handle, uid, mut cache, mut budget, mut checks) else { return false }
+                    if has != (group.attachment == 1) { continue }
+                }
+                matched.insert(uid)
+                window.push(uid)
+            }
+        }
+        count += window.len()
+        if count > 250000 { return false }
+        if !imap_page_dates(handle, window, box.name, validity, mut hits, after, limit) { return false }
+        start = end
+    }
+    true
+}
+
+fn imap_page_load(handle: i64, req: ImapPageRequest, host: str, port: u64, user: str) -> Option<ImapPage> needs { Transport } {
+    if !imap_page_request_valid(req) { return .None }
+    let binding = imap_page_binding(req.query, host, port, user)
+    let position: Option<ImapPagePosition> = if req.pageToken.is_empty() { .None } else {
+        let .Some(p) = imap_page_position(req.pageToken, binding) else { return .None }
+        .Some(p)
+    }
+    let .Some(groups) = imap_page_groups(req.query, user) else { return .None }
+    let .Some(capabilities) = imap_capabilities(handle) else { return .None }
+    let .Some(boxes) = mailbox_list(handle, capabilities) else { return .None }
+    if boxes.len() > 512 { return .None }
+    let hits = Vec.new<ImapHit>()
+    let count = 0u64
+    let total = 0u64
+    let budget = 0u64
+    let checks = 0u64
+    let aggregate = false
+    for box in boxes { if box.role == "all" { aggregate = true } }
+    let use_all = aggregate && imap_page_use_all(groups)
+    let boundary_found = position.is_none()
+    for box in boxes {
+        if box.role == "flagged" || (use_all && box.role != "all" && box.role != "trash" && box.role != "junk") ||
+            (!use_all && box.role == "all") { continue }
+        let allowed = false
+        for group in groups { if imap_page_group_folder(group, box, boxes) { allowed = true } }
+        if !allowed { continue }
+        if position is .Some(p) && p.folder == box.name { boundary_found = true }
+        if !imap_page_scan_folder(handle, box, boxes, groups, position, mut hits, mut count, mut total, mut budget, mut checks, req.pageSize) { return .None }
+    }
+    if !boundary_found { return .None }
+    let messages = Vec.new<Mail>()
+    let next = ""
+    if hits.len() > req.pageSize {
+        next = imap_page_token(hits[req.pageSize - 1], binding)
+    }
+    let selected_folder = ""
+    let selected_validity = 0u64
+    for i in 0..hits.len() {
+        if i >= req.pageSize { break }
+        let hit = hits[i]
+        if selected_folder != hit.folder {
+            let .Some(quoted) = quoted_imap(hit.folder) else { return .None }
+            let .Some(selected) = imap_request(handle, "EXAMINE ${quoted}") else { return .None }
+            if (uid_validity(selected) ?? 0) != hit.validity { return .None }
+            selected_folder = hit.folder.clone()
+            selected_validity = hit.validity
+        }
+        let key = listed_folder(hit.folder, boxes) ?? "IMAP folder ${hit.folder}"
+        let .Some(mail) = imap_fetch(handle, hit.uid, selected_validity, hit.folder, key) else { return .None }
+        mail.folder = key
+        messages.push(mail)
+    }
+    .Some(ImapPage { messages, nextPageToken: next, estimate: count })
+}
+
+fn search_page_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
+    let bytes = try { std.sys.Stdio.read_all_bytes(65537)? } catch { _ => return 2 }
+    if bytes.len() > 65536 { return 2 }
+    let req = try { std.json.decode<ImapPageRequest>(bytes.to_str()?)? } catch { _ => return 2 }
+    if !imap_page_request_valid(req) { return 2 }
+    let host = setting("BLOODMAIL_IMAP_HOST", "")
+    let port = port_setting("BLOODMAIL_IMAP_PORT", 993)
+    let user = setting("BLOODMAIL_IMAP_USER", "")
+    if imap_page_groups(req.query, user).is_none() { return 2 }
+    if !req.pageToken.is_empty() && imap_page_position(req.pageToken, imap_page_binding(req.query, host, port, user)).is_none() {
+        return failure("IMAP search page expired. Start the search again.")
+    }
+    let handle = imap_from_settings()
+    if handle == 0 { return failure("IMAP connection or authentication failed.") }
+    defer Transport.close(handle)
+    let .Some(page) = imap_page_load(handle, req, host, port, user) else {
+        return failure("IMAP search could not be completed. Start the search again.")
+    }
+    output("${std.json.encode(page)}\n")
+    0
+}
+
+test "IMAP page positions bind query and account and preserve timezone ordering" {
+    let hit = ImapHit { date: 1234, folder: "Inbox", validity: 42, uid: 9 }
+    let binding = imap_page_binding("from:ada", "localhost", 993, "ada")
+    let token = imap_page_token(hit, binding)
+    assert imap_page_position(token, binding).is_some()
+    assert imap_page_position(token, imap_page_binding("from:other", "localhost", 993, "ada")).is_none()
+    assert imap_page_position(token, imap_page_binding("from:ada", "localhost", 993, "other")).is_none()
+    assert imap_page_date("24-Dec-2025 12:00:00 +0200") == imap_page_date("24-Dec-2025 10:00:00 +0000")
+    assert imap_page_date("24-Dec-2025 12:00:00 +0é0").is_none()
+}
+
+test "IMAP page searches quote terms and reject unsupported operators" {
+    assert imap_page_groups("from:ada subject:\"team review\"", "ada").is_some()
+    assert imap_page_groups("is:unread OR -from:ada", "ada").is_some()
+    assert imap_page_groups("has:unknown", "").is_none()
+    assert imap_page_groups("from:", "").is_none()
+    assert imap_page_groups("text\r\nLOGOUT", "").is_none()
+    assert imap_page_day("2024/02/29") == .Some("29-Feb-2024")
+    assert imap_page_day("2024/02/30").is_none()
+    let .Some(groups) = imap_page_groups("after:2024/02/29 before:2024-03-01 on:2024/02/29", "ada") else { assert false; return }
+    assert groups[0].criteria == "SENTSINCE 29-Feb-2024 SENTBEFORE 01-Mar-2024 SENTON 29-Feb-2024"
+    let .Some(scoped) = imap_page_groups("in:spam has:attachment OR -label:trash -has:attachment", "ada") else { assert false; return }
+    assert scoped.len() == 2 && scoped[0].attachment == 1 && scoped[1].attachment == -1
+    assert scoped[0].scopes[0].name == "spam" && scoped[1].scopes[0].negative
+}

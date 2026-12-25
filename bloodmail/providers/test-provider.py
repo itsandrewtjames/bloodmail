@@ -1276,6 +1276,11 @@ if sys.argv[1]=="send":
     assert json.load(sys.stdin)["body"]=="synthetic"
 if sys.argv[1]=="search":
     assert sys.argv[2:]==["synthetic query"]
+if sys.argv[1]=="search-page":
+    assert len(sys.argv)==2
+    assert json.load(sys.stdin)=={"query":"forest","pageToken":"opaque","pageSize":25}
+    print(json.dumps({"messages":[],"nextPageToken":"more","estimate":43}))
+    sys.exit()
 if sys.argv[1]=="sync-box":
     assert sys.argv[2:]==["Projects"]
 if sys.argv[1]=="move":
@@ -1299,6 +1304,12 @@ print('{"messages":[]}')
             result = self.run_cli(["outlook", "search", "synthetic query"], env)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {"messages":[]})
+            page = json.dumps({"query":"forest","pageToken":"opaque","pageSize":25})
+            result = self.run_cli(["outlook","search-page"], env, page)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"messages":[],"nextPageToken":"more","estimate":43})
+            for invalid in ['{}', '{"query":"x","pageSize":0}', '[]']:
+                self.assertEqual(self.run_cli(["outlook","search-page"], env, invalid).returncode, 2)
             for op in [["mailboxes"], ["sync-box", "Projects"], ["move", "42.7:Inbox", "Projects"],
                        ["create-folder", "Projects", "子"]]:
                 result = self.run_cli(["outlook", *op], env)

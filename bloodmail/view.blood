@@ -23,6 +23,11 @@ fn ink(mut v: ui.View<Msg>, c: ui.Color, size: f32, bold: bool) -> ui.StyleId {
     v.style(ui.Style { color:.Some(c), font:ui.Font {size_pt:size, explicit_face:true, face:if bold {ui.FACE_SEMIBOLD} else {ui.FACE_REGULAR}}, clip_children:true })
 }
 
+fn rtl_ink(mut v:ui.View<Msg>,color:ui.Color,size:f32,bold:bool) -> ui.StyleId {
+    v.style(ui.Style {color:.Some(color),text_align:.Some(.Right),font:ui.Font {size_pt:size,explicit_face:true,
+        face:if bold {ui.FACE_SEMIBOLD} else {ui.FACE_REGULAR}},clip_children:true})
+}
+
 fn control(mut v: ui.View<Msg>, p: ui.Theme, chosen: bool) -> ui.StyleId {
     v.style(ui.Style { bg:.Some(if chosen {p.accent} else {p.surface}), color:.Some(if chosen {p.bg} else {p.text}),
         hover_bg:.Some(if chosen {blend(p.accent,p.text,0.22)} else {blend(p.surface,p.text,0.1)}),
@@ -147,7 +152,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:97},plain,.Calendar)
     }
     if s.panel=="Calendar" {v.key(.Char {ch:109},plain,.Month(0))}
-    if s.panel=="Event" && !s.month.guestSuggestions.is_empty() {
+    if (s.panel=="Event" || s.panel=="New event") && !s.month.guestSuggestions.is_empty() {
         v.key(.Up,plain,.CalendarOption("guest-prev"))
         v.key(.Down,plain,.CalendarOption("guest-next"))
         v.key(.Enter,plain,.CalendarOption("guest-choose"))
@@ -163,6 +168,11 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         if s.editor_context.is_none() && s.assistant.selection.is_empty() {v.key(.Char {ch:101},ui.Mods {opt:true},.SuggestEvent(s.assistant.event.is_some()))}
     }
     if !s.panel.is_empty() { return }
+    if s.searching || !s.query.value.is_empty() {v.key(.Enter,ui.Mods {cmd:true},.OnlineSearch)}
+    if s.searching {
+        v.key(.Enter,plain,.Pick(s.selected))
+        return
+    }
     let viewport=list_viewport(v.height())
     let page=(viewport/86.0).to_i64()
     v.key(.PageDown,plain,.Step(std.num.max(1i64,page),viewport))
@@ -170,7 +180,6 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Up,plain,.Step(-1,viewport))
     v.key(.Down,plain,.Step(1,viewport))
     v.key(.Enter,plain,.Pick(s.selected))
-    if s.searching {v.key(.Enter,ui.Mods {cmd:true},.OnlineSearch); return}
     if s.reading || v.width()>=990.0 {
         for ch in [106u32,74u32] {v.key(.Char {ch},ui.Mods {shift:true},.ReadScroll(154.0))}
         for ch in [107u32,75u32] {v.key(.Char {ch},ui.Mods {shift:true},.ReadScroll(-154.0))}
@@ -276,6 +285,9 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
     let p = s.theme
     let title = ink(mut v,p.text,21.0,true)
     let normal = ink(mut v,p.text,14.0,false)
+    let rtl_normal=rtl_ink(mut v,p.text,14.0,false)
+    let rtl_bold=rtl_ink(mut v,p.text,14.0,true)
+    let rtl_hint=rtl_ink(mut v,blend(p.text,p.bg,0.25),12.0,false)
     let bold = ink(mut v,p.text,14.0,true)
     let secondary = ink(mut v,blend(p.text,p.bg,0.25),12.0,false)
     let accent = ink(mut v,p.accent,13.0,true)
@@ -295,7 +307,7 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                 v.text_box("setup","Connect a mailbox or import mail from a local file.",.Fill,.Hug,normal)
                 let add = control(mut v,p,true)
                 v.button_box("connect","Mailbox setup",.Hug,.Hug,add,.Act("Accounts"))
-            } else if items == 0 { v.text_box("empty",if s.searching {"No matches"} else {"No messages here"},.Fill,.Hug,secondary) }
+            } else if items == 0 { v.text_box("empty",if !s.query.value.is_empty() {"No matches"} else {"No messages here"},.Fill,.Hug,secondary) }
             for pos in at.first..at.end {
                 let m = s.mail.messages[s.rows[pos]]
                 let flags=row_flags(s,m)
@@ -312,8 +324,9 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                         v.text_box("name",clipped(name,if wide {19} else {26}),.Fill,.Fixed {pt:19.0},if flags.unread {bold} else {normal})
                         v.text("time",clipped(m.date,10),secondary)
                     }
-                    v.text_box("subject",if m.subject.is_empty() {"(No subject)"} else {clipped(m.subject,34)},.Fill,.Fixed {pt:18.0},if flags.unread {bold} else {normal})
-                    v.text_box("preview",clipped(m.body.replace("\n"," ").replace("\r"," "),40),.Fill,.Fixed {pt:17.0},secondary)
+                    let rtl=resolve_subject_rtl(m.subject,s.direction)
+                    v.text_box("subject",if m.subject.is_empty() {"(No subject)"} else {clipped(m.subject,34)},.Fill,.Fixed {pt:18.0},if rtl {if flags.unread {rtl_bold} else {rtl_normal}} else if flags.unread {bold} else {normal})
+                    v.text_box("preview",clipped(m.body.replace("\n"," ").replace("\r"," "),40),.Fill,.Fixed {pt:17.0},if resolve_body_rtl(m.body,s.direction) {rtl_hint} else {secondary})
                 v.end(move card)
                 v.on_input {move e =>
                     if e.kind is .Wheel {dy,..} {return .Send(.ScrollRows(dy,height))}
@@ -338,6 +351,8 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
     let p = s.theme
     let reader_width = v.width() - 44.0 - (if wide {334.0} else {0.0}) - (if v.width() >= 670.0 && s.sidebar {174.0} else {0.0})
     let hero = ink(mut v,p.text,22.0,true)
+    let rtl_hero=rtl_ink(mut v,p.text,22.0,true)
+    let rtl_body=rtl_ink(mut v,p.text,reader_points(s.zoom),false)
     let body = ink(mut v,p.text,reader_points(s.zoom),false)
     let detail = ink(mut v,blend(p.text,p.bg,0.23),13.0,false)
     let label = ink(mut v,p.accent,14.0,true)
@@ -376,7 +391,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                 }
             }
             v.scroll("message-${reader_index(s)}",ui.Box {w:.Fill,h:.Fill,gap:14.0}) { mut v =>
-                v.text_box("subject",if m.subject.is_empty() {"(No subject)"} else {m.subject.clone()},.Fill,.Hug,hero)
+                v.text_box("subject",if m.subject.is_empty() {"(No subject)"} else {m.subject.clone()},.Fill,.Hug,if resolve_subject_rtl(m.subject,s.direction) {rtl_hero} else {hero})
                 if !s.scans.agent.is_empty() && s.scans.key==merge_key(m) && s.scans.event is .Some(candidate) {
                     v.text_box("suggestion","${candidate.title}    ${candidate.date}  ${candidate.start}",.Fill,.Hug,label)
                     v.row("suggestion-actions",ui.Box {w:.Fill,gap:7.0}) {mut v =>
@@ -387,8 +402,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                 for i in reader_sequence(s) {
                     let item = s.mail.messages[i]
                     v.col("message-${i}",ui.Box {w:.Fill,gap:8.0}) { mut v =>
-                        v.text_box("from",item.sender,.Fill,.Hug,label)
-                        v.text_box("date","${item.date}    ·    ${account_title(s,item.account)}",.Fill,.Hug,detail)
+                        message_header(s,mut v,item,label,detail,btn,reader_width)
                         v.spacer("gap",.Fill,.Fixed {pt:6.0})
                         if !item.listUnsubscribe.is_empty() && !unsubscribe_options(item).is_empty() {
                             v.button_box("unsubscribe","Unsubscribe…",.Hug,.Hug,btn,.ListAction(.Options(i)))
@@ -406,13 +420,14 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                             v.button_box("show-large","Show formatting anyway",.Hug,.Hug,btn,.ExpandBody(merge_key(item)))
                         }
                         if !item.html.is_empty() && s.body_mode!="Plain text" && !deferred {
-                            formatted_body_width(mut v,item.html,p,s.zoom,reader_width,s.body_mode=="Original")
+                            formatted_body_width_direction(mut v,item.html,p,s.zoom,reader_width,s.body_mode=="Original",s.direction)
                         } else {
+                        let plain_style=if resolve_body_rtl(item.body,s.direction) {rtl_body} else {body}
                         let lines = item.body.lines()
                         for j in 0..lines.len() {
                             let line = lines[j]
                             if line.is_empty() { v.spacer("break-${j}",.Fill,.Fixed {pt:6.0}) }
-                            else { v.text_box("body-${j}",line,.Fill,.Hug,body) }
+                            else { v.text_box("body-${j}",line,.Fill,.Hug,plain_style) }
                         }
                         }
                         reader_thumbnails(s,mut v,item)
@@ -596,7 +611,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                             v.button_box("hey","HEY",.Fill,.Hug,btn,.Act("Connect HEY"))
                         }
                         v.button_box("calendar-account","Google Calendar…",.Fill,.Hug,field,.CalendarAccess(.Open))
-                        v.button_box("auto",if s.auto_sync {"Automatic refresh   ·   Every 5 minutes"} else {"Automatic refresh   ·   Off"},.Fill,.Hug,field,.AutoSync)
+                        v.button_box("auto",if s.auto_sync {"Automatic refresh   ·   Every ${refresh_label(s.interval)}"} else {"Automatic refresh   ·   Off"},.Fill,.Hug,field,.AutoSync)
                         v.text_box("refresh","Mailboxes",.Fill,.Hug,hint)
                         v.scroll("sources",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
                             for name in s.accounts {
@@ -643,7 +658,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         v.text_box("summary",s.fields[1].value,.Fill,.Hug,head)
                         let html=message_html(s)
                         if html.is_empty() {v.text_box("message",message_text(s),.Fill,.Hug,body)}
-                        else {formatted_body(mut v,html,p,s.zoom)}
+                        else {formatted_body_direction(mut v,html,p,s.zoom,s.direction)}
                     }
                     v.row("undo-time",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v =>
                         v.text_box("value","Undo send   ${s.delay} s",.Fill,.Hug,hint)
@@ -708,8 +723,12 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 if s.searching {
                     v.text_field("search","Search mail",s.query,ui.FieldSpec {style:field},{move c => Msg.Filter(move c)})
                     if !search_source(s).is_empty() {v.button_box("online",if can_page(s) {"Load more"} else {"Search server"},.Hug,.Hug,btn,.OnlineSearch)}
-                } else { v.button_box("find","Search mail     /",.Fill,.Fixed {pt:35.0},field,.Search) }
-                if !sidebar && !s.searching { v.button_box("new","Compose",.Hug,.Hug,btn,.Act("Compose")) }
+                } else {
+                    let caption=if s.query.value.is_empty() {"Search mail     /"} else {clipped(s.query.value,if v.width()<670.0 {16u64} else {42u64})}
+                    v.button_box("find",caption,.Fill,.Fixed {pt:35.0},field,.Search)
+                    if can_page(s) {v.button_box("more-results","Load more",.Hug,.Hug,btn,.OnlineSearch)}
+                }
+                if !sidebar && !s.searching && !can_page(s) { v.button_box("new","Compose",.Hug,.Hug,btn,.Act("Compose")) }
                 if v.width() > 730.0 { v.button_box("sync","Refresh",.Hug,.Hug,btn,.Sync("")) }
                 if v.width() > 510.0 { v.button_box("settings","Accounts",.Hug,.Hug,btn,.Act("Accounts")) }
                 if v.width() > 820.0 { v.button_box("palette","Commands   Ctrl K",.Hug,.Hug,btn,.Act("Commands")) }

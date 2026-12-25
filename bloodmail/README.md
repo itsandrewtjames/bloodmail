@@ -59,9 +59,15 @@ Select a Gmail account and press Shift+F5 to refresh its labels. Use the plus or
 
 Cached search accepts quoted phrases, exclusions and OR. Try `from:alex has:attachment -subject:"old copy"` or `on:2026-12-23`. Attachment matches depend on cached provider metadata. Refresh older mail before relying on that filter.
 
+For server search, select a connected account, press /, enter a query and press Ctrl+Enter. Repeat Ctrl+Enter to load more results when available. The default page size is 25. Server search operators vary by provider.
+
+BloodMail remembers the last selected account. Automatic refresh starts off. When enabled it defaults to two minutes, with checks staggered across accounts at least 15 seconds apart.
+
 Ctrl+Shift+, opens Preferences. Choose Omarchy for the current desktop palette, System for the desktop light or dark preference, or a fixed Light or Dark theme. Reader size, plain text, sidebar visibility and undo time are saved locally.
 
 ## Reading and replying
+
+Open Details to inspect message headers. Use the copy controls to copy individual values.
 
 The composer wraps long paragraphs without inserting line breaks. Paste multiple paragraphs with Ctrl+V and undo the paste with Ctrl+Z. The reader draws supported emphasis, lists, quotes and tables natively. Complex layouts may fall back to plain text.
 
@@ -83,7 +89,7 @@ In Accounts, choose the mailbox name for settings. Disconnect keeps the local ca
 
 Choose Accounts → Google Calendar to connect a primary calendar. Enter the matching Google address and, if needed, a desktop OAuth client file. The browser asks separately for calendar access. Disconnecting removes the local grant. Check Google’s account permissions if revocation fails.
 
-When editing a Google event you organize, review the guest list and choose whether Google should notify attendees. Use the arrow keys and Enter to choose a contact suggestion. Check the account before confirming an RSVP. A changed event or conflicting invitation needs another review. A fixed offset alone cannot establish the local time on a different date, so some date edits require a named time zone.
+Select a connected Google primary calendar when creating a one-off or recurring event. Check the date and recurrence scope before confirming a deletion. When editing a Google event you organize, review the guest list and choose whether Google should notify attendees. Use the arrow keys and Enter to choose a contact suggestion. Check the account before confirming an RSVP. A changed event or conflicting invitation needs another review. A fixed offset alone cannot establish the local time on a different date, so some date edits require a named time zone.
 
 ## Mailboxes and diagnostics
 

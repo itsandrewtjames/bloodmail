@@ -530,7 +530,7 @@ struct CalendarRow {
     eventId:u64=0,sourceId:str,title:str,date:str,time:str,endTime:str,endDate:str,allDay:bool,
     location:str,description:str,calendar:str,recurring:bool,startMs:Option<i64>,
     uid:str,guests:str,organizer:str,canEdit:bool,canReply:bool,
-    canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[]
+    canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false
 }
 
 fn stamp(raw: str) -> Option<i64> {
@@ -588,12 +588,12 @@ fn self_guest(e: Event, email: str) -> Option<Guest> {
 }
 
 fn can_edit(e: Event, email: str) -> bool {
-    !e.locked && e.status!="cancelled" && e.eventType!="fromGmail" && !e.attendeesOmitted &&
+    !e.locked && e.status!="cancelled" && e.eventType!="fromGmail" && !e.attendeesOmitted && safe_email(e.organizer.email) &&
         (e.organizer.r#self || lower(e.organizer.email)==lower(email) || e.guestsCanModify)
 }
 
 fn can_reply(e: Event, email: str) -> bool {
-    !e.locked && e.status!="cancelled" && !e.organizer.r#self &&
+    !e.locked && e.status!="cancelled" && safe_email(e.organizer.email) && !e.organizer.r#self &&
         lower(e.organizer.email)!=lower(email) && self_guest(e,email) is .Some(_)
 }
 
@@ -606,6 +606,17 @@ fn can_manage_guests(e: Event, email: str) -> bool {
         if !safe_email(guest.email) || !seen.insert(lower(guest.email)) {return false}
     }
     true
+}
+
+fn can_delete(e: Event) -> bool {
+    !e.locked && e.status!="cancelled" && safe_email(e.organizer.email)
+}
+
+fn has_other_guests(e: Event, email: str) -> bool {
+    for guest in e.attendees {
+        if !guest.r#self && lower(guest.email)!=lower(email) && lower(guest.email)!=lower(e.organizer.email) {return true}
+    }
+    false
 }
 
 fn guest_status(status: str) -> str {
@@ -654,7 +665,8 @@ fn event_row(e: Event, email: str) -> Option<CalendarRow> {
         allDay:all,location:e.location.clone(),description:e.description.clone(),calendar:"Google · ${email}",
         recurring:!e.recurringEventId.is_empty() || !e.recurrence.is_empty(),startMs:ms,uid:e.iCalUID.clone(),
         guests:std.text.join(guests,", "),organizer:e.organizer.email.clone(),
-        canEdit:can_edit(e,email),canReply:can_reply(e,email),canManageGuests:can_manage_guests(e,email),guestRows})
+        canEdit:can_edit(e,email),canReply:can_reply(e,email),canManageGuests:can_manage_guests(e,email),guestRows,
+        canDelete:can_delete(e),hasOtherGuests:has_other_guests(e,email)})
 }
 
 fn get_event(store: Store, id: str) -> Option<Event> needs {std.sys.Process} {
@@ -699,10 +711,13 @@ struct EventDetails {
 }
 
 @derive(std.Json)
+struct Recurrence {frequency:str,interval:str="",days:str="",count:str="",until:str=""}
+
+@derive(std.Json)
 struct Job {
     operation:str, account:str="", eventId:str="", etag:str="", uid:str="", organizer:str="",
     guests:Vec<str>=[], notify:Option<bool>=.None, answer:str="", from:str="", to:str="",
-    details:Option<EventDetails>=.None,updateGuests:bool=true
+    details:Option<EventDetails>=.None,updateGuests:bool=true,recurrence:Option<Recurrence>=.None
 }
 
 @derive(std.Json)
@@ -802,6 +817,189 @@ fn details_payload(e: Event, d: EventDetails, email: str) -> Option<Vec<str>> {
     .Some(fields)
 }
 
+fn local_date_command(raw: str, format: str) -> Option<str> needs {std.sys.Process} {
+    let cmd=std.sys.command("date")
+    for arg in ["--date",raw.clone(),format.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let result=try {std.sys.Process.run(cmd)?} catch { _ => return .None }
+    if result.timed_out || !(result.status is .Code {code:0}) {return .None}
+    .Some(result.stdout.trim().clone())
+}
+
+fn local_event_time(date: str, minute: str) -> Option<(str,i64)> needs {std.sys.Process} {
+    let .Some(_)=valid_day(date) else {return .None}
+    if !valid_minute(minute) {return .None}
+    let .Some(raw)=local_date_command("${date} ${minute}:00","+%s|%Y-%m-%dT%H:%M:%S%:z") else {return .None}
+    let parts=raw.split("|")
+    if parts.len()!=2 || !parts[1].starts_with("${date}T${minute}:00") || stamp(parts[1]) is .None {return .None}
+    let epoch=try {std.num.parse_i64(parts[0])?} catch { _ => return .None }
+    for offset in [-3600i64,-1800i64,1800i64,3600i64] {
+        let .Some(other)=local_date_command("@${epoch+offset}","+%Y-%m-%dT%H:%M") else {return .None}
+        if other=="${date}T${minute}" {return .None}
+    }
+    .Some((parts[1].clone(),epoch))
+}
+
+fn local_zone() -> Option<str> needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let zone=""
+    if std.sys.Env.var("TZ") is .Some(value) {
+        zone=if value.is_empty() {"UTC"} else {value.clone()}
+    } else {
+        let cmd=std.sys.command("readlink")
+        for arg in ["-f","/etc/localtime"] {std.sys.arg(mut cmd,arg.clone())}
+        std.sys.timeout(mut cmd,2000000000)
+        let result=try {std.sys.Process.run(cmd)?} catch { _ => return .None }
+        if result.timed_out || !(result.status is .Code {code:0}) {return .None}
+        let path=result.stdout.trim()
+        let prefix="/usr/share/zoneinfo/"
+        if !path.starts_with(prefix) {return .None}
+        zone=path[prefix.len()..].clone()
+    }
+    if zone.is_empty() || zone.len()>128 || zone.starts_with("/") || zone.contains("..") {return .None}
+    for i in 0..zone.len() {
+        let c=zone.byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==47 || c==95 || c==45 || c==43) {return .None}
+    }
+    if !(try {std.sys.Fs.exists("/usr/share/zoneinfo/${zone}")?} catch { _ => false }) {return .None}
+    .Some(zone)
+}
+
+fn positive_number(raw: str, max: i64) -> Option<i64> {
+    if raw.is_empty() || raw.len()>8 {return .None}
+    for i in 0..raw.len() {if raw.byte(i)<48 || raw.byte(i)>57 {return .None}}
+    let n=try {std.num.parse_i64(raw)?} catch { _ => return .None }
+    if n<1 || n>max {return .None}
+    .Some(n)
+}
+
+fn utc_until(date: str) -> Option<str> needs {std.sys.Process} {
+    let .Some((_,epoch))=local_event_time(date,"23:59") else {return .None}
+    let cmd=std.sys.command("date")
+    for arg in ["-u","--date","@${epoch+59}","+%Y%m%dT%H%M%SZ"] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let result=try {std.sys.Process.run(cmd)?} catch { _ => return .None }
+    if result.timed_out || !(result.status is .Code {code:0}) {return .None}
+    .Some(result.stdout.trim().clone())
+}
+
+fn recurrence_rule(r: Recurrence, start: str, allDay: bool) -> Option<str> needs {std.sys.Process} {
+    let freq=match r.frequency {
+        "daily"=>"DAILY","weekdays"=>"WEEKLY","weekly"=>"WEEKLY","monthly"=>"MONTHLY","yearly"=>"YEARLY",
+        _=>return .None
+    }
+    let interval=if r.interval.is_empty() {1i64} else {
+        let .Some(n)=positive_number(r.interval,999) else {return .None}
+        n
+    }
+    let rule="RRULE:FREQ=${freq};INTERVAL=${interval}"
+    if r.frequency=="weekdays" {
+        if !r.days.is_empty() {return .None}
+        rule.push(";BYDAY=MO,TU,WE,TH,FR")
+    } else if !r.days.is_empty() {
+        if r.frequency!="weekly" {return .None}
+        let days=Vec.new<str>()
+        let seen=Set.new<str>()
+        for raw in r.days.split(",") {
+            let day=raw.trim()
+            if !(day=="MO" || day=="TU" || day=="WE" || day=="TH" || day=="FR" || day=="SA" || day=="SU") || !seen.insert(day.clone()) {
+                return .None
+            }
+            days.push(day.clone())
+        }
+        rule.push(";BYDAY=${std.text.join(days,",")}")
+    }
+    if !r.count.is_empty() && !r.until.is_empty() {return .None}
+    if !r.count.is_empty() {
+        let .Some(count)=positive_number(r.count,10000) else {return .None}
+        rule.push(";COUNT=${count}")
+    }
+    if !r.until.is_empty() {
+        let .Some(_)=valid_day(r.until) else {return .None}
+        if r.until<start {return .None}
+        let until=if allDay {r.until.replace("-","")} else {
+            let .Some(raw)=utc_until(r.until) else {return .None}
+            raw
+        }
+        rule.push(";UNTIL=${until}")
+    }
+    .Some(rule)
+}
+
+fn create_payload(job: Job) -> Option<str> needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
+    let .Some(d)=job.details else {return .None}
+    if !job.eventId.starts_with("bm") || job.eventId.len()<5 || job.eventId.len()>64 {return .None}
+    for i in 2..job.eventId.len() {if job.eventId.byte(i)<48 || job.eventId.byte(i)>57 {return .None}}
+    if d.title.trim().is_empty() || d.title.len()>1024 || d.location.len()>2048 || d.description.len()>65536 {return .None}
+    let .Some(first)=valid_day(d.date) else {return .None}
+    let lastdate=if d.endDate.is_empty() {d.date.clone()} else {d.endDate.clone()}
+    let .Some(last)=valid_day(lastdate) else {return .None}
+    if std.time.days_from_civil(last)<std.time.days_from_civil(first) {return .None}
+    let fields=Vec.new<str>()
+    fields.push("\"id\":${std.json.encode(job.eventId)}")
+    fields.push("\"summary\":${std.json.encode(d.title)}")
+    fields.push("\"location\":${std.json.encode(d.location)}")
+    fields.push("\"description\":${std.json.encode(d.description)}")
+    let allDay=d.time.is_empty() && d.endTime.is_empty()
+    let zone=Option<str>.None
+    if job.recurrence is .Some(r) {
+        let .Some(rule)=recurrence_rule(r,d.date,allDay) else {return .None}
+        fields.push("\"recurrence\":[${std.json.encode(rule)}]")
+        if !allDay {
+            let .Some(name)=local_zone() else {return .None}
+            zone=.Some(name)
+        }
+    }
+    if allDay {
+        fields.push("\"start\":{\"date\":${std.json.encode(d.date)}}")
+        fields.push("\"end\":{\"date\":${std.json.encode(std.time.format_date(std.time.add_days(last,1)))}}")
+    } else {
+        let .Some((start,a))=local_event_time(d.date,d.time) else {return .None}
+        let .Some((end,b))=local_event_time(lastdate,d.endTime) else {return .None}
+        if b<=a {return .None}
+        let tz=if zone is .Some(name) {",\"timeZone\":${std.json.encode(name)}"} else {""}
+        fields.push("\"start\":{\"dateTime\":${std.json.encode(start)}${tz}}")
+        fields.push("\"end\":{\"dateTime\":${std.json.encode(end)}${tz}}")
+    }
+    let .Some(guests)=guests_payload(Event {id:job.eventId.clone()},job.guests) else {return .None}
+    fields.push(guests[1..guests.len()-1].clone())
+    .Some("{${std.text.join(fields,",")}}")
+}
+
+fn create_event(store: Store, job: Job) -> JobResult needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
+    let .Some(notify)=job.notify else {return JobResult {error:"Choose whether to notify guests."}}
+    let .Some(body)=create_payload(job) else {
+        return JobResult {error:"Check event details and guests. Ambiguous local times cannot be used."}
+    }
+    let url="https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=${if notify {"all"} else {"none"}}"
+    let .Some(result)=http("POST",url,store.access_token,body,false,"") else {
+        return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}
+    }
+    if result.status==409 || result.status>=500 {
+        return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}
+    }
+    if result.status<200 || result.status>=300 {return JobResult {error:"Calendar refused to create the event."}}
+    let saved=try {std.json.decode<Event>(result.body)?} catch { _ => return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."} }
+    if saved.id!=job.eventId || !safe_uid(saved.iCalUID) || !(saved.organizer.r#self || lower(saved.organizer.email)==lower(store.email)) {
+        return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}
+    }
+    let .Some(row)=event_row(saved,store.email) else {return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}}
+    if job.recurrence is .Some(_) && saved.recurrence.is_empty() {
+        return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}
+    }
+    let .Some(d)=job.details else {return JobResult {error:"Creation unconfirmed."}}
+    if row.title!=d.title || row.date!=d.date || row.time!=d.time || row.endTime!=d.endTime ||
+        row.endDate!=d.endDate || row.location!=d.location || row.description!=d.description {
+        return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}
+    }
+    if saved.attendees.len()!=job.guests.len() {return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}}
+    for wanted in job.guests {
+        let found=false
+        for guest in saved.attendees {if lower(guest.email)==lower(wanted) {found=true}}
+        if !found {return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}}
+    }
+    JobResult {ok:true}
+}
+
 fn mutation(store: Store, job: Job) -> JobResult needs {std.sys.Process} {
     if !safe_id(job.eventId) || !safe_etag(job.etag) || !safe_uid(job.uid) || !safe_email(job.organizer) {
         return JobResult {error:"Invalid event identity."}
@@ -809,6 +1007,31 @@ fn mutation(store: Store, job: Job) -> JobResult needs {std.sys.Process} {
     let .Some(e)=get_event(store,job.eventId) else {return JobResult {error:"Event unavailable. Refresh the calendar."}}
     if e.etag!=job.etag || e.iCalUID!=job.uid || lower(e.organizer.email)!=lower(job.organizer) {
         return JobResult {error:"Event changed. Refresh before editing."}
+    }
+    if job.operation=="series" {
+        if !can_delete(e) || e.recurringEventId.is_empty() || !safe_id(e.recurringEventId) {
+            return JobResult {error:"The series is unavailable."}
+        }
+        let .Some(master)=get_event(store,e.recurringEventId) else {return JobResult {error:"The series is unavailable."}}
+        if master.iCalUID!=e.iCalUID || lower(master.organizer.email)!=lower(e.organizer.email) ||
+            master.recurrence.is_empty() || !can_delete(master) {return JobResult {error:"The series identity changed."}}
+        let .Some(row)=event_row(master,store.email) else {return JobResult {error:"The series is unavailable."}}
+        return JobResult {ok:true,rows:[row]}
+    }
+    if job.operation=="delete" {
+        if !can_delete(e) {return JobResult {error:"This event cannot be deleted."}}
+        let .Some(notify)=job.notify else {return JobResult {error:"Choose whether to notify guests."}}
+        if !notify && !(e.organizer.r#self || lower(e.organizer.email)==lower(store.email)) {
+            return JobResult {error:"Only the organizer can suppress cancellation notices."}
+        }
+        let url="https://www.googleapis.com/calendar/v3/calendars/primary/events/${escape(job.eventId)}?sendUpdates=${if notify {"all"} else {"none"}}"
+        let .Some(result)=http("DELETE",url,store.access_token,"",false,job.etag) else {
+            return JobResult {error:"Deletion unconfirmed. Check the calendar before retrying."}
+        }
+        if result.status==412 {return JobResult {error:"Event changed. Refresh before deleting."}}
+        if result.status>=500 {return JobResult {error:"Deletion unconfirmed. Check the calendar before retrying."}}
+        if result.status<200 || result.status>=300 {return JobResult {error:"Calendar refused the deletion."}}
+        return JobResult {ok:true}
     }
     let body=""
     let notify=false
@@ -883,8 +1106,9 @@ fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,st
         }
         return JobResult {ok:true,rows}
     }
-    if job.operation=="patch" || job.operation=="respond" {
+    if job.operation=="create" || job.operation=="patch" || job.operation=="respond" || job.operation=="delete" || job.operation=="series" {
         let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
+        if job.operation=="create" {return create_event(store,job)}
         return mutation(store,job)
     }
     JobResult {error:"Unsupported operation."}
@@ -996,4 +1220,20 @@ test "Calendar detail edits preserve time precision and reject ambiguous dates" 
     assert zoned.contains("America/New_York")
     assert valid_day("2026-02-30").is_none()
     assert !valid_minute("24:00") && !valid_minute("09:60") && valid_minute("23:59")
+}
+
+test "Only organizers manage guests and attendee rows retain response and roles" {
+    let event=Event {id:"event_1",etag:"rev",iCalUID:"uid",summary:"Meeting",
+        start:EventTime {dateTime:"2026-12-25T09:00:00Z"},end:EventTime {dateTime:"2026-12-25T10:00:00Z"},
+        organizer:Guest {email:"reader@example.test",r#self:true},
+        attendees:[Guest {email:"reader@example.test",displayName:"Reader",r#self:true,responseStatus:"accepted"},
+            Guest {email:"guest@example.test",optional:true,responseStatus:"declined"}]}
+    let .Some(row)=event_row(event,"reader@example.test") else {assert false;return}
+    assert row.canManageGuests && row.guestRows.len()==2
+    assert row.guestRows[0].isSelf && row.guestRows[0].isOrganizer && row.guestRows[0].status=="Accepted"
+    assert row.guestRows[1].optional && row.guestRows[1].status=="Declined"
+    let delegated=Event {organizer:Guest {email:"host@example.test"},guestsCanModify:true,..event.clone()}
+    assert can_edit(delegated,"reader@example.test") && !can_manage_guests(delegated,"reader@example.test")
+    let fromMail=Event {eventType:"fromGmail",..event.clone()}
+    assert !can_edit(fromMail,"reader@example.test")
 }

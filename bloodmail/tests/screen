@@ -32,6 +32,10 @@ case ${DATA:-demo} in
     many) jq ' .messages=[range(0;80) as $i | .messages[0] | .id=($i|tostring) | .thread=.id | .subject=("Conversation "+.id)]' tests/demo.json >"$tmp/mail.json" ;;
     demo) cp tests/demo.json "$tmp/mail.json" ;;
     empty) echo '{"messages":[]}' >"$tmp/mail.json" ;;
+    headers)
+        jq '.messages[0] |= (.recipient="Alex <alex@example.test>, Lee <lee@example.test>" | .cc="team@example.test" | .replyTo="studio@example.test")' tests/demo.json > "$tmp/mail.json" ;;
+    rtl)
+        jq '.messages[0] |= (.subject="Re: موعد اللقاء" | .body="مرحبا بكم\nوقت الاجتماع غدا") | .messages[1] |= (.subject="פגישה" | .html="<h2>שלום לכולם</h2><p>מחר בבוקר</p>")' tests/demo.json > "$tmp/mail.json" ;;
     heavy) jq '.messages[0].html=(("<br>"*2501)+"<strong>Formatted message</strong>")' tests/demo.json >"$tmp/mail.json" ;;
     extreme) jq '.messages[0] |= (.sender="Aleksandra Wiśniewska-Kowalczyk <alexandra@northwind-industries-holdings.example.com>" | .subject=("日曜日 • "+("W"*128)) | .body=("https://example.test/"+("a"*320)+"\nMixed text — Καλημέρα 🌅") | .date="2026-12-23T22:57:24Z") | .messages[1].subject="" | .messages[2].sender=""' tests/demo.json >"$tmp/mail.json" ;;
     mailto)
@@ -88,7 +92,7 @@ case "$*" in
   'imap draft'|'outlook draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted" || exit 2; echo '{"id":"44.83:Drafts","saved":true,"warning":""}' ;;
   'hey draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted" || exit 2; echo '{"id":"draft:77"}' ;;
   'gmail --account reader@example.test draft'|'graph draft'|'jmap draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted"; echo '{"id":"draft-7"}' ;;
-  'gmail --account reader@example.test search-page')
+  'gmail --account reader@example.test search-page'|'outlook search-page'|'imap search-page'|'graph search-page'|'jmap search-page')
     request=$(cat)
     token=$(jq -er 'select(.query=="forest" and .pageSize==25) | .pageToken' <<<"$request")
     if [[ -z $token ]]; then
@@ -183,6 +187,18 @@ for k in "${@:2}"; do
                 if jq -e '[.messages[].subject]|sort==["Only mailbox one","Only mailbox two"]' "$tmp/mail.json" >/dev/null; then break; fi
                 sleep .2
             done ;;
+        profile-restart|profile-missing)
+            [[ $DATA == profiles ]]
+            jq -e '.selectedAccount=="imap:2222222222222222"' "$tmp/mail.json.settings"
+            kill -KILL "$pid"; wait "$pid" 2>/dev/null || true
+            if [[ $k == profile-missing ]]; then
+                mv "$BLOODMAIL_DIR/imap:2222222222222222.profile" "$tmp/hidden"
+                jq '.messages |= map(select(.account!="imap:2222222222222222"))' "$tmp/mail.json" >"$tmp/remaining"
+                mv "$tmp/remaining" "$tmp/mail.json"
+            fi
+            ./bloodmail "$tmp/mail.json" &
+            pid=$!
+            sleep 1 ;;
         second-profile) wtype -s 200 -M alt -k 2 -m alt -s 400 ;;
         zoom-restart)
             wtype -s 200 -M ctrl -k equal -m ctrl -s 450
@@ -391,6 +407,7 @@ MOCK
             jq -e '.messages[0].recipient=="reader@example.test" and .messages[0].subject=="Review" and .messages[0].body=="First\nSecond" and .messages[0].folder=="Drafts"' "$BLOODMAIL_DIR/mail.json" ;;
         rename) wtype -s 180 -M ctrl -k a -m ctrl -d 65 "Updated meeting" ;;
         type:*) wtype -d 55 -- "${k#type:}" ;;
+        verify-to-copy) timeout 3 wl-paste -n >"$tmp/copied"; printf "%s" "Alex <alex@example.test>, Lee <lee@example.test>" >"$tmp/expected"; cmp "$tmp/copied" "$tmp/expected" ;;
         click:*) "$POINTER" ${k#click:} ;;
         *) wtype -s 150 -k "$k" ;;
     esac

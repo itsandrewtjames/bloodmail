@@ -11,10 +11,13 @@ struct GoogleCalendarDetails {
 }
 
 @derive(std.Json)
+struct GoogleCalendarRepeat {frequency:str,interval:str="",days:str="",count:str="",until:str=""}
+
+@derive(std.Json)
 struct GoogleCalendarJob {
     operation:str,account:str="",eventId:str="",etag:str="",uid:str="",organizer:str="",
     guests:Vec<str>=[],notify:Option<bool>=.None,answer:str="",from:str="",to:str="",
-    details:Option<GoogleCalendarDetails>=.None,updateGuests:bool=true
+    details:Option<GoogleCalendarDetails>=.None,updateGuests:bool=true,recurrence:Option<GoogleCalendarRepeat>=.None
 }
 
 @derive(std.Json)
@@ -213,8 +216,33 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
     }
     if !result.ok {
         let message=if result.error.is_empty() {"Google Calendar operation failed. Refresh before retrying."} else {result.error.clone()}
-        if pending.origin=="sync" || google_calendar_editing(s,pending.identity) {s.month.error=message}
+        if pending.origin=="sync" || google_calendar_editing(s,pending.identity) ||
+            (pending.origin=="create" && s.panel=="New event" && s.month.googleCreateId==pending.identity) {s.month.error=message}
         else {s.notice=message}
+        return
+    }
+    if pending.origin=="series" {
+        if google_calendar_editing(s,pending.identity) && s.month.deleting && result.rows.len()==1 {
+            let master=result.rows[0]
+            if master.uid==pending.job.uid && lower(master.organizer)==lower(pending.job.organizer) &&
+                google_calendar_id(master.sourceId) is .Some(_) {
+                s.month.googleDeleteSeries=.Some(master.clone())
+                s.month.error=""
+            } else {s.month.error="The series identity changed. Refresh before deleting."}
+        }
+        return
+    }
+    if pending.origin=="create" {
+        if s.panel=="New event" && s.month.googleCreateId==pending.identity {
+            let day=if pending.job.details is .Some(d) {
+                try {std.time.parse_date(d.date)?} catch { _ => s.month.day }
+            } else {s.month.day}
+            let mode=s.month.mode.clone()
+            calendar_open(mut s,day,mode)
+        } else {
+            s.notice="Google Calendar confirmed the new event."
+            google_calendar_refresh_cache(mut s)
+        }
         return
     }
     if pending.origin=="sync" {
@@ -305,12 +333,26 @@ fn google_guest_suggestions(s: State, account: str, value: str) -> Vec<ContactRo
     out
 }
 
+fn google_calendar_new_account(s: State) -> Option<str> {
+    if s.panel!="New event" || s.month.destination>=s.month.destinations.len() {return .None}
+    let id=s.month.destinations[s.month.destination].id
+    if !id.starts_with("gcal:") {return .None}
+    let account=id[5..].clone()
+    if !contact_email_valid(account) {return .None}
+    .Some(account)
+}
+
 fn calendar_event_edit(mut s: State, index: u64, change: ui.FieldChange) {
     if index>=s.month.fields.len() {return}
     let _=s.month.fields[index].apply_change(change)
     s.month.guestSuggestions=[]
     s.month.guestHighlight=0
-    if s.panel!="Event" || index!=7 || s.month.selected>=s.month.rows.len() {return}
+    if index!=7 {return}
+    if google_calendar_new_account(s) is .Some(account) {
+        s.month.guestSuggestions=google_guest_suggestions(s,account,s.month.fields[7].value)
+        return
+    }
+    if s.panel!="Event" || s.month.selected>=s.month.rows.len() {return}
     let event=s.month.rows[s.month.selected]
     let .Some(id)=google_calendar_id(event.sourceId) else {return}
     if !event.canManageGuests {return}
@@ -318,8 +360,9 @@ fn calendar_event_edit(mut s: State, index: u64, change: ui.FieldChange) {
 }
 
 fn google_guest_option(mut s: State, option: str) -> bool {
-    if option!="guest-next" && option!="guest-prev" && option!="guest-choose" && !option.starts_with("guest-pick|") {return false}
-    if s.panel!="Event" || s.month.guestSuggestions.is_empty() || s.month.fields.len()<=7 {return true}
+    if option!="guest-next" && option!="guest-prev" && option!="guest-choose" && option!="guest-dismiss" && !option.starts_with("guest-pick|") {return false}
+    if (s.panel!="Event" && s.panel!="New event") || s.month.guestSuggestions.is_empty() || s.month.fields.len()<=7 {return true}
+    if option=="guest-dismiss" {s.month.guestSuggestions=[];s.month.guestHighlight=0;return true}
     let n=s.month.guestSuggestions.len()
     if option=="guest-next" {s.month.guestHighlight=(s.month.guestHighlight+1)%n;return true}
     if option=="guest-prev" {s.month.guestHighlight=(s.month.guestHighlight+n-1)%n;return true}
@@ -335,10 +378,71 @@ fn google_guest_option(mut s: State, option: str) -> bool {
     true
 }
 
+fn google_calendar_save_new(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    let .Some(account)=google_calendar_new_account(s) else {return}
+    if s.month.fields.len()<=7 {return}
+    let f=s.month.fields
+    let title=f[0].value.trim()
+    let date=f[1].value.trim()
+    let last=f[6].value.trim()
+    if title.is_empty() || date.is_empty() {s.month.error="Enter a title and date.";return}
+    if !s.month.allDay && (f[2].value.trim().is_empty() || f[3].value.trim().is_empty()) {
+        s.month.error="Enter a start and end time.";return
+    }
+    let guests=Vec.new<str>()
+    let seen=Set.new<str>()
+    let text=f[7].value.replace(";",",").replace("\n",",")
+    if !text.trim().is_empty() {
+        for raw in text.split(",") {
+            let email=raw.trim()
+            if email.is_empty() {continue}
+            if !contact_email_valid(email) || !seen.insert(lower(email)) || guests.len()>=200 {
+                s.month.error="Enter valid, unique guest email addresses.";return
+            }
+            guests.push(email.clone())
+        }
+    }
+    if s.month.googleCreateId.is_empty() {s.month.googleCreateId="bm${std.time.wall_ns()}"}
+    let details=GoogleCalendarDetails {title,date:date.clone(),
+        time:if s.month.allDay {""} else {f[2].value.trim()},
+        endTime:if s.month.allDay {""} else {f[3].value.trim()},
+        endDate:if last==date {""} else {last},location:f[4].value.trim(),description:f[5].value.clone()}
+    let id=s.month.googleCreateId.clone()
+    let job=GoogleCalendarJob {operation:"create",account,eventId:id.clone(),details:.Some(details),guests,
+        notify:.Some(s.month.notifyGuests)}
+    if !s.month.repeat.is_empty() && s.month.fields.len()>=12 {
+        job.recurrence=.Some(GoogleCalendarRepeat {frequency:s.month.repeat.clone(),interval:f[8].value.trim(),
+            days:if s.month.repeat=="weekly" {f[9].value.trim()} else {""},count:f[10].value.trim(),until:f[11].value.trim()})
+    }
+    if google_calendar_start(mut s,job,"create",0,id) {s.month.error="Waiting for Google Calendar confirmation."}
+    else if s.month.error.is_empty() {s.month.error="Cannot start Google Calendar operation."}
+}
+
+fn google_calendar_delete_option(mut s: State, option: str) -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    if option!="google-delete-series" && option!="google-delete-occurrence" {return false}
+    if s.panel!="Event" || !s.month.deleting || s.month.selected>=s.month.rows.len() {return true}
+    if option=="google-delete-occurrence" {s.month.googleDeleteSeries=.None;s.month.error="";return true}
+    let event=s.month.rows[s.month.selected]
+    if !event.canDelete || !event.recurring {return true}
+    let .Some(job)=google_calendar_event_job(event,"series") else {return true}
+    if google_calendar_start(mut s,job,"series",0,event.sourceId.clone()) {s.month.error="Loading series for review."}
+    else if s.month.error.is_empty() {s.month.error="Cannot load the series."}
+    true
+}
+
 fn google_calendar_save(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
     if s.month.selected>=s.month.rows.len() {return}
     let e=s.month.rows[s.month.selected]
-    let operation=if s.panel=="Confirm RSVP" {"respond"} else {"patch"}
+    let operation=if s.panel=="Confirm RSVP" {"respond"} else if s.month.deleting {"delete"} else {"patch"}
+    if operation=="delete" {
+        let target=s.month.googleDeleteSeries ?? e.clone()
+        if !target.canDelete {return}
+        let .Some(job)=google_calendar_event_job(target,"delete") else {s.month.error="Cannot identify this Google event.";return}
+        job.notify=.Some(s.month.notifyGuests)
+        if google_calendar_start(mut s,job,"calendar",0,e.sourceId.clone()) {s.month.error="Waiting for Google Calendar confirmation."}
+        else if s.month.error.is_empty() {s.month.error="Cannot start Google Calendar operation."}
+        return
+    }
     let .Some(job)=google_calendar_event_job(e,operation) else {s.month.error="Cannot identify this Google event.";return}
     if operation=="respond" {
         if !e.canReply || (s.month.answer!="yes" && s.month.answer!="maybe" && s.month.answer!="no") {return}
@@ -353,6 +457,7 @@ fn google_calendar_save(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
             if !text.trim().is_empty() {
                 for raw in text.split(",") {
                     let email=raw.trim()
+                    if email.is_empty() {continue}
                     if !contact_email_valid(email) || seen.contains(lower(email)) || guests.len()>=200 {
                         s.month.error="Enter valid, unique guest email addresses."
                         return
@@ -384,4 +489,19 @@ fn google_calendar_save(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
     if google_calendar_start(mut s,job,"calendar",0,e.sourceId.clone()) {
         s.month.error="Waiting for Google Calendar confirmation."
     } else if s.month.error.is_empty() {s.month.error="Cannot start Google Calendar operation."}
+}
+
+test "Calendar guest suggestions rank and isolate the linked account" {
+    let state=State {theme:dark_palette(),path:"unused",mail:Mailbox {},
+        accounts:["gmail:reader@example.test","gmail:other@example.test"],
+        contacts:ContactsState {entries:[
+            ContactEntry {account:"gmail:reader@example.test",name:"Ada",email:"ada@example.test"},
+            ContactEntry {account:"gmail:reader@example.test",name:"Adam",email:"adam@example.test"},
+            ContactEntry {account:"gmail:other@example.test",name:"Adrian",email:"adrian@other.test"}
+        ]}}
+    let matches=google_guest_suggestions(state,"reader@example.test","ada@example.test, ad")
+    assert matches.len()==1
+    assert matches[0].email=="adam@example.test"
+    assert google_guest_suggestions(state,"missing@example.test","ad").is_empty()
+    assert google_guest_suggestions(state,"reader@example.test","").is_empty()
 }

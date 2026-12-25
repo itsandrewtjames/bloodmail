@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import socket
+import threading
+import tempfile
+import unittest
+
+fixtures = runpy.run_path(str(Path(__file__).resolve().parent / "test-cli"))
+TLSFixture = fixtures["TLSFixture"]
+BINARY = fixtures["BINARY"]
+
+class SearchServer(TLSFixture):
+    def __init__(self, directory, all_mail=False, validity=42):
+        self.all_mail = all_mail
+        self.rows = {
+            "Inbox": [(7, "23-Dec-2025 10:00:00 +0000"), (8, "24-Dec-2025 10:00:00 +0000"),
+                      (9, "24-Dec-2025 12:00:00 +0200")],
+            "Archive": [(3, "25-Dec-2025 00:00:00 +0000"), (4, "22-Dec-2025 00:00:00 +0000")],
+            "Trash": [(1, "26-Dec-2025 00:00:00 +0000")],
+            "Spam": [(2, "27-Dec-2025 00:00:00 +0000")],
+        }
+        if all_mail:
+            self.rows["All"] = [(30, "25-Dec-2025 00:00:00 +0000"), (31, "24-Dec-2025 10:00:00 +0000")]
+        super().__init__(directory, "imap", validity=validity)
+
+    def serve(self):
+        self.stop = threading.Event()
+        self.socket.settimeout(0.2)
+        try:
+            while not self.stop.is_set():
+                try:
+                    connection, _ = self.socket.accept()
+                except socket.timeout:
+                    continue
+                with connection:
+                    connection.settimeout(10)
+                    stream = connection.makefile("rb")
+                    connection.sendall(b"* OK test server\r\n")
+                    command = stream.readline().decode().strip()
+                    self.commands.append(command)
+                    if command != "B001 STARTTLS":
+                        raise AssertionError(command)
+                    connection.sendall(b"B001 OK start TLS\r\n")
+                    stream.close()
+                    with self.context.wrap_socket(connection, server_side=True) as tls:
+                        self.serve_imap(tls, tls.makefile("rb"))
+        except Exception as error:
+            self.errors.append(error)
+        finally:
+            self.socket.close()
+
+    def close(self):
+        self.stop.set()
+        self.finish()
+
+    def serve_imap(self, connection, stream):
+        folder = ""
+        while line := stream.readline():
+            command = line.decode().strip()
+            self.commands.append(command)
+            if command.startswith("B001 LOGIN "):
+                answer = ""
+            elif command == "B001 CAPABILITY":
+                answer = "* CAPABILITY IMAP4rev1 SPECIAL-USE\r\n"
+            elif command.startswith('B001 LIST "" "*"'):
+                flags = {"Inbox": "\\HasNoChildren", "Archive": "\\Archive", "Trash": "\\Trash", "Spam": "\\Junk",
+                         "All": "\\All"}
+                answer = "".join(f'* LIST ({flags[name]}) "/" "{name}"\r\n' for name in self.rows)
+            elif command.startswith("B001 EXAMINE "):
+                folder = json.loads(command[len("B001 EXAMINE "):])
+                answer = f"* OK [UIDVALIDITY {self.validity}] stable\r\n"
+            elif command == "B001 UID FETCH 1:* (UID)":
+                answer = "".join(f"* {i} FETCH (UID {uid})\r\n" for i, (uid, _) in enumerate(self.rows[folder], 1))
+            elif match := re.fullmatch(r"B001 UID SEARCH (?:CHARSET UTF-8 )?UID (\d+):(\d+) UNDELETED (.+)", command):
+                first, last, criteria = match.groups()
+                if not (criteria.startswith("FROM ") or criteria.startswith("TEXT ") or criteria.startswith("SUBJECT ")):
+                    raise AssertionError(criteria)
+                ids = [str(uid) for uid, _ in self.rows[folder] if int(first) <= uid <= int(last)]
+                answer = "* SEARCH" + (" " + " ".join(ids) if ids else "") + "\r\n"
+            elif match := re.fullmatch(r"B001 UID FETCH ([\d,]+) \(UID INTERNALDATE\)", command):
+                ids = set(map(int, match[1].split(",")))
+                answer = "".join(f'* 1 FETCH (UID {uid} INTERNALDATE "{date}")\r\n'
+                                 for uid, date in self.rows[folder] if uid in ids)
+            elif match := re.fullmatch(r"B001 UID FETCH (\d+) \(UID FLAGS BODY.PEEK\[\]\)", command):
+                uid = int(match[1])
+                if uid not in dict(self.rows[folder]):
+                    raise AssertionError((folder, uid))
+                data = (f"From: ada@example.test\r\nSubject: {folder} {uid}\r\n"
+                        f"Date: Tue, 23 Dec 2025 10:00:00 +0000\r\n\r\nBody {uid}").encode()
+                answer = f"* 1 FETCH (UID {uid} FLAGS () BODY[] {{{len(data)}}}\r\n"
+                connection.sendall(answer.encode() + data + b")\r\nB001 OK fetched\r\n")
+                continue
+            else:
+                raise AssertionError(command)
+            connection.sendall((answer + "B001 OK done\r\n").encode())
+
+class SearchPageTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.server = SearchServer(self.directory.name)
+        self.addCleanup(self.directory.cleanup)
+        self.addCleanup(self.server.close)
+
+    def page(self, req, *, all_mail=False, validity=42, user="ada"):
+        server = self.server
+        server.validity = validity
+        if all_mail:
+            server.rows["All"] = [(30, "25-Dec-2025 00:00:00 +0000"), (31, "24-Dec-2025 10:00:00 +0000")]
+        else:
+            server.rows.pop("All", None)
+        server.commands.clear()
+        env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_IMAP_HOST="localhost",
+                   BLOODMAIL_IMAP_PORT=str(server.port), BLOODMAIL_IMAP_USER=user,
+                   BLOODMAIL_IMAP_PASSWORD="synthetic")
+        result = subprocess.run([BINARY, "search-page"], env=env, input=json.dumps(req),
+                                capture_output=True, text=True, timeout=20)
+        if result.returncode == 0:
+            self.assertFalse(any(" STORE " in cmd or " SELECT " in cmd for cmd in server.commands))
+            return json.loads(result.stdout), server.commands.copy()
+        return result, server.commands.copy()
+
+    def test_pages_sort_by_arrival_and_exclude_trash(self):
+        req = dict(query="from:ada", pageSize=2, pageToken="")
+        first, commands = self.page(req)
+        self.assertEqual([m["id"] for m in first["messages"]], ["42.3:Archive", "42.9:Inbox"])
+        self.assertEqual(first["estimate"], 5)
+        self.assertTrue(first["nextPageToken"])
+        self.assertFalse(any('EXAMINE "Trash"' in cmd or 'EXAMINE "Spam"' in cmd for cmd in commands))
+        second, _ = self.page(dict(req, pageToken=first["nextPageToken"]))
+        self.assertEqual([m["id"] for m in second["messages"]], ["42.8:Inbox", "42.7:Inbox"])
+        third, _ = self.page(dict(req, pageToken=second["nextPageToken"]))
+        self.assertEqual([m["id"] for m in third["messages"]], ["42.4:Archive"])
+        self.assertEqual(third["nextPageToken"], "")
+
+    def test_all_mail_avoids_duplicate_physical_copies(self):
+        page, commands = self.page(dict(query="subject:report", pageSize=10), all_mail=True)
+        self.assertEqual([m["id"] for m in page["messages"]], ["42.30:All", "42.31:All"])
+        self.assertEqual(page["estimate"], 2)
+        self.assertFalse(any('EXAMINE "Inbox"' in cmd for cmd in commands))
+
+    def test_query_account_and_validity_bound(self):
+        req = dict(query="from:ada", pageSize=2)
+        first, _ = self.page(req)
+        token = first["nextPageToken"]
+        for altered in (dict(req, query="from:other", pageToken=token),
+                        dict(req, pageToken="bad!")):
+            result, commands = self.page(altered)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(commands, [])
+        result, _ = self.page(dict(req, pageToken=token), user="other")
+        self.assertNotEqual(result.returncode, 0)
+        result, _ = self.page(dict(req, pageToken=token), validity=43)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_invalid_request_rejected_before_connection(self):
+        for req in (dict(query=""), dict(query="x\r\nLOGOUT"), dict(query="x", pageSize=101),
+                    dict(query="has:attachment"), dict(query="from:")):
+            with self.subTest(req=req):
+                result = subprocess.run([BINARY, "search-page"], input=json.dumps(req), capture_output=True,
+                                        text=True, timeout=3)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+
+if __name__ == "__main__":
+    unittest.main()

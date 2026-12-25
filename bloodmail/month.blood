@@ -10,7 +10,7 @@ struct MonthEvent {
     eventId: u64, sourceId: str, title: str, date: str, time: str, endTime: str,
     endDate: str, allDay: bool, location: str, description: str, calendar: str,
     recurring: bool, startMs: Option<i64>, uid: str = "", guests:str="", organizer:str="", canEdit:bool=false, canReply:bool=false,
-    canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[]
+    canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false
 }
 
 struct MonthState {
@@ -42,6 +42,8 @@ struct MonthState {
     notifyGuests:bool=false
     guestSuggestions:Vec<ContactRow>=[]
     guestHighlight:u64=0
+    googleCreateId:str=""
+    googleDeleteSeries:Option<MonthEvent>=.None
 }
 
 fn local_day() -> std.time.Date needs { std.sys.Clock } {
@@ -102,11 +104,13 @@ fn month_field(mut s: State, index: u64, value: str) {
     s.month.fields[index].set(value.clone())
 }
 
-fn event_form(mut s: State, index: u64) needs { std.sys.Process } {
+fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env } {
     s.month.fields=[]
     s.month.baseline=[]
     s.month.guestSuggestions=[]
     s.month.guestHighlight=0
+    s.month.googleCreateId=""
+    s.month.googleDeleteSeries=.None
     s.month.selected=index
     s.month.error=""
     s.month.allDay=false
@@ -142,6 +146,7 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process } {
 
 fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     if google_guest_option(mut s,option) {return}
+    if google_calendar_delete_option(mut s,option) {return}
     if option=="undo" {calendar_undo(mut s);return}
     if calendar_settings_option(mut s,option) {return}
     if calendar_grid_option(mut s,option) {return}
@@ -149,7 +154,18 @@ fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Cloc
     if option.starts_with("destination|") {
         if s.panel!="New event" {return}
         let i=try {std.num.parse_u64(option[12..option.len()])?} catch { _ => return }
-        if i<s.month.destinations.len() {s.month.destination=i}
+        if i<s.month.destinations.len() {
+            let oldGoogle=google_calendar_new_account(s) is .Some(_)
+            s.month.destination=i
+            s.month.guestSuggestions=[]
+            let newGoogle=google_calendar_new_account(s) is .Some(_)
+            if (oldGoogle || newGoogle) && s.month.fields.len()>7 {month_field(mut s,7,"")}
+            if oldGoogle || newGoogle {
+                s.month.repeat=""
+                for field in 8..12u64 {if field<s.month.fields.len() {month_field(mut s,field,"")}}
+            }
+            if newGoogle && !oldGoogle {s.month.notifyGuests=true}
+        }
     } else if option=="notify-google-guests" {
         s.month.notifyGuests= !s.month.notifyGuests
     } else if option=="clear-reminder" {
@@ -157,9 +173,15 @@ fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Cloc
     } else if option=="all-day" {
         if !editing {s.month.allDay= !s.month.allDay}
     } else if option=="delete" {
-        if editing {s.month.deleting=true;s.month.error=""}
+        if editing {
+            s.month.deleting=true;s.month.error=""
+            s.month.googleDeleteSeries=.None
+            s.month.notifyGuests=true
+            s.month.guestSuggestions=[]
+        }
     } else if option=="cancel-delete" {
         s.month.deleting=false
+        s.month.googleDeleteSeries=.None
     } else if option.starts_with("scope:") {
         if !editing {return}
         let scope=option[6..option.len()]
@@ -194,6 +216,10 @@ fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Cloc
 }
 
 fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if s.panel=="New event" && google_calendar_new_account(s) is .Some(_) {
+        google_calendar_save_new(mut s)
+        return
+    }
     if s.month.selected<s.month.rows.len() && google_calendar_id(s.month.rows[s.month.selected].sourceId).is_some() {
         google_calendar_save(mut s)
         return
@@ -416,7 +442,25 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
         let e=s.month.rows[s.month.selected]
         v.scroll("google-event-form",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
             v.text_box("calendar-account",e.calendar,.Fill,.Hug,hint)
-            if e.canEdit && s.month.fields.len()>7 {
+            if s.month.deleting {
+                let series=s.month.googleDeleteSeries is .Some(_)
+                v.text_box("delete-title",if series {"Delete entire series"} else {"Delete event"},.Fill,.Hug,hint)
+                if s.month.googleDeleteSeries is .Some(master) {
+                    v.text_box("series-title","${master.title} · ${master.date}",.Fill,.Hug,text)
+                }
+                v.text_box("delete-warning",if series {"Every occurrence of this series will be deleted."} else if e.recurring {"Only this occurrence will be deleted."} else {"This event will be deleted."},.Fill,.Hug,text)
+                if e.recurring {
+                    v.button_box("delete-occurrence","This occurrence",.Hug,.Hug,if !series {active} else {btn},.CalendarOption("google-delete-occurrence"))
+                    v.button_box("delete-series","Review entire series",.Hug,.Hug,if series {active} else {btn},.CalendarOption("google-delete-series"))
+                }
+                if e.canManageGuests && e.hasOtherGuests {
+                    v.button_box("delete-notify",if s.month.notifyGuests {"Send cancellation emails: on"} else {"Send cancellation emails: off"},.Hug,.Hug,btn,.CalendarOption("notify-google-guests"))
+                }
+                if s.month.googlePending is .None {
+                    v.button_box("delete-confirm","Confirm deletion",.Hug,.Hug,active,.CalendarSave)
+                } else {v.text_box("delete-loading","Waiting for Google Calendar.",.Fill,.Hug,hint)}
+                v.button_box("delete-cancel","Cancel",.Hug,.Hug,btn,.CalendarOption("cancel-delete"))
+            } else if e.canEdit && s.month.fields.len()>7 {
                 if e.recurring {v.text_box("instance-help","Changes apply to this occurrence.",.Fill,.Hug,hint)}
                 let labels=["Title","Date (YYYY-MM-DD)","Start (HH:MM)","End (HH:MM)","Location","Description","Last date (YYYY-MM-DD, optional)"]
                 for i in 0..7u64 {
@@ -458,11 +502,15 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     for answer in ["yes","maybe","no"] {v.button_box(answer,answer,.Hug,.Hug,btn,.Answer(answer.clone()))}
                 }
             }
+            if e.canDelete && !s.month.deleting {
+                v.button_box("delete-google-event","Delete event...",.Hug,.Hug,btn,.CalendarOption("delete"))
+            }
         }
     } else if !s.month.fields.is_empty() {
         let editing=s.month.selected<s.month.rows.len()
         let recurring=editing && s.month.rows[s.month.selected].recurring
-        let local= !editing || local_event(s.month.rows[s.month.selected])
+        let google=google_calendar_new_account(s) is .Some(_)
+        let local= (!editing && !google) || (editing && local_event(s.month.rows[s.month.selected]))
         v.scroll("event-form",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
             if !editing {
                 v.text_box("destination-label","Save to calendar",.Fill,.Hug,hint)
@@ -470,7 +518,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     let choice=s.month.destinations[i]
                     v.button_box("destination-${i}",calendar_destination_label(choice),.Fill,.Hug,if i==s.month.destination {active} else {btn},.CalendarOption("destination|${i}"))
                 }
-                if s.month.destination<s.month.destinations.len() && s.month.destinations[s.month.destination].id!="local" {
+                if !google && s.month.destination<s.month.destinations.len() && s.month.destinations[s.month.destination].id!="local" {
                     v.text_box("guests-help","Add or edit guests in BloodCal after saving.",.Fill,.Hug,hint)
                 }
             }
@@ -497,6 +545,16 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 if s.month.allDay && (i==2 || i==3) {continue}
                 v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
             }
+            if google && s.month.fields.len()>7 {
+                v.text_box("guest-label","Guest email addresses, separated by commas",.Fill,.Hug,hint)
+                v.text_field("guests","Guests",s.month.fields[7],ui.FieldSpec {style:field},{move c => Msg.EventEdit(7,move c)})
+                for i in 0..s.month.guestSuggestions.len() {
+                    let person=s.month.guestSuggestions[i]
+                    let label=if person.name.is_empty() {person.email.clone()} else {"${person.name} · ${person.email}"}
+                    v.button_box("guest-suggest-${i}",label,.Fill,.Hug,if i==s.month.guestHighlight {active} else {btn},.CalendarOption("guest-pick|${i}"))
+                }
+                v.button_box("notify",if s.month.notifyGuests {"Notify guests on save: on"} else {"Notify guests on save: off"},.Hug,.Hug,btn,.CalendarOption("notify-google-guests"))
+            }
             if local {
                 v.text_box("reminder-label","Reminder (minutes before event)",.Fill,.Hug,hint)
                 if !s.month.clearReminder {
@@ -506,7 +564,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     v.button_box("clear-reminder",if s.month.clearReminder {"Keep current reminder"} else {"Remove reminder"},.Hug,.Hug,btn,.CalendarOption("clear-reminder"))
                 }
             }
-            if local && (!recurring || s.month.scope!="this") {
+            if (local || google) && (!recurring || s.month.scope!="this") {
                 v.text_box("repeat-label","Repeat",.Fill,.Hug,hint)
                 for group in 0..2u64 {
                     v.row("repeat-${group}",ui.Box {w:.Fill,gap:4.0}) {mut v =>
@@ -524,7 +582,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     let labels=["Repeat every (optional)","Weekdays, e.g. MO,WE (optional)","Count (optional)","Until (YYYY-MM-DD, optional)"]
                     for i in 0..4u64 {
                         if i==1 && s.month.repeat!="weekly" {continue}
-                        let index=i+7
+                        let index=if google {i+8} else {i+7}
                         v.text_field("rule-${i}",labels[i],s.month.fields[index],ui.FieldSpec {style:field},{move c => Msg.EventEdit(index,move c)})
                     }
                 }

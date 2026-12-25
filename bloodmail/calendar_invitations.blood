@@ -22,18 +22,24 @@ fn calendar_rsvp_current(event: MonthEvent) -> bool needs { std.sys.Process } {
     std.json.encode(current)==std.json.encode(event)
 }
 
-fn calendar_destinations() -> Vec<CalendarChoice> needs { std.sys.Process } {
+fn calendar_destinations() -> Vec<CalendarChoice> needs { std.sys.Process,std.sys.Env } {
     let out=Vec.new<CalendarChoice>()
     out.push(CalendarChoice {id:"local",name:"Local",supports_events:true})
+    let accounts=google_calendar_accounts()
     let result=calendar_call(["calendars"])
-    let .Some(raw)=result else {return out}
-    let choices=try {std.json.decode<Vec<CalendarChoice>>(raw)?} catch { _ => return out }
-    for choice in choices {
-        if choice.supports_events && (choice.id.starts_with("google:") || choice.id.starts_with("dav:calendar:")) {
-            let duplicate=false
-            for old in out {if old.id==choice.id {duplicate=true}}
-            if !duplicate {out.push(choice.clone())}
+    if result is .Some(raw) {
+        let choices=try {std.json.decode<Vec<CalendarChoice>>(raw)?} catch { _ => [] }
+        for choice in choices {
+            if !google_calendar_replaces_source(choice.id,accounts) && choice.supports_events &&
+                (choice.id.starts_with("google:") || choice.id.starts_with("dav:calendar:")) {
+                let duplicate=false
+                for old in out {if old.id==choice.id {duplicate=true}}
+                if !duplicate {out.push(choice.clone())}
+            }
         }
+    }
+    for account in accounts {
+        out.push(CalendarChoice {id:"gcal:${lower(account)}",name:"Google · ${account}",supports_events:true})
     }
     out
 }

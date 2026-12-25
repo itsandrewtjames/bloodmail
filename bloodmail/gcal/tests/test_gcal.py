@@ -69,8 +69,25 @@ def fake_curl():
         path = urllib.parse.urlsplit(url)
         if method == "GET" and path.path.endswith("/events"):
             result = {"items": [event]}
+        elif method == "GET" and path.path.endswith("/events/series_1"):
+            master = event_path.with_name("master")
+            if master.exists():
+                result = json.loads(master.read_text())
+            else:
+                status = 404
         elif method == "GET" and path.path.endswith("/events/event_1"):
             result = event
+        elif method == "POST" and path.path.endswith("/events"):
+            payload = json.loads(body)
+            result = dict(payload, etag='"created"', iCalUID="new@example.test",
+                          organizer={"email": "reader@example.test", "self": True})
+            event_path.write_text(json.dumps(result))
+        elif method == "DELETE" and (path.path.endswith("/events/event_1") or path.path.endswith("/events/series_1")):
+            target = event if path.path.endswith("/events/event_1") else json.loads(event_path.with_name("master").read_text())
+            if f'If-Match: {target["etag"]}' not in headers:
+                status = 412
+            else:
+                status = 204
         elif method == "PATCH" and path.path.endswith("/events/event_1"):
             if f'If-Match: {event["etag"]}' not in headers:
                 status = 412
@@ -103,6 +120,7 @@ class CalendarTests(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(root / "home"), XDG_DATA_HOME=str(root / "data"),
                         BLOODMAIL_GCAL_DIR=str(root / "gcal"), BLOODMAIL_DIR=str(root / "app"),
                         PATH=str(root / "bin") + ":/usr/bin:/bin",
+                        TZ="UTC",
                         MOCK_CHALLENGE=str(root / "challenge"), MOCK_LOG=str(root / "log"),
                         MOCK_EVENT=str(root / "event"))
         for name in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR"):
@@ -223,6 +241,107 @@ class CalendarTests(unittest.TestCase):
                        "endDate": "", "location": "Room", "description": ""}}
         self.assertFalse(self.job(request, 1)["ok"])
         self.assertFalse([entry for entry in self.log() if entry["method"] == "PATCH"])
+
+    def test_guest_list_requires_organizer_even_with_edit_permission(self):
+        self.login()
+        event = dict(self.event, organizer={"email": "host@example.test"}, guestsCanModify=True)
+        (self.root / "event").write_text(json.dumps(event))
+        request = {"operation": "patch", "account": "reader@example.test", "eventId": "event_1",
+                   "etag": '"rev1"', "uid": "uid@example.test", "organizer": "host@example.test",
+                   "guests": ["new@example.test"], "notify": True}
+        self.assertFalse(self.job(request, 1)["ok"])
+        self.assertFalse([entry for entry in self.log() if entry["method"] == "PATCH"])
+
+    def test_create_uses_stable_id_and_explicit_notification(self):
+        self.login()
+        request = {"operation": "create", "account": "reader@example.test", "eventId": "bm123456789",
+                   "guests": ["guest@example.test"], "notify": True, "details": {
+                       "title": "New meeting", "date": "2026-12-25", "time": "09:00",
+                       "endTime": "10:00", "endDate": "", "location": "Room", "description": ""}}
+        self.assertTrue(self.job(request, 1)["ok"])
+        writes = [entry for entry in self.log() if entry["method"] == "POST" and "/events?" in entry["url"]]
+        self.assertEqual(len(writes), 1)
+        self.assertIn("sendUpdates=all", writes[0]["url"])
+        body = json.loads(writes[0]["body"])
+        self.assertEqual(body["id"], "bm123456789")
+        self.assertEqual(body["start"]["dateTime"], "2026-12-25T09:00:00+00:00")
+        self.assertEqual(body["attendees"][0]["email"], "guest@example.test")
+        request["eventId"] = "../bad"
+        self.assertFalse(self.job(request, 2)["ok"])
+
+    def test_create_all_day_and_reject_ambiguous_local_time(self):
+        self.login()
+        request = {"operation": "create", "account": "reader@example.test", "eventId": "bm123456789",
+                   "guests": [], "notify": False, "details": {"title": "Holiday", "date": "2026-12-25",
+                   "time": "", "endTime": "", "endDate": "2026-12-26", "location": "", "description": ""}}
+        self.assertTrue(self.job(request, 1)["ok"])
+        event = json.loads((self.root / "event").read_text())
+        self.assertEqual(event["end"], {"date": "2026-12-27"})
+        request["eventId"] = "bm987654321"
+        request["details"].update(date="2026-11-01", time="01:30", endTime="02:30", endDate="")
+        with_env = self.env
+        self.env = dict(with_env, TZ="America/New_York")
+        self.assertFalse(self.job(request, 2)["ok"])
+        writes = [entry for entry in self.log() if entry["method"] == "POST" and "/events?" in entry["url"]]
+        self.assertEqual(len(writes), 1)
+
+    def test_delete_requires_current_identity_and_series_review(self):
+        self.login()
+        event = dict(self.event, recurringEventId="series_1")
+        master = dict(self.event, id="series_1", etag='"master"', recurrence=["RRULE:FREQ=WEEKLY"])
+        (self.root / "event").write_text(json.dumps(event))
+        (self.root / "master").write_text(json.dumps(master))
+        request = {"operation": "series", "account": "reader@example.test", "eventId": "event_1",
+                   "etag": '"rev1"', "uid": "uid@example.test", "organizer": "reader@example.test"}
+        series = self.job(request, 1)
+        self.assertTrue(series["ok"])
+        self.assertTrue(series["rows"][0]["sourceId"].startswith("gcal:"))
+        delete = dict(request, operation="delete", eventId="series_1", etag='"master"', notify=False)
+        self.assertTrue(self.job(delete, 2)["ok"])
+        self.assertFalse(self.job(dict(delete, etag='"stale"'), 3)["ok"])
+        writes = [entry for entry in self.log() if entry["method"] == "DELETE"]
+        self.assertEqual(len(writes), 1)
+        self.assertIn("sendUpdates=none", writes[0]["url"])
+        self.assertIn('If-Match: "master"', writes[0]["headers"])
+        (self.root / "master").write_text(json.dumps(dict(master, iCalUID="other")))
+        self.assertFalse(self.job(request, 4)["ok"])
+
+    def test_nonorganizer_cannot_suppress_delete_notifications(self):
+        self.login()
+        (self.root / "event").write_text(json.dumps(dict(self.event, organizer={"email": "host@example.test"})))
+        request = {"operation": "delete", "account": "reader@example.test", "eventId": "event_1",
+                   "etag": '"rev1"', "uid": "uid@example.test", "organizer": "host@example.test", "notify": False}
+        self.assertFalse(self.job(request, 1)["ok"])
+        self.assertTrue(self.job(dict(request, notify=True), 2)["ok"])
+        self.assertEqual(len([entry for entry in self.log() if entry["method"] == "DELETE"]), 1)
+
+    def test_recurring_create_uses_timezone_and_validates_rule(self):
+        self.login()
+        request = {"operation": "create", "account": "reader@example.test", "eventId": "bm123456789",
+                   "guests": [], "notify": False, "details": {"title": "Weekly review", "date": "2026-12-25",
+                   "time": "09:00", "endTime": "10:00", "endDate": "", "location": "", "description": ""},
+                   "recurrence": {"frequency": "weekly", "interval": "2", "days": "MO,FR", "count": "5"}}
+        self.assertTrue(self.job(request, 1)["ok"])
+        event = json.loads((self.root / "event").read_text())
+        self.assertEqual(event["start"]["timeZone"], "UTC")
+        self.assertEqual(event["recurrence"], ["RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR;COUNT=5"])
+        request["recurrence"]["until"] = "2027-02-01"
+        self.assertFalse(self.job(request, 2)["ok"])
+        request["recurrence"] = {"frequency": "weekly", "days": "MO,MO"}
+        self.assertFalse(self.job(request, 3)["ok"])
+        self.assertEqual(len([entry for entry in self.log() if entry["method"] == "POST" and "/events?" in entry["url"]]), 1)
+
+    def test_recurring_until_is_utc_for_timed_events(self):
+        self.login()
+        request = {"operation": "create", "account": "reader@example.test", "eventId": "bm123456789",
+                   "guests": [], "notify": False, "details": {"title": "Daily", "date": "2026-12-25",
+                   "time": "09:00", "endTime": "10:00", "endDate": "", "location": "", "description": ""},
+                   "recurrence": {"frequency": "weekdays", "until": "2026-12-31"}}
+        self.env["TZ"] = "America/New_York"
+        self.assertTrue(self.job(request, 1)["ok"])
+        event = json.loads((self.root / "event").read_text())
+        self.assertEqual(event["start"]["timeZone"], "America/New_York")
+        self.assertEqual(event["recurrence"], ["RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR;UNTIL=20270101T045959Z"])
 
 
 if __name__ == "__main__":

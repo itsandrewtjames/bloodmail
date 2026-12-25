@@ -240,6 +240,23 @@ fn mail_void(name: str) -> bool {
 
 fn mail_blocks(html: str) -> Vec<MailBlock> {styled_blocks(html,false)}
 
+fn mail_sender_scope(mut flow:MailFlow,tag:str,name:str,closing:bool) {
+    if !closing && !tag.ends_with("/") && flow.parents.len()<64 {
+        flow.parents.push((name.clone(),flow.sender.clone()))
+        flow.sender=sender_style(tag,flow.sender)
+    } else if closing {
+        let depth=flow.parents.len()
+        while depth>0 {
+            depth-=1
+            if flow.parents[depth].0==name {
+                flow.sender=flow.parents[depth].1.clone()
+                while flow.parents.len()>depth {let _=flow.parents.pop() ?? ("",SenderStyle {})}
+                break
+            }
+        }
+    }
+}
+
 fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
     let flow=MailFlow {}
     let hidden=""
@@ -293,6 +310,7 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
         }
         if name=="table" {
             mail_flush(mut flow)
+            if original {mail_sender_scope(mut flow,tag,name,closing)}
             if !closing && flow.tables.len()<32 {flow.tables.push(original || mail_table_data(html,i,tag))}
             else if closing && !flow.tables.is_empty() {let _=flow.tables.pop() ?? false}
             continue
@@ -301,6 +319,7 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
         if data && name=="tr" {
             if !closing {mail_flush(mut flow);flow.row+=1;flow.column=0}
             else if flow.cell {mail_flush(mut flow);flow.cell=false}
+            if original {mail_sender_scope(mut flow,tag,name,closing)}
             continue
         }
         if data && (name=="td" || name=="th") {
@@ -315,10 +334,12 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
                 flow.header=false
                 flow.column+=1
             }
+            if original {mail_sender_scope(mut flow,tag,name,closing)}
             continue
         }
         if name=="ul" || name=="ol" {
             if !flow.cell {mail_flush(mut flow)}
+            if original {mail_sender_scope(mut flow,tag,name,closing)}
             if !closing && flow.lists.len()<32 {
                 let next=if mail_attr(tag,"start") is .Some(value) {mail_number(value)} else {1}
                 flow.lists.push(MailList {ordered:name=="ol",next:if next>0 {next} else {1}})
@@ -327,6 +348,7 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
         }
         if name=="li" {
             if !flow.cell {mail_flush(mut flow)}
+            if original {mail_sender_scope(mut flow,tag,name,closing)}
             if !closing {
                 let marker="• "
                 if !flow.lists.is_empty() {
@@ -350,26 +372,14 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
         let special=name=="h1" || name=="h2" || name=="h3" || name=="h4" || name=="h5" || name=="h6" || name=="pre" || name=="blockquote" || quote_div
         let boundary=special || name=="p" || name=="div" || name=="br" || name=="section" ||
             name=="article" || name=="header" || name=="footer" || name=="tr" || name=="td" || name=="th" ||
-            name=="hr" || name=="caption" || name=="dt" || name=="dd" || name=="figure" || name=="figcaption"
+            name=="hr" || name=="caption" || name=="dt" || name=="dd" || name=="figure" || name=="figcaption" ||
+            name=="html" || name=="body" || name=="ul" || name=="ol" || name=="li"
         if boundary {
             if flow.cell {flow.space=!flow.text.is_empty()}
             else {mail_flush(mut flow)}
         }
         if original && boundary && !mail_void(name) && !flow.cell {
-            if !closing && !tag.ends_with("/") && flow.parents.len()<64 {
-                flow.parents.push((name.clone(),flow.sender.clone()))
-                flow.sender=sender_style(tag,flow.sender)
-            } else if closing {
-                let depth=flow.parents.len()
-                while depth>0 {
-                    depth-=1
-                    if flow.parents[depth].0==name {
-                        flow.sender=flow.parents[depth].1.clone()
-                        while flow.parents.len()>depth {let _=flow.parents.pop() ?? ("",SenderStyle {})}
-                        break
-                    }
-                }
-            }
+            mail_sender_scope(mut flow,tag,name,closing)
         }
         if special {
             if !closing && flow.kinds.len()<64 {
@@ -480,23 +490,26 @@ fn mail_lines(mut v: ui.View<Msg>, block: MailBlock, size: f32, width: f32) -> V
     lines
 }
 
-fn mail_render_block(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool) {
+fn mail_render_block(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool, root_rtl:bool) {
     if block.sender.background is .Some(surface) && sender_contrast(block.sender.foreground ?? theme.text,surface) {
         let box=v.style(ui.Style {bg:.Some(surface),pad:ui.Insets.xy(5.0,5.0),radius:3.0})
         v.col(key,ui.Box {w:.Fill,style:box}) {mut v =>
-            mail_render_text(mut v,block,theme,size,width-10.0,"text",header)
+            mail_render_text(mut v,block,theme,size,width-10.0,"text",header,root_rtl)
         }
-    } else {mail_render_text(mut v,block,theme,size,width,key,header)}
+    } else {mail_render_text(mut v,block,theme,size,width,key,header,root_rtl)}
 }
 
-fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool) {
+fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool, root_rtl:bool) {
+    let rtl=sender_rtl(block.sender,block.text,root_rtl)
+    let sender=block.sender.clone()
+    sender.align=sender_alignment(block.sender,rtl)
     let base_flags=if header {1u64} else {0u64}
     let decorated=block.spans.len()==1 && (block.spans[0].flags & 152 != 0)
     let rich=(block.spans.len()>1 || decorated) && block.text.len()<=8192 && block.kind!=3
     let lines=if rich {mail_lines(mut v,block,size,width)} else {[]}
     if lines.is_empty() {
         let flags=if block.spans.len()==1 {block.spans[0].flags | base_flags} else {base_flags}
-        let style=mail_style(mut v,block.kind,flags,theme,size,block.sender)
+        let style=mail_style(mut v,block.kind,flags,theme,size,sender)
         v.text_box(key,block.text,.Fill,.Hug,style)
         return
     }
@@ -504,14 +517,15 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
         for i in 0..lines.len() {
             let line=lines[i]
             v.row("line-${i}",ui.Box {w:.Fill,gap:0.0,align:.Center}) {mut v =>
-                if block.sender.align!="left" {
+                if sender.align!="left" {
                     let gap=std.num.max(0.0f32,width-line.width-line.runs.len().to_f32()*1.5)
-                    v.spacer("offset",.Fixed {pt:if block.sender.align=="center" {gap/2.0} else {gap}},.Hug)
+                    v.spacer("offset",.Fixed {pt:if sender.align=="center" {gap/2.0} else {gap}},.Hug)
                 }
-                for j in 0..line.runs.len() {
+                for k in 0..line.runs.len() {
+                    let j=if rtl {line.runs.len()-1-k} else {k}
                     let run=line.runs[j]
                     let flags=run.flags | base_flags
-                    let style=mail_style(mut v,block.kind,flags,theme,size,block.sender)
+                    let style=mail_style(mut v,block.kind,flags,theme,size,sender)
                     let w=run.width+1.5
                     if flags & 8 != 0 {
                         v.stack("run-${j}",ui.Box {w:.Fixed {pt:w},h:.Hug}) {mut v =>
@@ -536,22 +550,34 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
 }
 
 fn formatted_body(mut v: ui.View<Msg>, html: str, theme: ui.Theme, zoom: i64) {
+    formatted_body_direction(mut v,html,theme,zoom,"Auto")
+}
+
+fn formatted_body_direction(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,mode:str) {
     let viewport=v.width()
     let width=std.num.max(100.0f32,std.num.min(480.0f32,viewport -
         (if viewport>=990.0 {552.0} else if viewport>=670.0 {218.0} else {60.0})))
-    formatted_body_width(mut v,html,theme,zoom,width,false)
+    formatted_body_width_direction(mut v,html,theme,zoom,width,false,mode)
 }
 
 fn formatted_body_width(mut v: ui.View<Msg>, html: str, theme: ui.Theme, zoom: i64, available: f32, original:bool) {
+    formatted_body_width_direction(mut v,html,theme,zoom,available,original,"Auto")
+}
+
+fn formatted_body_width_direction(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,available:f32,original:bool,mode:str) {
     let size=reader_points(zoom)
     let limit=if original {800.0f32} else {size*36.4}
     let width=std.num.max(100.0f32,std.num.min(limit,available-12.0))
+    let blocks=styled_blocks(html,original)
+    let paragraphs=Vec.new<str>()
+    for block in blocks {paragraphs.push(block.text.clone())}
+    let rtl=resolve_body_rtl(std.text.join(paragraphs,"\n"),mode)
     v.col("formatted-body",ui.Box {w:.Fixed {pt:width},gap:0.0}) {mut v =>
-        render_blocks(mut v,styled_blocks(html,original),theme,size,width)
+        render_blocks(mut v,blocks,theme,size,width,rtl)
     }
 }
 
-fn render_blocks(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,theme:ui.Theme,size:f32,width:f32) {
+fn render_blocks(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,theme:ui.Theme,size:f32,width:f32,root_rtl:bool) {
     let quote=v.style(ui.Style {border_w:1.0,border:.Some(blend(theme.text,theme.bg,0.65)),
         pad:ui.Insets.xy(10.0,5.0),radius:3.0,clip_children:true})
     let cell=v.style(ui.Style {bg:.Some(theme.surface),pad:ui.Insets.xy(5.0,4.0),clip_children:true})
@@ -568,22 +594,22 @@ fn render_blocks(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,theme:ui.Theme,size:f3
                     for j in i..end {
                         let item=blocks[j]
                         v.col("cell-${j}",ui.Box {w:.Fill,style:if item.header {cell} else {plain_cell}}) {mut v =>
-                            mail_render_block(mut v,item,theme,size,width/count.to_f32()-14.0,"content",item.header)
+                            mail_render_block(mut v,item,theme,size,width/count.to_f32()-14.0,"content",item.header,root_rtl)
                         }
                     }
                 }
             } else {
                 for j in i..end {
-                    mail_render_block(mut v,blocks[j],theme,size,width,"table-cell-${j}",blocks[j].header)
+                    mail_render_block(mut v,blocks[j],theme,size,width,"table-cell-${j}",blocks[j].header,root_rtl)
                 }
             }
             i=end
         } else {
             if block.kind==4 {
                 v.col("quote-${i}",ui.Box {w:.Fill,style:quote}) {mut v =>
-                    mail_render_block(mut v,block,theme,size,width-22.0,"quote-text",false)
+                    mail_render_block(mut v,block,theme,size,width-22.0,"quote-text",false,root_rtl)
                 }
-            } else {mail_render_block(mut v,block,theme,size,width,"formatted-${i}",false)}
+            } else {mail_render_block(mut v,block,theme,size,width,"formatted-${i}",false,root_rtl)}
             i+=1
         }
         if i<blocks.len() {v.spacer("formatted-gap-${i}",.Fill,.Fixed {pt:5.0})}
@@ -630,4 +656,42 @@ test "Mail CSS formatting and quoted containers are limited to safe presentation
     assert blocks[1].kind==4 && blocks[1].text=="Old message"
     assert blocks[2].kind==0 && blocks[2].text=="Current"
     assert blocks[3].spans[0].flags==6
+}
+
+test "Original direction and logical alignment inherit and restore across blocks" {
+    let html="<html dir='rtl'><body><div style='text-align:start'><p>שלום</p><p dir='ltr'>Hello</p><p>مرحبا</p></div><p style='direction:ltr;text-align:end'>Hello again</p><p>שלום again</p></body></html>"
+    let blocks=styled_blocks(html,true)
+    assert blocks.len()==5
+    assert sender_rtl(blocks[0].sender,blocks[0].text,false)
+    assert sender_alignment(blocks[0].sender,true)=="right"
+    assert !sender_rtl(blocks[1].sender,blocks[1].text,true)
+    assert sender_alignment(blocks[1].sender,false)=="left"
+    assert sender_rtl(blocks[2].sender,blocks[2].text,false)
+    assert sender_alignment(blocks[3].sender,false)=="right"
+    assert sender_rtl(blocks[4].sender,blocks[4].text,false)
+    assert sender_alignment(blocks[4].sender,true)=="right"
+    let reader=styled_blocks(html,false)
+    assert reader.len()==5 && reader[0].sender.direction.is_empty() && !reader[0].sender.align_set
+}
+
+test "Physical alignment remains physical while start and end follow direction" {
+    let right=sender_style("p align='right' dir='rtl'",SenderStyle {})
+    let center=sender_style("p style='direction:rtl;text-align:center'",SenderStyle {})
+    let start=sender_style("p style='text-align:start'",SenderStyle {})
+    let end=sender_style("p style='text-align:end'",SenderStyle {})
+    assert sender_alignment(right,false)=="right" && sender_alignment(right,true)=="right"
+    assert sender_alignment(center,false)=="center" && sender_alignment(center,true)=="center"
+    assert sender_rtl(center,"Hello",false)
+    assert sender_alignment(start,false)=="left" && sender_alignment(start,true)=="right"
+    assert sender_alignment(end,false)=="right" && sender_alignment(end,true)=="left"
+    assert sender_rtl(sender_style("p dir='auto'",SenderStyle {}),"שלום",false)
+    assert !sender_rtl(sender_style("p dir='auto'",SenderStyle {}),"Hello",true)
+}
+
+test "Original table cell direction is scoped to its cell" {
+    let blocks=styled_blocks("<table dir='rtl'><tr><td dir='ltr'>Hello</td><td>שלום</td></tr></table><p>After</p>",true)
+    assert blocks.len()==3
+    assert !sender_rtl(blocks[0].sender,blocks[0].text,true)
+    assert sender_rtl(blocks[1].sender,blocks[1].text,false)
+    assert blocks[2].sender.direction.is_empty()
 }

@@ -95,7 +95,7 @@ fn complete_recipient(mut s: State, index: u64) {
 }
 
 @derive(std.Json)
-struct Preferences {folded:Vec<str> = [],eventAgent:str="",eventModel:str="",appearance:str="Omarchy",checkUpdates:bool=false,hourHeight:i64=56,delay:i64=10,signatures:Vec<Signature> = [], bodyPercent:i64=100, sidebar:bool=true, bodyMode:str="Reader", renderHeavy:bool=false, autoSync:bool=false}
+struct Preferences {headerDetails:bool=false,contentDirection:str="Auto",refreshIntervalSec:i64=120,searchPageSize:i64=25,selectedAccount:str="",folded:Vec<str> = [],eventAgent:str="",eventModel:str="",appearance:str="Omarchy",checkUpdates:bool=false,hourHeight:i64=56,delay:i64=10,signatures:Vec<Signature> = [], bodyPercent:i64=100, sidebar:bool=true, bodyMode:str="Reader", renderHeavy:bool=false, autoSync:bool=false}
 
 fn prefs_file(s:State) -> str {
     if s.detached && s.path.ends_with(".window") {
@@ -106,7 +106,7 @@ fn prefs_file(s:State) -> str {
 }
 
 fn save_preferences(mut s: State) needs { std.sys.Fs } {
-    let data=std.json.encode(Preferences {folded:s.folded.clone(),eventAgent:s.scans.agent.clone(),eventModel:s.scans.model.clone(),appearance:s.appearance.clone(),checkUpdates:s.info.check_on_launch,hourHeight:s.hour_height,delay:s.delay,signatures:s.signatures.clone(),bodyPercent:s.zoom,sidebar:s.sidebar,bodyMode:s.body_mode.clone(),renderHeavy:s.render_heavy,autoSync:s.auto_sync})
+    let data=std.json.encode(Preferences {headerDetails:s.header_details,contentDirection:s.direction.clone(),refreshIntervalSec:s.interval,searchPageSize:s.page_size,selectedAccount:s.remembered_account.clone(),folded:s.folded.clone(),eventAgent:s.scans.agent.clone(),eventModel:s.scans.model.clone(),appearance:s.appearance.clone(),checkUpdates:s.info.check_on_launch,hourHeight:s.hour_height,delay:s.delay,signatures:s.signatures.clone(),bodyPercent:s.zoom,sidebar:s.sidebar,bodyMode:s.body_mode.clone(),renderHeavy:s.render_heavy,autoSync:s.auto_sync})
     try {std.sys.Fs.write_atomic(prefs_file(s),std.bytes.of_str(data))?} catch { _ => {s.notice="Settings could not be saved."} }
 }
 
@@ -126,8 +126,13 @@ fn load_preferences(mut s: State) needs { std.sys.Fs } {
     if appearance_modes().contains(prefs.appearance) {s.appearance=prefs.appearance.clone()}
     s.folded=prefs.folded.clone()
     s.sidebar=prefs.sidebar
+    s.header_details=prefs.headerDetails
+    s.direction=direction_mode(prefs.contentDirection)
     s.body_mode=reading_mode(prefs.bodyMode)
     s.render_heavy=prefs.renderHeavy
+    s.interval=std.num.clamp(prefs.refreshIntervalSec,15i64,86400i64)
+    s.page_size=std.num.clamp(prefs.searchPageSize,10i64,100i64)
+    s.remembered_account=prefs.selectedAccount.clone()
     s.auto_sync=prefs.autoSync
     s.info.check_on_launch=prefs.checkUpdates
 }
