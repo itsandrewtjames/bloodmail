@@ -60,7 +60,7 @@ set -eu
 jq -e '.url=="https://example.test/session" and .identity=="reader@example.test" and .port=="" and .smtpPort=="" and (has("disabled")|not) and (.password|not) and (.token|not)' > "$HOME/verified"
 MOCK
         chmod +x "$BLOODMAIL_ROOT/account-helper" ;;
-    mock|cloud)
+    mock|cloud|profiles)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
         cp worker "$BLOODMAIL_ROOT/"
@@ -82,6 +82,7 @@ case "$*" in
   'imap create-folder  Work plans') [[ $# == 4 && -z $3 ]] || exit 2; touch "$HOME/created-folder"; echo '{"ok":true,"id":"Work plans"}' ;;
   'imap mailboxes') echo '{"mailboxes":[{"id":"INBOX","kind":"inbox","name":"Inbox","folder":"Inbox"},{"id":"Projects/Plans","kind":"custom","name":"Plans","folder":"IMAP folder Projects/Plans"}]}' ;;
   'imap move a1 Projects/Plans') touch "$HOME/moved"; echo '{"ok":true,"id":"33.44:Projects/Plans"}' ;;
+  'imap:2222222222222222 sync') echo '{"messages":[{"id":"a1","sender":"Second","subject":"Only mailbox two","body":"Second","folder":"Inbox","date":"2026-12-24"}]}' ;;
   'imap sync') jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
   'imap send') jq -e '.recipient=="mail@example.test" and .subject=="News" and .body=="Hello"' >> "$HOME/submitted" ;;
   *) exit 2 ;;
@@ -99,7 +100,12 @@ MOCK
             printf '%s\n' '#!/bin/bash' '[[ "$*" == "forget reader@example.test" ]] && touch "$HOME/forgot"' > "$BLOODMAIL_ROOT/contacts/google"
             chmod +x "$BLOODMAIL_ROOT"/{gmail/bloodmail-gmail,contacts/google}
         fi
-        if [[ $DATA == cloud ]]; then
+        if [[ $DATA == profiles ]]; then
+            for key in 1111111111111111 2222222222222222; do
+                printf '{"fromAddress":"inbox%s@example.test","smtpHost":"smtp.example.test"}\n' "${key:0:1}" >"$BLOODMAIL_DIR/imap:$key.profile"
+            done
+            jq '.messages=[(.messages[0]|.account="imap:1111111111111111"),(.messages[0]|.account="imap:2222222222222222")]' tests/demo.json >"$tmp/mail.json"
+        elif [[ $DATA == cloud ]]; then
             jq --arg acc "${CLOUD_ACCOUNT:-gmail:reader@example.test}" '.messages |= map(.account=$acc) | .messages[0].sender="Maya Chen <maya@example.test>"' tests/demo.json >"$tmp/mail.json"
         else
         jq '.messages |= map(.account="imap")' tests/demo.json >"$tmp/mail.json"
@@ -117,6 +123,7 @@ kill -0 "$pid"
 export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
+        second-profile) wtype -s 200 -M alt -k 2 -m alt -s 400 ;;
         suggest-servers) wtype -s 150 -d 45 "alex@icloud.com" -s 180 -M alt -k s -m alt -s 400 ;;
         disable-notices) wtype -s 180 -k space -s 400; jq -e ".newMail==false" "$BLOODMAIL_DIR/notification-settings.json" ;;
         verify-account)

@@ -37,16 +37,23 @@ case ${1:-} in
           *) exit 2 ;;
       esac ;;
   gmail) shift; exec "$root/gmail/bloodmail-gmail" "$@" ;;
-  imap) shift; exec "$root/account-helper" run imap "$root/imap/bloodmail-imap" "$@" ;;
-  jmap) exec "$root/account-helper" run jmap "$root/providers/bloodmail-provider" "$@" ;;
-  graph|outlook)
+  imap|imap:*) source=$1; shift; exec "$root/account-helper" run "$source" "$root/imap/bloodmail-imap" "$@" ;;
+  jmap|jmap:*) source=$1; shift; exec "$root/account-helper" run "$source" "$root/providers/bloodmail-provider" jmap "$@" ;;
+  graph|outlook|graph:*|outlook:*)
+      kind=${1%%:*}
+      unset BLOODMAIL_MS_PROFILE
+      if [[ $1 == *:* ]]; then
+          [[ $1 =~ ^(graph|outlook):[a-f0-9]{16,32}$ ]] || exit 2
+          export BLOODMAIL_MS_PROFILE=$1
+      fi
       profile="$dir/$1.profile"
       if [[ ${2:-} == login && -n ${BLOODMAIL_LOGIN_PROFILE:-} ]]; then profile=$BLOODMAIL_LOGIN_PROFILE; fi
+      if [[ -n ${BLOODMAIL_MS_PROFILE:-} ]]; then [[ -s $profile && ! -L $profile ]] || exit 2; fi
       if [[ -s $profile ]]; then
           if jq -e '.disabled==true' "$profile" >/dev/null && [[ ${2:-} != login ]]; then exit 2; fi
           client=$(jq -er .client "$profile")
           address=$(jq -er .account "$profile")
-          if [[ $1 == graph ]]; then
+          if [[ $kind == graph ]]; then
               export BLOODMAIL_GRAPH_CLIENT_ID=$client BLOODMAIL_GRAPH_ACCOUNT=$address
               unset BLOODMAIL_GRAPH_TOKEN
           else
@@ -55,9 +62,9 @@ case ${1:-} in
               if jq -e '.work==true' "$profile" >/dev/null; then export BLOODMAIL_OUTLOOK_WORK=1; fi
           fi
       fi
-      exec "$root/providers/bloodmail-provider" "$@" ;;
+      shift; exec "$root/providers/bloodmail-provider" "$kind" "$@" ;;
   hey) if [[ -f $dir/hey.profile ]] && jq -e '.disabled==true' "$dir/hey.profile" >/dev/null; then exit 2; fi
-       exec "$root/providers/bloodmail-provider" "$@" ;;
+       shift; exec "$root/providers/bloodmail-provider" "$kind" "$@" ;;
   --help) echo "bloodmail [cli --help | --demo | --compose | mailto:URL | default status|enable|undo | import PATH | sync gmail|imap|outlook|graph|jmap|hey | gmail setup CLIENT.json | gmail login]"; exit ;;
 esac
 exec 9>"$file.lock"
@@ -90,7 +97,7 @@ case "$1:$2" in
         fi
         account=gmail:$email
         "$root/run-linux" gmail --account "$email" sync >"$stage/new" ;;
-    sync:imap|sync:outlook|sync:jmap|sync:graph|sync:hey)
+    sync:imap|sync:imap:*|sync:outlook|sync:outlook:*|sync:jmap|sync:jmap:*|sync:graph|sync:graph:*|sync:hey)
         account=$2
         "$root/run-linux" "$account" sync >"$stage/new" ;;
     *) echo 'Unknown provider or command.' >&2; exit 2 ;;

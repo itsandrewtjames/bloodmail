@@ -1,0 +1,82 @@
+namespace bloodmail
+
+struct ProfileName {id:str,title:str}
+
+fn named_profile(id:str) -> bool {
+    let start=if id.starts_with("imap:") || id.starts_with("jmap:") {5u64} else if id.starts_with("outlook:") {8u64} else if id.starts_with("graph:") {6u64} else {return false}
+    if id.len()<start+16 || id.len()>start+32 {return false}
+    for i in start..id.len() {
+        let c=id.byte(i)
+        if !(c>=48 && c<=57 || c>=97 && c<=102) {return false}
+    }
+    true
+}
+
+fn is_imap(account:str) -> bool {account=="imap" || (account.starts_with("imap:") && named_profile(account))}
+fn is_jmap(account:str) -> bool {account=="jmap" || (account.starts_with("jmap:") && named_profile(account))}
+
+fn is_graph(account:str) -> bool {account=="graph" || (account.starts_with("graph:") && named_profile(account))}
+fn is_outlook(account:str) -> bool {account=="outlook" || (account.starts_with("outlook:") && named_profile(account))}
+fn microsoft_profile(account:str) -> bool {is_graph(account) || is_outlook(account)}
+
+fn account_title(s:State,id:str) -> str {
+    for name in s.profile_names {if name.id==id {return name.title.clone()}}
+    mailbox_name(id)
+}
+
+fn remember_profile(mut s:State,id:str,p:Profile) {
+    if !is_imap(id) && !is_jmap(id) && !microsoft_profile(id) {return}
+    if is_imap(id) && p.smtpHost.is_empty() {let _=s.receive_only.insert(id.clone())}
+    else {let _=s.receive_only.remove(id)}
+    let provider=if is_imap(id) {"IMAP"} else if is_graph(id) {"365"} else if is_outlook(id) {"Outlook"} else {"JMAP"}
+    let address=if microsoft_profile(id) {p.account.clone()} else if is_imap(id) {p.fromAddress.clone()} else if !p.identityEmail.is_empty() {p.identityEmail.clone()} else {p.identity.clone()}
+    let title=if address.is_empty() {mailbox_name(id)} else {"${address} · ${provider}"}
+    for i in 0..s.profile_names.len() {
+        if s.profile_names[i].id==id {s.profile_names[i].title=title.clone();return}
+    }
+    s.profile_names.push(ProfileName {id:id.clone(),title})
+}
+
+fn load_named_profiles(mut s:State) needs {std.sys.Env,std.sys.Fs} {
+    for name in s.accounts {if named_profile(name) {let _=s.offline.insert(name.clone())}}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
+    let files=try {std.sys.Fs.list(dir)?} catch {_=>return}
+    for file in files {
+        if !file.name.ends_with(".profile") || file.name.len()<29 {continue}
+        let id=file.name[0..file.name.len()-8].clone()
+        if !named_profile(id) {continue}
+        let .Some(profile)=saved_profile(id) else {continue}
+        remember_profile(mut s,id,profile)
+        if profile.disabled {continue}
+        let _=s.offline.remove(id)
+        if !s.detached && !s.accounts.contains(id) {s.accounts.push(id.clone())}
+    }
+}
+
+fn additional_profile(mut s:State) needs {std.sys.Random,std.sys.Env,std.sys.Fs} {
+    if !s.job.is_empty() || !(s.panel=="Connect IMAP" || s.panel=="Connect JMAP" || s.panel=="Connect Microsoft" || s.panel=="Connect Outlook") {return}
+    let provider=if s.panel=="Connect IMAP" {"imap"} else if s.panel=="Connect Outlook" {"outlook"} else if s.panel=="Connect Microsoft" {"graph"} else {"jmap"}
+    let digits=""
+    let alphabet="0123456789abcdef"
+    for _ in 0..32u64 {
+        let i=try {std.rand.below(16u64)?} catch {_=>{s.notice="Cannot allocate a mailbox identifier.";return}}
+        digits.push(alphabet[i..i+1])
+    }
+    let id="${provider}:${digits}"
+    if s.accounts.contains(id) || saved_profile(id).is_some() {return}
+    if microsoft_profile(id) {s.ms_target=id.clone();s.ms_address.set("");s.device_code=""}
+    else {open_setup(mut s,id)}
+    s.notice="New mailbox. Your other accounts will stay connected."
+}
+
+test "profile identifiers keep provider routing and names isolated" {
+    let id="imap:0123456789abcdef"
+    assert is_imap(id) && !is_jmap(id)
+    assert !named_profile("imap:../../etc/test-file") && !named_profile("jmap:") && !named_profile("imap:0123456789abcdef.profile")
+    assert cloud_drafts("jmap:0123456789abcdef") && !cloud_drafts(id)
+    let s=State {path:"",theme:dark_palette(),mail:Mailbox {}}
+    remember_profile(mut s,id,Profile {fromAddress:"one@example.test"})
+    remember_profile(mut s,"imap",Profile {fromAddress:"two@example.test",smtpHost:"smtp.example.test"})
+    assert account_title(s,id)=="one@example.test · IMAP"
+    assert s.receive_only.contains(id) && !s.receive_only.contains("imap")
+}

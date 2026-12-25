@@ -51,3 +51,32 @@ fn review_suggestion(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleI
         v.button_box("apply","Replace text",.Fill,.Hug,primary,.ReplaceDraftText)
     }
 }
+
+test "draft suggestions require review and preserve the envelope" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bloodmail_draft_suggestion")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide {std.sys.Env.Test} {
+            std.sys.Env.Test.set("BLOODMAIL_DIR",tmp.path())
+            let s=State {theme:dark_palette(),path:"unused",account:"work",mail:Mailbox {}}
+            compose(mut s,"Compose")
+            s.fields[0].set("to@example.test")
+            s.fields[3].set("cc@example.test")
+            s.fields[4].set("bcc@example.test")
+            s.fields[1].set("Original")
+            body_set(mut s,"Original body")
+            s.body_quote="Quoted history"
+            s.include_quote=true
+            ask_about_draft(mut s)
+            s.assistant.draft=.Some(AssistantDraft {subject:"Proposed",body:"Proposed body"})
+            apply_assistant_draft(mut s)
+            assert s.panel=="Review suggestion"
+            assert s.fields[1].value=="Original" && body_text(s)=="Original body"
+            replace_draft_text(mut s)
+            assert s.panel=="Compose"
+            assert s.fields[1].value=="Proposed" && body_text(s)=="Proposed body"
+            assert s.fields[0].value=="to@example.test" && s.fields[3].value=="cc@example.test"
+            assert s.fields[4].value=="bcc@example.test" && s.body_quote=="Quoted history" && s.include_quote
+        }
+    }
+}

@@ -4,7 +4,7 @@ namespace bloodmail
 struct Envelope { fromAddress:str="", replyTo:str="", htmlBody:str = "", recipient: str, subject: str, body: str, cc: str, bcc: str, threadId: str = "", inReplyTo: str = "", references: str = "", draftId: str = "", attachments: Vec<str> = [] }
 
 fn cloud_drafts(source:str) -> bool {
-    source.starts_with("gmail:") || source=="graph" || source=="jmap"
+    source.starts_with("gmail:") || is_graph(source) || is_jmap(source)
 }
 
 fn envelope(m:Letter) -> str {
@@ -12,7 +12,7 @@ fn envelope(m:Letter) -> str {
 }
 
 fn can_send(source: str) -> bool {
-    source.starts_with("gmail:") || source == "imap" || source=="outlook" || source == "graph" || source == "jmap" || source == "hey"
+    source.starts_with("gmail:") || is_imap(source) || is_outlook(source) || is_graph(source) || is_jmap(source) || source == "hey"
 }
 
 fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
@@ -49,7 +49,7 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
         let data=std.json.encode(LabelRequest {id:m.id.clone(),label:s.label_id.clone(),action:if m.labelIds.contains(s.label_id) {"remove"} else {"add"}})
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(data))?} catch { _ => return false }
     }
-    if op=="login" && (account=="outlook" || account=="graph") {
+    if op=="login" && (is_outlook(account) || is_graph(account)) {
         let params=MicrosoftProfile {client:s.ms_client.value.trim().clone(),account:s.ms_address.value.trim().clone(),work:s.ms_work}
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(params)))?} catch { _ => return false }
     }
@@ -211,7 +211,7 @@ test "merging snapshots preserves drafts and isolates equal provider ids" {
     let out = merge_mail(old,fresh)
     assert out.messages.len()==2
     assert out.messages[0].body=="Updated" && out.messages[0].folder=="Archive"
-    assert out.messages[1].account=="graph"
+    assert is_graph(out.messages[1].account)
 }
 
 fn background_sync(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {

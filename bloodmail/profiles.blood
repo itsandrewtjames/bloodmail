@@ -10,6 +10,8 @@ struct Profile {
     fromAddress:str = ""
     url:str = ""
     identity:str = ""
+    account:str = ""
+    identityEmail:str = ""
     disabled:bool = false
 }
 
@@ -39,7 +41,7 @@ fn open_setup(mut s:State,provider:str) needs {std.sys.Env,std.sys.Fs} {
         form.fields.push(move field)
     }
     s.setup=move form
-    s.panel=if provider=="imap" {"Connect IMAP"} else {"Connect JMAP"}
+    s.panel=if is_imap(provider) {"Connect IMAP"} else {"Connect JMAP"}
     s.notice=""
 }
 
@@ -50,7 +52,7 @@ struct SetupRequest {
 
 fn profile_data(form:SetupForm) -> SetupRequest {
     let f=form.fields
-    if form.provider=="jmap" {return SetupRequest {url:f[6].value.trim().clone(),identity:f[7].value.trim().clone()}}
+    if is_jmap(form.provider) {return SetupRequest {url:f[6].value.trim().clone(),identity:f[7].value.trim().clone()}}
     SetupRequest {host:f[0].value.trim().clone(),port:f[1].value.trim().clone(),user:f[2].value.trim().clone(),
         smtpHost:f[3].value.trim().clone(),smtpPort:f[4].value.trim().clone(),fromAddress:f[5].value.trim().clone()}
 }
@@ -65,11 +67,11 @@ fn submit_setup(mut s:State,action:str) needs {std.sys.Fs,std.sys.Process,std.sy
     if action=="remove" {
         if !s.setup.disconnect || !s.setup.connected {return}
     } else if action=="setup" {
-        if account=="imap" && (p.host.is_empty() || p.user.is_empty() || !p.fromAddress.contains("@")) {
+        if is_imap(account) && (p.host.is_empty() || p.user.is_empty() || !p.fromAddress.contains("@")) {
             s.notice="Enter an incoming server, username and address."
             return
         }
-        if account=="jmap" && !p.url.starts_with("https://") {s.notice="Enter an HTTPS session URL.";return}
+        if is_jmap(account) && !p.url.starts_with("https://") {s.notice="Enter an HTTPS session URL.";return}
     } else {return}
     if launch(mut s,action,account) {
         s.notice=if action=="setup" {"Complete the secure prompt to verify your account."} else {"Disconnecting…"}
@@ -82,7 +84,7 @@ fn finish_setup(mut s:State,ok:bool) needs {std.sys.Fs,std.sys.Env} {
         return
     }
     if s.job_op=="setup" {
-        if s.job_account=="imap" && saved_profile("imap") is .Some(saved) {s.imap_receive_only=saved.smtpHost.is_empty()}
+        if saved_profile(s.job_account) is .Some(saved) {remember_profile(mut s,s.job_account,saved)}
         let _=s.offline.remove(s.job_account)
         if !s.accounts.contains(s.job_account) {s.accounts.push(s.job_account.clone())}
         s.notice="Verified. Choose the mailbox to refresh."
@@ -95,7 +97,7 @@ fn finish_setup(mut s:State,ok:bool) needs {std.sys.Fs,std.sys.Env} {
 }
 
 fn profile_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,hint:ui.StyleId) {
-    let imap=s.setup.provider=="imap"
+    let imap=is_imap(s.setup.provider)
     let labels=["Incoming server","IMAP TLS port","Username","Outgoing server (blank for receive only)","SMTP TLS port","From address","JMAP session URL","Sending identity (optional)"]
     let examples=["imap.example.com","993","name@example.com","smtp.example.com","465","name@example.com","https://mail.example.com/.well-known/jmap","Default identity"]
     if s.setup.disconnect {
@@ -112,6 +114,7 @@ fn profile_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,hint:
             }
             v.text_box("explain",if imap {"SMTP uses the same login when enabled. Enter the password in the secure prompt."} else {"Use your provider’s trusted session URL. Enter the API token in the secure prompt."},.Fill,.Hug,hint)
         }
+        if !named_profile(s.setup.provider) && (s.setup.connected || s.accounts.contains(s.setup.provider)) {v.button_box("additional","Add another mailbox",.Fill,.Hug,field,.AdditionalProfile)}
         v.button_box("verify","Verify and save to keyring",.Fill,.Hug,btn,.ProfileAction("setup"))
         if s.setup.connected {v.button_box("disconnect","Disconnect…",.Fill,.Hug,field,.ProfileAction("ask"))}
     }
@@ -144,7 +147,7 @@ fn imap_preset(address:str) -> Option<Profile> {
 }
 
 fn suggest_servers(mut s:State) {
-    if s.setup.fields.len()!=8 || s.setup.provider!="imap" || !s.job.is_empty() {return}
+    if s.setup.fields.len()!=8 || !is_imap(s.setup.provider) || !s.job.is_empty() {return}
     let address=s.setup.fields[5].value.trim().clone()
     let .Some(p)=imap_preset(address) else {
         s.notice="Enter a valid address. Local bridges need manual server settings."

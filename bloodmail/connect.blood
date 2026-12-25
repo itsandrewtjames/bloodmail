@@ -14,7 +14,7 @@ fn connect_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.StyleI
         v.button_box("sign-in","Continue with Google",.Hug,.Hug,btn,.Login("gmail"))
     } else {
         let outlook=s.panel=="Connect Outlook"
-        let provider=if outlook {"outlook"} else {"graph"}
+        let provider=s.ms_target.clone()
         v.text_box("about",if outlook {"Use Outlook IMAP and SMTP with a Microsoft public OAuth client."} else {"Use Microsoft 365 Graph with a Microsoft public OAuth client."},.Fill,.Hug,text)
         v.text_field("client","Application (client) ID",s.ms_client,ui.FieldSpec {style:field},{move c => Msg.MicrosoftEdit(true,move c)})
         v.text_field("email","Microsoft email address",s.ms_address,ui.FieldSpec {style:field},{move c => Msg.MicrosoftEdit(false,move c)})
@@ -22,6 +22,7 @@ fn connect_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.StyleI
         if !s.device_code.is_empty() && s.job_account==provider {
             v.text_box("code","Open microsoft.com/devicelogin and enter ${s.device_code}",.Fill,.Hug,hint)
         } else {
+            if !named_profile(provider) && s.accounts.contains(provider) {v.button_box("additional","Add another mailbox",.Fill,.Hug,field,.AdditionalProfile)}
             v.button_box("sign-in","Request Microsoft sign-in code",.Hug,.Hug,btn,.Login(provider))
         }
     }
@@ -37,7 +38,7 @@ fn start_login(mut s: State, provider: str) needs { std.sys.Process, std.sys.Env
         s.notice="Enter the full path to the client JSON."
         return
     }
-    if (provider=="outlook" || provider=="graph") && (s.ms_client.value.trim().len()!=36 || !s.ms_address.value.contains("@")) {
+    if (is_outlook(provider) || is_graph(provider)) && (s.ms_client.value.trim().len()!=36 || !s.ms_address.value.contains("@")) {
         s.notice="Enter the application ID and the address you will use to sign in."
         return
     }
@@ -47,7 +48,7 @@ fn start_login(mut s: State, provider: str) needs { std.sys.Process, std.sys.Env
 }
 
 fn check_device_code(mut s: State) needs {std.sys.Fs} {
-    if (s.job_account!="graph" && s.job_account!="outlook") || !s.device_code.is_empty() {return}
+    if (!is_graph(s.job_account) && !is_outlook(s.job_account)) || !s.device_code.is_empty() {return}
     let path="${s.job}.code"
     let code=try {std.sys.Fs.read_regular_bounded_nofollow(path,80)?.to_str()?} catch { _ => return }
     s.device_code=code.trim().clone()
@@ -62,6 +63,7 @@ fn finish_login(mut s: State, ok: bool) needs {std.sys.Fs,std.sys.Process,std.sy
         for name in known.accounts {let _=s.cleanup.remove(name);let _=s.offline.remove(name);if !s.accounts.contains(name) {s.accounts.push(name.clone())}}
         s.client_path.set("")
     } else if !s.accounts.contains(s.job_account) {s.accounts.push(s.job_account.clone())}
+    if microsoft_profile(s.job_account) && saved_profile(s.job_account) is .Some(saved) {remember_profile(mut s,s.job_account,saved)}
     let _=s.offline.remove(s.job_account)
     if s.panel.starts_with("Connect ") {s.panel="Accounts"}
     s.notice="Signed in. Choose the mailbox to refresh."
@@ -85,7 +87,8 @@ fn mail_default(action:str) -> str needs {std.sys.Env,std.sys.Process} {
 struct MicrosoftProfile {client:str,account:str,work:bool=false}
 
 fn microsoft_form(mut s:State,provider:str) needs {std.sys.Env,std.sys.Fs} {
-    let key=if provider=="graph" {"GRAPH"} else {"OUTLOOK"}
+    s.ms_target=provider.clone()
+    let key=if is_graph(provider) {"GRAPH"} else {"OUTLOOK"}
     let dir=std.sys.Env.var("BLOODMAIL_DIR") ?? ""
     let data=try {
         let raw=std.sys.Fs.read_regular_bounded_nofollow("${dir}/${provider}.profile",8192)?

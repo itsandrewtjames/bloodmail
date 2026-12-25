@@ -1,14 +1,144 @@
-#!/usr/bin/env bash
-set -euo pipefail
-umask 077
-[[ $# == 1 && $1 =~ ^/.*/turn-[0-9]+$ ]] || exit 2
-path=$1
-# Provider credentials belong only to the mail processes.
-for key in "${!BLOODMAIL_@}"; do unset "$key"; done
-root=$(dirname "$(readlink -f "$0")")
-exec </dev/null >/dev/null 2>&1
-trap 'rm -f "$path.request" "$path.tmp"; printf failed >"$path.failed"' EXIT
-BLOODMAIL_ASSISTANT_ROOT="$root" "$root/bloodmail-assistant" ask <"$path.request" >"$path.tmp"
-rm -f "$path.request"
-mv "$path.tmp" "$path.ready"
-trap - EXIT
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import subprocess
+import sys
+import time
+
+LIMIT = 1_048_576
+STOP = False
+
+
+def request_stop(_signal, _frame):
+    global STOP
+    STOP = True
+
+
+def in_session(pid, session):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        return fields[0] != b"Z" and int(fields[3]) == session
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return False
+
+
+def session_members(session):
+    members = []
+    for entry in os.scandir("/proc"):
+        if entry.name.isdecimal() and in_session(int(entry.name), session):
+            members.append(int(entry.name))
+    return members
+
+
+def stop_session(child):
+    # Blood may create additional process groups within the provider's session.
+    for sig, grace in ((signal.SIGTERM, 0.4), (signal.SIGKILL, 1.0)):
+        deadline = time.monotonic() + grace
+        while True:
+            members = session_members(child.pid)
+            if not members:
+                child.wait()
+                return True
+            for pid in members:
+                try:
+                    fd = os.pidfd_open(pid)
+                    try:
+                        if in_session(pid, child.pid):
+                            signal.pidfd_send_signal(fd, sig)
+                    finally:
+                        os.close(fd)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            child.poll()
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+    return not session_members(child.pid)
+
+
+def run(path):
+    root = Path(__file__).resolve().parent
+    request = Path(str(path) + ".request")
+    cancel = Path(str(path) + ".cancel")
+    ready = Path(str(path) + ".ready")
+    failed = Path(str(path) + ".failed")
+    cancelled = Path(str(path) + ".cancelled")
+    unconfirmed = Path(str(path) + ".unconfirmed")
+    temp = Path(str(path) + ".tmp")
+    child = None
+    try:
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            return 1
+        if STOP or cancel.exists():
+            cancelled.touch(mode=0o600)
+            return 0
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BLOODMAIL_")}
+        env.update(BLOODMAIL_ASSISTANT_ROOT=str(root), BLOODMAIL_ASSISTANT_GROUP="1")
+        with request.open("rb") as source:
+            child = subprocess.Popen([str(root / "bloodmail-assistant"), "ask"], stdin=source,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     env=env, start_new_session=True)
+            output = bytearray()
+            deadline = time.monotonic() + 140
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                while selector.get_map():
+                    if STOP or cancel.exists() or time.monotonic() >= deadline:
+                        break
+                    for key, _ in selector.select(0.1):
+                        chunk = os.read(key.fd, 65536)
+                        if chunk:
+                            output.extend(chunk)
+                            if len(output) > LIMIT:
+                                break
+                        else:
+                            selector.unregister(key.fileobj)
+                    if len(output) > LIMIT:
+                        break
+            if STOP or cancel.exists():
+                stopped = stop_session(child)
+                child = None
+                (cancelled if stopped else unconfirmed).touch(mode=0o600)
+                return 0
+            if time.monotonic() >= deadline or len(output) > LIMIT:
+                return 1
+            try:
+                status = child.wait(timeout=max(0.01, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                return 1
+            stopped = stop_session(child)
+            child = None
+            if STOP or cancel.exists():
+                (cancelled if stopped else unconfirmed).touch(mode=0o600)
+                return 0
+            if not stopped or status != 0 or not output:
+                return 1
+            with temp.open("xb") as result:
+                result.write(output)
+            os.replace(temp, ready)
+            return 0
+    except OSError:
+        return 1
+    finally:
+        if child is not None:
+            stop_session(child)
+        for file in (request, temp):
+            file.unlink(missing_ok=True)
+        if not ready.exists() and not cancelled.exists() and not unconfirmed.exists():
+            failed.touch(mode=0o600, exist_ok=True)
+
+
+def main():
+    if len(sys.argv) != 2 or not re.fullmatch(r"/.*/turn-[0-9]+", sys.argv[1]):
+        return 2
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    return run(Path(sys.argv[1]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1071,6 +1071,54 @@ print('{"messages":[]}')
             result = self.run_cli(["graph", "sync"], env)
             self.assertNotEqual(result.returncode, 0)
 
+    def test_named_microsoft_profiles_isolate_keyring_and_reject_wrong_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "imap").mkdir()
+            imap = root / "imap" / "bloodmail-imap"
+            imap.write_text("#!/usr/bin/python3\nimport sys,os\n"
+                            "assert os.environ['BLOODMAIL_IMAP_USER']=='me@example.org'\n"
+                            "assert os.environ['BLOODMAIL_IMAP_PASSWORD'] in ('access-login','access-rotated')\n"
+                            "print('{\"messages\":[]}')\n")
+            imap.chmod(0o755)
+            for name, source in [("curl", FAKE_CURL),
+                                 ("secret-tool", (ROOT / "fake-secret-tool.py").read_text())]:
+                path = root / name
+                path.write_text(source)
+                path.chmod(0o755)
+            env = {key:value for key, value in os.environ.items() if not key.startswith("BLOODMAIL_")}
+            env.update(PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_ROOT=tmp,
+                       BLOODMAIL_GRAPH_CLIENT_ID="12345678-1234-1234-1234-123456789abc",
+                       BLOODMAIL_GRAPH_ACCOUNT="me@example.org",
+                       BLOODMAIL_OUTLOOK_CLIENT_ID="12345678-1234-1234-1234-123456789abc",
+                       BLOODMAIL_OUTLOOK_ACCOUNT="me@example.org",
+                       BLOODMAIL_GRAPH_TOKEN="must-not-bypass-keyring")
+            for provider in ("graph", "outlook"):
+                a, b = provider + ":" + "a" * 16, provider + ":" + "b" * 32
+                def invoke(profile, op):
+                    return self.run_cli([provider, op], dict(env, BLOODMAIL_MS_PROFILE=profile))
+                for key in (a, b):
+                    result = invoke(key, "login")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                key_a = root / ("named-keyring-" + a.replace(":", "-"))
+                key_b = root / ("named-keyring-" + b.replace(":", "-"))
+                self.assertTrue(key_a.exists() and key_b.exists())
+                result = invoke(a, "logout")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(key_a.exists())
+                self.assertTrue(key_b.exists())
+                self.assertNotEqual(invoke(a, "sync").returncode, 0)
+                result = invoke(b, "sync")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                wrong = ("outlook" if provider == "graph" else "graph") + ":" + "b" * 32
+                for invalid in (wrong, provider + ":../bad", provider + ":" + "A" * 16):
+                    self.assertNotEqual(invoke(invalid, "sync").returncode, 0)
+                self.assertEqual(invoke(b, "logout").returncode, 0)
+            self.assertFalse((root / "keyring-token").exists())
+            self.assertFalse((root / "outlook-keyring-token").exists())
+            calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+            self.assertTrue(all(not call["leaked"] for call in calls))
+
 
 if __name__ == "__main__":
     unittest.main()

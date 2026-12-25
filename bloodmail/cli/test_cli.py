@@ -48,16 +48,16 @@ class MailCliTest(unittest.TestCase):
         self.cache.write_text(json.dumps({"messages": self.messages}))
         self.lock.touch(exist_ok=True)
 
-    def cli(self, *args, ok=True):
+    def cli(self, *args, ok=True, data=""):
         env = {"BLOODMAIL_DIR": str(self.root), "XDG_DATA_HOME": str(self.base), "PATH": "",
                "LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""), **self.extra_env}
-        result = subprocess.run([str(self.binary), *args], env=env, text=True,
+        result = subprocess.run([str(self.binary), *args], env=env, text=True, input=data,
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode == 0, ok, (result.stdout, result.stderr))
         return result
 
-    def data(self, *args):
-        return json.loads(self.cli(*args, "--json").stdout)
+    def data(self, *args, data=""):
+        return json.loads(self.cli(*args, "--json", data=data).stdout)
 
     def test_accounts_and_mailboxes_are_local(self):
         accounts = self.data("accounts", "list")
@@ -155,14 +155,18 @@ class MailCliTest(unittest.TestCase):
         worker.write_text("#!" + sys.executable + "\n" + """import json, os, sys
 from pathlib import Path
 token, operation, account = sys.argv[1:]
-assert token.isdigit() and operation == "batch"
+assert token.isdigit() and operation in ("batch", "send")
 base = Path(os.environ["BLOODMAIL_DIR"])
 job = base / ("job-" + token)
 request = json.loads(Path(str(job) + ".request").read_text())
-(base / "worker-log").write_text(json.dumps({"account": account, "request": request}))
+(base / "worker-log").write_text(json.dumps({"account": account, "argv": sys.argv[1:], "request": request}))
 mode = os.environ["FAKE_MODE"]
 if mode == "lost":
     sys.exit(1)
+if operation == "send":
+    receipt = {} if mode == "empty" else {"messages": ["invalid"]} if mode == "invalid" else {"messages": []}
+    Path(str(job) + ".ready").write_text(json.dumps(receipt))
+    sys.exit(0)
 indexes = list(range(len(request["items"])))
 if mode == "partial":
     indexes = indexes[:1]

@@ -23,7 +23,7 @@ import uuid
 ROOT = Path(__file__).resolve().parent
 FIELDS = ("host", "port", "user", "smtpHost", "smtpPort", "fromAddress", "url", "identity")
 META = ("disabled", "credentialId", "accountId", "identityId", "identityEmail")
-PROVIDERS = ("imap", "jmap")
+ACCOUNT = re.compile(r"(imap|jmap)(?::([a-f0-9]{16,32}))?\Z")
 
 
 class HelperError(Exception):
@@ -32,6 +32,13 @@ class HelperError(Exception):
 
 def fail(message):
     raise HelperError(message)
+
+
+def provider_for(account):
+    match = ACCOUNT.fullmatch(account)
+    if not match:
+        fail("Invalid account key.")
+    return match.group(1)
 
 
 def tool_env():
@@ -397,64 +404,70 @@ def has_cached_mail(fd, provider):
     return any(isinstance(row, dict) and row.get("account") == provider for row in data["messages"])
 
 
-def setup(fd, provider):
+def setup(fd, account):
+    provider = provider_for(account)
     cfg = config_input(provider)
-    old = read_profile(fd, provider)
-    cached = has_cached_mail(fd, provider)
-    mismatch = "Remove this provider's cached mail before changing its mailbox."
-    if cached and (not old or (provider == "imap" and not same_account(provider, old, cfg, {})) or
+    old = read_profile(fd, account)
+    cached = has_cached_mail(fd, account)
+    pinned = cached or (account != provider and old is not None)
+    mismatch = ("This account key belongs to another mailbox. Create a new account."
+                if account != provider else "Remove this provider's cached mail before changing its mailbox.")
+    if pinned and (not old or (provider == "imap" and not same_account(provider, old, cfg, {})) or
                    (provider == "jmap" and old.get("url") != cfg["url"])):
         fail(mismatch)
     secret = prompt_secret(provider)
     meta = validate(provider, cfg, secret)
-    if cached and not same_account(provider, old, cfg, meta):
+    if pinned and not same_account(provider, old, cfg, meta):
         fail(mismatch)
     credential_id = uuid.uuid4().hex
     new = dict(cfg, **meta, disabled=False, credentialId=credential_id)
-    key_store(provider, credential_id, secret, new)
+    key_store(account, credential_id, secret, new)
     try:
-        write_profile(fd, provider, new)
+        write_profile(fd, account, new)
     except BaseException:
         try:
-            key_clear(provider, credential_id, new)
+            key_clear(account, credential_id, new)
         except HelperError:
             pass
         raise
     if old and old.get("credentialId") and old["credentialId"] != credential_id:
         try:
-            if not key_clear(provider, old["credentialId"], old):
+            if not key_clear(account, old["credentialId"], old):
                 print("An older keyring entry could not be removed.", file=sys.stderr)
         except HelperError:
             print("An older keyring entry could not be removed.", file=sys.stderr)
 
 
-def remove(fd, provider):
-    old = read_profile(fd, provider)
+def remove(fd, account):
+    old = read_profile(fd, account)
     if old is None:
         return
     old["disabled"] = True
-    write_profile(fd, provider, old)
-    if old.get("credentialId") and not key_clear(provider, old["credentialId"], old):
+    write_profile(fd, account, old)
+    if old.get("credentialId") and not key_clear(account, old["credentialId"], old):
         fail("The account is disabled, but its keyring entry could not be removed.")
     old.pop("credentialId", None)
-    write_profile(fd, provider, old)
+    write_profile(fd, account, old)
 
 
 def main(args):
-    if len(args) < 2 or args[0] not in ("setup", "run", "remove") or args[1] not in PROVIDERS:
-        fail("Usage: account-helper setup|remove imap|jmap, or run imap|jmap PROGRAM [ARGS...]")
-    action, provider = args[:2]
+    if len(args) < 2 or args[0] not in ("setup", "run", "remove"):
+        fail("Usage: account-helper setup|remove ACCOUNT, or run ACCOUNT PROGRAM [ARGS...]")
+    action, account = args[:2]
+    provider = provider_for(account)
     if (action == "run" and len(args) < 3) or (action != "run" and len(args) != 2):
         fail("Invalid account helper arguments.")
     execute = None
     with profile_directory() as fd:
         if action == "setup":
-            setup(fd, provider)
+            setup(fd, account)
         elif action == "remove":
-            remove(fd, provider)
+            remove(fd, account)
         else:
-            profile = read_profile(fd, provider)
+            profile = read_profile(fd, account)
             if profile is None:
+                if account != provider:
+                    fail("This account is not configured.")
                 execute = (args[2:], dict(os.environ))
             else:
                 if profile["disabled"]:
@@ -463,7 +476,7 @@ def main(args):
                     fail("This mailbox has no outgoing server.")
                 if not profile.get("credentialId"):
                     fail("The account credential is unavailable. Reconnect it.")
-                secret = key_read(provider, profile["credentialId"], profile)
+                secret = key_read(account, profile["credentialId"], profile)
                 execute = (args[2:], provider_env(provider, profile, secret))
     if execute:
         argv, env = execute

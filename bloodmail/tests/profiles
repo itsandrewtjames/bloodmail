@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp" XDG_DATA_HOME="$tmp/data"
+dir="$XDG_DATA_HOME/bloodmail"
+mkdir -p "$dir" "$tmp"/{providers,imap}
+cp worker run-linux "$tmp/"
+cat > "$tmp/account-helper" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $1 == run ]] || exit 2
+export TEST_PROFILE=$2
+shift 2
+exec "$@"
+MOCK
+cat > "$tmp/providers/bloodmail-provider" <<'MOCK'
+#!/bin/bash
+set -eu
+case "$1" in
+    outlook|graph) [[ ${BLOODMAIL_MS_PROFILE:-} == "$EXPECTED" ]] ;;
+    jmap) [[ $TEST_PROFILE == "$EXPECTED" ]] ;;
+    *) exit 3 ;;
+esac
+[[ $2 == sync ]]
+echo '{"messages":[{"id":"shared","subject":"Test","body":"Local","sender":"Ada","date":""}]}'
+MOCK
+cat > "$tmp/imap/bloodmail-imap" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $TEST_PROFILE == "$EXPECTED" && $1 == sync ]]
+echo '{"messages":[{"id":"shared","subject":"Test","body":"Local","sender":"Ada","date":""}]}'
+MOCK
+chmod +x "$tmp"/{account-helper,providers/bloodmail-provider,imap/bloodmail-imap}
+for provider in graph outlook imap jmap; do
+    for suffix in 1111111111111111 2222222222222222; do
+        export EXPECTED=$provider:$suffix
+        echo '{"client":"fake","account":"reader@example.test"}' > "$dir/$EXPECTED.profile"
+        "$tmp/worker" 42 sync "$EXPECTED"
+        jq -e --arg name "$EXPECTED" '.messages[0].account==$name' "$dir/job-42.ready" >/dev/null
+        rm "$dir/job-42.ready"
+    done
+    if "$tmp/worker" 43 sync "$provider:../bad"; then exit 1; fi
+done
+export EXPECTED="" BLOODMAIL_MS_PROFILE=graph:1111111111111111
+"$tmp/run-linux" graph sync >/dev/null
+if "$tmp/run-linux" graph:3333333333333333 sync; then exit 1; fi
+echo "Named profiles route to isolated provider invocations."
+key=graph:1111111111111111
+echo '{"client":"different","account":"reader@example.test"}' >"$dir/job-44.request"
+if "$tmp/worker" 44 login "$key"; then exit 1; fi
+[[ $(jq -r .client "$dir/$key.profile") == fake ]]

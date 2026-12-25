@@ -18,10 +18,14 @@ if [[ $2 == queue ]]; then
 fi
 trap 'rm -f "$path.request" "$path.tmp"; printf failed >"$path.failed"' EXIT
 account=$3
+kind=${account%%:*}
+if [[ $account == *:* && $kind != gmail ]]; then
+    [[ $account =~ ^(imap|jmap|graph|outlook):[a-f0-9]{16,32}$ ]] || exit 2
+fi
 case "$account" in
     application) [[ $2 == check-release ]] || exit 2 ;;
     gmail) [[ $2 == login ]] || exit 2; provider=(./run-linux gmail) ;;
-    imap|outlook|jmap|graph|hey) provider=(./run-linux "$account") ;;
+    imap|imap:*|outlook|outlook:*|jmap|jmap:*|graph|graph:*|hey) provider=(./run-linux "$account") ;;
     gmail:*@*) provider=(./run-linux gmail --account "${account#gmail:}") ;;
     *) exit 2 ;;
 esac
@@ -44,7 +48,7 @@ case "$2" in
                     jq '.contactsCleared=false' "$path.tmp" >"$path.notice"
                     mv "$path.notice" "$path.tmp"
                 fi ;;
-            graph|outlook|hey)
+            graph|graph:*|outlook|outlook:*|hey)
                 settings="$dir/$account.profile"
                 if [[ $account == hey ]]; then hey auth logout
                 else
@@ -55,7 +59,7 @@ case "$2" in
                 else echo '{"disabled":true}' >"$path.disabled"; fi
                 mv "$path.disabled" "$settings"
                 echo '{"disconnected":true}' >"$path.tmp" ;;
-            imap|jmap)
+            imap|imap:*|jmap|jmap:*)
                 ./account-helper remove "$account"
                 echo '{"disconnected":true}' >"$path.tmp" ;;
             *) exit 2 ;;
@@ -64,7 +68,7 @@ case "$2" in
         ./providers/bloodmail-provider unsubscribe <"$path.request" | jq -ce 'select(.accepted==true)' >"$path.tmp"
         rm -f "$path.request" ;;
     setup|remove)
-        [[ $account == imap || $account == jmap ]] || exit 2
+        [[ $kind == imap || $kind == jmap ]] || exit 2
         if [[ $2 == setup ]]; then
             ./account-helper setup "$account" < "$path.request"
             rm -f "$path.request"
@@ -83,10 +87,15 @@ case "$2" in
             signed_in() { hey auth status --json | jq -e '.data.authenticated==true and .data.expired!=true' >/dev/null; }
             if ! signed_in; then hey auth login; signed_in; fi
             printf '{"disabled":false}\n' > "$dir/hey.profile"
-        elif [[ $account == graph || $account == outlook ]]; then
+        elif [[ $kind == graph || $kind == outlook ]]; then
             if [[ -s $path.request ]]; then
                 if [[ -f $dir/$account.profile ]]; then
-                    jq -e --slurpfile prev "$dir/$account.profile" '(.account|ascii_downcase)==($prev[0].account|ascii_downcase)' "$path.request" >/dev/null
+                    jq -e --slurpfile prev "$dir/$account.profile" '
+                        (.account|ascii_downcase)==($prev[0].account|ascii_downcase) and
+                        (.client|ascii_downcase)==($prev[0].client|ascii_downcase) and
+                        ((.work // false)==($prev[0].work // false))' "$path.request" >/dev/null
+                elif [[ -f $dir/mail.json && $account == *:* ]]; then
+                    jq -e --arg name "$account" 'all(.messages[]; .account!=$name)' "$dir/mail.json" >/dev/null
                 fi
                 export BLOODMAIL_LOGIN_PROFILE="$path.request"
             fi
@@ -113,24 +122,24 @@ case "$2" in
         "${provider[@]}" label "$(jq -er .id "$path.request")" "$(jq -er .action "$path.request")" "$(jq -er .label "$path.request")" >"$path.tmp"
         rm -f "$path.request" ;;
     create-folder)
-        [[ $account == imap || $account == outlook ]] || exit 2
+        [[ $kind == imap || $kind == outlook ]] || exit 2
         parent=$(jq -er .parent "$path.request")
         leaf=$(jq -er .leaf "$path.request")
         "${provider[@]}" create-folder "$parent" "$leaf" | jq -ce 'select(.ok==true and (.id|type)=="string")' > "$path.tmp"
         rm -f "$path.request" ;;
     move)
-        [[ $account == imap || $account == outlook ]] || exit 2
+        [[ $kind == imap || $kind == outlook ]] || exit 2
         source=$(jq -er .id "$path.request")
         target=$(jq -er .target "$path.request")
         "${provider[@]}" move "$source" "$target" | jq -ce 'select(.ok==true and (.id|type)=="string")' > "$path.tmp"
         rm -f "$path.request" ;;
     folders)
-        [[ $account == hey || $account == graph || $account == jmap || $account == imap || $account == outlook ]] || exit 2
+        [[ $account == hey || $kind == graph || $kind == jmap || $kind == imap || $kind == outlook ]] || exit 2
         "${provider[@]}" mailboxes >"$path.tmp" ;;
     sync-box|hey-box-*|search|sync|sync-drafts|sync-sent|sync-spam|sync-trash|sync-starred|sync-archive|sync-all)
         args=(sync)
         if [[ $2 == sync-box ]]; then
-            [[ $account =~ ^(jmap|graph|imap|outlook)$ && -s $path.request ]] || exit 2
+            [[ $kind =~ ^(jmap|graph|imap|outlook)$ && -s $path.request ]] || exit 2
             args=(sync-box "$(<"$path.request")")
             rm -f "$path.request"
         elif [[ $2 == hey-box-* ]]; then
@@ -159,8 +168,8 @@ case "$2" in
             esac
             case "$source" in
                 gmail:*@*) action=(gmail --account "${source#gmail:}") ;;
-                imap|outlook) action=("$source") ;;
-                graph|jmap|hey) action=("$source" action) ;;
+                imap|imap:*|outlook|outlook:*) action=("$source") ;;
+                graph|graph:*|jmap|jmap:*|hey) action=("$source" action) ;;
                 *) continue ;;
             esac
             if ./run-linux "${action[@]}" "$verb" "$id" </dev/null >/dev/null; then done_ids+=("$index"); fi
@@ -168,13 +177,13 @@ case "$2" in
         printf '%s\n' "${done_ids[@]}" | jq -s '{indexes:.}' >"$path.tmp"
         rm -f "$path.request" ;;
     draft)
-        [[ $account == gmail:* || $account == graph || $account == jmap ]] || exit 2
+        [[ $account == gmail:* || $kind == graph || $kind == jmap ]] || exit 2
         "${provider[@]}" draft <"$path.request" | jq -ce 'if (.id|type)=="string" and (.id|length)>0 then {id} else error("Missing draft id") end' >"$path.tmp"
         rm -f "$path.request" ;;
     send)
         draft=$(jq -r '.draftId // ""' "$path.request")
         if [[ -n $draft ]]; then
-            [[ $account == gmail:* || $account == graph || $account == jmap ]] || exit 2
+            [[ $account == gmail:* || $kind == graph || $kind == jmap ]] || exit 2
             jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" draft-send "$draft" >/dev/null
         else
             jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" send >/dev/null

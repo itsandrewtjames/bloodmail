@@ -1,8 +1,10 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -117,6 +119,41 @@ class AssistantTest(unittest.TestCase):
         result = self.ask(self.request)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
+
+    def test_cancel_stops_the_open_code_chain(self):
+        for name, source in (("worker", ROOT / "worker"), ("opencode-run.py", ROOT / "opencode-run.py"),
+                             ("bloodmail-assistant", BINARY)):
+            shutil.copy2(source, self.root / name)
+        fake = self.root / "opencode"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "open(os.environ['PID_FILE'], 'w').write(str(os.getpid()) + ' ' + str(child.pid))\n"
+            "time.sleep(60)\n"
+        )
+        fake.chmod(0o755)
+        path = self.root / "turn-123"
+        request = Path(str(path) + ".request")
+        request.write_text(json.dumps(dict(self.request, agent="opencode")))
+        pids = self.root / "pids"
+        process = subprocess.Popen([str(self.root / "worker"), str(path)], env=dict(self.env, PID_FILE=str(pids)))
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        for _ in range(200):
+            if pids.exists() and pids.read_text():
+                break
+            if process.poll() is not None:
+                break
+            time.sleep(0.025)
+        self.assertTrue(pids.exists())
+        Path(str(path) + ".cancel").touch()
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertTrue(Path(str(path) + ".cancelled").exists())
+        self.assertFalse(Path(str(path) + ".ready").exists())
+        self.assertFalse(request.exists())
+        for pid in pids.read_text().split():
+            stat = Path(f"/proc/{pid}/stat")
+            self.assertTrue(not stat.exists() or stat.read_text().split()[2] == "Z", f"{pid} is still running")
 
 
 if __name__ == "__main__":

@@ -207,7 +207,7 @@ fn rail(s: State, mut v: ui.View<Msg>) {
             }
         }
         v.button_box("calendar","BloodCal",.Fill,.Hug,control(mut v,p,false),.Calendar)
-        v.button_box("accounts",if s.account.is_empty() {"All accounts"} else {clipped(mailbox_name(s.account),17)},.Fill,.Hug,control(mut v,p,false),.Account)
+        v.button_box("accounts",if s.account.is_empty() {"All accounts"} else {clipped(account_title(s,s.account),17)},.Fill,.Hug,control(mut v,p,false),.Account)
     }
 }
 
@@ -318,7 +318,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                     if !related(m,item) || (item.folder=="Trash" && m.folder!="Trash") { continue }
                     v.col("message-${i}",ui.Box {w:.Fill,gap:8.0}) { mut v =>
                         v.text_box("from",item.sender,.Fill,.Hug,label)
-                        v.text_box("date","${item.date}    ·    ${mailbox_name(item.account)}",.Fill,.Hug,detail)
+                        v.text_box("date","${item.date}    ·    ${account_title(s,item.account)}",.Fill,.Hug,detail)
                         v.spacer("gap",.Fill,.Fixed {pt:6.0})
                         if !item.listUnsubscribe.is_empty() && !unsubscribe_options(item).is_empty() {
                             v.button_box("unsubscribe","Unsubscribe…",.Hug,.Hug,btn,.ListAction(.Options(i)))
@@ -382,7 +382,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                 }
                 if s.panel=="Compose" {
                     if s.source.starts_with("gmail:") || (s.accounts.len()>1 && s.provider_draft.is_empty()) {v.button_box("account","From    ${sender_name(s)}    ·    Edit",.Fill,.Hug,field,.SenderAction(.Show))}
-                    else { v.text_box("sender",if can_send(s.source) {"From    ${mailbox_name(s.source)}"} else {"Offline draft"},.Fill,.Hug,hint) }
+                    else { v.text_box("sender",if can_send(s.source) {"From    ${account_title(s,s.source)}"} else {"Offline draft"},.Fill,.Hug,hint) }
                     let titles=["To","Subject","Message","Cc","Bcc"]
                     for i in [0u64,1u64] {
                         v.text_field("field-${i}",titles[i],s.fields[i],ui.FieldSpec {style:field},{ move change => Msg.Edit(i,move change) })
@@ -499,14 +499,14 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                             for name in s.accounts {
                                 if !can_send(name) {continue}
                                 v.row(name,ui.Box {w:.Fill,gap:6.0}) {mut v =>
-                                    v.button_box("settings",mailbox_name(name),.Fill,.Hug,field,.AccountAction(.Select(name.clone())))
-                                    if s.offline.contains(name) {v.button_box("signin","Reconnect",.Hug,.Hug,btn,.Act(setup_route(name)))}
+                                    v.button_box("settings",account_title(s,name),.Fill,.Hug,field,.AccountAction(.Select(name.clone())))
+                                    if s.offline.contains(name) {v.button_box("signin","Reconnect",.Hug,.Hug,btn,.AccountAction(.Select(name.clone())))}
                                     else {v.button_box("refresh","Refresh",.Hug,.Hug,btn,.Sync(name.clone()))}
                                 }
                             }
                             for account in ["imap","outlook","graph","jmap","hey"] {
                                 if !s.accounts.contains(account) {
-                                    v.button_box(account,"Refresh configured ${mailbox_name(account)}",.Fill,.Hug,field,.Sync(account.clone()))
+                                    v.button_box(account,"Refresh configured ${account_title(s,account)}",.Fill,.Hug,field,.Sync(account.clone()))
                                 }
                             }
                         }

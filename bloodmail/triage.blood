@@ -12,10 +12,10 @@ struct Applied {indexes:Vec<u64> = []}
 fn change_for(m:Letter,op:str) -> Option<Change> {
     if !can_send(m.account) || m.id.starts_with("local-") || m.folder=="Drafts" {return .None}
     if m.account=="hey" && (op=="star" || op=="unstar" || op=="archive" || (op=="restore" && m.folder!="Trash")) {return .None}
-    if op=="spam" && (m.account=="imap" || m.account=="outlook") {return .None}
+    if op=="spam" && (is_imap(m.account) || is_outlook(m.account)) {return .None}
     let verb=op.clone()
     if op=="restore" && m.account.starts_with("gmail:") && m.folder!="Trash" {verb=if m.folder=="Spam" {"unspam"} else {"unarchive"}}
-    if op=="restore" && m.folder=="Spam" && (m.account=="graph" || m.account=="jmap") {verb="unspam"}
+    if op=="restore" && m.folder=="Spam" && (is_graph(m.account) || is_jmap(m.account)) {verb="unspam"}
     let inverse=match verb {
         "spam" => if m.folder=="Spam" {return .None} else {""}
         "unspam" => if m.folder!="Spam" {return .None} else {""}
@@ -23,9 +23,9 @@ fn change_for(m:Letter,op:str) -> Option<Change> {
         "unstar" => if !m.starred {return .None} else {"star"}
         "read" => if !m.unread {return .None} else {"unread"}
         "unread" => if m.unread {return .None} else {"read"}
-        "archive" => if m.folder=="Archive" {return .None} else if m.folder!="Inbox" || (m.account=="imap" || m.account=="outlook") {""} else if m.account.starts_with("gmail:") {"unarchive"} else {"restore"}
-        "trash" => if m.folder=="Trash" {return .None} else if m.folder!="Inbox" || (m.account=="imap" || m.account=="outlook") {""} else {"restore"}
-        "restore" | "unarchive" => if m.folder=="Inbox" {return .None} else if (m.account=="imap" || m.account=="outlook") {""} else if m.folder=="Trash" {"trash"} else if m.folder=="Archive" {"archive"} else {""}
+        "archive" => if m.folder=="Archive" {return .None} else if m.folder!="Inbox" || (is_imap(m.account) || is_outlook(m.account)) {""} else if m.account.starts_with("gmail:") {"unarchive"} else {"restore"}
+        "trash" => if m.folder=="Trash" {return .None} else if m.folder!="Inbox" || (is_imap(m.account) || is_outlook(m.account)) {""} else {"restore"}
+        "restore" | "unarchive" => if m.folder=="Inbox" {return .None} else if (is_imap(m.account) || is_outlook(m.account)) {""} else if m.folder=="Trash" {"trash"} else if m.folder=="Archive" {"archive"} else {""}
         _ => return .None
     }
     .Some(Change {account:m.account.clone(),id:m.id.clone(),verb:move verb,inverse})

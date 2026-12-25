@@ -15,10 +15,15 @@ HERE = Path(__file__).resolve().parent
 def run(*args, env, timeout=180):
     account = sys.argv[2]
     program = [str(HERE / "mail-parts")]
-    if account in ("graph", "outlook", "jmap"):
+    if re.fullmatch(r"(?:graph|outlook)(?::[a-f0-9]{16,32})?", account):
         program = [str(HERE.parent / "run-linux"), account]
-    if account == "imap":
+    elif re.fullmatch(r"imap(?::[a-f0-9]{16,32})?", account):
         program = [str(HERE.parent / "account-helper"), "run", account, *program]
+    elif re.fullmatch(r"jmap(?::[a-f0-9]{16,32})?", account):
+        program = [str(HERE.parent / "account-helper"), "run", account,
+                   str(HERE.parent / "providers" / "bloodmail-provider"), "jmap"]
+    elif account != "Local" and not account.startswith("gmail:"):
+        raise ValueError("Invalid account.")
     result = subprocess.run([*program, *args], env=env, capture_output=True, timeout=timeout)
     if result.returncode:
         raise ValueError("Mail operation failed.")

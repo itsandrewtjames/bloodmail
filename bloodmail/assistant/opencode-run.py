@@ -92,7 +92,7 @@ def run(model):
             stdin.seek(0)
             child = subprocess.Popen(args, cwd=directory, env=env, stdin=stdin,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     start_new_session=True)
+                                     start_new_session=os.environ.get("BLOODMAIL_ASSISTANT_GROUP") != "1")
             output = bytearray()
             deadline = time.monotonic() + 105
             try:
@@ -128,7 +128,10 @@ def run(model):
                 return 0
             finally:
                 if child.poll() is None:
-                    os.killpg(child.pid, signal.SIGKILL)
+                    if os.environ.get("BLOODMAIL_ASSISTANT_GROUP") == "1":
+                        child.kill()
+                    else:
+                        os.killpg(child.pid, signal.SIGKILL)
                     child.wait()
 
 

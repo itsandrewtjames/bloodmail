@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import socketserver
 import ssl
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_SECRET = "synthetic%password"
@@ -116,13 +118,21 @@ class JMAPPeer(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        self.server.calls.append((self.path, self.headers.get("Authorization") == "Bearer " + FAKE_SECRET))
+        authorized = self.headers.get("Authorization") == "Bearer " + getattr(self.server, "secret", FAKE_SECRET)
+        self.server.calls.append((self.path, authorized))
+        if not authorized:
+            self.send_error(401)
+            return
         account = "acct2" if self.server.other_account else "acct1"
         self.reply({"apiUrl":self.server.api, "primaryAccounts":{
             "urn:ietf:params:jmap:mail":account, "urn:ietf:params:jmap:submission":account}})
 
     def do_POST(self):
-        self.server.calls.append((self.path, self.headers.get("Authorization") == "Bearer " + FAKE_SECRET))
+        authorized = self.headers.get("Authorization") == "Bearer " + getattr(self.server, "secret", FAKE_SECRET)
+        self.server.calls.append((self.path, authorized))
+        if not authorized:
+            self.send_error(401)
+            return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if [x[0] for x in body["methodCalls"]] != ["Identity/get", "Mailbox/get"]:
             self.send_error(400)
@@ -292,6 +302,89 @@ class Accounts(unittest.TestCase):
         self.assertNotEqual(self.call(["setup", "imap"], {"host":"host","port":"993","user":"ada",
             "smtpHost":"host","smtpPort":"587","fromAddress":"ada@example.test"}).returncode, 0)
         self.assertFalse((self.data / "imap.profile").exists())
+
+    def test_named_imap_profiles_isolate_credentials_and_pin_identity(self):
+        first, second = "imap:" + "a" * 16, "imap:" + "b" * 32
+        cfg = {"host":"imap.example.test", "port":"993", "user":"ada", "smtpHost":"",
+               "smtpPort":"", "fromAddress":"ada@example.test", "url":"", "identity":""}
+        other = {**cfg, "host":"mail.example.test", "user":"bea", "fromAddress":"bea@example.test"}
+        secret = "synthetic-second"
+        self.assertEqual(self.call(["setup", first], cfg).returncode, 0)
+        result = self.call(["setup", second], other, {"TEST_PIN":secret, "TEST_EXPECT":secret})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.data / "imap.profile").exists())
+        first_profile, second_profile = (self.data / (key + ".profile") for key in (first, second))
+        self.assertEqual(first_profile.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(second_profile.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(list(self.root.glob("key-*"))), 2)
+        child = ("import os,hashlib,json; print(json.dumps([os.environ['BLOODMAIL_IMAP_HOST'],"
+                 "hashlib.sha256(os.environ['BLOODMAIL_IMAP_PASSWORD'].encode()).hexdigest()]))")
+        for account, host, password in ((first, cfg["host"], FAKE_SECRET), (second, other["host"], secret)):
+            result = self.call(["run", account, sys.executable, "-c", child])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), [host, hashlib.sha256(password.encode()).hexdigest()])
+        saved = second_profile.read_bytes()
+        second_profile.write_bytes(first_profile.read_bytes())
+        self.assertNotEqual(self.call(["run", second, "/bin/true"]).returncode, 0)
+        second_profile.write_bytes(saved)
+        self.assertNotEqual(self.call(["setup", first], other).returncode, 0)
+        self.assertEqual(self.call(["remove", first]).returncode, 0)
+        self.assertTrue(json.loads(first_profile.read_bytes())["disabled"])
+        self.assertNotEqual(self.call(["run", first, "/bin/true"]).returncode, 0)
+        self.assertNotEqual(self.call(["setup", first], other).returncode, 0)
+        self.assertEqual(self.call(["run", second, "/bin/true"]).returncode, 0)
+        self.assertEqual(self.call(["setup", first], cfg).returncode, 0)
+        self.assertNotEqual(self.call(["run", "imap:" + "c" * 16, "/bin/true"]).returncode, 0)
+        for invalid in ("imap:../escape", "imap:ABCD", "imap:" + "a" * 33, "jmap:"):
+            self.assertNotEqual(self.call(["run", invalid, "/bin/true"]).returncode, 0)
+        log = (self.root / "tool-args").read_text()
+        self.assertNotIn(FAKE_SECRET, log)
+        self.assertNotIn(secret, log)
+
+    def test_named_jmap_profiles_validate_and_pin_account(self):
+        server = JMAPServer(("127.0.0.1", 0), JMAPPeer)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, self.key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.api = f"https://localhost:{server.server_port}/api"
+        server.calls, server.other_account = [], False
+        self.server(server)
+        cfg = {"url":f"https://localhost:{server.server_port}/session", "identity":"ident"}
+        first, second = "jmap:" + "a" * 16, "jmap:" + "b" * 16
+        self.assertEqual(self.call(["setup", first], cfg).returncode, 0)
+        server.secret = "synthetic-second"
+        self.assertEqual(self.call(["setup", second], cfg, {"TEST_PIN":server.secret}).returncode, 0)
+        child = "import os,hashlib; print(hashlib.sha256(os.environ['BLOODMAIL_JMAP_TOKEN'].encode()).hexdigest())"
+        for account, secret in ((first, FAKE_SECRET), (second, server.secret)):
+            result = self.call(["run", account, sys.executable, "-c", child])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), hashlib.sha256(secret.encode()).hexdigest())
+        server.other_account = True
+        profile = self.data / (second + ".profile")
+        before = profile.read_bytes()
+        self.assertNotEqual(self.call(["setup", second], cfg, {"TEST_PIN":server.secret}).returncode, 0)
+        self.assertEqual(profile.read_bytes(), before)
+        self.assertEqual(self.call(["remove", second]).returncode, 0)
+        self.assertEqual(self.call(["run", first, "/bin/true"]).returncode, 0)
+        self.assertNotEqual(self.call(["run", second, "/bin/true"]).returncode, 0)
+        self.assertTrue(all(ok for _, ok in server.calls))
+
+    def test_attachment_worker_routes_local_and_named_accounts(self):
+        worker = runpy.run_path(str(ROOT / "imap" / "parts-worker"))
+        accounts = (("Local", "mail-parts"), ("gmail:ada@example.test", "mail-parts"),
+                    ("imap:" + "a" * 16, "account-helper"), ("jmap:" + "b" * 16, "account-helper"),
+                    ("graph:" + "c" * 16, "run-linux"), ("outlook:" + "d" * 16, "run-linux"))
+        for account, executable in accounts:
+            with self.subTest(account=account), patch.object(sys, "argv", ["worker", "1", account]), \
+                 patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"{}")) as run:
+                self.assertEqual(worker["run"]("parts", "id", env={}), {})
+                command = run.call_args.args[0]
+                self.assertEqual(Path(command[0]).name, executable)
+                self.assertEqual(command[-2:], ["parts", "id"])
+                if executable == "run-linux":
+                    self.assertEqual(command[1], account)
+                elif executable == "account-helper":
+                    self.assertEqual(command[1:3], ["run", account])
 
     def test_profile_symlink_and_permissions_fail_closed(self):
         outside = self.root / "outside"

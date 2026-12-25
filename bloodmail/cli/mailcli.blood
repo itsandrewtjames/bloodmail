@@ -3,7 +3,7 @@ namespace mailcli
 @derive(std.Json)
 struct Message {
     id:str, sender:str, subject:str, body:str, account:str="Local", folder:str="Inbox",
-    thread:str="", date:str="", unread:bool=true, starred:bool=false, recipient:str="", cc:str=""
+    thread:str="", date:str="", unread:bool=true, starred:bool=false, recipient:str="", cc:str="", sendToken:str=""
 }
 
 @derive(std.Json)
@@ -23,6 +23,32 @@ struct ActionResult {
     accountId:str, operation:str, plannedIds:Vec<str> = [], skippedIds:Vec<str> = [],
     succeededIds:Vec<str> = [], failedIds:Vec<str> = [], executed:bool=false, pending:bool=false
 }
+
+@derive(std.Json)
+struct Outgoing {
+    fromAddress:str="", recipient:str="", subject:str="", body:str="", cc:str="", bcc:str="",
+    attachments:Vec<str> = []
+}
+
+@derive(std.Json)
+struct Draft {
+    id:str, sender:str="Me", account:str, folder:str="Drafts", date:str="Draft", unread:bool=false,
+    localEdits:bool=true, sendToken:str, sendDue:i64, fromAddress:str="", recipient:str="", cc:str="",
+    bcc:str="", subject:str="", body:str="", localFiles:Vec<str> = []
+}
+
+@derive(std.Json)
+struct SendFile { name:str, size:u64 }
+
+@derive(std.Json)
+struct SendReport {
+    accountId:str, from:str, to:Vec<str>, cc:Vec<str>, bcc:Vec<str>, subject:str, body:str,
+    attachments:Vec<SendFile>, senderVerificationRequired:bool=false,
+    dryRun:bool=true, executed:bool=false, pending:bool=false, localId:str=""
+}
+
+@derive(std.Json)
+struct SendAck { messages:Vec<str> }
 
 struct Snapshot { cache:Cache, stamp:str }
 
@@ -72,7 +98,9 @@ struct Provider { id:str, name:str }
 
 struct Options {
     command:str="", positional:Vec<str> = [], account:str="", mailbox:str="inbox", query:str="",
-    limit:u64=25, token:str="", cache:str="", json:bool=false, help:bool=false, version:bool=false, confirm:bool=false
+    limit:u64=25, token:str="", cache:str="", json:bool=false, help:bool=false, version:bool=false, confirm:bool=false,
+    to:Vec<str> = [], cc:Vec<str> = [], bcc:Vec<str> = [], from:str="", subject:str="", attach:Vec<str> = [],
+    sendOptions:bool=false
 }
 
 fn lower(s:str) -> str {
@@ -99,7 +127,8 @@ fn parse(args:Vec<str>) -> Option<Options> {
         else if arg=="--confirm" {o.confirm=true}
         else if arg=="--help" || arg=="-h" {o.help=true}
         else if arg=="--version" || arg=="-V" {o.version=true}
-        else if arg=="--account" || arg=="--mailbox" || arg=="--query" || arg=="--limit" || arg=="--page-token" || arg=="--cache" {
+        else if arg=="--account" || arg=="--mailbox" || arg=="--query" || arg=="--limit" || arg=="--page-token" || arg=="--cache" ||
+            arg=="--to" || arg=="--cc" || arg=="--bcc" || arg=="--from" || arg=="--subject" || arg=="--attach" {
             i+=1
             if i>=args.len() || args[i].starts_with("--") {return .None}
             let value=args[i]
@@ -112,7 +141,17 @@ fn parse(args:Vec<str>) -> Option<Options> {
                 o.limit=n
             }
             else if arg=="--page-token" {if !safe_arg(value,128) {return .None};o.token=value.clone()}
-            else {if !value.starts_with("/") || !safe_arg(value,4096) {return .None};o.cache=value.clone()}
+            else if arg=="--cache" {if !value.starts_with("/") || !safe_arg(value,4096) {return .None};o.cache=value.clone()}
+            else {
+                o.sendOptions=true
+                if !safe_arg(value,8192) || value.contains("=?") {return .None}
+                if arg=="--to" {o.to.push(value.clone())}
+                else if arg=="--cc" {o.cc.push(value.clone())}
+                else if arg=="--bcc" {o.bcc.push(value.clone())}
+                else if arg=="--from" {o.from=value.clone()}
+                else if arg=="--subject" {o.subject=value.clone()}
+                else {o.attach.push(value.clone())}
+            }
         }
         else if arg.starts_with("-") {return .None}
         else if o.command.is_empty() {o.command=arg.clone()}
@@ -208,14 +247,23 @@ fn matches(m:Message,query:str) -> bool {
     true
 }
 
+fn provider_kind(id:str) -> str {
+    if id.starts_with("gmail:") && id.len()>6 {return "gmail"}
+    if id.starts_with("imap:") && id.len()>5 {return "imap"}
+    if id.starts_with("jmap:") && id.len()>5 {return "jmap"}
+    if id.starts_with("graph:") && id.len()>6 {return "graph"}
+    if id.starts_with("outlook:") && id.len()>8 {return "outlook"}
+    for provider in ["imap","jmap","outlook","graph","hey"] {if id==provider {return provider.clone()}}
+    "local"
+}
+
 fn account_rows(cache:Cache) -> Vec<Account> {
     let rows=Vec.new<Account>()
     let seen=Set.new<str>()
     for m in cache.messages {
         if m.account.is_empty() || !safe_arg(m.account,8192) || !seen.insert(m.account.clone()) {continue}
         let id=m.account.clone()
-        let provider=if id.starts_with("gmail:") {"gmail"} else if id=="imap" || id=="jmap" || id=="outlook" ||
-            id=="graph" || id=="hey" {"${id}"} else {"local"}
+        let provider=provider_kind(id)
         let email=if id.starts_with("gmail:") {id[6..].clone()} else {""}
         rows.push(Account {id,email,provider})
     }
@@ -343,18 +391,28 @@ fn cli_error(json:bool,code:str) -> u8 needs {std.sys.Stdio} {
 }
 
 fn help_text() -> str {
-    "BloodMail cached mail CLI\n\nCommands\n  info | version                 Show CLI information\n  providers list                 List supported mail providers\n  accounts list                  List accounts found in the cache\n  mailboxes list                 List system mailboxes\n  list [--query TEXT]            List cached messages\n  search TEXT                    Search cached messages\n  read ID | show ID              Read a cached message without changing it\n  mark STATE ID...               Preview read, unread, star or unstar\n  archive ID... | trash ID... | spam ID...   Preview mailbox changes\n\nOptions\n  --account ID                   Select a cached account\n  --mailbox NAME                 inbox, unread, starred, sent, drafts, archive, spam, trash\n  --limit N                      Page size, 1 to 100 (default 25)\n  --page-token TOKEN             Continue a previous page\n  --cache PATH                   Absolute path to a mailbox cache\n  --confirm                      Apply a reviewed mailbox change\n  --json                         Print JSON\n  --help                         Show help\n  --version                      Show version\n\nReads use the local cache only. Confirmed changes use the mailbox worker. Close BloodMail if the cache is busy."
+    "BloodMail cached mail CLI\n\nCommands\n  info | version                 Show CLI information\n  providers list                 List supported mail providers\n  accounts list                  List accounts found in the cache\n  mailboxes list                 List system mailboxes\n  list [--query TEXT]            List cached messages\n  search TEXT                    Search cached messages\n  read ID | show ID              Read a cached message without changing it\n  mark STATE ID...               Preview read, unread, star or unstar\n  archive ID... | trash ID... | spam ID...   Preview mailbox changes\n  send --to ADDRESS [OPTIONS]    Preview a message with UTF-8 body on stdin\n\nOptions\n  --account ID                   Select a cached account\n  --mailbox NAME                 inbox, unread, starred, sent, drafts, archive, spam, trash\n  --limit N                      Page size, 1 to 100 (default 25)\n  --page-token TOKEN             Continue a previous page\n  --cache PATH                   Absolute path to a mailbox cache\n  --to ADDRESS | --cc ADDRESS | --bcc ADDRESS   Repeat for additional recipients\n  --from ADDRESS                 Gmail sender alias, verified by the provider on send\n  --subject TEXT                 Message subject\n  --attach PATH                  Absolute regular-file path, repeat for more files\n  --confirm                      Apply a reviewed change or send the message\n  --json                         Print JSON\n  --help                         Show help\n  --version                      Show version\n\nReads use the local cache only. Confirmed changes use the mailbox worker. Close BloodMail if the cache is busy. Check Sent before retrying any unconfirmed send."
 }
 
 fn can_change(account:str) -> bool {
-    account.starts_with("gmail:") || account=="imap" || account=="outlook" || account=="graph" ||
-        account=="jmap" || account=="hey"
+    let provider=provider_kind(account)
+    if provider=="local" {return false}
+    if provider=="gmail" {return email_valid(account[6..])}
+    if !account.contains(":") {return true}
+    let parts=account.split(":")
+    if parts.len()!=2 || parts[1].len()<16 || parts[1].len()>32 {return false}
+    for i in 0..parts[1].len() {
+        let c=parts[1].byte(i)
+        if !((c>=48 && c<=57) || (c>=97 && c<=102)) {return false}
+    }
+    true
 }
 
 fn planned_change(m:Message,op:str) -> Option<Change> {
     if !can_change(m.account) || m.id.starts_with("local-") || m.folder=="Drafts" {return .None}
-    if m.account=="hey" && (op=="star" || op=="unstar" || op=="archive") {return .None}
-    if op=="spam" && (m.account=="imap" || m.account=="outlook") {return .None}
+    let provider=provider_kind(m.account)
+    if provider=="hey" && (op=="star" || op=="unstar" || op=="archive") {return .None}
+    if op=="spam" && (provider=="imap" || provider=="outlook") {return .None}
     let inverse=""
     if op=="read" {if !m.unread {return .None};inverse="unread"}
     else if op=="unread" {if m.unread {return .None};inverse="read"}
@@ -362,13 +420,13 @@ fn planned_change(m:Message,op:str) -> Option<Change> {
     else if op=="unstar" {if !m.starred {return .None};inverse="star"}
     else if op=="archive" {
         if m.folder=="Archive" {return .None}
-        if m.folder=="Inbox" && m.account!="imap" && m.account!="outlook" {
-            inverse=if m.account.starts_with("gmail:") {"unarchive"} else {"restore"}
+        if m.folder=="Inbox" && provider!="imap" && provider!="outlook" {
+            inverse=if provider=="gmail" {"unarchive"} else {"restore"}
         }
     }
     else if op=="trash" {
         if m.folder=="Trash" {return .None}
-        if m.folder=="Inbox" && m.account!="imap" && m.account!="outlook" {inverse="restore"}
+        if m.folder=="Inbox" && provider!="imap" && provider!="outlook" {inverse="restore"}
     }
     else if op=="spam" {if m.folder=="Spam" {return .None}}
     else {return .None}
@@ -475,6 +533,224 @@ fn job_directory() -> Option<str> needs {std.sys.Env} {
     .None
 }
 
+fn email_valid(value:str) -> bool {
+    if value.len()==0 || value.len()>254 {return false}
+    let parts=value.split("@")
+    if parts.len()!=2 || parts[0].is_empty() || parts[0].len()>64 || !parts[1].contains(".") {return false}
+    for part in parts[0].split(".") {
+        if part.is_empty() {return false}
+        for i in 0..part.len() {
+            let c=part.byte(i)
+            if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) ||
+                 c==43 || c==45 || c==95) {return false}
+        }
+    }
+    for part in parts[1].split(".") {
+        if part.is_empty() || part.len()>63 || part.starts_with("-") || part.ends_with("-") {return false}
+        for i in 0..part.len() {
+            let c=part.byte(i)
+            if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==45) {return false}
+        }
+    }
+    true
+}
+
+fn recipient_list(values:Vec<str>,mut seen:Set<str>) -> Option<Vec<str>> {
+    let out=Vec.new<str>()
+    if values.len()>1000 {return .None}
+    for value in values {
+        for entry in value.split(",") {
+            let item=entry.trim()
+            if !email_valid(item) {return .None}
+            if seen.insert(lower(item)) {out.push(item.clone())}
+        }
+    }
+    if seen.len()>1000 || std.text.join(out,", ").len()>8192 {return .None}
+    .Some(out)
+}
+
+fn attachment_info(paths:Vec<str>) -> Option<Vec<SendFile>> needs {std.sys.Fs} {
+    if paths.len()>10 {return .None}
+    let files=Vec.new<SendFile>()
+    let remaining=16777216u64
+    for path in paths {
+        if !path.starts_with("/") || path.len()>4096 || !safe_arg(path,4096) {return .None}
+        let parts=path.split("/")
+        if parts.len()<2 || parts[parts.len()-1].is_empty() || parts[parts.len()-1].len()>255 {return .None}
+        let prefix=""
+        for i in 1..parts.len() {
+            let part=parts[i]
+            if part.is_empty() || part=="." || part==".." {return .None}
+            prefix.push("/${part}")
+            if i+1<parts.len() {
+                let directory=try {let st=std.sys.Fs.lstat(prefix)?;st.mode/4096==4} catch { _ => false }
+                if !directory {return .None}
+            }
+        }
+        let bytes=try {std.sys.Fs.read_regular_bounded_nofollow(path,remaining)?} catch { _ => return .None }
+        if bytes.len()>remaining {return .None}
+        remaining-=bytes.len()
+        files.push(SendFile {name:parts[parts.len()-1].clone(),size:bytes.len()})
+    }
+    .Some(files)
+}
+
+fn read_send_body() -> Option<str> needs {std.sys.Stdio} {
+    let bytes=try {std.sys.Stdio.read_all_bytes(16777217)?} catch { _ => return .None }
+    if bytes.len()>16777216 {return .None}
+    let body=try {bytes.to_str()?} catch { _ => return .None }
+    for i in 0..body.len() {if body.byte(i)==0 {return .None}}
+    .Some(body.clone())
+}
+
+fn send_cache_update(path:str,plan:str,token:str,finish:bool) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let filter=if finish {r##"
+        if ([.messages[] | select(.sendToken==$token and .folder=="Drafts")]|length)!=1 then error("missing draft") else . end |
+        .messages |= map(if .sendToken==$token and .folder=="Drafts" then
+          .folder="Sent" | .date="Sent" | .localEdits=false | .sendToken="" | .sendDue=0 | .draftId=""
+          else . end)
+    "##} else {r##"
+        if ([.messages[] | select(.id==$p[0].id or (.sendToken // "")==$token)]|length)!=0
+          then error("duplicate draft") else . end |
+        .messages=[$p[0]]+.messages
+    "##}
+    let cmd=std.sys.command("jq")
+    if !finish {
+        for arg in ["-c","--slurpfile","p",plan.clone(),"--arg","token",token.clone(),filter,path.clone()] {
+            std.sys.arg(mut cmd,arg.clone())
+        }
+    } else {
+        for arg in ["-c","--arg","token",token.clone(),filter,path.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    }
+    std.sys.timeout(mut cmd,30000000000u64)
+    let result=try {std.sys.Process.run(cmd)?} catch { _ => return false }
+    if result.timed_out || !(result.status is .Code {code:0}) || result.stdout.len()>67108864 {return false}
+    let valid=try {std.json.decode<Cache>(result.stdout)?;true} catch { _ => false }
+    valid && write_private(path,result.stdout)
+}
+
+fn report_send(report:SendReport,json:bool) -> u8 needs {std.sys.Stdio} {
+    if json {let _=emit(std.json.encode(report))}
+    else if report.dryRun {
+        let _=emit("Preview for ${printable(report.accountId)}")
+        if !report.from.is_empty() {let _=emit("From: ${printable(report.from)}")}
+        else {let _=emit("From: account default (resolved by provider on send)")}
+        if report.senderVerificationRequired {let _=emit("Sender alias will be verified by Gmail on send.")}
+        let _=emit("To: ${std.text.join(report.to, ", ")}")
+        if !report.cc.is_empty() {let _=emit("Cc: ${std.text.join(report.cc, ", ")}")}
+        if !report.bcc.is_empty() {let _=emit("Bcc: ${std.text.join(report.bcc, ", ")}")}
+        let _=emit("Subject: ${printable(report.subject)}")
+        for file in report.attachments {let _=emit("Attachment: ${printable(file.name)} (${file.size} bytes)")}
+        let _=emit("")
+        let _=emit(printable_body(report.body))
+        let _=emit("Add --confirm and provide the body on stdin to send.")
+    } else if report.pending {
+        let _=emit("Delivery unconfirmed. Check Sent before retrying. Local draft: ${report.localId}")
+    } else {let _=emit("Sent. Local message: ${report.localId}")}
+    if report.pending {1} else {0}
+}
+
+fn execute_send(path:str,o:Options,account:str,mut report:SendReport) -> u8 needs {
+    std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Stdio
+} {
+    if !o.cache.is_empty() {return cli_error(o.json,"custom_cache_is_read_only")}
+    let .Some(dir)=job_directory() else {return cli_error(o.json,"cache_path_unavailable")}
+    if path!=std.path.join(dir,"mail.json") {return cli_error(o.json,"worker_cache_mismatch")}
+    let private_dir=try {
+        let st=std.sys.Fs.lstat(dir)?
+        st.mode/4096==4 && st.mode%64==0
+    } catch { _ => false }
+    if !private_dir {return cli_error(o.json,"cache_directory_not_private")}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return cli_error(o.json,"worker_unavailable")}
+    if !root.starts_with("/") {return cli_error(o.json,"worker_unavailable")}
+    let worker=try {
+        let st=std.sys.Fs.lstat("${root}/worker")?
+        st.mode/4096==8 && (st.mode/64%2==1 || st.mode/8%2==1 || st.mode%2==1)
+    } catch { _ => false }
+    if !worker {return cli_error(o.json,"worker_unavailable")}
+    let .Some(fd)=cache_lock(path,true) else {return cli_error(o.json,"cache_busy_or_unavailable")}
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(snap)=read_snapshot(path) else {return cli_error(o.json,"cache_busy_or_unavailable")}
+    if !snap.cache.batch.items.is_empty() || !snap.cache.batchToken.is_empty() {return cli_error(o.json,"mail_batch_pending")}
+    if resolve_account(snap.cache,o.account)!=.Some(account.clone()) {return cli_error(o.json,"account_missing_or_ambiguous")}
+    for m in snap.cache.messages {if !m.sendToken.is_empty() {return cli_error(o.json,"delivery_pending")}}
+    let token="${std.time.wall_ns()}"
+    if token.len()!=19 {return cli_error(o.json,"clock_unavailable")}
+    for i in 0..token.len() {if token.byte(i)<48 || token.byte(i)>57 {return cli_error(o.json,"clock_unavailable")}}
+    let job=std.path.join(dir,"job-${token}")
+    for suffix in [".request",".draft",".ready",".failed",".tmp",".queued"] {
+        let exists=try {std.sys.Fs.exists("${job}${suffix}")?} catch { _ => true }
+        if exists {return cli_error(o.json,"delivery_preparation_failed")}
+    }
+    let id="local-${token}"
+    let draft=Draft {id:id.clone(),account:account.clone(),sendToken:token.clone(),sendDue:std.time.wall_ns()/1000000000,
+        fromAddress:o.from.clone(),recipient:std.text.join(report.to,", "),cc:std.text.join(report.cc,", "),
+        bcc:std.text.join(report.bcc,", "),subject:o.subject.clone(),body:report.body.clone(),localFiles:o.attach.clone()}
+    let outgoing=Outgoing {fromAddress:draft.fromAddress.clone(),recipient:draft.recipient.clone(),cc:draft.cc.clone(),
+        bcc:draft.bcc.clone(),subject:draft.subject.clone(),body:draft.body.clone(),attachments:draft.localFiles.clone()}
+    let request="${job}.request"
+    let plan="${job}.draft"
+    if !write_private(request,std.json.encode(outgoing)) || !write_private(plan,std.json.encode(draft)) {
+        remove_file(request);remove_file(plan)
+        return cli_error(o.json,"delivery_preparation_failed")
+    }
+    if !send_cache_update(path,plan,token,false) {
+        remove_file(request);remove_file(plan)
+        return cli_error(o.json,"delivery_preparation_failed")
+    }
+    remove_file(plan)
+    report.dryRun=false
+    report.executed=true
+    report.pending=true
+    report.localId=id
+    report.body=""
+    let cmd=std.sys.command("${root}/worker")
+    for arg in [token.clone(),"send",account.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,3600000000000u64)
+    let _=try {std.sys.Process.run(cmd)?;true} catch { _ => false }
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow("${job}.ready",65536)?.to_str()?} catch { _ => return report_send(report,o.json) }
+    let ack=try {std.json.decode<SendAck>(raw)?} catch { _ => return report_send(report,o.json) }
+    if !ack.messages.is_empty() || !send_cache_update(path,plan,token,true) {return report_send(report,o.json)}
+    report.pending=false
+    for suffix in [".request",".ready",".failed",".tmp",".draft"] {remove_file("${job}${suffix}")}
+    report_send(report,o.json)
+}
+
+fn send_message(path:str,o:Options,snap:Snapshot,account:str) -> u8 needs {
+    std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Stdio
+} {
+    if !o.positional.is_empty() || o.to.is_empty() {return cli_error(o.json,"mail_send_no_recipients")}
+    if provider_kind(account)=="hey" {return cli_error(o.json,"mail_send_provider_unsupported")}
+    if !o.from.is_empty() && (!email_valid(o.from) || provider_kind(account)!="gmail") {
+        return cli_error(o.json,"mail_send_sender_unsupported")
+    }
+    let seen=Set.new<str>()
+    let .Some(to)=recipient_list(o.to,mut seen) else {return cli_error(o.json,"mail_send_invalid_address")}
+    let .Some(cc)=recipient_list(o.cc,mut seen) else {return cli_error(o.json,"mail_send_invalid_address")}
+    let .Some(bcc)=recipient_list(o.bcc,mut seen) else {return cli_error(o.json,"mail_send_invalid_address")}
+    let .Some(files)=attachment_info(o.attach) else {return cli_error(o.json,"mail_send_attachment_unreadable")}
+    let .Some(body)=read_send_body() else {return cli_error(o.json,"mail_send_invalid_body")}
+    let provider=provider_kind(account)
+    let attachment_total=0u64
+    for file in files {
+        if provider=="gmail" && file.size>8388608 {return cli_error(o.json,"mail_send_attachment_unreadable")}
+        attachment_total+=file.size
+    }
+    if (provider=="graph" || provider=="jmap") && attachment_total>2097152 {return cli_error(o.json,"mail_send_attachment_unreadable")}
+    if provider=="gmail" && body.len()+attachment_total>16777216 {return cli_error(o.json,"mail_send_attachment_unreadable")}
+    let from=if o.from.is_empty() && provider=="gmail" {account[6..].clone()} else {o.from.clone()}
+    let verify=provider=="gmail" && !o.from.is_empty() && lower(o.from)!=lower(account[6..])
+    let report=SendReport {accountId:account.clone(),from,to,cc,bcc,subject:o.subject.clone(),body,attachments:files,
+        senderVerificationRequired:verify}
+    let outgoing=Outgoing {fromAddress:o.from.clone(),recipient:std.text.join(report.to,", "),
+        cc:std.text.join(report.cc,", "),bcc:std.text.join(report.bcc,", "),subject:o.subject.clone(),
+        body:report.body.clone(),attachments:o.attach.clone()}
+    let max=if provider=="graph" || provider=="jmap" {4194304u64} else if provider=="gmail" {8388608u64} else {20971520u64}
+    if std.json.encode(outgoing).len()+32>max {return cli_error(o.json,"mail_send_invalid_body")}
+    if o.confirm {return execute_send(path,o,account,mut report)}
+    report_send(report,o.json)
+}
+
 fn execute_action(path:str,o:Options,op:str) -> u8 needs {
     std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Stdio
 } {
@@ -543,7 +819,8 @@ fn execute_action(path:str,o:Options,op:str) -> u8 needs {
 
 fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
     let action=action_name(o)
-    if o.confirm && action.is_none() {return cli_error(o.json,"confirmation_requires_action")}
+    if o.sendOptions && o.command!="send" {return cli_error(o.json,"send_options_require_send")}
+    if o.confirm && action.is_none() && o.command!="send" {return cli_error(o.json,"confirmation_requires_action")}
     if o.version || (o.command=="version" && o.positional.is_empty()) {
         return if emit(if o.json {std.json.encode(Version {})} else {"bloodmail-cli 0.1.0"}) {0} else {1}
     }
@@ -565,7 +842,8 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.
     let listing=o.command=="list" && o.positional.is_empty()
     let searching=o.command=="search" && !o.positional.is_empty()
     let reading=(o.command=="read" || o.command=="show") && o.positional.len()==1
-    if !account_list && !listing && !searching && !reading && action.is_none() {return cli_error(o.json,"unknown_command")}
+    let sending=o.command=="send"
+    if !account_list && !listing && !searching && !reading && !sending && action.is_none() {return cli_error(o.json,"unknown_command")}
     if !mailbox_valid(o.mailbox) {return cli_error(o.json,"mail_mailbox_unknown")}
     if searching {
         o.query=std.text.join(o.positional," ")
@@ -583,6 +861,10 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.
         return 0
     }
     let .Some(account)=resolve_account(snap.cache,o.account) else {return cli_error(o.json,"account_missing_or_ambiguous")}
+    if sending {
+        if !can_change(account) {return cli_error(o.json,"mail_send_sender_unavailable")}
+        return send_message(path,o,snap,account)
+    }
     if action is .Some(op) {
         let .Some(plan)=plan_action(snap.cache,account,o,op) else {return cli_error(o.json,"invalid_or_missing_message_ids")}
         return report_action(plan.result,o.json)

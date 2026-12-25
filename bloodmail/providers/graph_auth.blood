@@ -1,6 +1,6 @@
 namespace bloodmail_provider
 
-struct GraphAuth { client: str, account: str, outlook:bool = false }
+struct GraphAuth { client: str, account: str, outlook:bool = false, profile: str = "" }
 
 @derive(std.Json)
 struct DeviceGrant {
@@ -43,11 +43,25 @@ fn client_guid(value: str) -> bool {
     true
 }
 
+fn microsoft_profile(provider: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(profile) = std.sys.Env.var("BLOODMAIL_MS_PROFILE") else { return .Some("") }
+    let prefix = "${provider}:"
+    if !profile.starts_with(prefix) { return .None }
+    let id = profile[prefix.len()..profile.len()]
+    if id.len() < 16 || id.len() > 32 { return .None }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return .None }
+    }
+    .Some(profile.clone())
+}
+
 fn graph_auth() -> Option<GraphAuth> needs { std.sys.Env } {
     let client = std.sys.Env.var("BLOODMAIL_GRAPH_CLIENT_ID") ?? ""
     let account = std.sys.Env.var("BLOODMAIL_GRAPH_ACCOUNT") ?? ""
     if !client_guid(client) || !valid_address(account) { return .None }
-    .Some(GraphAuth { client: ascii_lower(client), account: ascii_lower(account) })
+    let .Some(profile) = microsoft_profile("graph") else { return .None }
+    .Some(GraphAuth { client: ascii_lower(client), account: ascii_lower(account), profile: profile })
 }
 
 fn keyring_command(action: str, auth: GraphAuth) -> std.sys.Command {
@@ -57,8 +71,14 @@ fn keyring_command(action: str, auth: GraphAuth) -> std.sys.Command {
         std.sys.arg(mut cmd, if auth.outlook {"--label=BloodMail Outlook"} else {"--label=BloodMail Microsoft Graph"})
     } else { std.sys.arg(mut cmd, action.clone()) }
     let provider=if auth.outlook {"outlook"} else {"graph"}
-    for arg in ["application", "bloodmail", "${provider}-client", auth.client.clone(), "${provider}-account", auth.account.clone()] {
+    // Secret Service matches subsets, so the base lookup must not match a named profile.
+    let scope=if auth.profile.is_empty() {provider.clone()} else {"${provider}-profile"}
+    for arg in ["application", "bloodmail", "${scope}-client", auth.client.clone(), "${scope}-account", auth.account.clone()] {
         std.sys.arg(mut cmd, arg.clone())
+    }
+    if !auth.profile.is_empty() {
+        std.sys.arg(mut cmd, "${provider}-profile")
+        std.sys.arg(mut cmd, auth.profile.clone())
     }
     cmd
 }
@@ -106,7 +126,8 @@ fn oauth_scope(outlook:bool) -> str {
 }
 
 fn graph_token() -> Option<str> needs { std.sys.Env, std.sys.Process } {
-    if std.sys.Env.var("BLOODMAIL_GRAPH_TOKEN") is .Some(token) {
+    let .Some(profile) = microsoft_profile("graph") else { return .None }
+    if profile.is_empty() && std.sys.Env.var("BLOODMAIL_GRAPH_TOKEN") is .Some(token) {
         if safe_token(token) { return .Some(token.clone()) }
         return .None
     }

@@ -29,7 +29,12 @@ fn account_action(mut s:State,action:AccountAction) needs {std.sys.Process,std.s
     if s.panel!="Mailbox settings" && s.panel!="Disconnect mailbox?" {return}
     let name=s.managed.clone()
     if !can_send(name) {return}
-    if action is .Edit {act(mut s,setup_route(name));return}
+    if action is .Edit {
+        if microsoft_profile(name) {microsoft_form(mut s,name);s.panel=if is_graph(name) {"Connect Microsoft"} else {"Connect Outlook"}}
+        else if named_profile(name) {open_setup(mut s,name)}
+        else {act(mut s,setup_route(name))}
+        return
+    }
     if action is .Cancel {s.panel="Mailbox settings";return}
     if !s.job.is_empty() || s.pending.is_some() || !s.window_id.is_empty() {
         s.notice="Finish the current task or detached draft first."
@@ -60,7 +65,7 @@ fn finish_disconnect(mut s:State,ok:bool,path:str) needs {std.sys.Fs,std.sys.Env
 }
 
 fn account_settings(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
-    let provider=mailbox_name(s.managed)
+    let provider=account_title(s,s.managed)
     v.text_box("name",provider,.Fill,.Hug,hint)
     if s.panel=="Disconnect mailbox?" {
         v.text_box("local","Stop syncing and sending with this account. Cached messages and drafts will remain on this computer.",.Fill,.Hug,hint)

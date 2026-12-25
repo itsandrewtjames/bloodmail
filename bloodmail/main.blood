@@ -1,7 +1,7 @@
 namespace bloodmail
 
 enum Msg {
-    NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, Label(u64), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64,f32), ScrollRows(f32,f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
+    AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, Label(u64), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64,f32), ScrollRows(f32,f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
     Paragraph(u64,ui.FieldChange), ToggleHtml, CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str)
 }
 
@@ -21,7 +21,9 @@ struct State {
     moving:FolderMove = FolderMove {}
     scroll_y:f32=0.0
     free_scroll:bool=false
-    imap_receive_only:bool=false
+    receive_only:Set<str> = Set.new<str>()
+    ms_target:str=""
+    profile_names:Vec<ProfileName> = []
     new_folder:NewFolder=NewFolder {}
     notification_preview:bool=false
     notifications_enabled:bool=true
@@ -308,7 +310,7 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
             if !related(m,target) || m.folder != target.folder { continue }
         } else if !s.checked.contains(i) { continue }
         if !m.sendToken.is_empty() || m.id==s.window_id && m.folder=="Drafts" {continue}
-        if !verb.is_empty() && (op!="Spam" || (m.account!="imap" && m.account!="outlook")) && can_send(m.account) && m.folder!="Snoozed" && !m.id.starts_with("local-") && m.folder!="Drafts" {
+        if !verb.is_empty() && (op!="Spam" || (!is_imap(m.account) && !is_outlook(m.account))) && can_send(m.account) && m.folder!="Snoozed" && !m.id.starts_with("local-") && m.folder!="Drafts" {
             online=true
             if change_for(m,verb) is .Some(change) {changes.items.push(change.clone())}
             continue
@@ -338,6 +340,10 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
     match msg {
+        .AssistantCancel => cancel_assistant(mut s)
+        .AssistantHistory(index) => assistant_select_history(mut s,index)
+        .AssistantResume => assistant_resume_history(mut s)
+        .AdditionalProfile => additional_profile(mut s)
         .NewFolder(action) => {
             let opening=action is .Open
             new_folder_action(mut s,move action)
@@ -686,7 +692,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Send => {
             if !sender_valid(s) {s.notice="Check the Reply-To address.";return move cmds}
             if !s.job.is_empty() {s.notice="Wait for the current job to finish."}
-            else if s.source=="imap" && s.imap_receive_only {s.notice="Receive-only mailbox. Add an outgoing server in Accounts."}
+            else if s.receive_only.contains(s.source) {s.notice="Receive-only mailbox. Add an outgoing server in Accounts."}
             else if s.source=="hey" && !message_html(s).is_empty() {s.notice="HEY requires plain text. Remove paragraph styles first."}
             else if !s.picker.files.is_empty() && s.source=="hey" { s.notice="Remove attachments before sending via HEY." }
             else if s.offline.contains(s.source) {s.notice="Reconnect this mailbox to send."}
@@ -711,9 +717,10 @@ pub fn main() -> u8 {
         resume_changes(mut state)
         for m in state.mail.messages { if !state.accounts.contains(m.account) { state.accounts.push(m.account.clone()) } }
         if !state.accounts.contains("Demo") {
+            load_named_profiles(mut state)
             for name in ["imap","jmap","outlook","graph","hey"] {
                 if saved_profile(name) is .Some(profile) {
-                    if name=="imap" {state.imap_receive_only=profile.smtpHost.is_empty()}
+                    remember_profile(mut state,name,profile)
                     if profile.disabled {let _=state.offline.insert(name.clone())}
                     else if !detached && !state.accounts.contains(name) {state.accounts.push(name.clone())}
                 }
