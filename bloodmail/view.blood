@@ -61,11 +61,13 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="Mailbox settings" && !s.offline.contains(s.managed) {v.key(.Char {ch:100},plain,.AccountAction(.Disconnect))}
     if s.panel=="Disconnect mailbox?" {v.key(.Enter,ui.Mods {cmd:true},.AccountAction(.Confirm))}
     if s.panel=="Server actions" {v.key(.Char {ch:109},plain,.Folder(.Browse))}
+    if s.panel=="New folder" {v.key(.Enter,ui.Mods {cmd:true},.NewFolder(.Save))}
     if s.panel=="Move message" {for i in 0..9u64 {v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.Folder(.Choose(i)))}}
     if s.panel=="Confirm move" {v.key(.Enter,ui.Mods {cmd:true},.Folder(.Apply))}
     if s.panel=="Accounts" {v.key(.Char {ch:98},plain,.About(.Open))}
     if s.panel=="About BloodMail" {v.key(.Char {ch:100},plain,.About(.Diagnose))}
     if s.panel=="Accounts" && !s.accounts.contains("Demo") {
+        v.key(.Char {ch:110},plain,.Act("Notification settings"))
         for i in 0..std.num.min(s.accounts.len(),9u64) {
             v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.AccountAction(.Select(s.accounts[i].clone())))
         }
@@ -76,6 +78,8 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:109},plain,.Act("Connect Microsoft"))
         v.key(.Char {ch:111},plain,.Act("Connect Outlook"))
     }
+    if s.panel=="Notification settings" {v.key(.Space,plain,.Act("Toggle notifications"))}
+    if s.panel=="Connect IMAP" && !s.setup.disconnect {v.key(.Char {ch:115},ui.Mods {opt:true},.ProfileAction("suggest"))}
     if (s.panel=="Connect IMAP" || s.panel=="Connect JMAP") && !s.setup.disconnect {v.key(.Enter,ui.Mods {cmd:true},.ProfileAction("setup"))}
     if s.panel=="Image preview" {
         v.key(.Left,plain,.Preview(.Step(-1)))
@@ -172,6 +176,7 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char {ch:105},plain,.Parts(.Open))
     v.key(.Char {ch:109},plain,.Act("Server actions"))
     v.key(.F {n:1},plain,.Act("Help"))
+    if can_create_folder(search_source(s)) {v.key(.Char {ch:110},ui.Mods {cmd:true,shift:true},.NewFolder(.Open))}
     let available=mailbox_folders(s)
     if supports_folders(search_source(s)) {v.key(.F {n:5},ui.Mods {shift:true},.RefreshFolders)}
     for i in 0..std.num.min(9u64,available.len()) {
@@ -192,6 +197,7 @@ fn rail(s: State, mut v: ui.View<Msg>) {
         v.text("mailboxes","  MAILBOXES",small)
         v.scroll("boxes",ui.Box {w:.Fill,h:.Fill,gap:3.0}) { mut v =>
             if supports_folders(search_source(s)) {v.button_box("refresh-folders",if search_source(s)=="hey" {"Refresh labels"} else {"Refresh folders"},.Fill,.Hug,control(mut v,p,false),.RefreshFolders)}
+            if can_create_folder(search_source(s)) {v.button_box("new-folder","New folder…",.Fill,.Hug,control(mut v,p,false),.NewFolder(.Open))}
             for box in mailbox_folders(s) {
                 let selected = s.folder == box
                 let style = v.style(ui.Style {bg:.Some(if selected {blend(p.bg,p.accent,0.18)} else {blend(p.bg,p.surface,0.55)}),
@@ -425,6 +431,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     picker_view(s,mut v,btn,field,hint)
                 } else if s.panel=="New Gmail label" {new_label_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Gmail labels" {labels_view(s,mut v,hint,field)
+                } else if s.panel=="New folder" {new_folder_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Move message" || s.panel=="Confirm move" {move_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Server actions" {
                     if s.remote is .Some(m) {
@@ -462,6 +469,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         for box in mailbox_folders(s) { v.button_box(box,clipped(folder_title(s,box),18),.Fill,.Hug,field,.Box(box.clone())) }
                     }
                 } else if s.panel.starts_with("Connect ") {connect_view(s,mut v,field,primary,hint)
+                } else if s.panel=="Notification settings" {notification_settings_view(s,mut v,btn,primary,field,hint)
                 } else if s.panel=="About BloodMail" {about_view(s,mut v,btn,primary,hint)
                 } else if s.panel=="Mail defaults" {
                     let text=ink(mut v,p.text,14.0,false)
@@ -502,6 +510,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                                 }
                             }
                         }
+                        v.button_box("notifications","Notification settings",.Fill,.Hug,btn,.Act("Notification settings"))
                         v.row("more",ui.Box {w:.Fill,gap:6.0}) {mut v =>
                             v.button_box("books","Contacts",.Fill,.Hug,btn,.Contacts(.OpenBooks))
                             v.button_box("about","About",.Fill,.Hug,btn,.About(.Open))

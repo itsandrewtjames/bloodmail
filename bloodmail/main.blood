@@ -1,7 +1,7 @@
 namespace bloodmail
 
 enum Msg {
-    Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, Label(u64), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64,f32), ScrollRows(f32,f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
+    NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, Label(u64), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64,f32), ScrollRows(f32,f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
     Paragraph(u64,ui.FieldChange), ToggleHtml, CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str)
 }
 
@@ -21,6 +21,10 @@ struct State {
     moving:FolderMove = FolderMove {}
     scroll_y:f32=0.0
     free_scroll:bool=false
+    imap_receive_only:bool=false
+    new_folder:NewFolder=NewFolder {}
+    notification_preview:bool=false
+    notifications_enabled:bool=true
     info:AppInfo = AppInfo {}
     cleanup:Set<str> = Set.new<str>()
     offline:Set<str> = Set.new<str>()
@@ -240,6 +244,9 @@ fn open_row(mut s: State, pos: u64) needs { std.sys.Fs,std.sys.Process,std.sys.E
 }
 
 fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if op=="Notification settings" {s.panel=op.clone();s.notice="";return}
+    if op=="Toggle notification preview" {if s.panel=="Notification settings" {notification_toggle_preview(mut s)};return}
+    if op=="Toggle notifications" {if s.panel=="Notification settings" {notification_toggle(mut s)};return}
     if op=="Connect IMAP" || op=="Connect JMAP" {open_setup(mut s,if op=="Connect IMAP" {"imap"} else {"jmap"});return}
     if op=="Connect Microsoft" || op=="Connect Outlook" {
         microsoft_form(mut s,if op=="Connect Microsoft" {"graph"} else {"outlook"})
@@ -331,6 +338,11 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
     match msg {
+        .NewFolder(action) => {
+            let opening=action is .Open
+            new_folder_action(mut s,move action)
+            if opening && s.panel=="New folder" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("folder-name"))}
+        }
         .Folder(action) => folder_action(mut s,action)
         .About(action) => about_action(mut s,action)
         .Tick => {
@@ -348,6 +360,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if !s.detached {
                 collect_window(mut s)
                 check_compose(mut s)
+                if !s.accounts.contains("Demo") {poll_notifications(mut s)}
                 background_sync(mut s,now)
             }
             for i in 0..s.mail.messages.len() {
@@ -593,8 +606,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             refresh(mut s)
         }
         .Act(op) => {
-            s.panel = ""
+            if op!="Toggle notifications" && op!="Toggle notification preview" {s.panel = ""}
             act(mut s,op)
+            if s.panel=="Connect IMAP" || s.panel=="Connect JMAP" {
+                let key=if s.panel=="Connect IMAP" {"input-5"} else {"input-6"}
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("profile").child(key))
+            }
             if s.panel == "Compose" {
                 let dialog=ui.key("window").child("shade").child("center").child("dialog")
                 if s.fields[0].value.is_empty() {cmds.focus(dialog.child("field-0"))}
@@ -608,7 +625,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             else if s.panel=="Disconnect mailbox?" {s.panel="Mailbox settings"}
             else if s.panel=="Confirm move" {s.panel="Move message"}
             else if s.panel=="Move message" {s.panel="Server actions"}
-            else if s.panel=="About BloodMail" {s.panel="Accounts";s.notice=""}
+            else if s.panel=="About BloodMail" || s.panel=="Notification settings" {s.panel="Accounts";s.notice=""}
             else if s.panel=="Mailbox settings" {s.panel="Accounts"}
             else if s.panel=="New Gmail label" {if s.job.is_empty() {s.panel="Gmail labels";s.notice=""}}
             else if s.panel=="Remote images" {remote_images_close(mut s)}
@@ -669,6 +686,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Send => {
             if !sender_valid(s) {s.notice="Check the Reply-To address.";return move cmds}
             if !s.job.is_empty() {s.notice="Wait for the current job to finish."}
+            else if s.source=="imap" && s.imap_receive_only {s.notice="Receive-only mailbox. Add an outgoing server in Accounts."}
             else if s.source=="hey" && !message_html(s).is_empty() {s.notice="HEY requires plain text. Remove paragraph styles first."}
             else if !s.picker.files.is_empty() && s.source=="hey" { s.notice="Remove attachments before sending via HEY." }
             else if s.offline.contains(s.source) {s.notice="Reconnect this mailbox to send."}
@@ -695,6 +713,7 @@ pub fn main() -> u8 {
         if !state.accounts.contains("Demo") {
             for name in ["imap","jmap","outlook","graph","hey"] {
                 if saved_profile(name) is .Some(profile) {
+                    if name=="imap" {state.imap_receive_only=profile.smtpHost.is_empty()}
                     if profile.disabled {let _=state.offline.insert(name.clone())}
                     else if !detached && !state.accounts.contains(name) {state.accounts.push(name.clone())}
                 }
@@ -713,6 +732,7 @@ pub fn main() -> u8 {
         }
         load_contacts(mut state)
         load_preferences(mut state)
+        notification_load(mut state)
         if state.info.check_on_launch {check_release(mut state,true)}
         if std.sys.Env.var("BLOODMAIL_AUTO_SYNC") is .Some(auto) {state.auto_sync=auto=="1"}
         refresh(mut state)

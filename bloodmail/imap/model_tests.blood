@@ -52,6 +52,32 @@ test "Duplicate IMAP roles retain distinct folder keys and copy IDs require matc
     assert copied_id(wrong,source,"Archive")==""
 }
 
+test "Folder names use modified UTF-7 and reject unsafe leaf names" {
+    assert encoded_leaf("日本語")==.Some("&ZeVnLIqe-")
+    assert encoded_leaf("R&D")==.Some("R&-D")
+    assert encoded_leaf("😀")==.Some("&2D3eAA-")
+    assert decoded_mailbox("&ZeVnLIqe-")==.Some("日本語")
+    assert decoded_mailbox("R&-D")==.Some("R&D")
+    assert decoded_mailbox("&2D3eAA-")==.Some("😀")
+    assert decoded_mailbox("&2AA-").is_none()
+    assert encoded_leaf("a/b").is_none()
+    assert encoded_leaf("a\\b").is_none()
+    assert encoded_leaf("x\r\nCREATE bad").is_none()
+    assert encoded_leaf(" ").is_none()
+}
+
+test "Subfolders use the listed parent's delimiter and reject duplicates" {
+    let boxes=Vec.new<Mailbox>()
+    boxes.push(Mailbox {name:"Parent",role:"",delimiter:"."})
+    boxes.push(Mailbox {name:"Parent.Child",role:"",delimiter:"."})
+    boxes.push(Mailbox {name:"Flat",role:"",delimiter:""})
+    assert folder_destination("Parent","日本語",boxes)==.Some("Parent.&ZeVnLIqe-")
+    assert folder_destination("Parent","Child",boxes).is_none()
+    assert folder_destination("Parent","a.b",boxes).is_none()
+    assert folder_destination("Flat","Child",boxes).is_none()
+    assert folder_destination("Unknown","Child",boxes).is_none()
+}
+
 test "Calendar invitations unfold descriptions and ignore alarms" {
     let events = Vec.new<Invitation>()
     let data = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:abc\r\nSUMMARY:Lunch\r\nDTSTART;TZID=Europe/London:20261225T120000\r\nDESCRIPTION:First\\nSecond\r\n continued\r\nBEGIN:VALARM\r\nDESCRIPTION:Alarm\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"

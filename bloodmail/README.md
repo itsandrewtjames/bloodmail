@@ -26,7 +26,7 @@ Accounts → Gmail accepts an absolute path to a desktop client JSON file or reu
 
 Open Accounts with Ctrl+, to set up a provider. Gmail uses a Google desktop OAuth client. Outlook uses IMAP and SMTP with XOAUTH2, while Microsoft 365 uses Graph. Both Microsoft options need a public client application ID, your sign-in address and approval of a device code. HEY uses the official HEY CLI and its browser login.
 
-The IMAP and JMAP forms use a graphical pinentry prompt and Secret Service via `secret-tool`. IMAP checks the incoming and outgoing TLS servers using the same login. JMAP needs the trusted HTTPS session URL. A disconnected account retains its nonsecret profile and cached mail. Gmail supports multiple accounts. Other providers currently have one profile each.
+The IMAP and JMAP forms use a graphical pinentry prompt and Secret Service via `secret-tool`. For IMAP, enter your address and press Alt+S for suggested servers. Check their names before entering a password. IMAP and SMTP use the same login. Leave the outgoing server blank to receive mail only. JMAP needs the trusted HTTPS session URL. A disconnected account retains its nonsecret profile and cached mail. Gmail supports multiple accounts. Other providers currently have one profile each.
 
 For provider setup, follow [Gmail](gmail/README.md), [IMAP and SMTP](imap/README.md), or [Graph, JMAP and HEY](providers/README.md). For example, after creating a Gmail desktop client, run these commands from this directory.
 
@@ -58,6 +58,14 @@ Use L to review links before opening them and B to view a supported Gmail or HEY
 In Compose, Alt+S opens the sender and Reply-To fields. For Gmail, Ctrl+R there fetches available aliases. Alt+Q toggles quoted history. Alt+G opens the draft assistant. Sharing sends the subject, typed body and chat to the chosen CLI. Review suggested edits before replacing the subject and body.
 
 In Accounts, choose the mailbox name for settings. Disconnect keeps the local cache. Google grant revocation may affect apps using the same OAuth project. HEY signs out the shared CLI. Google contacts require separate consent.
+
+## Mailboxes and diagnostics
+
+Shift+F5 refreshes available folders for supported accounts. Choose a folder and press F5 to fetch its messages. In Gmail, V opens the label browser and N starts a new label. In IMAP and Outlook, Ctrl+Shift+N creates a folder. Press M twice to review move destinations for the current message.
+
+Use Accounts → Notification settings to turn off alerts or opt into previews. Accounts → About shows a diagnostic report you can review before copying. Checking for updates contacts the public GitHub releases endpoint. Automatic checks start disabled. Install updates manually.
+
+Use `bloodmail cli --help` for cache commands. For example, `bloodmail cli accounts list --json` lists accounts found in local mail. Close the main app before accessing its locked cache.
 
 ## Validate
 

@@ -1,0 +1,88 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct CreateFolderRequest {parent:str,leaf:str}
+
+struct NewFolder {
+    account:str=""
+    parent:str=""
+    field:ui.TextField=ui.TextField {}
+}
+
+enum NewFolderAction { Open, Parent(str), Edit(ui.FieldChange), Save }
+
+fn can_create_folder(account:str) -> bool {account=="imap" || account=="outlook"}
+
+fn valid_leaf(value:str) -> bool {
+    if value.trim()!=value || value.is_empty() || value.len()>255 || value=="." || value==".." {return false}
+    for i in 0..value.len() {
+        let c=value.byte(i)
+        if c<32 || c==127 || c==47 || c==92 {return false}
+    }
+    true
+}
+
+fn new_folder_action(mut s:State,move action:NewFolderAction) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    if !s.job.is_empty() || s.pending.is_some() {s.notice="Finish the current task first.";return}
+    let account=search_source(s)
+    if !can_create_folder(account) || s.offline.contains(account) {s.notice="Select a connected IMAP or Outlook account.";return}
+    if action is .Open {
+        s.new_folder=NewFolder {account:account.clone()}
+        s.panel="New folder"
+        s.notice=""
+        return
+    }
+    if s.panel!="New folder" || account!=s.new_folder.account {return}
+    match action {
+        .Parent(id) => {s.new_folder.parent=id.clone()}
+        .Edit(c) => {let _=s.new_folder.field.apply_change(c);s.notice=""}
+        .Save => {
+            if !valid_leaf(s.new_folder.field.value) {s.notice="Use a single folder name without slashes or surrounding spaces.";return}
+            if !launch(mut s,"create-folder",account) {s.notice="Could not start folder creation."}
+        }
+        _ => {}
+    }
+}
+
+fn finish_new_folder(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
+    s.notice="Creation unconfirmed. Refresh folders before trying again."
+    if !ok {return}
+    let receipt=try {
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,16384)?
+        std.json.decode<MoveReceipt>(bytes.to_str()?)?
+    } catch {_=>return}
+    if !receipt.ok || receipt.id.is_empty() {return}
+    if s.panel=="New folder" {s.panel=""}
+    s.notice="Folder created. Refresh folders to see it."
+}
+
+fn new_folder_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let form=s.new_folder
+    v.text_box("account",mailbox_name(form.account),.Fill,.Hug,hint)
+    v.text_field("folder-name","Folder name",form.field,ui.FieldSpec {style:field},{move c => Msg.NewFolder(.Edit(move c))})
+    v.text_box("parent","Create inside",.Fill,.Hug,hint)
+    v.scroll("options",ui.Box {w:.Fill,h:.Fill,gap:5.0}) {mut v =>
+        v.button_box("root","Top level",.Fill,.Hug,if form.parent.is_empty() {primary} else {field},.NewFolder(.Parent("")))
+        let listed=false
+        for index in s.mail.indexes {
+            if index.account!=form.account {continue}
+            listed=true
+            for i in 0..index.boxes.len() {
+                let box=index.boxes[i]
+                v.button_box("folder-${i}",box.name,.Fill,.Hug,if form.parent==box.id {primary} else {field},.NewFolder(.Parent(box.id.clone())))
+            }
+        }
+        if !listed {v.button_box("refresh","Load parent folders",.Fill,.Hug,field,.RefreshFolders)}
+    }
+    if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
+    if s.job.is_empty() {
+        v.button_box("create","Create folder",.Fill,.Hug,primary,.NewFolder(.Save))
+    }
+}
+
+test "folder input requires a leaf and preserves non-Latin text" {
+    assert valid_leaf("旅行")
+    assert !valid_leaf("Work/Plans")
+    assert !valid_leaf("Work\r\n")
+    assert !valid_leaf(" ")
+}

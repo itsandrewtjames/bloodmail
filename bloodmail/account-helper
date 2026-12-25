@@ -180,8 +180,11 @@ def config_input(provider):
     if provider == "imap":
         cfg["host"] = host(cfg["host"])
         cfg["port"] = port(cfg["port"])
-        cfg["smtpHost"] = host(cfg["smtpHost"])
-        cfg["smtpPort"] = port(cfg["smtpPort"])
+        if cfg["smtpHost"]:
+            cfg["smtpHost"] = host(cfg["smtpHost"])
+            cfg["smtpPort"] = port(cfg["smtpPort"])
+        else:
+            cfg["smtpPort"] = ""
         if not cfg["user"] or not email(cfg["fromAddress"]) or cfg["url"] or cfg["identity"]:
             fail("Enter an IMAP username and a valid sender address.")
     else:
@@ -258,6 +261,8 @@ def provider_env(provider, cfg, secret):
                    BLOODMAIL_SMTP_HOST=cfg["smtpHost"], BLOODMAIL_SMTP_PORT=cfg["smtpPort"],
                    BLOODMAIL_SMTP_USER=cfg["user"], BLOODMAIL_SMTP_PASSWORD=secret,
                    BLOODMAIL_SMTP_FROM=cfg["fromAddress"])
+        if not cfg["smtpHost"]:
+            env = {k: v for k, v in env.items() if not k.startswith("BLOODMAIL_SMTP_")}
     else:
         env.update(BLOODMAIL_JMAP_URL=cfg["url"], BLOODMAIL_JMAP_TOKEN=secret,
                    BLOODMAIL_JMAP_IDENTITY=cfg.get("identityId") or cfg["identity"])
@@ -356,7 +361,8 @@ def validate(provider, cfg, secret):
         result = run_tool([str(ROOT / "imap" / "bloodmail-imap"), "mailboxes"], env=env, timeout=120)
         if result.returncode:
             fail("IMAP connection or authentication failed.")
-        validate_smtp(cfg, secret)
+        if cfg["smtpHost"]:
+            validate_smtp(cfg, secret)
         return {}
     metadata = validate_jmap(cfg, secret)
     env = provider_env(provider, dict(cfg, **metadata), secret)
@@ -453,6 +459,8 @@ def main(args):
             else:
                 if profile["disabled"]:
                     fail("This account is disconnected. Reconnect it before using it.")
+                if provider == "imap" and not profile["smtpHost"] and args[3:4] == ["send"]:
+                    fail("This mailbox has no outgoing server.")
                 if not profile.get("credentialId"):
                     fail("The account credential is unavailable. Reconnect it.")
                 secret = key_read(provider, profile["credentialId"], profile)

@@ -7,7 +7,22 @@ struct Message {
 }
 
 @derive(std.Json)
-struct Cache { messages:Vec<Message> }
+struct Cache { messages:Vec<Message>, batch:Changes=Changes {}, batchToken:str="" }
+
+@derive(std.Json)
+struct Change { account:str, id:str, verb:str, inverse:str="" }
+
+@derive(std.Json)
+struct Changes { items:Vec<Change> = [] }
+
+@derive(std.Json)
+struct Applied { indexes:Vec<u64> }
+
+@derive(std.Json)
+struct ActionResult {
+    accountId:str, operation:str, plannedIds:Vec<str> = [], skippedIds:Vec<str> = [],
+    succeededIds:Vec<str> = [], failedIds:Vec<str> = [], executed:bool=false, pending:bool=false
+}
 
 struct Snapshot { cache:Cache, stamp:str }
 
@@ -47,7 +62,7 @@ struct Accounts { accounts:Vec<Account>, activeId:Option<str> = .None, source:st
 struct Mailbox { id:str, title:str }
 
 @derive(std.Json)
-struct Info { name:str="bloodmail-cli", version:str="0.1.0", mode:str="cache", readOnly:bool=true }
+struct Info { name:str="bloodmail-cli", version:str="0.1.0", mode:str="cache-and-worker", confirmationRequired:bool=true }
 
 @derive(std.Json)
 struct Version { version:str="0.1.0" }
@@ -57,7 +72,7 @@ struct Provider { id:str, name:str }
 
 struct Options {
     command:str="", positional:Vec<str> = [], account:str="", mailbox:str="inbox", query:str="",
-    limit:u64=25, token:str="", cache:str="", json:bool=false, help:bool=false, version:bool=false
+    limit:u64=25, token:str="", cache:str="", json:bool=false, help:bool=false, version:bool=false, confirm:bool=false
 }
 
 fn lower(s:str) -> str {
@@ -81,6 +96,7 @@ fn parse(args:Vec<str>) -> Option<Options> {
     while i<args.len() {
         let arg=args[i]
         if arg=="--json" {o.json=true}
+        else if arg=="--confirm" {o.confirm=true}
         else if arg=="--help" || arg=="-h" {o.help=true}
         else if arg=="--version" || arg=="-V" {o.version=true}
         else if arg=="--account" || arg=="--mailbox" || arg=="--query" || arg=="--limit" || arg=="--page-token" || arg=="--cache" {
@@ -132,20 +148,32 @@ fn digest(bytes:[u8]) -> str {
     out
 }
 
-fn snapshot(path:str) -> Option<Snapshot> needs {std.sys.Fs} {
-    let lock_path="${path}.lock"
-    let exists=try {std.sys.Fs.exists(path)?} catch { _ => return .None }
-    let lock_exists=try {std.sys.Fs.exists(lock_path)?} catch { _ => return .None }
-    if !exists && !lock_exists {return .Some(Snapshot {cache:Cache {messages:[]},stamp:"empty"})}
-    let fd=try {std.sys.Fs.open(lock_path,.ReadNonBlockNoFollow)?} catch { _ => return .None }
-    defer std.sys.Fs.close_quiet(move fd)
-    let locked=try {std.sys.Fs.lock(fd,.SharedNonBlocking)?;true} catch { _ => false }
-    if !locked {return .None}
+fn cache_lock(path:str,exclusive:bool) -> Option<std.os.Fd> needs {std.sys.Fs} {
+    let fd=try {std.sys.Fs.open("${path}.lock",.ReadNonBlockNoFollow)?} catch { _ => return .None }
+    let locked=try {
+        if exclusive {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?}
+        else {std.sys.Fs.lock(fd,.SharedNonBlocking)?}
+        true
+    } catch { _ => false }
+    if !locked {std.sys.Fs.close_quiet(move fd);return .None}
+    .Some(move fd)
+}
+
+fn read_snapshot(path:str) -> Option<Snapshot> needs {std.sys.Fs} {
     let present=try {std.sys.Fs.exists(path)?} catch { _ => return .None }
     if !present {return .Some(Snapshot {cache:Cache {messages:[]},stamp:"empty"})}
     let data=try {std.sys.Fs.read_regular_bounded_nofollow(path,67108864)?} catch { _ => return .None }
     let cache=try {std.json.decode<Cache>(data.to_str()?)?} catch { _ => return .None }
     .Some(Snapshot {cache,stamp:digest(data.view_of())})
+}
+
+fn snapshot(path:str) -> Option<Snapshot> needs {std.sys.Fs} {
+    let exists=try {std.sys.Fs.exists(path)?} catch { _ => return .None }
+    let lock_exists=try {std.sys.Fs.exists("${path}.lock")?} catch { _ => return .None }
+    if !exists && !lock_exists {return .Some(Snapshot {cache:Cache {messages:[]},stamp:"empty"})}
+    let .Some(fd)=cache_lock(path,false) else {return .None}
+    defer std.sys.Fs.close_quiet(move fd)
+    read_snapshot(path)
 }
 
 fn mailbox_valid(name:str) -> bool {
@@ -315,16 +343,213 @@ fn cli_error(json:bool,code:str) -> u8 needs {std.sys.Stdio} {
 }
 
 fn help_text() -> str {
-    "BloodMail cached mail CLI\n\nCommands\n  info | version                 Show CLI information\n  providers list                 List supported mail providers\n  accounts list                  List accounts found in the cache\n  mailboxes list                 List system mailboxes\n  list [--query TEXT]            List cached messages\n  search TEXT                    Search cached messages\n  read ID | show ID              Read a cached message without changing it\n\nOptions\n  --account ID                   Select a cached account\n  --mailbox NAME                 inbox, unread, starred, sent, drafts, archive, spam, trash\n  --limit N                      Page size, 1 to 100 (default 25)\n  --page-token TOKEN             Continue a previous page\n  --cache PATH                   Absolute path to a mailbox cache\n  --json                         Print JSON\n  --help                         Show help\n  --version                      Show version\n\nReads use the local cache only. Close BloodMail if the cache is busy."
+    "BloodMail cached mail CLI\n\nCommands\n  info | version                 Show CLI information\n  providers list                 List supported mail providers\n  accounts list                  List accounts found in the cache\n  mailboxes list                 List system mailboxes\n  list [--query TEXT]            List cached messages\n  search TEXT                    Search cached messages\n  read ID | show ID              Read a cached message without changing it\n  mark STATE ID...               Preview read, unread, star or unstar\n  archive ID... | trash ID... | spam ID...   Preview mailbox changes\n\nOptions\n  --account ID                   Select a cached account\n  --mailbox NAME                 inbox, unread, starred, sent, drafts, archive, spam, trash\n  --limit N                      Page size, 1 to 100 (default 25)\n  --page-token TOKEN             Continue a previous page\n  --cache PATH                   Absolute path to a mailbox cache\n  --confirm                      Apply a reviewed mailbox change\n  --json                         Print JSON\n  --help                         Show help\n  --version                      Show version\n\nReads use the local cache only. Confirmed changes use the mailbox worker. Close BloodMail if the cache is busy."
 }
 
-fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio} {
+fn can_change(account:str) -> bool {
+    account.starts_with("gmail:") || account=="imap" || account=="outlook" || account=="graph" ||
+        account=="jmap" || account=="hey"
+}
+
+fn planned_change(m:Message,op:str) -> Option<Change> {
+    if !can_change(m.account) || m.id.starts_with("local-") || m.folder=="Drafts" {return .None}
+    if m.account=="hey" && (op=="star" || op=="unstar" || op=="archive") {return .None}
+    if op=="spam" && (m.account=="imap" || m.account=="outlook") {return .None}
+    let inverse=""
+    if op=="read" {if !m.unread {return .None};inverse="unread"}
+    else if op=="unread" {if m.unread {return .None};inverse="read"}
+    else if op=="star" {if m.starred {return .None};inverse="unstar"}
+    else if op=="unstar" {if !m.starred {return .None};inverse="star"}
+    else if op=="archive" {
+        if m.folder=="Archive" {return .None}
+        if m.folder=="Inbox" && m.account!="imap" && m.account!="outlook" {
+            inverse=if m.account.starts_with("gmail:") {"unarchive"} else {"restore"}
+        }
+    }
+    else if op=="trash" {
+        if m.folder=="Trash" {return .None}
+        if m.folder=="Inbox" && m.account!="imap" && m.account!="outlook" {inverse="restore"}
+    }
+    else if op=="spam" {if m.folder=="Spam" {return .None}}
+    else {return .None}
+    .Some(Change {account:m.account.clone(),id:m.id.clone(),verb:op.clone(),inverse})
+}
+
+fn action_name(o:Options) -> Option<str> {
+    if o.command=="mark" {
+        if o.positional.len()<2 {return .None}
+        let state=o.positional[0]
+        if state=="read" || state=="unread" || state=="star" || state=="unstar" {return .Some(state.clone())}
+        return .None
+    }
+    if (o.command=="archive" || o.command=="trash" || o.command=="spam") && !o.positional.is_empty() {
+        return .Some(o.command.clone())
+    }
+    .None
+}
+
+struct ActionPlan { changes:Changes, result:ActionResult }
+
+fn plan_action(cache:Cache,account:str,o:Options,op:str) -> Option<ActionPlan> {
+    let start=if o.command=="mark" {1u64} else {0u64}
+    if o.positional.len()-start>500 {return .None}
+    let changes=Changes {}
+    let result=ActionResult {accountId:account.clone(),operation:op.clone()}
+    let seen=Set.new<str>()
+    for i in start..o.positional.len() {
+        let id=o.positional[i]
+        if id.is_empty() || id.starts_with("-") || !safe_arg(id,8192) || !seen.insert(id.clone()) {return .None}
+        let found:Option<Message> = .None
+        for m in cache.messages {
+            if m.account==account && m.id==id {
+                if found.is_some() {return .None}
+                found=.Some(m.clone())
+            }
+        }
+        let .Some(m)=found else {return .None}
+        if planned_change(m,op) is .Some(change) {
+            changes.items.push(change)
+            result.plannedIds.push(id.clone())
+        } else {result.skippedIds.push(id.clone())}
+    }
+    .Some(ActionPlan {changes,result})
+}
+
+fn report_action(result:ActionResult,json:bool) -> u8 needs {std.sys.Stdio} {
+    if json {let _=emit(std.json.encode(result))}
+    else {
+        let status=if result.pending {"Unconfirmed"} else if result.executed {"Confirmed"} else {"Preview"}
+        let _=emit("${status}: ${result.operation} on ${printable(result.accountId)}")
+        for id in result.plannedIds {let _=emit("  ${printable(id)}")}
+        if !result.skippedIds.is_empty() {let _=emit("Skipped: ${result.skippedIds.len()}")}
+        if result.executed {let _=emit("Succeeded: ${result.succeededIds.len()}, unconfirmed or failed: ${result.failedIds.len()}")}
+        if result.pending {let _=emit("Refresh the mailbox before retrying.")}
+        else if !result.executed {let _=emit("Add --confirm to apply these changes.")}
+    }
+    if result.pending || !result.failedIds.is_empty() {1} else {0}
+}
+
+fn write_private(path:str,raw:str) -> bool needs {std.sys.Fs} {
+    let file=try {std.sys.AtomicFile.create(path,384)?} catch { _ => return false }
+    try {file.write_all(std.bytes.of_str(raw))?} catch { _ => {file.abort();return false} }
+    try {file.commit()?;true} catch { _ => false }
+}
+
+fn remove_file(path:str) needs {std.sys.Fs} {
+    try {std.sys.Fs.remove(path)?} catch { _ => {} }
+}
+
+fn update_cache(path:str,plan_path:str,token:str,started:i64,finish:bool) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let filter=if finish {r##"
+      $p[0].items as $changes |
+      .messages |= map(
+        . as $m | ([$changes[] | select(.account==$m.account and .id==$m.id)][0]) as $c |
+        if $c==null then .
+        elif $c.verb=="star" or $c.verb=="unstar" then .starred=($c.verb=="star") | .localStar=false
+        elif $c.verb=="read" or $c.verb=="unread" then .unread=($c.verb=="unread") | .localRead=false
+        else .localFolder=false | .due=0 |
+          .folder=(if $c.verb=="archive" then "Archive" elif $c.verb=="spam" then "Spam"
+                   elif $c.verb=="trash" then "Trash" else "Inbox" end)
+        end
+      ) |
+      .reverse={items:[$changes[] | select(.inverse!="") | {account,id,verb:.inverse,inverse:""}]} |
+      .batch={items:[]} | .batchToken="" | .batchStart=0
+    "##} else {r##".batch={items:$p[0].items} | .batchToken=$token | .batchStart=$started"##}
+    let cmd=std.sys.command("jq")
+    for arg in ["-c","--slurpfile","p",plan_path.clone(),"--arg","token",token.clone(),"--argjson","started",
+                "${started}",filter,path.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,30000000000u64)
+    let result=try {std.sys.Process.run(cmd)?} catch { _ => return false }
+    if result.timed_out || !(result.status is .Code {code:0}) || result.stdout.len()>67108864 {return false}
+    let valid=try {std.json.decode<Cache>(result.stdout)?;true} catch { _ => false }
+    valid && write_private(path,result.stdout)
+}
+
+fn job_directory() -> Option<str> needs {std.sys.Env} {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(dir) && dir.starts_with("/") {
+        return .Some(std.path.join(dir,"bloodmail"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        return .Some(std.path.join(home,".local/share/bloodmail"))
+    }
+    .None
+}
+
+fn execute_action(path:str,o:Options,op:str) -> u8 needs {
+    std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Stdio
+} {
+    if !o.cache.is_empty() {return cli_error(o.json,"custom_cache_is_read_only")}
+    let .Some(dir)=job_directory() else {return cli_error(o.json,"cache_path_unavailable")}
+    if path!=std.path.join(dir,"mail.json") {return cli_error(o.json,"worker_cache_mismatch")}
+    let private_dir=try {
+        let st=std.sys.Fs.lstat(dir)?
+        st.mode/4096==4 && st.mode%64==0
+    } catch { _ => false }
+    if !private_dir {return cli_error(o.json,"cache_directory_not_private")}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return cli_error(o.json,"worker_unavailable")}
+    if !root.starts_with("/") {return cli_error(o.json,"worker_unavailable")}
+    let worker=try {
+        let st=std.sys.Fs.lstat("${root}/worker")?
+        st.mode/4096==8 && (st.mode/64%2==1 || st.mode/8%2==1 || st.mode%2==1)
+    } catch { _ => false }
+    if !worker {return cli_error(o.json,"worker_unavailable")}
+    let .Some(fd)=cache_lock(path,true) else {return cli_error(o.json,"cache_busy_or_unavailable")}
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(snap)=read_snapshot(path) else {return cli_error(o.json,"cache_busy_or_unavailable")}
+    if !snap.cache.batch.items.is_empty() || !snap.cache.batchToken.is_empty() {return cli_error(o.json,"mail_batch_pending")}
+    let .Some(account)=resolve_account(snap.cache,o.account) else {return cli_error(o.json,"account_missing_or_ambiguous")}
+    let .Some(plan)=plan_action(snap.cache,account,o,op) else {return cli_error(o.json,"invalid_or_missing_message_ids")}
+    plan.result.executed=true
+    if plan.changes.items.is_empty() {return report_action(plan.result,o.json)}
+    let random=try {std.rand.below(10000000000000000000u64)?} catch { _ => return cli_error(o.json,"random_unavailable") }
+    let token="${std.time.wall_ns()}${random}"
+    let job=std.path.join(dir,"job-${token}")
+    let request="${job}.request"
+    let confirmed="${job}.confirmed"
+    let ready="${job}.ready"
+    let collision=try {std.sys.Fs.exists(request)? || std.sys.Fs.exists(ready)? || std.sys.Fs.exists("${job}.failed")?} catch { _ => true }
+    if collision || !write_private(request,std.json.encode(plan.changes)) {return cli_error(o.json,"batch_preparation_failed")}
+    if !update_cache(path,request,token,std.time.wall_ns()/1000000000,false) {
+        remove_file(request)
+        return cli_error(o.json,"batch_preparation_failed")
+    }
+    let cmd=std.sys.command("${root}/worker")
+    for arg in [token.clone(),"batch",account.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,3600000000000u64)
+    let _ = try {std.sys.Process.run(cmd)?;true} catch { _ => false }
+    plan.result.pending=true
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(ready,65536)?.to_str()?} catch { _ => return report_action(plan.result,o.json) }
+    let applied=try {std.json.decode<Applied>(raw)?} catch { _ => return report_action(plan.result,o.json) }
+    let indexes=Set.new<u64>()
+    for index in applied.indexes {
+        if index>=plan.changes.items.len() || !indexes.insert(index) {return report_action(plan.result,o.json)}
+    }
+    let succeeded=Changes {}
+    for i in 0..plan.changes.items.len() {
+        let change=plan.changes.items[i]
+        if indexes.contains(i) {succeeded.items.push(change.clone())}
+    }
+    if !write_private(confirmed,std.json.encode(succeeded)) || !update_cache(path,confirmed,token,0,true) {
+        return report_action(plan.result,o.json)
+    }
+    for i in 0..plan.changes.items.len() {
+        if indexes.contains(i) {plan.result.succeededIds.push(plan.changes.items[i].id.clone())}
+        else {plan.result.failedIds.push(plan.changes.items[i].id.clone())}
+    }
+    plan.result.pending=false
+    for suffix in [".request",".ready",".failed",".tmp",".confirmed"] {remove_file("${job}${suffix}")}
+    report_action(plan.result,o.json)
+}
+
+fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let action=action_name(o)
+    if o.confirm && action.is_none() {return cli_error(o.json,"confirmation_requires_action")}
     if o.version || (o.command=="version" && o.positional.is_empty()) {
         return if emit(if o.json {std.json.encode(Version {})} else {"bloodmail-cli 0.1.0"}) {0} else {1}
     }
     if o.help || o.command.is_empty() {return if emit(help_text()) {0} else {1}}
     if o.command=="info" && o.positional.is_empty() {
-        return if emit(if o.json {std.json.encode(Info {})} else {"BloodMail CLI 0.1.0 (read-only local cache)"}) {0} else {1}
+        return if emit(if o.json {std.json.encode(Info {})} else {"BloodMail CLI 0.1.0 (cached reads, confirmed mailbox changes)"}) {0} else {1}
     }
     if o.command=="providers" && o.positional.len()==1 && o.positional[0]=="list" {
         if o.json {return if emit(std.json.encode(providers())) {0} else {1}}
@@ -340,7 +565,7 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio} {
     let listing=o.command=="list" && o.positional.is_empty()
     let searching=o.command=="search" && !o.positional.is_empty()
     let reading=(o.command=="read" || o.command=="show") && o.positional.len()==1
-    if !account_list && !listing && !searching && !reading {return cli_error(o.json,"unknown_or_read_only_command")}
+    if !account_list && !listing && !searching && !reading && action.is_none() {return cli_error(o.json,"unknown_command")}
     if !mailbox_valid(o.mailbox) {return cli_error(o.json,"mail_mailbox_unknown")}
     if searching {
         o.query=std.text.join(o.positional," ")
@@ -349,6 +574,7 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio} {
     if o.query.len()>32768 {return cli_error(o.json,"mail_query_invalid")}
     let path:Option<str>=if o.cache.is_empty() {default_cache()} else {.Some(o.cache.clone())}
     let .Some(path)=path else {return cli_error(o.json,"cache_path_unavailable")}
+    if o.confirm && action is .Some(op) {return execute_action(path,o,op)}
     let .Some(snap)=snapshot(path) else {return cli_error(o.json,"cache_busy_or_unavailable")}
     if account_list {
         let rows=account_rows(snap.cache)
@@ -357,6 +583,10 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio} {
         return 0
     }
     let .Some(account)=resolve_account(snap.cache,o.account) else {return cli_error(o.json,"account_missing_or_ambiguous")}
+    if action is .Some(op) {
+        let .Some(plan)=plan_action(snap.cache,account,o,op) else {return cli_error(o.json,"invalid_or_missing_message_ids")}
+        return report_action(plan.result,o.json)
+    }
     if reading {
         let .Some(result)=read_message(snap,account,o.positional[0]) else {return cli_error(o.json,"message_missing_or_ambiguous")}
         if o.json {return if emit(std.json.encode(result)) {0} else {1}}

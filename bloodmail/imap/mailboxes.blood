@@ -58,7 +58,7 @@ fn has_capability(lines: Vec<str>, capability: str) -> bool {
     false
 }
 
-fn list_mailboxes(handle: i64, special: bool) -> Option<Vec<Mailbox>> needs { Transport } {
+fn list_mailboxes_mode(handle: i64, special: bool, include_parents: bool) -> Option<Vec<Mailbox>> needs { Transport } {
     let request = if special { "LIST \"\" \"*\" RETURN (SPECIAL-USE)" } else { "LIST \"\" \"*\"" }
     if !write_wire(handle, "B001 ${request}\r\n") { return .None }
     let boxes = Vec.new<Mailbox>()
@@ -82,12 +82,16 @@ fn list_mailboxes(handle: i64, special: bool) -> Option<Vec<Mailbox>> needs { Tr
             if !end.is_empty() { return .None }
         }
         if name.is_empty() || !no_controls(name) { return .None }
-        if lower(flags).contains("\\noselect") || lower(flags).contains("\\nonexistent") { continue }
+        if lower(flags).contains("\\nonexistent") || (!include_parents && lower(flags).contains("\\noselect")) { continue }
         for existing in boxes { if existing.name == name { return .None } }
         boxes.push(Mailbox { name: name.clone(), role: mailbox_role(flags, name),
             delimiter: if delimiter.value == "NIL" { "" } else { delimiter.value } })
     }
     .None
+}
+
+fn list_mailboxes(handle: i64, special: bool) -> Option<Vec<Mailbox>> needs { Transport } {
+    list_mailboxes_mode(handle, special, false)
 }
 
 fn mailbox_list(handle: i64, capabilities: Vec<str>) -> Option<Vec<Mailbox>> needs { Transport } {
@@ -113,7 +117,7 @@ fn mailboxes_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
     for box in mailboxes {
         let folder = mailbox_folder(box, mailboxes)
         let kind = if folder.starts_with("IMAP folder ") { "folder" } else { "role" }
-        listed.push(ListedMailbox { id: box.name.clone(), name: box.name.clone(), role: box.role.clone(),
+        listed.push(ListedMailbox { id: box.name.clone(), name: decoded_mailbox(box.name) ?? box.name.clone(), role: box.role.clone(),
             delimiter: box.delimiter.clone(), folder: folder, kind: kind })
     }
     output("${std.json.encode(Mailboxes { mailboxes: listed })}\n")

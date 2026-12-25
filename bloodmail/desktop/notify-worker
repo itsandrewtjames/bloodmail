@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+import html
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def valid(value, limit):
+    return bool(value) and len(value.encode()) <= limit and all(ord(c) >= 32 and ord(c) != 127 for c in value)
+
+
+def publish(directory, account, message):
+    target = directory / "notification-open.json"
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".notification-", delete=False) as output:
+            name = output.name
+            os.chmod(name, 0o600)
+            output.write(json.dumps({"account": account, "id": message}).encode())
+            output.flush()
+            os.fsync(output.fileno())
+        os.link(name, target)
+        return True
+    except OSError:
+        return False
+    finally:
+        if name:
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
+
+
+def main():
+    try:
+        os.close(9)
+    except OSError:
+        pass
+    if len(sys.argv) != 5:
+        return 2
+    account, message, title, body = sys.argv[1:]
+    root = Path(os.environ.get("BLOODMAIL_ROOT", ""))
+    directory = Path(os.environ.get("BLOODMAIL_DIR", ""))
+    if not root.is_absolute() or not directory.is_absolute() or not valid(account, 256) or not valid(message, 1024):
+        return 2
+    environment = {key: os.environ[key] for key in (
+        "PATH", "HOME", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    ) if key in os.environ}
+    title = " ".join(title.split())[:160] or "New message"
+    body = html.escape("".join(c for c in body[:600] if c == "\n" or (ord(c) >= 32 and ord(c) != 127)))
+    try:
+        result = subprocess.run(
+            ["notify-send", "--app-name=BloodMail", "--icon=bloodmail", "--action=default=Open message",
+             "--wait", "--", title, body],
+            env=environment, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3600, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 1
+    if result.returncode or result.stdout.strip() != b"default":
+        return 0
+    if not publish(directory, account, message):
+        return 1
+    try:
+        subprocess.Popen([str(root / "run-linux")], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

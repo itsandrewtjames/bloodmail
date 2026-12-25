@@ -194,6 +194,15 @@ class Accounts(unittest.TestCase):
         return {"host":"imap.example.test", "port":"993", "user":"ada", "smtpHost":"localhost",
                 "smtpPort":str(server.server_address[1]), "fromAddress":"ada@example.test", "url":"", "identity":""}
 
+    def test_imap_receive_only(self):
+        cfg = {"host":"imap.example.test", "port":"993", "user":"ada", "smtpHost":"",
+               "smtpPort":"465", "fromAddress":"ada@example.test", "url":"", "identity":""}
+        result = self.call(["setup", "imap"], cfg)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        child = "import os; assert 'BLOODMAIL_IMAP_PASSWORD' in os.environ and not any(k.startswith('BLOODMAIL_SMTP_') for k in os.environ)"
+        self.assertEqual(self.call(["run", "imap", sys.executable, "-c", child]).returncode, 0)
+        self.assertNotEqual(self.call(["run", "imap", "/bin/true", "send"]).returncode, 0)
+
     def test_imap_setup_run_disconnect_and_identity_pin(self):
         smtp = self.smtp()
         cfg = self.imap_config(smtp)

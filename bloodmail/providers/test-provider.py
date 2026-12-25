@@ -1005,6 +1005,8 @@ if sys.argv[1]=="sync-box":
     assert sys.argv[2:]==["Projects"]
 if sys.argv[1]=="move":
     assert sys.argv[2:]==["42.7:Inbox", "Projects"]
+if sys.argv[1]=="create-folder":
+    assert sys.argv[2:]==["Projects", "子"]
 print('{"messages":[]}')
 """)
             imap.chmod(0o755)
@@ -1022,7 +1024,8 @@ print('{"messages":[]}')
             result = self.run_cli(["outlook", "search", "synthetic query"], env)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {"messages":[]})
-            for op in [["mailboxes"], ["sync-box", "Projects"], ["move", "42.7:Inbox", "Projects"]]:
+            for op in [["mailboxes"], ["sync-box", "Projects"], ["move", "42.7:Inbox", "Projects"],
+                       ["create-folder", "Projects", "子"]]:
                 result = self.run_cli(["outlook", *op], env)
                 self.assertEqual(result.returncode, 0, (op, result.stderr))
             result = self.run_cli(["outlook", "logout"], env)

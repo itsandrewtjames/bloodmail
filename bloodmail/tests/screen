@@ -57,7 +57,7 @@ case ${DATA:-demo} in
 #!/bin/bash
 set -eu
 [[ $* == 'setup jmap' ]]
-jq -e '.url=="https://example.test/session" and .identity=="reader@example.test" and (.password|not) and (.token|not)' > "$HOME/verified"
+jq -e '.url=="https://example.test/session" and .identity=="reader@example.test" and .port=="" and .smtpPort=="" and (has("disabled")|not) and (.password|not) and (.token|not)' > "$HOME/verified"
 MOCK
         chmod +x "$BLOODMAIL_ROOT/account-helper" ;;
     mock|cloud)
@@ -79,6 +79,7 @@ case "$*" in
   'graph sync-box plan=7') echo '{"messages":[{"id":"aa","sender":"Maya","subject":"Checkpoint","body":"Read comments","folder":"Graph folder plan=7","date":"2026-12-24"}]}' ;;
   'hey mailboxes') echo '{"mailboxes":[{"id":"label:12","kind":"label","name":"Travel","folder":"HEY label 12"}]}' ;;
   'hey sync-box feedbox') echo '{"messages":[{"id":"78:90","sender":"Maya","subject":"Preview","body":"Hello","folder":"Feed","date":"2026-12-24"}]}' ;;
+  'imap create-folder  Work plans') [[ $# == 4 && -z $3 ]] || exit 2; touch "$HOME/created-folder"; echo '{"ok":true,"id":"Work plans"}' ;;
   'imap mailboxes') echo '{"mailboxes":[{"id":"INBOX","kind":"inbox","name":"Inbox","folder":"Inbox"},{"id":"Projects/Plans","kind":"custom","name":"Plans","folder":"IMAP folder Projects/Plans"}]}' ;;
   'imap move a1 Projects/Plans') touch "$HOME/moved"; echo '{"ok":true,"id":"33.44:Projects/Plans"}' ;;
   'imap sync') jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
@@ -116,10 +117,12 @@ kill -0 "$pid"
 export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
+        suggest-servers) wtype -s 150 -d 45 "alex@icloud.com" -s 180 -M alt -k s -m alt -s 400 ;;
+        disable-notices) wtype -s 180 -k space -s 400; jq -e ".newMail==false" "$BLOODMAIL_DIR/notification-settings.json" ;;
         verify-account)
             [[ $DATA == setup ]]
             wtype -s 180 -M ctrl -k Return -m ctrl -s 1900
-            test -s "$tmp/verified" ;;
+            grep -Fxq true "$tmp/verified" ;;
         range-archive)
             wtype -s 200 -M shift -k Down -s 150 -k Down -s 150 -k Up -m shift -s 180 -k e -s 300 ;;
         shift-click:*) wtype -M shift -s 150 -s 1000 -m shift & modifier=$!
@@ -138,6 +141,11 @@ for k in "${@:2}"; do
             wtype -s 180 -k l -s 200 -k Return -s 300
             test ! -e "$tmp/opened-url" ;;
         accounts) wtype -s 200 -M ctrl -k comma -m ctrl -s 250 ;;
+        new-folder)
+            wtype -s 200 -M ctrl -M shift -k n -m shift -m ctrl -s 400 -d 65 "Work plans" -s 220
+            test ! -e "$HOME/created-folder"
+            wtype -s 180 -M ctrl -k Return -m ctrl -s 2000
+            test -e "$HOME/created-folder" || { grim "$1"; exit 1; } ;;
         move-dialog)
             wtype -s 200 -k m -s 300 -k m -s 2200 -M alt -k 1 -m alt -s 350
             test ! -e "$HOME/moved" ;;

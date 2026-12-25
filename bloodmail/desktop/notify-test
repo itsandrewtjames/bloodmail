@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+
+WORKER = Path(__file__).with_name("notify-worker").resolve()
+
+
+class NotificationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.data = self.root / "data"
+        self.data.mkdir()
+        self.launch = self.root / "run-linux"
+        self.launch.write_text("#!/bin/sh\nprintf opened > \"$HOME/opened\"\n")
+        self.launch.chmod(0o700)
+        fake = self.bin / "notify-send"
+        fake.write_text(
+            "#!/usr/bin/python3\n"
+            "import json,os,sys\n"
+            "from pathlib import Path\n"
+            "p=Path(os.environ['HOME'])\n"
+            "(p/'trace').write_text(json.dumps({'args':sys.argv[1:],'env':dict(os.environ)}))\n"
+            "print((p/'action').read_text())\n"
+        )
+        fake.chmod(0o700)
+        self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.root),
+                    "BLOODMAIL_ROOT": str(self.root), "BLOODMAIL_DIR": str(self.data),
+                    "PRIVATE_TOKEN": "must-not-reach-notify"}
+        (self.root / "action").write_text("default")
+
+    def run_worker(self, account="gmail:reader@example.test", message="message-1"):
+        return subprocess.run([str(WORKER), account, message, "--Hello", "<img src=x> & text"],
+                              env=self.env, capture_output=True, timeout=5)
+
+    def test_click_publishes_private_validated_target_and_reopens(self):
+        self.assertEqual(self.run_worker().returncode, 0)
+        target = self.data / "notification-open.json"
+        self.assertEqual(json.loads(target.read_text()),
+                         {"account": "gmail:reader@example.test", "id": "message-1"})
+        self.assertEqual(target.stat().st_mode & 0o077, 0)
+        trace = json.loads((self.root / "trace").read_text())
+        self.assertNotIn("PRIVATE_TOKEN", trace["env"])
+        self.assertIn("--action=default=Open message", trace["args"])
+        self.assertEqual(trace["args"][-3:], ["--", "--Hello", "&lt;img src=x&gt; &amp; text"])
+        for _ in range(100):
+            if (self.root / "opened").exists():
+                break
+            time.sleep(0.02)
+        self.assertTrue((self.root / "opened").exists())
+
+    def test_dismissal_does_not_route(self):
+        (self.root / "action").write_text("")
+        self.assertEqual(self.run_worker().returncode, 0)
+        self.assertFalse((self.data / "notification-open.json").exists())
+        self.assertFalse((self.root / "opened").exists())
+
+    def test_invalid_and_pending_targets_are_never_replaced(self):
+        self.assertEqual(self.run_worker(message="bad\nroute").returncode, 2)
+        self.assertFalse((self.root / "trace").exists())
+        target = self.data / "notification-open.json"
+        target.write_text("existing")
+        self.assertEqual(self.run_worker().returncode, 1)
+        self.assertEqual(target.read_text(), "existing")
+        self.assertFalse((self.root / "opened").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -81,6 +81,8 @@ class TLSFixture:
         self.capabilities = capabilities
         self.validity = validity
         self.copyuid = ""
+        self.folders = [("\\HasNoChildren", "/", "Inbox"), ("\\Archive", "/", "Archive"), ("\\Trash", "/", "Trash")]
+        self.hide_created = False
         self.commands = []
         self.errors = []
         self.cert = str(Path(directory) / "cert.pem")
@@ -152,9 +154,16 @@ class TLSFixture:
             elif command == "B001 CAPABILITY":
                 connection.sendall(f"* CAPABILITY {self.capabilities}\r\nB001 OK capability\r\n".encode())
             elif command in ('B001 LIST "" "*" RETURN (SPECIAL-USE)', 'B001 LIST "" "*"'):
-                connection.sendall(b'* LIST (\\HasNoChildren) "/" "Inbox"\r\n'
-                                   b'* LIST (\\Archive) "/" "Archive"\r\n'
-                                   b'* LIST (\\Trash) "/" "Trash"\r\nB001 OK list\r\n')
+                rows = ""
+                for flags, delimiter, name in self.folders:
+                    delim = json.dumps(delimiter) if delimiter else "NIL"
+                    rows += f"* LIST ({flags}) {delim} {json.dumps(name)}\r\n"
+                connection.sendall((rows + "B001 OK list\r\n").encode())
+            elif command.startswith("B001 CREATE "):
+                name = json.loads(command[len("B001 CREATE "):])
+                if not self.hide_created:
+                    self.folders.append(("\\HasNoChildren", self.folders[0][1], name))
+                connection.sendall(b"B001 OK created\r\n")
             elif command == "B001 UID FETCH 7 (UID FLAGS)":
                 connection.sendall(b"* 1 FETCH (UID 7 FLAGS ())\r\nB001 OK fetch\r\n")
             elif command.startswith(("B001 UID STORE 7 ", "B001 UID MOVE 7 ",
@@ -346,6 +355,58 @@ class NetworkTests(unittest.TestCase):
             server.finish()
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(any("UID MOVE" in command or "UID COPY" in command for command in server.commands))
+
+    def test_create_folder_uses_listed_parent_and_verifies_result(self):
+        cases = [
+            ("", "R&D", "R&-D"),
+            ("Parent", "日本語", "Parent.&ZeVnLIqe-"),
+            ("Parent", "😀", "Parent.&2D3eAA-"),
+        ]
+        for parent, leaf, expected in cases:
+            with self.subTest(parent=parent, leaf=leaf), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap")
+                server.folders = [("\\HasNoChildren", ".", "Inbox"), ("\\Noselect", ".", "Parent")]
+                result = subprocess.run([BINARY, "create-folder", parent, leaf], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"ok":True, "id":expected})
+                self.assertIn(f'B001 CREATE "{expected}"', server.commands)
+                self.assertEqual(sum(" LIST " in c for c in server.commands), 2)
+        for parent, leaf in [("Parent", "Child"), ("Parent", "a.b"), ("Unknown", "Child"), ("Flat", "Child")]:
+            with self.subTest(parent=parent, leaf=leaf), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap")
+                server.folders = [("", ".", "Inbox"), ("\\Noselect", ".", "Parent"),
+                                  ("", ".", "Parent.Child"), ("", "", "Flat")]
+                result = subprocess.run([BINARY, "create-folder", parent, leaf], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(" CREATE " in c for c in server.commands))
+        result = subprocess.run([BINARY, "create-folder", "", "a\r\nB001 DELETE Inbox"],
+                                env={}, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "imap")
+            server.hide_created = True
+            result = subprocess.run([BINARY, "create-folder", "", "New"], env=self.imap_env(server),
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Refresh before retrying", result.stderr)
+            self.assertEqual(sum(" CREATE " in c for c in server.commands), 1)
+
+    def test_mailboxes_display_unicode_without_changing_raw_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "imap")
+            server.folders = [("", "/", "Inbox"), ("", "/", "&ZeVnLIqe-")]
+            result = subprocess.run([BINARY, "mailboxes"], env=self.imap_env(server),
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            box = json.loads(result.stdout)["mailboxes"][1]
+            self.assertEqual((box["id"], box["name"], box["folder"]),
+                             ("&ZeVnLIqe-", "日本語", "IMAP folder &ZeVnLIqe-"))
 
     def test_stale_id_and_unsafe_move_do_not_mutate(self):
         for validity, capabilities in ((43, "IMAP4rev1 MOVE"), (42, "IMAP4rev1 SPECIAL-USE")):

@@ -1,53 +1,242 @@
 namespace bloodmail
 
-fn new_message_count(old: Mailbox, fresh: Mailbox) -> u64 {
-    let accounts = Set.new<str>()
-    let existing = Set.new<str>()
-    for m in old.messages {
-        if !m.id.starts_with("local-") { accounts.insert(m.account.clone()) }
-        existing.insert("${m.account.len()}:${m.account}${m.id}")
-    }
-    let count = 0u64
-    let seen = Set.new<str>()
-    for m in fresh.messages {
-        if m.folder != "Inbox" || !m.unread || !accounts.contains(m.account) { continue }
-        let key = "${m.account.len()}:${m.account}${m.id}"
-        if !existing.contains(key) && seen.insert(key) { count += 1 }
-    }
-    count
+@derive(std.Json)
+struct NotificationPreferences { newMail: bool = true, preview: bool = false }
+
+@derive(std.Json)
+struct NotificationTarget { account: str, id: str }
+
+fn notification_path(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    .Some(std.path.join(dir,name))
 }
 
-fn notify_new(old: Mailbox, fresh: Mailbox) needs { std.sys.Process, std.sys.Env } {
-    let setting = std.sys.Env.var("BLOODMAIL_NOTIFICATIONS") ?? ""
-    if setting == "0" || setting == "false" || setting == "off" { return }
-    let count = new_message_count(old, fresh)
-    if count == 0 { return }
-    let cmd = std.sys.command("notify-send")
-    let environment = Vec.new<str>()
-    for key in ["PATH", "HOME", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
-        if std.sys.Env.var(key) is .Some(value) { environment.push(std.text.join([key.clone(), "=", value], "")) }
+fn notification_preferences() -> NotificationPreferences needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path)=notification_path("notification-settings.json") else {return NotificationPreferences {}}
+    try {
+        if !std.sys.Fs.exists(path)? {return NotificationPreferences {}}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,4096)?
+        std.json.decode<NotificationPreferences>(bytes.to_str()?)?
+    } catch { _ => NotificationPreferences {newMail:false} }
+}
+
+fn notification_load(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    let prefs=notification_preferences()
+    s.notifications_enabled=prefs.newMail
+    s.notification_preview=prefs.preview
+}
+
+fn notification_save(mut s: State, prefs: NotificationPreferences) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path)=notification_path("notification-settings.json") else {s.notice="Notification settings are unavailable.";return}
+    let saved=try {std.sys.Fs.write_atomic(path,std.bytes.of_str(std.json.encode(prefs)))?;true} catch { _ => false }
+    if !saved {s.notice="Notification settings could not be saved.";return}
+    s.notifications_enabled=prefs.newMail
+    s.notification_preview=prefs.preview
+    s.notice=""
+}
+
+fn notification_toggle(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    notification_save(mut s,NotificationPreferences {newMail: !s.notifications_enabled,preview:s.notification_preview})
+}
+
+fn notification_toggle_preview(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    notification_save(mut s,NotificationPreferences {newMail:s.notifications_enabled,preview: !s.notification_preview})
+}
+
+fn notification_valid_id(value: str, limit: u64) -> bool {
+    if value.is_empty() || value.len()>limit {return false}
+    for i in 0..value.len() {if value.byte(i)<32 || value.byte(i)==127 {return false}}
+    true
+}
+
+fn notification_valid_target(target: NotificationTarget) -> bool {
+    notification_valid_id(target.account,256) && notification_valid_id(target.id,1024)
+}
+
+fn notification_arrivals(old: Mailbox, fresh: Mailbox) -> Vec<Letter> {
+    let accounts=Set.new<str>()
+    let existing=Set.new<str>()
+    for m in old.messages {
+        if !m.id.starts_with("local-") {accounts.insert(m.account.clone())}
+        existing.insert("${m.account.len()}:${m.account}${m.id}")
     }
-    cmd.env = .Some(environment)
-    let summary = if count == 1 { "1 new message" } else { "${count} new messages" }
-    for arg in ["--app-name=BloodMail", "BloodMail", summary] { std.sys.arg(mut cmd, arg.clone()) }
-    std.sys.timeout(mut cmd, 3000000000)
-    let _ = try { std.sys.Process.run(cmd)?; true } catch { _ => false }
+    let rows=Vec.new<Letter>()
+    let seen=Set.new<str>()
+    for m in fresh.messages {
+        if m.folder!="Inbox" || !m.unread || !accounts.contains(m.account) {continue}
+        if !notification_valid_target(NotificationTarget {account:m.account.clone(),id:m.id.clone()}) {continue}
+        let key="${m.account.len()}:${m.account}${m.id}"
+        if !existing.contains(key) && seen.insert(key) {rows.push(m.clone())}
+    }
+    rows
+}
+
+fn new_message_count(old: Mailbox, fresh: Mailbox) -> u64 {
+    notification_arrivals(old,fresh).len()
+}
+
+fn notification_excerpt(value: str, limit: u64) -> str {
+    let bytes=std.bytes.of_str(value)
+    let end=if bytes.len()<limit {bytes.len()} else {limit}
+    while end>0 {
+        let part=try {std.bytes.to_str(bytes[0..end])?} catch { _ => "" }
+        if !part.is_empty() {
+            let clean=std.bytes.Bytes.new()
+            for i in 0..part.len() {
+                let c=part.byte(i)
+                if (c>=32 && c!=127) || c==10 {clean.push_byte(c)}
+            }
+            return try {clean.to_str()?} catch { _ => "" }
+        }
+        end-=1
+    }
+    ""
+}
+
+fn notification_title(m: Letter) -> str {
+    let sender=m.sender.trim()
+    if sender.is_empty() {"New message"} else {notification_excerpt(sender,120)}
+}
+
+struct NotificationText { title: str, body: str }
+
+fn notification_text(rows: Vec<Letter>, preview: bool) -> NotificationText {
+    if rows.is_empty() {return NotificationText {title:"BloodMail",body:""}}
+    if !preview {
+        return NotificationText {title:"BloodMail",body:if rows.len()==1 {"1 new message"} else {"${rows.len()} new messages"}}
+    }
+    let title=notification_title(rows[0])
+    let body=notification_excerpt(rows[0].subject.trim(),180)
+    if rows.len()>1 {
+        title="${rows.len()} new messages"
+        body=""
+        for i in 0..rows.len() {
+            if i>=3 {break}
+            if !body.is_empty() {body.push(", ")}
+            body.push(notification_title(rows[i]))
+        }
+    } else {
+        let snippet=notification_excerpt(rows[0].body.trim(),140)
+        if !snippet.is_empty() {
+            body.push("\n")
+            body.push(snippet)
+        }
+    }
+    NotificationText {title,body}
+}
+
+fn notification_launch(rows: Vec<Letter>, preview: bool) needs { std.sys.Process, std.sys.Env } {
+    if rows.is_empty() {return}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return}
+    let .Some(_)=notification_path("notification-open.json") else {return}
+    if !root.starts_with("/") {return}
+    let content=notification_text(rows,preview)
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","${root}/desktop/notify-worker",rows[0].account.clone(),rows[0].id.clone(),content.title,content.body] {
+        std.sys.arg(mut cmd,arg.clone())
+    }
+    std.sys.timeout(mut cmd,2000000000u64)
+    let _=try {std.sys.Process.run(cmd)?;true} catch { _ => false }
+}
+
+fn notify_new(old: Mailbox, fresh: Mailbox) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let setting=std.sys.Env.var("BLOODMAIL_NOTIFICATIONS") ?? ""
+    if setting=="0" || setting=="false" || setting=="off" {return}
+    let prefs=notification_preferences()
+    if !prefs.newMail {return}
+    notification_launch(notification_arrivals(old,fresh),prefs.preview)
+}
+
+fn notification_resolve(mail: Mailbox, target: NotificationTarget) -> Option<u64> {
+    if !notification_valid_target(target) {return .None}
+    let found=Option<u64>.None
+    for i in 0..mail.messages.len() {
+        let m=mail.messages[i]
+        if m.account==target.account && m.id==target.id && m.folder=="Inbox" {
+            if found is .Some(_) {return .None}
+            found=.Some(i)
+        }
+    }
+    found
+}
+
+fn poll_notifications(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if s.detached || !s.panel.is_empty() || s.pending.is_some() || !s.job.is_empty() {return}
+    let .Some(path)=notification_path("notification-open.json") else {return}
+    let exists=try {std.sys.Fs.exists(path)?} catch { _ => false }
+    if !exists {return}
+    let target=try {
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,8192)?
+        std.json.decode<NotificationTarget>(bytes.to_str()?)?
+    } catch { _ => {
+        let _=try {std.sys.Fs.remove(path)?;true} catch { _ => false }
+        return
+    } }
+    let removed=try {std.sys.Fs.remove(path)?;true} catch { _ => false }
+    if !removed || !s.accounts.contains(target.account) {return}
+    let .Some(index)=notification_resolve(s.mail,target) else {return}
+    s.account=target.account.clone()
+    s.folder="Inbox"
+    s.query.set("")
+    s.searching=false
+    s.online=false
+    s.kept_read=Set.new<str>()
+    s.selected=0
+    refresh(mut s)
+    let pos=s.rows.len()
+    for i in 0..s.rows.len() {
+        let row=s.rows[i]
+        if row==index || related(s.mail.messages[row],s.mail.messages[index]) {
+            pos=i
+            s.rows[i]=index
+            break
+        }
+    }
+    if pos<s.rows.len() {open_row(mut s,pos)}
+}
+
+fn notification_settings_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active: ui.StyleId, field: ui.StyleId, hint: ui.StyleId) {
+    v.text_box("description","Show a desktop notification when unread mail arrives in the Inbox.",.Fill,.Hug,hint)
+    v.button_box("toggle",if s.notifications_enabled {"New mail notifications on"} else {"New mail notifications off"},.Fill,.Hug,if s.notifications_enabled {active} else {button},.Act("Toggle notifications"))
+    v.button_box("preview",if s.notification_preview {"Message previews on"} else {"Message previews off"},.Fill,.Hug,if s.notification_preview {active} else {button},.Act("Toggle notification preview"))
+    v.text_box("privacy","Previews include the sender, subject and message excerpt.",.Fill,.Hug,field)
+    v.text_box("detail","Select a notification to open its message. Environment settings can disable delivery.",.Fill,.Hug,field)
+    if !s.notice.is_empty() {v.text_box("notice",s.notice,.Fill,.Hug,hint)}
+}
+
+test "Notifications route only an unambiguous inbox message in the correct account" {
+    let a=Letter {id:"1",account:"work",sender:"A",subject:"Hi",body:""}
+    let other=Letter {account:"home",..a.clone()}
+    let target=NotificationTarget {account:"work",id:"1"}
+    let mail=Mailbox {messages:[other.clone(),a.clone()]}
+    assert notification_resolve(mail,target)==.Some(1)
+    assert notification_resolve(Mailbox {messages:[a.clone(),a.clone()]},target).is_none()
+    assert notification_resolve(Mailbox {messages:[Letter {folder:"Trash",..a.clone()}]},target).is_none()
+    assert !notification_valid_target(NotificationTarget {account:"work",id:"bad\nvalue"})
 }
 
 test "Notifications count new unread inbox messages within previously synced accounts" {
-    let original = Letter { id:"1", account:"Work", sender:"A", subject:"Hi", body:"" }
-    let other = Letter { id:"2", account:"Personal", ..original.clone() }
-    let old = Mailbox { messages:[original.clone(), other] }
-    let incoming = Letter { id:"2", ..original.clone() }
-    let fresh = Mailbox { messages:[
-        original.clone(), incoming.clone(), incoming,
-        Letter { id:"3", folder:"Archive", ..original.clone() },
-        Letter { id:"4", unread:false, ..original.clone() },
-        Letter { id:"5", account:"New account", ..original.clone() },
-        Letter { id:"1", account:"Personal", ..original.clone() }
-    ] }
-    assert new_message_count(old, fresh) == 2
-    assert new_message_count(Mailbox {}, fresh) == 0
-    let draft = Letter { id:"local-1", folder:"Drafts", ..original.clone() }
-    assert new_message_count(Mailbox { messages:[draft] }, fresh) == 0
+    let original=Letter {id:"1",account:"Work",sender:"A",subject:"Hi",body:""}
+    let other=Letter {id:"2",account:"Personal",..original.clone()}
+    let old=Mailbox {messages:[original.clone(),other]}
+    let incoming=Letter {id:"2",..original.clone()}
+    let fresh=Mailbox {messages:[
+        original.clone(),incoming.clone(),incoming,
+        Letter {id:"3",folder:"Archive",..original.clone()},
+        Letter {id:"4",unread:false,..original.clone()},
+        Letter {id:"5",account:"New account",..original.clone()},
+        Letter {id:"1",account:"Personal",..original.clone()}]}
+    assert new_message_count(old,fresh)==2
+    assert new_message_count(Mailbox {},fresh)==0
+    let draft=Letter {id:"local-1",folder:"Drafts",..original.clone()}
+    assert new_message_count(Mailbox {messages:[draft]},fresh)==0
+}
+
+
+test "Notification previews are opt in" {
+    let message=Letter {id:"1",account:"work",sender:"Private Sender",subject:"Private Subject",body:"Private Body"}
+    let private=notification_text([message.clone()],false)
+    assert private.title=="BloodMail" && private.body=="1 new message"
+    let preview=notification_text([message],true)
+    assert preview.title=="Private Sender" && preview.body=="Private Subject\nPrivate Body"
 }
