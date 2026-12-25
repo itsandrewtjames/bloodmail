@@ -132,7 +132,12 @@ cat > "$tmp/contacts/google" <<'MOCK'
 #!/bin/bash
 [[ $* == 'forget reader@example.test' ]]
 MOCK
-chmod +x "$tmp/contacts/google"
+cat > "$tmp/contacts/discover" <<'MOCK'
+#!/bin/bash
+echo "$*" >> "$XDG_DATA_HOME/disconnections"
+[[ $* == 'forget gmail:reader@example.test' ]]
+MOCK
+chmod +x "$tmp/contacts/google" "$tmp/contacts/discover"
 cat > "$tmp/run-linux" <<'MOCK'
 #!/bin/bash
 set -eu
@@ -146,6 +151,9 @@ MOCK
 jq -e '.disconnected and (.revoked|not) and (.contactsCleared!=false)' "$dir/job-15.ready"
 echo '{"account":"reader@example.test","client":"test"}' >"$dir/outlook.profile"
 "$tmp/worker" 16 logout outlook
+jq -e '.disconnected and .contactsCleared==false' "$dir/job-16.ready"
+grep -Fx 'forget gmail:reader@example.test' "$XDG_DATA_HOME/disconnections"
+grep -Fx 'forget outlook' "$XDG_DATA_HOME/disconnections"
 jq -e '.disabled and .account=="reader@example.test"' "$dir/outlook.profile"
 
 cat > "$tmp/run-linux" <<'MOCK'

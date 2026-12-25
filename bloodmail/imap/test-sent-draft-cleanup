@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+DraftServer = runpy.run_path(str(HERE / "test-drafts"))["DraftServer"]
+
+
+class CleanupTests(unittest.TestCase):
+    def test_only_current_draft_in_drafts_is_removed(self):
+        cases = [("success", "42.7:Drafts", "IMAP4rev1 SPECIAL-USE UIDPLUS", True),
+                 ("stale", "42.7:Drafts", "IMAP4rev1 SPECIAL-USE UIDPLUS", False),
+                 ("not_draft", "42.7:Drafts", "IMAP4rev1 SPECIAL-USE UIDPLUS", False),
+                 ("success", "42.7:Inbox", "IMAP4rev1 SPECIAL-USE UIDPLUS", False),
+                 ("success", "42.7:Drafts", "IMAP4rev1 SPECIAL-USE", False)]
+        for mode, identity, capabilities, removed in cases:
+            with self.subTest(mode=mode, identity=identity, capabilities=capabilities), tempfile.TemporaryDirectory() as directory:
+                server = DraftServer(directory, mode, capabilities)
+                env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_IMAP_HOST="localhost",
+                           BLOODMAIL_IMAP_PORT=str(server.port), BLOODMAIL_IMAP_USER="ada",
+                           BLOODMAIL_IMAP_PASSWORD="synthetic")
+                result = subprocess.run([HERE / "bloodmail-imap", "cleanup-draft", identity], env=env,
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertEqual(result.returncode == 0, removed, result.stderr)
+                if removed:
+                    self.assertEqual(json.loads(result.stdout), {"removed":True})
+                self.assertEqual("B001 UID STORE 7 +FLAGS.SILENT (\\Deleted)" in server.commands, removed)
+                self.assertEqual("B001 UID EXPUNGE 7" in server.commands, removed)
+                self.assertNotIn("B001 EXPUNGE", server.commands)
+
+
+if __name__ == "__main__":
+    unittest.main()

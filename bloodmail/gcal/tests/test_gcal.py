@@ -141,6 +141,15 @@ def fake_curl():
                 result = json.loads(master.read_text())
             else:
                 status = 404
+        elif method == "PATCH" and path.path.endswith("/events/series_1"):
+            master_path = event_path.with_name("master")
+            master = json.loads(master_path.read_text())
+            if f'If-Match: {master["etag"]}' not in headers:
+                status = 412
+            else:
+                master.update(json.loads(body), etag='"master2"')
+                master_path.write_text(json.dumps(master))
+                result = master
         elif method == "GET" and path.path.endswith("/events/event_1"):
             result = event
         elif method == "POST" and path.path.endswith("/events"):
@@ -376,6 +385,59 @@ class CalendarTests(unittest.TestCase):
         self.assertTrue(self.job(valid, 6)["ok"])
         saved = json.loads((self.root / "event").read_text())
         self.assertEqual(saved["start"]["dateTime"], "2026-03-09T01:30:00-04:00")
+
+    def test_drag_requires_explicit_guest_notification_choice(self):
+        self.login()
+        request = {"operation": "drag", "account": "reader@example.test", "eventId": "event_1",
+                   "etag": '"rev1"', "uid": "uid@example.test", "organizer": "reader@example.test",
+                   "updateGuests": False, "details": {"title": "Review", "date": "2026-12-26",
+                       "time": "09:30", "endTime": "10:30", "endDate": "", "location": "Room", "description": ""}}
+        self.assertFalse(self.job(request, 1)["ok"])
+        self.assertFalse(any(entry["method"] == "PATCH" for entry in self.log()))
+        self.assertTrue(self.job(dict(request, notify=True), 2)["ok"])
+        writes = [entry for entry in self.log() if entry["method"] == "PATCH"]
+        self.assertEqual(len(writes), 1)
+        self.assertIn("sendUpdates=all", writes[0]["url"])
+        self.assertEqual(set(json.loads(writes[0]["body"])), {"start", "end"})
+
+    def test_edit_series_checks_identity_and_limits_repeat_changes(self):
+        self.login()
+        occurrence = dict(self.event, recurringEventId="series_1")
+        master = dict(self.event, id="series_1", etag='"master1"', recurrence=["RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=5"])
+        (self.root / "event").write_text(json.dumps(occurrence))
+        (self.root / "master").write_text(json.dumps(master))
+        identity = {"account": "reader@example.test", "eventId": "event_1", "etag": '"rev1"',
+                    "uid": "uid@example.test", "organizer": "reader@example.test"}
+        result = self.job(dict(identity, operation="edit-series"), 1)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["rows"][0]["simpleRepeat"]["interval"], "2")
+        repeat = {"frequency": "daily", "interval": "3", "count": "7"}
+        self.assertFalse(self.job(dict(identity, operation="patch", updateGuests=False, notify=False, recurrence=repeat), 2)["ok"])
+        series = dict(identity, operation="patch", eventId="series_1", etag='"master1"', updateGuests=False,
+                      notify=False, recurrence=repeat)
+        self.assertTrue(self.job(series, 3)["ok"])
+        self.assertEqual(json.loads((self.root / "master").read_text())["recurrence"], ["RRULE:FREQ=DAILY;INTERVAL=3;COUNT=7"])
+        master.update(etag='"master2"', recurrence=["RRULE:FREQ=WEEKLY;BYDAY=MO,WE"])
+        (self.root / "master").write_text(json.dumps(master))
+        self.assertFalse(self.job(dict(series, etag='"master2"'), 4)["ok"])
+        master.update(iCalUID="different@example.test")
+        (self.root / "master").write_text(json.dumps(master))
+        self.assertFalse(self.job(dict(identity, operation="edit-series"), 5)["ok"])
+
+    def test_calendar_availability_and_visibility_are_validated_and_preserved(self):
+        self.login()
+        identity = {"account": "reader@example.test", "eventId": "event_1", "etag": '"rev1"',
+                    "uid": "uid@example.test", "organizer": "reader@example.test", "operation": "patch",
+                    "updateGuests": False, "notify": False}
+        self.assertFalse(self.job(dict(identity, transparency="invalid"), 1)["ok"])
+        self.assertFalse(self.job(dict(identity, operation="drag", visibility="private"), 2)["ok"])
+        self.assertFalse(any(entry["method"] == "PATCH" for entry in self.log()))
+        self.assertTrue(self.job(dict(identity, transparency="transparent", visibility="private"), 3)["ok"])
+        writes = [entry for entry in self.log() if entry["method"] == "PATCH"]
+        self.assertEqual(json.loads(writes[0]["body"]), {"transparency": "transparent", "visibility": "private"})
+        saved = json.loads((self.root / "event").read_text())
+        self.assertEqual(saved["summary"], "Review")
+        self.assertEqual(saved["visibility"], "private")
 
     def test_discovery_failure_and_revoked_write_role_do_not_write(self):
         self.enable_discovery()
@@ -825,6 +887,17 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(records[0]["key"], first["key"])
         self.assertNotEqual(records[0]["startMs"], first["startMs"])
         self.assertEqual(len((self.root / "notify").read_text().splitlines()), 2)
+
+    def test_reminder_read_opens_hidden_readonly_source_without_mutation(self):
+        self.enable_discovery()
+        request = {"operation": "read", "account": "reader@example.test", "calendarId": "read@example.test",
+                   "eventId": "event_1", "uid": "uid@example.test", "organizer": "reader@example.test"}
+        result = self.job(request, 1)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["rows"][0]["canEdit"])
+        self.assertIn("read%40example.test", result["rows"][0]["sourceId"])
+        self.assertFalse(self.job(dict(request, uid="different@example.test"), 2)["ok"])
+        self.assertFalse([e for e in self.log() if "/calendar/v3/" in e["url"] and e["method"] != "GET"])
 
     def test_reminder_setting_is_private_and_validated(self):
         self.login()

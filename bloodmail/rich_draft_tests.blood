@@ -1,0 +1,22 @@
+namespace bloodmail
+
+test "Native rich drafts restore paragraphs, signature and quoted history" {
+    let html="<div><h2>Title &amp; more</h2><div><strong>Bold</strong></div><br><pre>x &lt; y</pre><br><div>-- <br>Me<br>Team</div><br><blockquote>History<br>Next</blockquote></div>"
+    let plain="Title & more\nBold\n\nx < y\n\n-- \nMe\nTeam\n\nHistory\nNext"
+    let .Some(draft)=rich_draft(html,plain,false) else {assert false;return}
+    assert draft.body=="Title & more\nBold\n\nx < y"
+    assert draft.styles==["Heading","Bold","Normal","Code"]
+    assert draft.signature=="Me\nTeam" && draft.quote=="History\nNext"
+    assert rich_draft(html,"different alternative",false).is_none()
+    assert rich_draft(html,"Graph-derived text",true).is_some()
+}
+
+test "Rich drafts with foreign markup or hidden content remain uneditable" {
+    for html in ["<div><div><a href='https://example.test'>link</a></div></div>",
+                 "<div><div>one<script>bad</script></div></div>",
+                 "<div><div>one</div><br><div>-- <br><img src='cid:secret'></div></div>",
+                 "<div><div>unescaped & text</div></div>",
+                 "<div><div>text</div></div><script>x</script>"] {
+        assert rich_draft(html,"",true).is_none()
+    }
+}

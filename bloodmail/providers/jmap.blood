@@ -265,6 +265,29 @@ fn jmap_editable(email: Email, recipients_complete: bool) -> bool {
     !value.isTruncated && !value.isEncodingProblem
 }
 
+fn jmap_rich_candidate(email:Email, recipients_complete:bool) -> bool {
+    if !recipients_complete || draft_stamp(email.id,email.blobId).is_empty() ||
+        email.textBody.len()!=1 || email.htmlBody.len()!=1 || !(email.attachments ?? []).is_empty() ||
+        email.attachments.is_none() {return false}
+    let .Some(root)=email.bodyStructure else {return false}
+    let .Some(children)=root.subParts else {return false}
+    if root.r#type!="multipart/alternative" || !(root.name ?? "").is_empty() ||
+        !(root.disposition ?? "").is_empty() || !(root.cid ?? "").is_empty() || children.len()!=2 {return false}
+    let values=if email.bodyValues is .Some(v) {v} else {return false}
+    for i in 0..2 {
+        let child=children[i]
+        let expected=if i==0 {"text/plain"} else {"text/html"}
+        let selected=if i==0 {email.textBody[0]} else {email.htmlBody[0]}
+        let .Some(id)=child.partId else {return false}
+        if child.r#type!=expected || selected.r#type!=expected || (selected.partId ?? "")!=id ||
+            !(child.name ?? "").is_empty() || !(child.disposition ?? "").is_empty() ||
+            !(child.cid ?? "").is_empty() || child.subParts.is_some() {return false}
+        let .Some(value)=values.lookup(id) else {return false}
+        if value.isTruncated || value.isEncodingProblem || value.value.len()>8388608 {return false}
+    }
+    true
+}
+
 fn jmap_cid_in_html(cid: str, html: str) -> bool {
     if cid.is_empty() { return false }
     let needle = "cid:${cid}"
@@ -340,6 +363,7 @@ fn jmap_message(email: Email, boxes: Vec<Mailbox>, recipients_complete: bool, un
             (!flagged_draft || !in_drafts || email.mailboxIds.len() != 1 || !jmap_editable(email, recipients_complete)),
         draftNeedsFiles: flagged_draft && in_drafts && email.mailboxIds.len()==1 && jmap_editable(email, recipients_complete) &&
             !((email.attachments ?? []).is_empty()),
+        draftRichCandidate: flagged_draft && in_drafts && email.mailboxIds.len()==1 && jmap_rich_candidate(email,recipients_complete),
         subject: (email.subject ?? "").clone(), body: body, html: html, date: email.receivedAt.clone(),
         hasAttachments: jmap_has_attachments(email, html),
         unread: !(email.keywords.lookup("$$seen") ?? false),
@@ -723,11 +747,17 @@ fn jmap_compose(action: str, input: SendInput, files: Vec<Attachment>, stamp: Op
         let .Some(submitted) = jmap_response<CreatedItems>(raw_sent, "EmailSubmission/set") else { return draft_unconfirmed() }
         if created_id(submitted, "s").is_none() { return draft_unconfirmed() }
     }
+    let warning=""
     if stamp is .Some(previous) {
         if !jmap_remove_draft(session.apiUrl, token, account, previous, drafts) {
             std.sys.Stdio.eprintln("The previous draft remains in Drafts. Its removal was not confirmed.")
+            warning="older-copy"
         }
     }
-    if submitting { emit("{\"accepted\":true}") }
-    else { emit(std.text.join(["{\"id\":", std.json.encode(receipt), "}"], "")) }
+    if submitting {
+        if warning.is_empty() {emit("{\"accepted\":true}")}
+        else {emit("{\"accepted\":true,\"warning\":\"older-copy\"}")}
+    } else {
+        emit(std.text.join(["{\"id\":", std.json.encode(receipt), ",\"warning\":", std.json.encode(warning), "}"], ""))
+    }
 }

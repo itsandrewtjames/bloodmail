@@ -121,7 +121,11 @@ case "$2" in
                     echo '{"disconnected":true}' >"$path.tmp"
                 fi ;;
             *) exit 2 ;;
-        esac ;;
+        esac
+        if ! ./contacts/discover forget "$account" >/dev/null; then
+            jq '.contactsCleared=false' "$path.tmp" >"$path.notice"
+            mv "$path.notice" "$path.tmp"
+        fi ;;
     unsubscribe)
         IFS= read -r -u 8 destination || exit 2
         exec 8<&-
@@ -274,6 +278,18 @@ case "$2" in
                 then .date=(try ($date|tonumber / 1000|floor|strflocaltime("%Y-%m-%d %H:%M")) catch $date) else . end)
         ' >"$path.tmp"
         [[ -s $path.tmp ]] || exit 1 ;;
+    thread-drafts|thread-edit)
+        [[ $kind == gmail ]] || exit 2
+        target=$(jq -er 'select(type=="string" and test("^[a-zA-Z0-9_-]{1,256}$"))' "$path.request")
+        rm -f "$path.request"
+        if [[ $2 == thread-drafts ]]; then
+            "${provider[@]}" thread-drafts "$target" | jq -ce 'select(.drafts | type=="array" and length<=50)' >"$path.tmp"
+        else
+            "${provider[@]}" get "$target" | jq -ce --arg account "$account" --arg target "$target" '
+                select(.id==$target and .folder=="Drafts" and (.draftId|type=="string" and length>0)) |
+                del(.localFiles,.forwardOrigin,.draftOriginalFiles,.draftRevision,.localEdits,.sendToken,.sendDue) |
+                .account=$account | {messages:[.]}' >"$path.tmp"
+        fi ;;
     search-page)
         [[ $kind =~ ^(gmail|graph|jmap|imap|outlook|hey)$ && -s $path.request ]] || exit 2
         request=$(jq -ce 'select(type=="object" and ((keys - ["query","pageToken","pageSize"])|length)==0) |
@@ -406,8 +422,20 @@ case "$2" in
             if jq -e '.warning=="older-copy"' <<<"$receipt" >/dev/null 2>&1; then warning=older-copy; fi
         elif [[ $kind == imap || $kind == outlook ]]; then
             receipt=$(jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" send)
+            jq -e '(.ok==true or .accepted==true)' <<<"$receipt" >/dev/null || exit 1
             if jq -e '.ok==true and .warning=="sent-copy-failed"' <<<"$receipt" >/dev/null 2>&1; then
                 warning=sent-copy-failed
+            fi
+            if [[ -n $draft ]]; then
+                removed=false
+                if cleanup=$(timeout -k 2 20 "${provider[@]}" cleanup-draft "$draft") &&
+                   jq -e '.removed==true' <<<"$cleanup" >/dev/null 2>&1; then
+                    removed=true
+                fi
+                if [[ $removed != true ]]; then
+                    if [[ $warning == sent-copy-failed ]]; then warning=sent-copy-and-older-copy
+                    else warning=older-copy; fi
+                fi
             fi
         else
             jq -c 'del(.draftId)' "$path.request" | "${provider[@]}" send >/dev/null

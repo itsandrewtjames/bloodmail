@@ -86,7 +86,8 @@ struct GoogleCalendarJob {
     operation:str,account:str="",eventId:str="",etag:str="",uid:str="",organizer:str="",
     calendarId:str="",destination:str="",
     guests:Vec<str>=[],notify:Option<bool>=.None,answer:str="",from:str="",to:str="",
-    details:Option<GoogleCalendarDetails>=.None,updateGuests:bool=true,reminder:Option<GoogleCalendarReminderSetting>=.None,recurrence:Option<GoogleCalendarRepeat>=.None
+    details:Option<GoogleCalendarDetails>=.None,updateGuests:bool=true,reminder:Option<GoogleCalendarReminderSetting>=.None,recurrence:Option<GoogleCalendarRepeat>=.None,clearRecurrence:bool=false,
+    transparency:str="",visibility:str=""
 }
 
 @derive(std.Json)
@@ -269,7 +270,72 @@ fn google_calendar_editing(s: State, source: str) -> bool {
         s.month.rows[s.month.selected].sourceId==source
 }
 
+fn google_calendar_series_restore(mut s:State) {
+    if s.panel!="Month" {return}
+    let .Some(edit)=s.month.googleSeriesOriginal.clone() else {return}
+    if edit.index<s.month.rows.len() && s.month.rows[edit.index].sourceId==edit.masterSource {
+        s.month.rows[edit.index]=edit.occurrence.clone()
+    }
+    s.month.googleSeriesOriginal=.None
+}
+
+fn google_calendar_series_edit_option(mut s:State,option:str) -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    if option!="google-edit-series" {return false}
+    if s.panel!="Event" || s.month.selected>=s.month.rows.len() || s.month.googlePending is .Some(_) ||
+        s.month.googleSeriesOriginal is .Some(_) || s.month.deleting || s.month.googleDragReview {return true}
+    let event=s.month.rows[s.month.selected]
+    if !event.recurring || !event.canEdit {return true}
+    if google_calendar_form_changed(s,event) {s.month.error="Save or close occurrence edits before opening the series.";return true}
+    let .Some(job)=google_calendar_event_job(event,"edit-series") else {s.month.error="Cannot identify the series.";return true}
+    if google_calendar_start(mut s,job,"edit-series",s.month.selected,event.sourceId.clone()) {
+        s.month.error="Loading the entire series for review."
+    } else if s.month.error.is_empty() {s.month.error="Cannot load the series."}
+    true
+}
+
+fn google_calendar_composer_active(s:State) -> bool {
+    if s.month.googleDragReview || s.month.deleting {return false}
+    if google_calendar_new_account(s) is .Some(_) {return true}
+    s.panel=="Event" && s.month.selected<s.month.rows.len() && s.month.rows[s.month.selected].canEdit &&
+        google_calendar_id(s.month.rows[s.month.selected].sourceId) is .Some(_)
+}
+
+fn google_calendar_composer_option(mut s:State,option:str) -> bool {
+    if option!="google-advanced" && !option.starts_with("google-availability|") && !option.starts_with("google-visibility|") {return false}
+    if !google_calendar_composer_active(s) {return true}
+    if option=="google-advanced" {s.month.googleAdvanced=!s.month.googleAdvanced;return true}
+    if option.starts_with("google-availability|") {
+        let value=option[20..option.len()]
+        if value=="keep" || value=="opaque" || value=="transparent" {s.month.googleAvailability=value.clone()}
+    } else {
+        let value=option[18..option.len()]
+        if value=="keep" || value=="default" || value=="public" || value=="private" {s.month.googleVisibility=value.clone()}
+    }
+    true
+}
+
+fn google_calendar_composer_options_view(s:State,mut v:ui.View<Msg>,button:ui.StyleId,active:ui.StyleId,hint:ui.StyleId) {
+    v.button_box("advanced",if s.month.googleAdvanced {"Hide advanced options"} else {"Advanced options..."},.Hug,.Hug,button,.CalendarOption("google-advanced"))
+    if !s.month.googleAdvanced {return}
+    let current=if s.panel=="Event" && s.month.selected<s.month.rows.len() {s.month.rows[s.month.selected].clone()} else {MonthEvent {eventId:0,sourceId:"",title:"",date:"",time:"",endTime:"",endDate:"",allDay:false,location:"",description:"",calendar:"",recurring:false,startMs:.None}}
+    let busy=if current.transparency=="transparent" {"Free"} else {"Busy"}
+    let visibility=if current.visibility.is_empty() {"default"} else {current.visibility.clone()}
+    v.text_box("availability-label","Availability · ${busy}",.Fill,.Hug,hint)
+    v.row("availability",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+        for (value,label) in [("keep","Keep current"),("opaque","Busy"),("transparent","Free")] {
+            v.button_box(value,label,.Hug,.Hug,if s.month.googleAvailability==value {active} else {button},.CalendarOption("google-availability|${value}"))
+        }
+    }
+    v.text_box("visibility-label","Visibility · ${visibility}",.Fill,.Hug,hint)
+    v.row("visibility",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+        for (value,label) in [("keep","Keep"),("default","Default"),("public","Public"),("private","Private")] {
+            v.button_box(value,label,.Hug,.Hug,if s.month.googleVisibility==value {active} else {button},.CalendarOption("google-visibility|${value}"))
+        }
+    }
+}
+
 fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    google_calendar_series_restore(mut s)
     let .Some(pending)=s.month.googlePending.clone() else {return}
     let .Some(path)=google_calendar_job_path(pending.token,"result") else {return}
     let raw=try {
@@ -294,6 +360,10 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
     google_calendar_remove(path)
     s.month.googlePending=.None
     let result=try {std.json.decode<GoogleCalendarResult>(raw)?} catch { _ => GoogleCalendarResult {error:"Invalid Google Calendar response."} }
+    if pending.origin=="reminder-read" {
+        calendar_google_reminder_read_finish(mut s,pending.identity,result)
+        return
+    }
     if pending.origin=="invite" {
         if "${s.attachments.account}\n${s.attachments.identity}"==pending.identity {
             s.attachments.responseIndex=.Some(pending.index)
@@ -332,6 +402,25 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
             s.notice="Google Calendar confirmed the time change."
             google_calendar_refresh_cache(mut s)
         }
+        return
+    }
+    if pending.origin=="edit-series" {
+        if !google_calendar_editing(s,pending.identity) || s.month.selected>=s.month.rows.len() ||
+            s.month.deleting || s.month.googleSeriesOriginal is .Some(_) {return}
+        let occurrence=s.month.rows[s.month.selected]
+        if google_calendar_form_changed(s,occurrence) {s.month.error="Save or close occurrence edits before opening the series.";return}
+        if result.rows.len()!=1 {s.month.error="The series is unavailable.";return}
+        let master=result.rows[0]
+        let .Some(originalId)=google_calendar_id(occurrence.sourceId) else {return}
+        let .Some(masterId)=google_calendar_id(master.sourceId) else {s.month.error="The series is unavailable.";return}
+        if !master.canEdit || !master.recurring || master.uid!=occurrence.uid || lower(master.organizer)!=lower(occurrence.organizer) ||
+            lower(masterId.account)!=lower(originalId.account) || masterId.calendarId!=originalId.calendarId || masterId.eventId==originalId.eventId {
+            s.month.error="The series identity changed. Refresh before editing.";return
+        }
+        let index=s.month.selected
+        s.month.googleSeriesOriginal=.Some(GoogleCalendarSeriesEdit {index,occurrence:occurrence.clone(),masterSource:master.sourceId.clone()})
+        s.month.rows[index]=master.clone()
+        event_form(mut s,index)
         return
     }
     if pending.origin=="move-series" {
@@ -572,6 +661,8 @@ fn google_calendar_save_new(mut s: State) needs {std.sys.Env,std.sys.Process,std
     }
     if !calendar_google_reminder_validate(mut s) {return}
     job.reminder=calendar_google_reminder_setting(s)
+    if s.month.googleAvailability!="keep" {job.transparency=s.month.googleAvailability.clone()}
+    if s.month.googleVisibility!="keep" {job.visibility=s.month.googleVisibility.clone()}
     if google_calendar_start(mut s,job,"create",0,id) {s.month.error="Waiting for Google Calendar confirmation."}
     else if s.month.error.is_empty() {s.month.error="Cannot start Google Calendar operation."}
 }
@@ -589,7 +680,8 @@ fn google_calendar_move_label(s:State,target:str) -> str {
 }
 
 fn google_calendar_form_changed(s:State,event:MonthEvent) -> bool {
-    if s.calendarReminders.formMode!="keep" ||
+    if (s.month.googleSeriesOriginal is .Some(_) && s.month.repeat!="keep") || s.month.googleAvailability!="keep" ||
+        s.month.googleVisibility!="keep" || s.calendarReminders.formMode!="keep" ||
         (event.canManageGuests && s.month.fields.len()>7 && s.month.fields[7].value!=event.guests) {return true}
     for i in 0..7u64 {
         if i<s.month.fields.len() && i<s.month.baseline.len() && s.month.fields[i].value!=s.month.baseline[i] {return true}
@@ -597,8 +689,32 @@ fn google_calendar_form_changed(s:State,event:MonthEvent) -> bool {
     false
 }
 
+fn google_calendar_series_repeat_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,button:ui.StyleId,active:ui.StyleId,hint:ui.StyleId) {
+    if s.month.selected>=s.month.rows.len() || s.month.rows[s.month.selected].simpleRepeat is .None {
+        v.text_box("repeat-advanced","This series uses an advanced repeat rule. Other edits preserve it.",.Fill,.Hug,hint)
+        return
+    }
+    v.text_box("repeat-label","Series repetition",.Fill,.Hug,hint)
+    v.button_box("keep","Keep current repeat settings",.Hug,.Hug,if s.month.repeat=="keep" {active} else {button},.CalendarOption("repeat:keep"))
+    for group in 0..2u64 {
+        v.row("repeat-${group}",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+            let choices=if group==0 {["none","daily",""]} else {["weekly","monthly","yearly"]}
+            for choice in choices {
+                if choice.is_empty() {continue}
+                let selected=if choice=="none" {s.month.repeat.is_empty()} else {s.month.repeat==choice}
+                v.button_box(choice,choice,.Hug,.Hug,if selected {active} else {button},.CalendarOption("repeat:${choice}"))
+            }
+        }
+    }
+    if s.month.repeat!="keep" && !s.month.repeat.is_empty() && s.month.fields.len()>=12 {
+        v.text_field("interval","Repeat every (1 to 999)",s.month.fields[8],ui.FieldSpec {style:field},{move c=>Msg.EventEdit(8,move c)})
+        v.text_field("count","Occurrence count (optional)",s.month.fields[10],ui.FieldSpec {style:field},{move c=>Msg.EventEdit(10,move c)})
+    }
+}
+
 fn google_calendar_move_option(mut s:State,option:str) -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
     if option!="google-move-confirm" && option!="google-move-cancel" && !option.starts_with("google-move|") {return false}
+    if s.month.googleDragReview {s.month.error="Save or close the time-change review first.";return true}
     if option=="google-move-cancel" {
         if s.month.googlePending is .Some(p) && (p.job.operation=="move" || p.job.operation=="patch-move") {return true}
         s.month.googleMoveDestination=""
@@ -667,6 +783,11 @@ fn google_calendar_save(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
 fn google_calendar_submit(mut s:State,moveTarget:str) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
     if s.month.selected>=s.month.rows.len() {return}
     let e=s.month.rows[s.month.selected]
+    if s.month.googleDragReview {
+        if !moveTarget.is_empty() || s.month.deleting {s.month.error="Close the time-change review first.";return}
+        google_calendar_drag_review_save(mut s,e)
+        return
+    }
     let operation=if !moveTarget.is_empty() {"patch-move"} else if s.panel=="Confirm RSVP" {"respond"} else if s.month.deleting {"delete"} else {"patch"}
     if operation=="patch-move" {
         let allowed=false
@@ -728,12 +849,47 @@ fn google_calendar_submit(mut s:State,moveTarget:str) needs {std.sys.Env,std.sys
         }
         if !calendar_google_reminder_validate(mut s) {return}
         job.reminder=calendar_google_reminder_setting(s)
-        if !changed && !job.updateGuests && job.reminder is .None {s.month.error="No changes to save.";return}
+        if s.month.googleAvailability!="keep" {job.transparency=s.month.googleAvailability.clone()}
+        if s.month.googleVisibility!="keep" {job.visibility=s.month.googleVisibility.clone()}
+        if s.month.googleSeriesOriginal is .Some(_) && s.month.repeat!="keep" {
+            if e.simpleRepeat is .None {s.month.error="Advanced repeat rules cannot be changed here.";return}
+            if s.month.repeat.is_empty() {job.clearRecurrence=true}
+            else {
+                job.recurrence=.Some(GoogleCalendarRepeat {frequency:s.month.repeat.clone(),interval:s.month.fields[8].value.trim(),
+                    count:s.month.fields[10].value.trim()})
+            }
+        }
+        if !changed && !job.updateGuests && job.reminder is .None && !job.clearRecurrence && job.recurrence is .None &&
+            job.transparency.is_empty() && job.visibility.is_empty() {
+            s.month.error="No changes to save.";return
+        }
         job.notify=.Some(s.month.notifyGuests)
     }
     if google_calendar_start(mut s,job,"calendar",0,e.sourceId.clone()) {
         s.month.error="Waiting for Google Calendar confirmation."
     } else if s.month.error.is_empty() {s.month.error="Cannot start Google Calendar operation."}
+}
+
+fn google_calendar_drag_review_save(mut s:State,event:MonthEvent) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    if !event.canDrag || s.month.fields.len()<8 || s.month.baseline.len()<7 {return}
+    let f=s.month.fields
+    for i in [0u64,4u64,5u64] {
+        if f[i].value!=s.month.baseline[i] {s.month.error="Close this time-change review to edit other fields.";return}
+    }
+    if (event.canManageGuests && f[7].value!=event.guests) || s.calendarReminders.formMode!="keep" {
+        s.month.error="Close this time-change review to edit guests or reminders.";return
+    }
+    let date=f[1].value.trim()
+    let end=f[6].value.trim()
+    let details=GoogleCalendarDetails {title:event.title.clone(),date:date.clone(),
+        time:if event.allDay {""} else {f[2].value.trim()},endTime:if event.allDay {""} else {f[3].value.trim()},
+        endDate:if end==date {""} else {end},location:event.location.clone(),description:event.description.clone()}
+    let .Some(job)=google_calendar_event_job(event,"drag") else {return}
+    job.details=.Some(details)
+    job.updateGuests=false
+    job.notify=.Some(s.month.notifyGuests)
+    if google_calendar_start(mut s,job,"calendar",0,event.sourceId.clone()) {s.month.error="Waiting for Google Calendar confirmation."}
+    else if s.month.error.is_empty() {s.month.error="Cannot start the Google Calendar change."}
 }
 
 test "Calendar guest suggestions rank and isolate the linked account" {

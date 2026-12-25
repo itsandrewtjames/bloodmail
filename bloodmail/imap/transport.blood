@@ -22,8 +22,8 @@ fn read_line(handle: i64) -> Option<str> needs { Transport } {
     .Some(std.text.from_utf8_lossy(buf[0..n.to_u64()]).trim())
 }
 
-fn read_literal_bytes(handle: i64, length: u64) -> Option<Vec<u8>> needs { Transport } {
-    if length > 16777216 { return .None }
+fn read_bounded_literal(handle: i64, length: u64, limit: u64) -> Option<Vec<u8>> needs { Transport } {
+    if length > limit { return .None }
     let bytes = std.bytes.Bytes.new()
     let buf = [0u8; 8192]
     while bytes.len() < length {
@@ -33,6 +33,10 @@ fn read_literal_bytes(handle: i64, length: u64) -> Option<Vec<u8>> needs { Trans
         bytes.push_bytes(buf[0..n.to_u64()])
     }
     .Some(bytes.into_vec())
+}
+
+fn read_literal_bytes(handle: i64, length: u64) -> Option<Vec<u8>> needs { Transport } {
+    read_bounded_literal(handle, length, 16777216)
 }
 
 fn read_literal(handle: i64, length: u64) -> Option<str> needs { Transport } {

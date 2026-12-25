@@ -42,6 +42,17 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         if s.panel!="Sender" {v.key(.Char {ch:114},ui.Mods {cmd:true},.Sync(""))}
         v.key(.F {n:5},plain,.Sync(""))
     }
+    if s.panel=="Remote images" && !s.remote_images.entries.is_empty() {
+        let i=s.remote_images.selected
+        let entry=s.remote_images.entries[i]
+        if i>0 {v.key(.Left,plain,.RemoteImages(.Select(i-1)))}
+        if i+1<s.remote_images.entries.len() {v.key(.Right,plain,.RemoteImages(.Select(i+1)))}
+        if s.remote_images.job.is_empty() && entry.inline.is_none() && entry.cache.is_empty() {
+            v.key(.Enter,ui.Mods {cmd:true},.RemoteImages(.Load))
+        }
+    }
+    keyboard_surface_keys(s.panel.clone(),mut v)
+    if s.panel=="Contacts" || s.panel=="Accounts" {contacts_keys(s,mut v)}
     if s.panel=="Message actions" {row_menu_keys(s,mut v)}
     if s.panel=="Confirm" { v.key(.Enter,ui.Mods {cmd:true},.Confirm) }
     if s.panel=="Add a mailbox" {v.key(.Char {ch:44},ui.Mods {cmd:true,shift:true},.Act("Accounts"))}
@@ -219,6 +230,10 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     }
     if s.reading && s.selected<s.rows.len() && !unsubscribe_options(s.mail.messages[reader_index(s)]).is_empty() {
         v.key(.Char {ch:117},ui.Mods {opt:true},.ListAction(.Options(reader_index(s))))
+    }
+    if s.selected<s.rows.len() && (s.reading || v.width()>=990.0) {
+        if !s.thread_lookup.cards.drafts.is_empty() {v.key(.Char {ch:100},ui.Mods {opt:true},.ContinueThread(0))}
+        v.key(.Char {ch:105},ui.Mods {opt:true},.ShowRemoteImages(reader_index(s)))
     }
     v.key(.Char {ch:98},plain,.WebMessage)
     for ch in [98u32,66u32] {v.key(.Char {ch},ui.Mods {shift:true},.WebMailbox)}
@@ -494,6 +509,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                             }
                         }
                         reader_thumbnails(s,mut v,item,embedded)
+                        if i==reader_index(s) {thread_view(s,item,mut v,btn,detail)}
                     }
                 }
             }

@@ -55,6 +55,11 @@ struct GoogleResult {
 struct GoogleGrant { nonce: str }
 
 @derive(std.Json)
+struct LocalContactResult { enabled: bool = false, contacts: Vec<DavPerson> = [] }
+
+struct LocalContactBook { account: str, result: LocalContactResult = LocalContactResult {} }
+
+@derive(std.Json)
 struct GoogleLink { url: str }
 
 struct GoogleBook {
@@ -72,12 +77,15 @@ struct GoogleBook {
 struct ContactsState {
     dav: Vec<DavState> = []
     google: Vec<GoogleBook> = []
+    local: Vec<LocalContactBook> = []
     entries: Vec<ContactEntry> = []
     account: str = ""
     page: str = "Books"
     picking: bool = false
     editing: bool = false
     index: u64 = 0
+    cursor: u64 = 0
+    target: u64 = 0
     query: ui.TextField = ui.TextField {}
     name: ui.TextField = ui.TextField {}
     email: ui.TextField = ui.TextField {}
@@ -89,8 +97,9 @@ struct ContactsState {
 
 enum ContactsMsg {
     OpenPicker, OpenBooks, NextAccount, Query(ui.FieldChange), New, Edit(u64),
-    Field(u64,ui.FieldChange), Save, Remove, ConfirmRemove, Pick(u64,u64),
-    Import, ReadFile, Back, DavFind, DavRefresh, DavForget, GoogleAsk, GoogleConfirm, GoogleRefresh, GoogleForget
+    Field(u64,ui.FieldChange), Save, Remove, ConfirmRemove, Pick(u64,u64), Step(i64), Target(u64), Choose,
+    Import, ReadFile, Back, DavFind, DavRefresh, DavForget, GoogleAsk, GoogleConfirm, GoogleRefresh, GoogleForget,
+    LocalAsk, LocalConfirm, LocalRefresh, LocalForget
 }
 
 fn contact_email_valid(email: str) -> bool {
@@ -135,6 +144,42 @@ fn google_index(s: State, account: str) -> Option<u64> {
         if s.contacts.google[i].account==account {return .Some(i)}
     }
     .None
+}
+
+fn local_contact_index(s: State, account: str) -> Option<u64> {
+    for i in 0..s.contacts.local.len() {
+        if s.contacts.local[i].account==account {return .Some(i)}
+    }
+    .None
+}
+
+fn local_contact_command(operation: str, account: str) -> Option<LocalContactResult> needs { std.sys.Env, std.sys.Process } {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
+    let cmd=std.sys.command("${root}/contacts/discover")
+    for arg in [operation.clone(),account.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,8000000000u64)
+    try {
+        let out=std.sys.Process.run(cmd)?
+        if out.timed_out || !(out.status is .Code {code:0}) || out.stdout.len()>16777216 {return .None}
+        .Some(std.json.decode<LocalContactResult>(out.stdout)?)
+    } catch { _ => .None }
+}
+
+fn load_local_contacts(mut s: State) needs { std.sys.Env, std.sys.Process } {
+    for account in s.accounts {
+        let result=local_contact_command("read",account) ?? LocalContactResult {}
+        s.contacts.local.push(LocalContactBook {account:account.clone(),result:move result})
+    }
+}
+
+fn change_local_contacts(mut s: State, operation: str) needs { std.sys.Env, std.sys.Process } {
+    let .Some(i)=local_contact_index(s,s.contacts.account) else {return}
+    let .Some(result)=local_contact_command(operation,s.contacts.account) else {
+        s.contacts.notice="Could not update local address books.";return
+    }
+    s.contacts.local[i].result=result
+    s.contacts.page="Books"
+    s.contacts.notice=if operation=="forget" {"Stopped using local address books."} else {"Local address books refreshed."}
 }
 
 fn google_raw(operation: str, account: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
@@ -316,6 +361,28 @@ fn dav_command(operation: str, account: str) -> Option<DavResult> needs { std.sy
     } catch { _ => .None }
 }
 
+fn dav_prepare(operation: str, account: str, host: str, user: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
+    let cmd=std.sys.command("${root}/contacts/carddav")
+    for arg in ["prepare-${operation}",account.clone(),host.clone(),user.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,3000000000u64)
+    try {
+        let out=std.sys.Process.run(cmd)?
+        if out.timed_out || !(out.status is .Code {code:0}) || out.stdout.len()>256 {return .None}
+        let ticket=std.json.decode<GoogleGrant>(out.stdout)?
+        if ticket.nonce.len()!=32 {return .None}
+        .Some(ticket.nonce.clone())
+    } catch { _ => .None }
+}
+
+fn dav_cancel(account: str, nonce: str) needs { std.sys.Env, std.sys.Process } {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return}
+    let cmd=std.sys.command("${root}/contacts/carddav")
+    for arg in ["cancel",account.clone(),nonce.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,3000000000u64)
+    let _=try {std.sys.Process.run(cmd)?;true} catch { _ => false }
+}
+
 fn load_dav_book(mut s: State, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let account=s.contacts.dav[i].account.clone()
     let profile=dav_profile(account)
@@ -364,14 +431,21 @@ fn start_dav(mut s: State, operation: str) needs { std.sys.Fs, std.sys.Env, std.
     let .Some(profile)=dav_profile(dav.account) else {load_dav_book(mut s,i);return}
     if lower(profile.host)!=dav.server || profile.user!=dav.user {load_dav_book(mut s,i);return}
     let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {s.contacts.dav[i].notice="CardDAV is unavailable.";return}
+    let .Some(nonce)=dav_prepare(operation,dav.account,dav.server,dav.user) else {
+        s.contacts.dav[i].notice="Cannot record address book consent. Check the mailbox settings."
+        return
+    }
     let token="${std.time.wall_ns()}"
     let cmd=std.sys.command("setsid")
-    for arg in ["-f","${root}/contacts/carddav","job",token.clone(),operation.clone(),dav.account.clone(),dav.server.clone(),dav.user.clone()] {
+    for arg in ["-f","${root}/contacts/carddav","job",token.clone(),operation.clone(),dav.account.clone(),dav.server.clone(),dav.user.clone(),nonce.clone()] {
         std.sys.arg(mut cmd,arg.clone())
     }
     std.sys.timeout(mut cmd,2000000000u64)
     let started=try {let out=std.sys.Process.run(cmd)?;!out.timed_out && (out.status is .Code {code:0})} catch { _ => false }
-    if !started {s.contacts.dav[i].notice="Cannot start CardDAV discovery.";return}
+    if !started {
+        if operation=="find" {dav_cancel(dav.account,nonce)}
+        s.contacts.dav[i].notice="Cannot start CardDAV discovery.";return
+    }
     s.contacts.dav[i].job=token
     s.contacts.dav[i].started=std.time.wall_ns()/1000000000
     s.contacts.dav[i].next_refresh=s.contacts.dav[i].started+1800
@@ -432,6 +506,7 @@ fn load_contacts(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process,
     if s.accounts.contains("Demo") {s.contacts.writable=true;return}
     load_dav(mut s)
     load_google(mut s)
+    load_local_contacts(mut s)
     let .Some(path)=contact_store_path() else {return}
     let .Some(raw)=contact_store_read(path) else {s.contacts.notice="Cannot read the contacts file. It was left unchanged.";return}
     if !raw.is_empty() {
@@ -517,12 +592,21 @@ fn contact_row_add(mut rows: Vec<ContactRow>, mut seen: Set<str>, name: str, ema
     rows.push(ContactRow {name:contact_name_clean(name),email:email.clone(),stored,index})
 }
 
+fn contact_sort_name(row: ContactRow) -> str {
+    lower(if row.name.is_empty() {row.email.clone()} else {row.name.clone()})
+}
+
 fn contacts_rows(s: State, account: str, query: str) -> Vec<ContactRow> {
     let all=Vec.new<ContactRow>()
     let seen=Set.new<str>()
     for i in 0..s.contacts.entries.len() {
         let entry=s.contacts.entries[i]
         if entry.account==account {contact_row_add(mut all,mut seen,entry.name,entry.email,true,i)}
+    }
+    if local_contact_index(s,account) is .Some(i) && s.contacts.local[i].result.enabled {
+        for person in s.contacts.local[i].result.contacts {
+            contact_row_add(mut all,mut seen,person.name,person.email,false,0)
+        }
     }
     if google_index(s,account) is .Some(i) && s.contacts.google[i].result.enabled {
         for person in s.contacts.google[i].result.contacts {
@@ -544,6 +628,10 @@ fn contacts_rows(s: State, account: str, query: str) -> Vec<ContactRow> {
             }
         }
     }
+    all.sort_by(|a,b| {
+        let by_name=std.text.cmp(contact_sort_name(a),contact_sort_name(b))
+        if by_name==.Equal {std.text.cmp(lower(a.email),lower(b.email))} else {by_name}
+    })
     let q=lower(query.trim())
     if q.is_empty() {return all}
     let filtered=Vec.new<ContactRow>()
@@ -558,7 +646,7 @@ fn contact_recipient_matches(s: State, source: str, value: str) -> Vec<str> {
     let out=Vec.new<str>()
     if parts.is_empty() {return out}
     let query=lower(parts[parts.len()-1].trim())
-    if query.len()<2 {return out}
+    if query.is_empty() {return out}
     let used=Set.new<str>()
     for i in 0..parts.len()-1 {let _=used.insert(lower(mailbox_address(parts[i])))}
     let rows=contacts_rows(s,source,query)
@@ -567,7 +655,7 @@ fn contact_recipient_matches(s: State, source: str, value: str) -> Vec<str> {
             let is_prefix=lower(row.name).starts_with(query) || lower(row.email).starts_with(query)
             if is_prefix!=prefix || lower(row.email)==query || !used.insert(lower(row.email)) {continue}
             out.push(row.email.clone())
-            if out.len()==3 {return out}
+            if out.len()==5 {return out}
         }
     }
     out
@@ -639,7 +727,7 @@ fn contacts_default_account(s: State) -> str {
 
 fn close_contacts(mut s: State) {
     if s.contacts.page=="Remove" {s.contacts.page="Edit";return}
-    if s.contacts.page=="Edit" || s.contacts.page=="Import" || s.contacts.page=="Google consent" {
+    if s.contacts.page=="Edit" || s.contacts.page=="Import" || s.contacts.page=="Google consent" || s.contacts.page=="Local consent" {
         s.contacts.page=if s.contacts.picking {"Picker"} else {"Books"}
         s.contacts.notice=""
         return
@@ -653,11 +741,11 @@ fn handle_contacts(mut s: State, msg: ContactsMsg) needs { std.sys.Fs, std.sys.E
         .OpenPicker => {
             s.contacts.picking=true
             s.contacts.account=if s.source.is_empty() {contacts_default_account(s)} else {s.source.clone()}
-            s.contacts.page="Picker";s.contacts.query.set("");s.contacts.notice="";s.panel="Contacts"
+            s.contacts.page="Picker";s.contacts.query.set("");s.contacts.cursor=0;s.contacts.target=0;s.contacts.notice="";s.panel="Contacts"
         }
         .OpenBooks => {
             s.contacts.picking=false;s.contacts.account=contacts_default_account(s)
-            s.contacts.page="Books";s.contacts.query.set("");s.contacts.notice="";s.panel="Contacts"
+            s.contacts.page="Books";s.contacts.query.set("");s.contacts.cursor=0;s.contacts.target=0;s.contacts.notice="";s.panel="Contacts"
             load_dav(mut s)
         }
         .NextAccount => {
@@ -666,9 +754,22 @@ fn handle_contacts(mut s: State, msg: ContactsMsg) needs { std.sys.Fs, std.sys.E
             for i in 0..s.accounts.len() {
                 if s.accounts[i]==s.contacts.account && i+1<s.accounts.len() {next=s.accounts[i+1].clone()}
             }
-            s.contacts.account=next;s.contacts.query.set("");s.contacts.notice=""
+            s.contacts.account=next;s.contacts.query.set("");s.contacts.cursor=0;s.contacts.notice=""
         }
-        .Query(change) => {let _=s.contacts.query.apply_change(change)}
+        .Query(change) => {let _=s.contacts.query.apply_change(change);s.contacts.cursor=0}
+        .Step(delta) => {
+            if s.contacts.page!="Picker" && s.contacts.page!="Books" {return}
+            let rows=contacts_rows(s,s.contacts.account,s.contacts.query.value)
+            let count=std.num.min(rows.len(),100u64).to_i64()
+            if count>0 {s.contacts.cursor=std.num.min(std.num.max(0i64,s.contacts.cursor.to_i64()+delta),count-1).to_u64()}
+        }
+        .Target(field) => {
+            if s.contacts.picking && (field==0 || field==3 || field==4) {s.contacts.target=field}
+        }
+        .Choose => {
+            if s.contacts.page=="Picker" {handle_contacts(mut s,.Pick(s.contacts.cursor,s.contacts.target))}
+            else if s.contacts.page=="Books" {handle_contacts(mut s,.Edit(s.contacts.cursor))}
+        }
         .New => {
             s.contacts.editing=false;s.contacts.name.set("");s.contacts.email.set("")
             s.contacts.page="Edit";s.contacts.notice=""
@@ -720,9 +821,12 @@ fn handle_contacts(mut s: State, msg: ContactsMsg) needs { std.sys.Fs, std.sys.E
             let rows=contacts_rows(s,s.contacts.account,s.contacts.query.value)
             if i>=rows.len() {return}
             let next=contact_append(s.fields[field].value,rows[i].email)
-            if next!=s.fields[field].value {s.fields[field].set(next);recipient_chips_load(mut s);s.dirty=true}
+            let added=next!=s.fields[field].value
+            if added {s.fields[field].set(next);recipient_chips_load(mut s);s.dirty=true}
             s.suggestions=[]
-            s.contacts.notice="Added to the message."
+            s.contacts.cursor=i
+            s.contacts.target=field
+            s.contacts.notice=if added {"Added to the message."} else {"Already in this recipient field."}
         }
         .Import => {s.contacts.page="Import";s.contacts.file.set("");s.contacts.notice=""}
         .ReadFile => {
@@ -754,7 +858,46 @@ fn handle_contacts(mut s: State, msg: ContactsMsg) needs { std.sys.Fs, std.sys.E
         }
         .GoogleRefresh => {start_google(mut s,false)}
         .GoogleForget => {forget_google(mut s)}
+        .LocalAsk => {
+            if local_contact_index(s,s.contacts.account).is_some() {s.contacts.page="Local consent";s.contacts.notice=""}
+        }
+        .LocalConfirm => {if s.contacts.page=="Local consent" {change_local_contacts(mut s,"scan")}}
+        .LocalRefresh => {
+            if local_contact_index(s,s.contacts.account) is .Some(i) && s.contacts.local[i].result.enabled {
+                change_local_contacts(mut s,"scan")
+            }
+        }
+        .LocalForget => {
+            if s.contacts.page=="Books" {change_local_contacts(mut s,"forget")}
+        }
         .Back => {close_contacts(mut s)}
+    }
+}
+
+fn contacts_keys(s: State, mut v: ui.View<Msg>) {
+    if s.panel=="Accounts" {
+        v.key(.Char {ch:112},ui.Mods {opt:true},.Contacts(.OpenBooks))
+        return
+    }
+    if s.contacts.page=="Local consent" {
+        v.key(.Enter,ui.Mods {cmd:true},.Contacts(.LocalConfirm))
+        return
+    }
+    if s.contacts.page=="Books" && local_contact_index(s,s.contacts.account) is .Some(i) {
+        v.key(.Char {ch:108},ui.Mods {opt:true},if s.contacts.local[i].result.enabled {.Contacts(.LocalRefresh)} else {.Contacts(.LocalAsk)})
+        if s.contacts.local[i].result.enabled {
+            for ch in [108u32,76u32] {v.key(.Char {ch},ui.Mods {opt:true,shift:true},.Contacts(.LocalForget))}
+        }
+    }
+    if s.contacts.page!="Picker" && s.contacts.page!="Books" {return}
+    v.key(.Down,ui.Mods {},.Contacts(.Step(1)))
+    v.key(.Up,ui.Mods {},.Contacts(.Step(-1)))
+    v.key(.Enter,ui.Mods {},.Contacts(.Choose))
+    if s.contacts.picking {
+        for field in [0u64,3u64,4u64] {
+            let digit=if field==0 {49u32} else if field==3 {50u32} else {51u32}
+            v.key(.Char {ch:digit},ui.Mods {opt:true},.Contacts(.Target(field)))
+        }
     }
 }
 
@@ -763,23 +906,36 @@ fn contacts_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.Style
     if s.contacts.page=="Picker" || s.contacts.page=="Books" {
         if !s.contacts.picking && s.accounts.len()>1 {v.button_box("account-next","Change account",.Fill,.Hug,btn,.Contacts(.NextAccount))}
         v.text_field("query","Search contacts",s.contacts.query,ui.FieldSpec {style:field},{move c => Msg.Contacts(.Query(move c))})
+        if s.contacts.picking {
+            let target=if s.contacts.target==0 {"To"} else if s.contacts.target==3 {"Cc"} else {"Bcc"}
+            v.text_box("keys","↑/↓ select · Enter adds to ${target} · Alt+1/2/3 chooses To/Cc/Bcc",.Fill,.Hug,hint)
+        }
         let rows=contacts_rows(s,s.contacts.account,s.contacts.query.value)
+        let page=s.contacts.cursor/8
         v.scroll("contacts-list",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
             if rows.is_empty() {v.text_box("empty","No matching contacts.",.Fill,.Hug,hint)}
             for i in 0..rows.len() {
                 if i==100 {v.text_box("limit","Showing the first 100 results. Refine the search.",.Fill,.Hug,hint);break}
+                if i/8!=page {continue}
                 let row=rows[i]
-                v.text_box("name-${i}",if row.name.is_empty() {row.email.clone()} else {"${row.name}  ·  ${row.email}"},.Fill,.Hug,hint)
+                let title=if row.name.is_empty() {row.email.clone()} else {"${row.name}  ·  ${row.email}"}
+                v.text_box("name-${i}",if i==s.contacts.cursor {"› ${title}"} else {title},.Fill,.Hug,hint)
                 if s.contacts.picking {
                     v.row("pick-${i}",ui.Box {w:.Fill,gap:5.0}) {mut v =>
                         for target in [0u64,3u64,4u64] {
                             let title=if target==0 {"+ To"} else if target==3 {"+ Cc"} else {"+ Bcc"}
-                            v.button_box("target-${target}",title,.Hug,.Hug,btn,.Contacts(.Pick(i,target)))
+                            v.button_box("target-${target}",title,.Hug,.Hug,if i==s.contacts.cursor && target==s.contacts.target {primary} else {btn},.Contacts(.Pick(i,target)))
                         }
                     }
                 } else {
                     v.button_box("edit-${i}",if row.stored {"Edit saved contact"} else {"Save contact…"},.Fill,.Hug,btn,.Contacts(.Edit(i)))
                 }
+            }
+        }
+        if rows.len()>8 {
+            v.row("contact-pages",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                v.button_box("previous","Previous",.Hug,.Hug,btn,.Contacts(.Step(-8)))
+                v.button_box("next","Next",.Hug,.Hug,btn,.Contacts(.Step(8)))
             }
         }
         if !s.contacts.picking && dav_index(s,s.contacts.account) is .Some(i) && !s.contacts.dav[i].server.is_empty() {
@@ -805,6 +961,17 @@ fn contacts_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.Style
             v.row("actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
                 v.button_box("new","Add contact",.Hug,.Hug,primary,.Contacts(.New))
                 v.button_box("import","Import vCard…",.Hug,.Hug,btn,.Contacts(.Import))
+            }
+            if local_contact_index(s,s.contacts.account) is .Some(i) {
+                let book=s.contacts.local[i].result
+                v.text_box("local-title","Local address books · Alt+L to discover or refresh",.Fill,.Hug,hint)
+                if book.enabled {
+                    v.text_box("local-count","${book.contacts.len()} local addresses for this account",.Fill,.Hug,hint)
+                    v.button_box("local-refresh","Refresh local address books",.Fill,.Hug,btn,.Contacts(.LocalRefresh))
+                    v.button_box("local-stop","Stop using local address books · Alt+Shift+L",.Fill,.Hug,btn,.Contacts(.LocalForget))
+                } else {
+                    v.button_box("local-find","Discover local address books…",.Fill,.Hug,btn,.Contacts(.LocalAsk))
+                }
             }
         }
         if !s.contacts.picking && s.contacts.account.starts_with("gmail:") {
@@ -835,6 +1002,10 @@ fn contacts_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.Style
         v.text_box("confirm","Remove this saved contact from the address book? Addresses in mail remain available.",.Fill,.Hug,hint)
         v.button_box("remove","Remove saved contact",.Fill,.Hug,primary,.Contacts(.ConfirmRemove))
         v.button_box("back","Cancel",.Fill,.Hug,btn,.Contacts(.Back))
+    } else if s.contacts.page=="Local consent" {
+        v.text_box("local-consent","Discover Thunderbird, Betterbird and Omamail address files on this computer? Their addresses will be saved for suggestions in ${account_title(s,s.contacts.account)}. You can stop using them at any time.",.Fill,.Hug,hint)
+        v.button_box("local-confirm","Discover and use local addresses",.Fill,.Hug,primary,.Contacts(.LocalConfirm))
+        v.button_box("back","Cancel",.Fill,.Hug,btn,.Contacts(.Back))
     } else if s.contacts.page=="Google consent" {
         v.text_box("google-consent","Connect Google Contacts for ${mailbox_name(s.contacts.account)}? Google will ask you to allow read-only access to saved and other contacts. BloodMail will use them for recipient suggestions and refresh them at most every 30 minutes while open.",.Fill,.Hug,hint)
         v.text_box("google-permission","Your Gmail authorization is also requested to keep mail working. Stopping here prevents future contact reads. You can revoke the Google account permission separately in your Google Account.",.Fill,.Hug,hint)
@@ -855,8 +1026,8 @@ test "contact search combines saved addresses and account mail without exposing 
     let state=State {theme:dark_palette(),path:"unused",mail,contacts:ContactsState {entries:[ContactEntry {account:"work",name:"Adam",email:"adam@example.org"}]}}
     let found=contact_recipient_matches(state,"work","lee@example.org, ad")
     assert found.len()==2
-    assert found[0]=="adam@example.org"
-    assert found[1]=="ada@example.org"
+    assert found[0]=="ada@example.org"
+    assert found[1]=="adam@example.org"
     assert contacts_rows(state,"work","grace").len()==1
     assert contacts_rows(state,"work","hidden").is_empty()
     assert contacts_rows(state,"work","adspam").is_empty()
@@ -904,6 +1075,50 @@ test "contact picker appends to each recipient field without duplicates and retu
         close_contacts(mut state)
         assert state.panel=="Compose"
     }
+}
+
+test "keyboard contact picker selects multiple recipients and keeps account sources private" {
+    provide {std.sys.Host} {
+        let state=State {theme:dark_palette(),path:"unused",mail:Mailbox {},source:"work",panel:"Compose",contacts:ContactsState {
+            entries:[ContactEntry {account:"work",name:"Bea",email:"bea@example.org"}],
+            local:[LocalContactBook {account:"work",result:LocalContactResult {enabled:true,contacts:[DavPerson {name:"Ada",email:"ada@example.org"}]}},
+                LocalContactBook {account:"personal",result:LocalContactResult {enabled:true,contacts:[DavPerson {name:"Private",email:"private@example.org"}]}}]
+        }}
+        for _ in 0..5u64 {state.fields.push(ui.TextField {})}
+        handle_contacts(mut state,.OpenPicker)
+        assert contacts_rows(state,"work","private").is_empty()
+        handle_contacts(mut state,.Choose)
+        handle_contacts(mut state,.Step(1))
+        handle_contacts(mut state,.Target(3))
+        handle_contacts(mut state,.Choose)
+        handle_contacts(mut state,.Target(4))
+        handle_contacts(mut state,.Choose)
+        handle_contacts(mut state,.Choose)
+        assert state.fields[0].value=="ada@example.org"
+        assert state.fields[3].value=="bea@example.org"
+        assert state.fields[4].value=="bea@example.org"
+        assert state.contacts.notice=="Already in this recipient field."
+        handle_contacts(mut state,.Step(-100))
+        assert state.contacts.cursor==0
+        assert contact_recipient_matches(state,"work","a").len()==2
+    }
+}
+
+test "recipient suggestions rank prefixes then names and cap at five" {
+    let state=State {theme:dark_palette(),path:"unused",mail:Mailbox {},contacts:ContactsState {entries:[
+        ContactEntry {account:"work",name:"Z Ada",email:"z@example.org"},
+        ContactEntry {account:"work",name:"Ava",email:"ava@example.org"},
+        ContactEntry {account:"work",name:"Ann",email:"ann@example.org"},
+        ContactEntry {account:"work",name:"Amy",email:"amy@example.org"},
+        ContactEntry {account:"work",name:"Ali",email:"ali@example.org"},
+        ContactEntry {account:"work",name:"Ada",email:"ada@example.org"},
+        ContactEntry {account:"work",name:"Alan",email:"alan@example.org"}
+    ]}}
+    let suggestions=contact_recipient_matches(state,"work","ada@example.org, a")
+    assert suggestions.len()==5
+    assert suggestions[0]=="alan@example.org"
+    assert suggestions[1]=="ali@example.org"
+    assert suggestions[4]=="ava@example.org"
 }
 
 test "contacts persist by account and stale editors cannot overwrite newer changes" {

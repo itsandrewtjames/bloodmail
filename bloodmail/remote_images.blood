@@ -1,6 +1,7 @@
 namespace bloodmail
 
 struct RemoteImageEntry {
+    inline:ui.ImageId=ui.ImageId.none()
     url: str
     cache: str = ""
     width: u64 = 0
@@ -28,7 +29,7 @@ struct RemoteImageRequest { urls: Vec<str> }
 @derive(std.Json)
 struct RemoteImageDimensions { width: u64 = 0, height: u64 = 0 }
 
-enum RemoteImageMsg { Select(u64), Load, Zoom(i64), Close }
+enum RemoteImageMsg { Inline(u64), Select(u64), Load, Zoom(i64), Close }
 
 fn remote_image_attr(tag: str, wanted: str) -> Option<str> {
     let i = 0u64
@@ -160,23 +161,28 @@ fn remote_images_open(mut s: State, index: u64) needs { std.sys.Fs, ui.WindowHos
     let m = s.mail.messages[index]
     let urls = remote_image_sources(m)
     if urls.is_empty() { return }
-    remote_images_release(mut s)
-    for entry in s.remote_images.entries { remote_images_remove(entry.cache) }
+    if remote_matches(s.remote_images,m) {
+        s.panel="Remote images"
+        return
+    }
+    remote_images_clear(mut s)
     let state = RemoteImageState { active: true, account: m.account.clone(), identity: m.id.clone() }
     for url in urls { state.entries.push(RemoteImageEntry { url: url.clone() }) }
     s.remote_images = move state
     s.panel = "Remote images"
 }
 
-fn remote_images_current(s: State) -> bool {
-    for m in s.mail.messages {
-        if m.account != s.remote_images.account || m.id != s.remote_images.identity { continue }
-        let urls = remote_image_sources(m)
-        if urls.len() != s.remote_images.entries.len() { return false }
-        for i in 0..urls.len() { if urls[i] != s.remote_images.entries[i].url { return false } }
-        return true
-    }
-    false
+fn remote_matches(state:RemoteImageState,m:Letter) -> bool {
+    if !state.active || state.account!=m.account || state.identity!=m.id {return false}
+    let urls=remote_image_sources(m)
+    if urls.len()!=state.entries.len() {return false}
+    for i in 0..urls.len() {if urls[i]!=state.entries[i].url {return false}}
+    true
+}
+
+fn remote_images_current(s:State) -> bool {
+    if s.rows.is_empty() || s.selected>=s.rows.len() {return false}
+    return remote_matches(s.remote_images,s.mail.messages[reader_index(s)])
 }
 
 fn remote_images_load(mut s: State) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
@@ -203,7 +209,38 @@ fn remote_images_load(mut s: State) -> bool needs { std.sys.Env, std.sys.Process
     true
 }
 
-fn remote_images_close(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+// Only retain decoded pixels for the current reader. Limit them to 16 MiB.
+fn remote_images_close(mut s:State) needs {std.sys.Fs,ui.WindowHost} {
+    if s.remote_images.job.is_empty() && s.remote_images.requested && remote_images_current(s) {
+        let remaining=4194304u64
+        let selected=s.remote_images.selected
+        for i in 0..s.remote_images.entries.len() {
+            let entry=s.remote_images.entries[i]
+            let pixels=entry.width*entry.height
+            if entry.cache.is_empty() || pixels>remaining {continue}
+            s.remote_images.selected=i
+            remote_images_show(mut s)
+            s.remote_images.entries[i].inline=s.remote_images.image
+            s.remote_images.image=ui.ImageId.none()
+            remaining-=pixels
+        }
+        remote_images_release(mut s)
+        s.remote_images.selected=selected
+        for i in 0..s.remote_images.entries.len() {
+            remote_images_remove(s.remote_images.entries[i].cache)
+            s.remote_images.entries[i].cache=""
+        }
+        s.panel=""
+        return
+    }
+    remote_images_clear(mut s)
+    s.panel=""
+}
+
+fn remote_images_clear(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    for entry in s.remote_images.entries {
+        if !entry.inline.is_none() && s.image_host!=0 {let _=ui.WindowHost.release_image(s.image_host,entry.inline.raw.to_u64())}
+    }
     remote_images_release(mut s)
     for entry in s.remote_images.entries { remote_images_remove(entry.cache) }
     if s.remote_images.job.is_empty() { s.remote_images = RemoteImageState {} }
@@ -211,11 +248,16 @@ fn remote_images_close(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
         s.remote_images.active = false
         try { std.sys.Fs.write_atomic("${s.remote_images.job}.cancel", std.bytes.of_str("cancel"))? } catch { _ => {} }
     }
-    s.panel = ""
 }
 
 fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
     match move msg {
+        .Inline(i) => {
+            if !s.panel.is_empty() || !remote_images_current(s) || i>=s.remote_images.entries.len() {return}
+            s.panel="Remote images"
+            s.remote_images.selected=i
+            s.remote_images.zoom=100
+        }
         .Select(i) => {
             if i >= s.remote_images.entries.len() { return }
             s.remote_images.selected = i
@@ -223,6 +265,11 @@ fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.
             remote_images_show(mut s)
         }
         .Load => {
+            if s.remote_images.requested && s.remote_images.job.is_empty() && remote_images_current(s) {
+                let index=reader_index(s)
+                remote_images_clear(mut s)
+                remote_images_open(mut s,index)
+            }
             if !remote_images_load(mut s) && !s.remote_images.requested {
                 s.remote_images.notice = "Could not start image loading. Reopen the gallery if the message changed."
             }
@@ -236,6 +283,10 @@ fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.
 }
 
 fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    if s.remote_images.active && !remote_images_current(s) {
+        remote_images_clear(mut s)
+        if s.panel=="Remote images" {s.panel=""}
+    }
     let job = s.remote_images.job.clone()
     if job.is_empty() { return }
     let ready = try { std.sys.Fs.exists("${job}.ready")? } catch { _ => false }
@@ -288,7 +339,7 @@ fn remote_images_view(s: State, mut v: ui.View<Msg>) {
     v.scroll("destinations", ui.Box {w:.Fill,h:.Fixed {pt:120.0},gap:4.0}) { mut v =>
         for i in 0..state.entries.len() {
             let entry = state.entries[i]
-            let status = if !entry.cache.is_empty() { "Loaded" } else if entry.done { "Unavailable" } else { "" }
+            let status = if !entry.cache.is_empty() || !entry.inline.is_none() { "Loaded" } else if entry.done { "Unavailable" } else { "" }
             v.button_box("remote-${i}", "${i+1}. ${unsubscribe_https_host(entry.url)}  ${status}", .Fill, .Hug,
                 if i == state.selected { active } else { btn }, .RemoteImages(.Select(i)))
         }
@@ -296,13 +347,17 @@ fn remote_images_view(s: State, mut v: ui.View<Msg>) {
     let entry = state.entries[state.selected]
     v.text_box("address", entry.url, .Fill, .Hug, label)
     if !state.notice.is_empty() { v.text_box("notice", state.notice, .Fill, .Hug, hint) }
-    if !state.requested { v.button_box("load", "Load images from these destinations", .Fill, .Hug, active, .RemoteImages(.Load)) }
-    if !state.image.is_none() && entry.width > 0 && entry.height > 0 {
+    if !state.requested { v.button_box("load", "Load images from these destinations    Ctrl+Enter", .Fill, .Hug, active, .RemoteImages(.Load)) }
+    else if state.job.is_empty() && entry.inline.is_none() && entry.cache.is_empty() {
+        v.button_box("retry","Reload images from these destinations    Ctrl+Enter",.Fill,.Hug,btn,.RemoteImages(.Load))
+    }
+    let image=if entry.inline.is_none() {state.image} else {entry.inline}
+    if !image.is_none() && entry.width > 0 && entry.height > 0 {
         let scale = if entry.width * 260 > entry.height * 420 { 420.0 / entry.width.to_f32() }
             else { 260.0 / entry.height.to_f32() }
         let zoom = state.zoom.to_f32() / 100.0
         v.scroll("remote-picture", ui.Box {w:.Fill,h:.Fixed {pt:300.0}}) { mut v =>
-            v.image("image", ui.Size {w:entry.width.to_f32()*scale*zoom,h:entry.height.to_f32()*scale*zoom}, state.image)
+            v.image("image", ui.Size {w:entry.width.to_f32()*scale*zoom,h:entry.height.to_f32()*scale*zoom}, image)
         }
         v.row("zoom", ui.Box {w:.Fill,gap:6.0}) { mut v =>
             v.button_box("out", "−", .Hug, .Hug, btn, .RemoteImages(.Zoom(-1)))
@@ -323,9 +378,10 @@ test "Remote gallery opens and navigates without loading a message's images" {
     provide { std.sys.Host, ui.WindowHost } {
     let first = Letter {id:"1",account:"imap",sender:"a",subject:"s",body:"",
         html:"<img src='https://news.example.org/one'><img src='https://news.example.org/two'>"}
-    let s = State {theme:dark_palette(),path:"",mail:Mailbox {messages:[first]}}
+    let s = State {theme:dark_palette(),path:"",mail:Mailbox {messages:[first]},rows:[0]}
     remote_images_open(mut s, 0)
     assert s.panel == "Remote images"
+    assert remote_images_current(s)
     assert s.remote_images.entries.len() == 2 && s.remote_images.job.is_empty() && !s.remote_images.requested
     handle_remote_images(mut s, .Select(1))
     assert s.remote_images.selected == 1 && s.remote_images.image.is_none()

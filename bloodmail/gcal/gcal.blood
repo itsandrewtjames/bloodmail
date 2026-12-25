@@ -538,28 +538,44 @@ struct PopupReminder {method:str="",minutes:i64=-1}
 struct ReminderPolicy {useDefault:bool=true,overrides:Vec<PopupReminder>=[]}
 
 @derive(std.Json)
+struct ConferenceRequestStatus {statusCode:str=""}
+
+@derive(std.Json)
+struct ConferenceRequest {requestId:str="",status:ConferenceRequestStatus=ConferenceRequestStatus {}}
+
+@derive(std.Json)
+struct ConferenceEntry {entryPointType:str="",uri:str=""}
+
+@derive(std.Json)
+struct ConferenceData {createRequest:Option<ConferenceRequest>=.None,entryPoints:Vec<ConferenceEntry>=[]}
+
+@derive(std.Json)
 struct Event {
     id:str,etag:str="",iCalUID:str="",summary:str="",description:str="",location:str="",
     start:EventTime=EventTime {},end:EventTime=EventTime {},attendees:Vec<Guest>=[],
     organizer:Guest=Guest {},attendeesOmitted:bool=false,guestsCanModify:bool=false,
-    status:str="",eventType:str="",visibility:str="",recurringEventId:str="",recurrence:Vec<str>=[],locked:bool=false,
+    status:str="",eventType:str="",visibility:str="",transparency:str="",recurringEventId:str="",recurrence:Vec<str>=[],locked:bool=false,
     originalStartTime:EventTime=EventTime {},
-    reminders:ReminderPolicy=ReminderPolicy {},extendedProperties:InviteProperties=InviteProperties {}
+    reminders:ReminderPolicy=ReminderPolicy {},extendedProperties:InviteProperties=InviteProperties {},conferenceData:Option<ConferenceData>=.None
 }
 
 @derive(std.Json)
 struct Page {items:Vec<Event>=[],nextPageToken:str="",defaultReminders:Vec<PopupReminder>=[]}
 
 @derive(std.Json)
+struct RemoteConferenceProperties {allowedConferenceSolutionTypes:Vec<str>=[]}
+
+@derive(std.Json)
 struct RemoteCalendar {
     id:str="",summary:str="",accessRole:str="",primary:bool=false,deleted:bool=false,hidden:bool=false,selected:bool=true
+    ,conferenceProperties:RemoteConferenceProperties=RemoteConferenceProperties {}
 }
 
 @derive(std.Json)
 struct CalendarListPage {items:Vec<RemoteCalendar>=[],nextPageToken:str=""}
 
 @derive(std.Json)
-struct CalendarSourceInfo {account:str,id:str,name:str,writable:bool,primary:bool,selected:bool=true}
+struct CalendarSourceInfo {account:str,id:str,name:str,writable:bool,primary:bool,selected:bool=true,canCreateMeet:bool=false}
 
 @derive(std.Json)
 struct CalendarSourceCache {sources:Vec<CalendarSourceInfo>=[]}
@@ -601,8 +617,10 @@ fn calendar_sources(store: Store) -> Option<Vec<CalendarSourceInfo>> needs {std.
                 !seen.insert(item.id.clone()) {return .None}
             if item.primary {primary=true}
             let id=if item.primary {"primary"} else {item.id.clone()}
+            let canMeet=false
+            for kind in item.conferenceProperties.allowedConferenceSolutionTypes {if kind=="hangoutsMeet" {canMeet=true}}
             out.push(CalendarSourceInfo {account:store.email.clone(),id,name:if item.summary.is_empty() {item.id.clone()} else {item.summary.clone()},
-                writable:item.accessRole=="owner" || item.accessRole=="writer",primary:item.primary,selected:item.selected && !item.hidden})
+                writable:item.accessRole=="owner" || item.accessRole=="writer",primary:item.primary,selected:item.selected && !item.hidden,canCreateMeet:canMeet})
             if out.len()>2500 {return .None}
         }
         if page.nextPageToken.is_empty() {return .Some(out)}
@@ -634,7 +652,8 @@ struct CalendarRow {
     uid:str,guests:str,organizer:str,canEdit:bool,canReply:bool,
     canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,
     reminderLeads:Vec<i64>=[],endMs:Option<i64>=.None,reminderMode:str="default",reminderMinutes:str="",canTransfer:bool=false,canDrag:bool=false,
-    reminderAllowed:bool=false,originalStartMs:Option<i64>=.None,originalStartDate:str=""
+    reminderAllowed:bool=false,originalStartMs:Option<i64>=.None,originalStartDate:str="",simpleRepeat:Option<Recurrence>=.None,
+    transparency:str="",visibility:str="",canCreateMeet:bool=false,hasConference:bool=false,conferenceUrl:str=""
 }
 
 fn stamp(raw: str) -> Option<i64> {
@@ -758,6 +777,92 @@ fn reminder_mode(policy: ReminderPolicy) -> (str,str) {
     ("advanced","")
 }
 
+fn simple_recurrence(lines:Vec<str>) -> Option<Recurrence> {
+    if lines.len()!=1 {return .None}
+    let parts=lines[0].split(";")
+    if parts.is_empty() {return .None}
+    let frequency=match parts[0] {
+        "RRULE:FREQ=DAILY"=>"daily","RRULE:FREQ=WEEKLY"=>"weekly",
+        "RRULE:FREQ=MONTHLY"=>"monthly","RRULE:FREQ=YEARLY"=>"yearly",_=>return .None
+    }
+    let interval="1"
+    let count=""
+    let hasInterval=false
+    for i in 1..parts.len() {
+        let pair=parts[i].split("=")
+        if pair.len()!=2 {return .None}
+        if pair[0]=="INTERVAL" && !hasInterval {
+            if positive_number(pair[1],999) is .None {return .None}
+            interval=pair[1].clone();hasInterval=true
+        } else if pair[0]=="COUNT" && count.is_empty() {
+            if positive_number(pair[1],10000) is .None {return .None}
+            count=pair[1].clone()
+        } else {return .None}
+    }
+    .Some(Recurrence {frequency,interval,count})
+}
+
+fn simple_recurrence_choice(r:Recurrence) -> bool {
+    (r.frequency=="daily" || r.frequency=="weekly" || r.frequency=="monthly" || r.frequency=="yearly") &&
+        r.days.is_empty() && r.until.is_empty() &&
+        (r.interval.is_empty() || positive_number(r.interval,999) is .Some(_)) &&
+        (r.count.is_empty() || positive_number(r.count,10000) is .Some(_))
+}
+
+fn calendar_option_fields(transparency:str,visibility:str) -> Option<Vec<str>> {
+    let fields=Vec.new<str>()
+    if !transparency.is_empty() {
+        if transparency!="opaque" && transparency!="transparent" {return .None}
+        fields.push("\"transparency\":${std.json.encode(transparency)}")
+    }
+    if !visibility.is_empty() {
+        if visibility!="default" && visibility!="public" && visibility!="private" {return .None}
+        fields.push("\"visibility\":${std.json.encode(visibility)}")
+    }
+    .Some(fields)
+}
+
+fn calendar_options_match(e:Event,transparency:str,visibility:str) -> bool {
+    (transparency.is_empty() || (if e.transparency.is_empty() {"opaque"} else {e.transparency.clone()})==transparency) &&
+        (visibility.is_empty() || (if e.visibility.is_empty() {"default"} else {e.visibility.clone()})==visibility)
+}
+
+fn conference_url(data:Option<ConferenceData>) -> str {
+    let .Some(conf)=data else {return ""}
+    for entry in conf.entryPoints {
+        if entry.entryPointType!="video" || !entry.uri.starts_with("https://meet.google.com/") {continue}
+        let code=entry.uri[24..entry.uri.len()]
+        if code.len()!=12 {continue}
+        let valid=true
+        for i in 0..code.len() {
+            let c=code.byte(i)
+            if (i==3 || i==8) {if c!=45 {valid=false}} else if c<97 || c>122 {valid=false}
+        }
+        if valid {return entry.uri.clone()}
+    }
+    ""
+}
+
+fn conference_request_field(request:str) -> Option<str> {
+    if request.is_empty() {return .Some("")}
+    if !request.starts_with("bm") || !safe_id(request) || request.len()>64 {return .None}
+    .Some("\"conferenceData\":{\"createRequest\":{\"requestId\":${std.json.encode(request)},\"conferenceSolutionKey\":{\"type\":\"hangoutsMeet\"}}}")
+}
+
+fn conference_allowed(store:Store,source:CalendarSourceInfo) -> bool needs {std.sys.Process} {
+    if !source.writable || !store.calendar_list {return false}
+    let .Some(sources)=calendar_sources(store) else {return false}
+    for candidate in sources {if candidate.id==source.id && candidate.writable && candidate.canCreateMeet {return true}}
+    false
+}
+
+fn conference_matches(e:Event,request:str) -> bool {
+    if request.is_empty() {return true}
+    let .Some(conf)=e.conferenceData else {return false}
+    let .Some(created)=conf.createRequest else {return false}
+    created.requestId==request && created.status.statusCode!="failure"
+}
+
 fn event_row(e: Event, email: str) -> Option<CalendarRow> {
     if !safe_id(e.id) || !safe_uid(e.iCalUID) || !safe_etag(e.etag) || e.status=="cancelled" {return .None}
     let all=!e.start.date.is_empty()
@@ -803,11 +908,14 @@ fn event_row(e: Event, email: str) -> Option<CalendarRow> {
         canDelete:can_delete(e),hasOtherGuests:has_other_guests(e,email),
         canTransfer:!e.locked && e.status!="cancelled" && (e.eventType.is_empty() || e.eventType=="default") && e.organizer.r#self,
         canDrag:can_edit(e,email) && (e.recurrence.is_empty() || !e.recurringEventId.is_empty()) && drag_precision(e),
-        endMs:if all {.None} else {stamp(e.end.dateTime)},reminderMode,reminderMinutes})
+        endMs:if all {.None} else {stamp(e.end.dateTime)},reminderMode,reminderMinutes,simpleRepeat:simple_recurrence(e.recurrence),
+        transparency:e.transparency.clone(),visibility:e.visibility.clone(),hasConference:e.conferenceData is .Some(_),
+        conferenceUrl:conference_url(e.conferenceData)})
 }
 
 fn calendar_row(e: Event, source: CalendarSourceInfo) -> Option<CalendarRow> {
     let .Some(row)=event_row(e,source.account) else {return .None}
+    row.canCreateMeet=source.writable && source.canCreateMeet
     if !source.writable {row.canTransfer=false;row.canDrag=false}
     if source.primary {return .Some(row)}
     row.sourceId="gcal:${escape(lower(source.account))}:${escape(e.id)}:${escape(e.etag)}:${escape(source.id)}"
@@ -877,7 +985,8 @@ struct Job {
     calendarId:str="",destination:str="",
     guests:Vec<str>=[], notify:Option<bool>=.None, answer:str="", from:str="", to:str="",
     details:Option<EventDetails>=.None,updateGuests:bool=true,recurrence:Option<Recurrence>=.None,
-    reminder:Option<ReminderSetting>=.None,invitation:Option<InviteImport>=.None
+    reminder:Option<ReminderSetting>=.None,invitation:Option<InviteImport>=.None,clearRecurrence:bool=false,
+    transparency:str="",visibility:str="",meetRequest:str=""
 }
 
 @derive(std.Json)
@@ -1213,6 +1322,10 @@ fn create_payload(job: Job) -> Option<str> needs {std.sys.Process,std.sys.Env,st
     let .Some(last)=valid_day(lastdate) else {return .None}
     if std.time.days_from_civil(last)<std.time.days_from_civil(first) {return .None}
     let fields=Vec.new<str>()
+    let .Some(options)=calendar_option_fields(job.transparency,job.visibility) else {return .None}
+    for option in options {fields.push(option.clone())}
+    let .Some(conference)=conference_request_field(job.meetRequest) else {return .None}
+    if !conference.is_empty() {fields.push(conference)}
     fields.push("\"id\":${std.json.encode(job.eventId)}")
     fields.push("\"summary\":${std.json.encode(d.title)}")
     fields.push("\"location\":${std.json.encode(d.location)}")
@@ -1249,11 +1362,12 @@ fn create_payload(job: Job) -> Option<str> needs {std.sys.Process,std.sys.Env,st
 
 fn create_event(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
     let .Some(notify)=job.notify else {return JobResult {error:"Choose whether to notify guests."}}
+    if !job.meetRequest.is_empty() && !conference_allowed(store,source) {return JobResult {error:"This calendar cannot create Google Meet meetings."}}
     let .Some(body)=create_payload(job) else {
         return JobResult {error:"Check event details and guests. Ambiguous local times cannot be used."}
     }
     let .Some(base)=calendar_base(source.id) else {return JobResult {error:"Invalid calendar."}}
-    let url="${base}?sendUpdates=${if notify {"all"} else {"none"}}"
+    let url="${base}?sendUpdates=${if notify {"all"} else {"none"}}${if job.meetRequest.is_empty() {""} else {"&conferenceDataVersion=1"}}"
     let .Some(result)=http("POST",url,store.access_token,body,false,"") else {
         return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}
     }
@@ -1272,6 +1386,8 @@ fn create_event(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult 
     if job.reminder is .Some(setting) && !reminder_matches(saved.reminders,setting) {
         return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}
     }
+    if !calendar_options_match(saved,job.transparency,job.visibility) {return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}}
+    if !conference_matches(saved,job.meetRequest) {return JobResult {error:"The event was saved, but Meet creation is unconfirmed. Check the calendar before retrying."}}
     let .Some(d)=job.details else {return JobResult {error:"Creation unconfirmed."}}
     if row.title!=d.title || row.date!=d.date || row.time!=d.time || row.endTime!=d.endTime ||
         row.endDate!=d.endDate || row.location!=d.location || row.description!=d.description {
@@ -1320,13 +1436,14 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
     if e.etag!=job.etag || e.iCalUID!=job.uid || lower(e.organizer.email)!=lower(job.organizer) {
         return JobResult {error:"Event changed. Refresh before editing."}
     }
-    if job.operation=="series" {
-        if !can_delete(e) || e.recurringEventId.is_empty() || !safe_id(e.recurringEventId) {
+    if job.operation=="series" || job.operation=="edit-series" {
+        let editing=job.operation=="edit-series"
+        if (if editing {!can_edit(e,store.email)} else {!can_delete(e)}) || e.recurringEventId.is_empty() || !safe_id(e.recurringEventId) {
             return JobResult {error:"The series is unavailable."}
         }
         let .Some(master)=get_event(store,e.recurringEventId,source.id) else {return JobResult {error:"The series is unavailable."}}
         if master.iCalUID!=e.iCalUID || lower(master.organizer.email)!=lower(e.organizer.email) ||
-            master.recurrence.is_empty() || !can_delete(master) {return JobResult {error:"The series identity changed."}}
+            master.recurrence.is_empty() || (if editing {!can_edit(master,store.email)} else {!can_delete(master)}) {return JobResult {error:"The series identity changed."}}
         let .Some(row)=calendar_row(master,source) else {return JobResult {error:"The series is unavailable."}}
         return JobResult {ok:true,rows:[row]}
     }
@@ -1358,6 +1475,8 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
             job.updateGuests || job.reminder is .Some(_) || job.details is .None {
             return JobResult {error:"This event cannot be moved by dragging."}
         }
+        let .Some(choice)=job.notify else {return JobResult {error:"Choose whether to notify guests."}}
+        notify=choice
         let .Some(details)=job.details else {return JobResult {error:"Missing time change."}}
         let .Some(changes)=drag_payload(e,details,store.email) else {
             return JobResult {error:"Time change is invalid or ambiguous in its timezone."}
@@ -1367,6 +1486,32 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
         let .Some(choice)=job.notify else {return JobResult {error:"Choose whether to notify guests."}}
         if !can_edit(e,store.email) {return JobResult {error:"Guest editing is not permitted."}}
         let fields=Vec.new<str>()
+        if !job.meetRequest.is_empty() {
+            if job.operation!="patch" || e.conferenceData is .Some(_) || !conference_allowed(store,source) {
+                return JobResult {error:"This event cannot create a new Google Meet meeting."}
+            }
+            let .Some(conference)=conference_request_field(job.meetRequest) else {return JobResult {error:"Invalid Meet request."}}
+            fields.push(conference)
+        }
+        let .Some(options)=calendar_option_fields(job.transparency,job.visibility) else {return JobResult {error:"Invalid calendar options."}}
+        if job.operation!="patch" && !options.is_empty() {return JobResult {error:"Calendar options cannot be changed during a transfer."}}
+        for option in options {fields.push(option.clone())}
+        if job.clearRecurrence || job.recurrence is .Some(_) {
+            if job.operation!="patch" || !e.recurringEventId.is_empty() || simple_recurrence(e.recurrence) is .None ||
+                (job.clearRecurrence && job.recurrence is .Some(_)) {
+                return JobResult {error:"Open an editable simple series to change its repetition."}
+            }
+            if job.clearRecurrence {fields.push("\"recurrence\":[]")}
+            else if job.recurrence is .Some(repeat) {
+                if !simple_recurrence_choice(repeat) {return JobResult {error:"Invalid repeat settings."}}
+                let start=if job.details is .Some(d) {d.date.clone()} else if !e.start.date.is_empty() {e.start.date.clone()} else {
+                    if e.start.dateTime.len()<10 {return JobResult {error:"Invalid series start."}}
+                    e.start.dateTime[0..10].clone()
+                }
+                let .Some(rule)=recurrence_rule(repeat,start,!e.start.date.is_empty()) else {return JobResult {error:"Invalid repeat settings."}}
+                fields.push("\"recurrence\":[${std.json.encode(rule)}]")
+            }
+        }
         if job.updateGuests {
             if !can_manage_guests(e,store.email) {return JobResult {error:"Only the organizer can edit this guest list."}}
             let .Some(payload)=guests_payload(e,job.guests) else {return JobResult {error:"Invalid or duplicate guest addresses."}}
@@ -1392,7 +1537,7 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
         body="{\"attendeesOmitted\":true,\"attendees\":[{\"email\":${std.json.encode(guest.email)},\"responseStatus\":${std.json.encode(response)}}]}"
         notify=true
     } else {return JobResult {error:"Unsupported operation."}}
-    let url="${base}/${escape(job.eventId)}?sendUpdates=${if notify {"all"} else {"none"}}"
+    let url="${base}/${escape(job.eventId)}?sendUpdates=${if notify {"all"} else {"none"}}${if job.meetRequest.is_empty() {""} else {"&conferenceDataVersion=1"}}"
     let .Some(result)=http("PATCH",url,store.access_token,body,false,job.etag) else {
         return JobResult {error:"Change unconfirmed. Refresh before trying again."}
     }
@@ -1426,6 +1571,16 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
         }
         if job.reminder is .Some(setting) && !reminder_matches(saved.reminders,setting) {
             return JobResult {error:"Reminder change unconfirmed. Refresh before trying again."}
+        }
+        if !calendar_options_match(saved,job.transparency,job.visibility) {return JobResult {error:"Calendar options unconfirmed. Refresh before trying again."}}
+        if !conference_matches(saved,job.meetRequest) {return JobResult {error:"The event was saved, but Meet creation is unconfirmed. Refresh before retrying."}}
+        if job.clearRecurrence && !saved.recurrence.is_empty() {return JobResult {error:"Repeat change unconfirmed. Refresh before trying again."}}
+        if job.recurrence is .Some(wanted) {
+            let .Some(actual)=simple_recurrence(saved.recurrence) else {return JobResult {error:"Repeat change unconfirmed. Refresh before trying again."}}
+            let interval=if wanted.interval.is_empty() {"1"} else {wanted.interval.clone()}
+            if actual.frequency!=wanted.frequency || actual.interval!=interval || actual.count!=wanted.count {
+                return JobResult {error:"Repeat change unconfirmed. Refresh before trying again."}
+            }
         }
     }
     if job.operation=="patch-move" {
@@ -1673,6 +1828,10 @@ fn remind(dir: str) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock
 }
 
 fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    if job.operation!="create" && job.operation!="patch" && !job.meetRequest.is_empty() {return JobResult {error:"Meet creation requires an event edit."}}
+    if (job.operation!="create" && job.operation!="patch") && (!job.transparency.is_empty() || !job.visibility.is_empty()) {
+        return JobResult {error:"Calendar options require an event edit."}
+    }
     if job.operation=="remind" {return remind(dir)}
     if job.operation=="sync" {
         let rows=Vec.new<CalendarRow>()
@@ -1698,7 +1857,19 @@ fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,st
         let .Some(invitation)=job.invitation else {return JobResult {error:"Invalid invitation."}}
         return import_invitation(store,invitation,source.id)
     }
-    if job.operation=="create" || job.operation=="patch" || job.operation=="patch-move" || job.operation=="drag" || job.operation=="respond" || job.operation=="delete" || job.operation=="series" || job.operation=="move" {
+    if job.operation=="read" {
+        if !safe_id(job.eventId) || !safe_uid(job.uid) || !safe_email(job.organizer) {return JobResult {error:"Invalid event identity."}}
+        let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
+        let .Some(sources)=calendar_sources(store) else {return JobResult {error:"Cannot discover Google calendars."}}
+        let source:Option<CalendarSourceInfo> = .None
+        for candidate in sources {if candidate.id==job.calendarId {source=.Some(candidate.clone());break}}
+        let .Some(calendar)=source else {return JobResult {error:"Calendar unavailable."}}
+        let .Some(event)=get_event(store,job.eventId,calendar.id) else {return JobResult {error:"Event unavailable."}}
+        if event.iCalUID!=job.uid || lower(event.organizer.email)!=lower(job.organizer) {return JobResult {error:"Event identity changed."}}
+        let .Some(row)=calendar_row(event,calendar) else {return JobResult {error:"Event unavailable."}}
+        return JobResult {ok:true,rows:[row]}
+    }
+    if job.operation=="create" || job.operation=="patch" || job.operation=="patch-move" || job.operation=="drag" || job.operation=="respond" || job.operation=="delete" || job.operation=="series" || job.operation=="edit-series" || job.operation=="move" {
         let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
         let .Some(source)=writable_calendar(store,job.calendarId) else {return JobResult {error:"The calendar is unavailable or read-only."}}
         if job.operation=="create" {return create_event(store,job,source)}

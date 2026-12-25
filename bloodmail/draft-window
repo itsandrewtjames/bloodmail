@@ -5,11 +5,26 @@ exec </dev/null >/dev/null 2>&1 9>&-
 cd "$(dirname "$(readlink -f "$0")")"
 file=$1
 exec 8>"$file.window.lock"
-flock -n 8 || exit 1
-[[ -f $file.window && ! -e $file.returned ]] || exit 1
+flock -n 8 || exit 0
+[[ -f $file.window && ! -e $file.returned ]] || exit 0
 return_draft() {
-    if [[ -f $file.window.recover ]]; then mv "$file.window.recover" "$file.window"; fi
+    if [[ -f $file.window.recover ]]; then
+        # A committed delivery owns its receipt even if cleanup was interrupted.
+        state=$(jq -er 'select(.messages|length==1) | .messages[0] |
+            if .folder=="Sent" or ((.sendToken // "")!="") then "delivery"
+            elif .folder=="Drafts" then "edit" else empty end' "$file.window")
+        if [[ $state == delivery ]]; then
+            rm -- "$file.window.recover"
+        else
+            jq -e --slurpfile base "$file.window" '
+                (.messages|length==1) and (.messages[0] |
+                .folder=="Drafts" and .id==$base[0].messages[0].id and
+                .account==$base[0].messages[0].account)' "$file.window.recover" || return 1
+            mv "$file.window.recover" "$file.window"
+        fi
+    fi
     mv -n "$file.window" "$file.returned"
 }
+if [[ ${2:-} == --recover ]]; then return_draft; exit; fi
 trap return_draft EXIT
 ./bloodmail "$file.window" --draft-window

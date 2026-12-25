@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+for state in draft queued sent mismatch; do
+    file="$tmp/$state"
+    jq -n --arg state "$state" '{messages:[{id:"local-42",account:"imap",body:"saved",folder:(if $state=="sent" then "Sent" else "Drafts" end),sendToken:(if $state=="queued" then "1234567890123456789" else "" end)}]}' >"$file.window"
+    jq --arg state "$state" '.messages[0] |= (.folder="Drafts" | .body="edit" | .sendToken="" | if $state=="mismatch" then .account="graph" else . end)' "$file.window" >"$file.window.recover"
+    if [[ $state == mismatch ]]; then
+        if ./draft-window "$file" --recover; then exit 1; fi
+        [[ -f $file.window && -f $file.window.recover && ! -e $file.returned ]]
+        continue
+    fi
+    ./draft-window "$file" --recover
+    [[ ! -e $file.window && ! -e $file.window.recover ]]
+    if [[ $state == draft ]]; then
+        jq -e '.messages[0].body=="edit"' "$file.returned"
+    else
+        jq -e '.messages[0] | .body=="saved" and (.folder=="Sent" or .sendToken=="1234567890123456789")' "$file.returned"
+    fi
+done

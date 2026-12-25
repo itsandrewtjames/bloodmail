@@ -10,24 +10,30 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 | `Alt+Up` / `Alt+Down`, `Home` / `End` | First or last loaded row |
 | `Enter`, `O`, `Right`, `Ctrl+O`, `Ctrl+Down` | Open the selected message |
 | `U`, `Left`, `Ctrl+Up` in the reader | Return to the list |
+| `Alt+D` in a Gmail conversation | Continue editing the first saved thread draft |
 | `N` / `P` in the reader | Older or newer conversation member |
 | `Shift+J` / `Shift+K` | Scroll the reader |
 | `Space` / `X`, `Ctrl+A`, `Shift+Up` / `Shift+Down` | Toggle a row, select all loaded rows, extend the selection |
 | `E`, `D`, `S` | Archive or restore, trash or restore, star or unstar |
 | `Ctrl+Backspace`, `Shift+I`, `Shift+U` | Trash or restore, mark read, mark unread |
 | `V`, `B`, `M`, `I`, `L` | Move, open web message, server actions, attachments, review links |
+| `Alt+I`, `Left` / `Right`, `Ctrl+Enter` | Review remote images, step between destinations, approve loading |
+| `Alt+U`, `Shift+B` | Review unsubscribe options, open the current Gmail search in the browser |
 | `R`, `A`, `F`, `C`, `Alt+G` | Reply, reply all, forward, compose, ask assistant |
 | `/`, `Ctrl+Enter` | Search cached mail, submit a server search |
 | `Ctrl+1` through `Ctrl+9` | Open the corresponding mailbox slot |
 | `Alt+1` through `Alt+9`, `Alt+0` | Switch to a numbered account or all accounts |
 | `Alt+A` | Search and switch accounts |
 | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Adjust or reset reader text size |
+| `Ctrl+A` in the reader | Open selectable message text |
 | `Z`, `Alt+Z` | Undo the last change, cancel a pending send |
 | `Alt+C`, `Ctrl+Shift+C`, `Alt+M` | Open calendar agenda or month view |
 | `[`, `?`, `F1` | Toggle sidebar, show shortcuts |
 | `Ctrl+R`, `F5`, `Ctrl+,` | Refresh mail, open preferences |
 
 The native account picker filters by account name or address. Use `Up` and `Down`, or `Ctrl+K` / `Ctrl+P` and `Ctrl+J` / `Ctrl+N`, to move through matches. `Enter` selects and `Escape` closes. Account slot `0` opens all accounts in the native app. Upstream assigns `Alt+0` to the tenth account. The native picker includes accounts beyond the nine numbered shortcuts.
+
+The reader’s Select text action opens a plain-text selection view. Use the mouse or arrow keys to select, `Ctrl+A` to select the displayed text, and `Ctrl+C` to copy. Copy all includes text beyond the selection view’s 65,536-byte or 2,048-line limit. Rich messages retain their formatting and links in the normal reader.
 
 ## Compose and editors
 
@@ -70,6 +76,7 @@ The agenda shows today through the next six days. Its day, week, month, create, 
 | Shortcut sheet | The native guide is maintained separately from the key handlers. Upstream generates its sheet and status hints from one binding table. |
 | Calendar agenda | The native agenda has a fixed seven-day range. Upstream supports period movement in the calendar context. |
 | Overlay navigation | Native dialogs close one layer at a time. Upstream maintains a broader navigation history and gives the shortcut sheet its own scrolling bindings. |
+| Reader selection | Upstream selects text directly in the formatted body. Native selection uses a separate plain-text view. |
 | Platform input | Linux Alt chords and IME composition use the Blood UI input patch. Automated input tests cover routing and composition suppression. Physical IME behavior depends on the desktop input method. |
 
 Native keyboard routing has focused tests in `keyboard.blood` and `account_picker.blood`. Desktop behavior is exercised by the synthetic screen tests in `tests/screen` and the regression runner.

@@ -87,6 +87,31 @@ class CarddavTests(unittest.TestCase):
         self.assertFalse(carddav.operate("read")["enabled"])
         self.assertEqual(carddav.operate("read")["contacts"], [])
 
+    def test_queued_jobs_cannot_reenable_or_refresh_after_forget(self):
+        first, second = "imap:" + "a" * 16, "imap:" + "b" * 16
+        for account in (first, second):
+            path = self.base / (account + ".profile")
+            path.write_text(json.dumps(self.profile))
+            path.chmod(0o600)
+        host, user = "mail.example.org", "me@example.org"
+        fetch = mock.Mock(return_value={"enabled": True, "books": [], "contacts": [
+            {"email": "ada@example.org"}], "fetchedAt": 123, "error": ""})
+        old = carddav.prepare("find", first, host, user)["nonce"]
+        other = carddav.prepare("find", second, host, user)["nonce"]
+        carddav.operate("forget", account=first)
+        self.assertFalse(carddav.operate("find", host, user, fetch, first, old)["enabled"])
+        fetch.assert_not_called()
+        self.assertTrue(carddav.operate("find", host, user, fetch, second, other)["enabled"])
+        refresh = carddav.prepare("refresh", second, host, user)["nonce"]
+        carddav.operate("forget", account=second)
+        self.assertFalse(carddav.operate("refresh", host, user, fetch, second, refresh)["enabled"])
+        self.assertEqual(fetch.call_count, 1)
+        newer = carddav.prepare("find", first, host, user)["nonce"]
+        carddav.cancel(first, old)
+        self.assertFalse(carddav.operate("find", host, user, fetch, first, old)["enabled"])
+        self.assertTrue(carddav.operate("find", host, user, fetch, first, newer)["enabled"])
+        self.assertFalse(carddav.operate("read", account=second)["enabled"])
+
     def test_credential_change_and_failed_refresh(self):
         good = {"enabled": True, "books": [], "contacts": [{"name": "Ada", "email": "ada@example.org"}],
                 "fetchedAt": 123, "error": ""}

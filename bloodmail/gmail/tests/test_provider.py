@@ -194,6 +194,13 @@ def fake_curl():
         result = {"data": b64(data), "size": len(data)}
     elif "/attachments/" in url:
         result = {"data": b64(bytes([0, 255, 1, 2])), "size": 4}
+    elif "/threads/" in url:
+        assert url.endswith("/threads/thread1?format=minimal")
+        result = {"id":"thread1", "messages":[
+            {"id":"d1", "threadId":"thread1", "labelIds":["DRAFT"], "snippet":"Review tonight"},
+            {"id":"m1", "threadId":"thread1", "labelIds":["INBOX"]},
+            {"id":"d2", "threadId":"other", "labelIds":["DRAFT"]},
+            {"id":"d3", "threadId":"thread1", "labelIds":["DRAFT","TRASH"]}]}
     elif "?format=metadata&" in url:
         mid = url.split("/")[-1].split("?")[0]
         result = {"id":mid, "threadId":"thread1", "internalDate":"1760000000000",
@@ -709,6 +716,14 @@ class ProviderTest(unittest.TestCase):
             self.cli("search-page", data=json.dumps(invalid), ok=False)
         self.assertEqual(len(self.requests()), before)
 
+    def test_thread_cards_fetch_only_minimal_metadata(self):
+        self.connect()
+        before = len(self.requests())
+        cards = json.loads(self.cli("thread-drafts","thread1").stdout)
+        self.assertEqual(cards, {"drafts":[{"id":"d1","snippet":"Review tonight"}]})
+        self.cli("thread-drafts","../messages",ok=False)
+        self.assertEqual(len(self.requests()),before+1)
+
     def test_accounts_search_drafts_and_attachments(self):
         self.connect()
         self.env["MOCK_EMAIL"] = "other@example.com"
@@ -1032,6 +1047,22 @@ class ProviderTest(unittest.TestCase):
             self.cli("draft", data=json.dumps(edited))
             edited.pop("draftId")
             self.cli("draft-send", draft_id, data=json.dumps(edited))
+
+    def test_rich_draft_candidate_requires_complete_unattached_alternatives(self):
+        self.connect()
+        compose = {"recipient":"a@example.org", "body":"Title", "htmlBody":"<div><h2>Title</h2></div>"}
+        draft_id = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)["id"]
+        view = json.loads(self.cli("draft-get", draft_id).stdout)
+        self.assertTrue(view["draftUnsafe"])
+        self.assertTrue(view["draftRichCandidate"])
+        path = Path(self.env["MOCK_DRAFTS"])
+        drafts = json.loads(path.read_text())
+        payload = drafts[draft_id]["message"]["payload"]
+        payload["parts"][1]["body"]["size"] += 1
+        path.write_text(json.dumps(drafts))
+        view = json.loads(self.cli("draft-get", draft_id).stdout)
+        self.assertTrue(view["draftUnsafe"])
+        self.assertFalse(view.get("draftRichCandidate", False))
 
     def test_draft_subject_decodes_rfc2047_words(self):
         self.connect()

@@ -51,22 +51,6 @@ fn mime_entity_separator(raw:[u8]) -> Option<(u64,u64)> {
     .None
 }
 
-fn mime_filename(disposition:str,content:str) -> str {
-    let filename=parameter(disposition,"filename")
-    if filename.is_empty() {filename=parameter(content,"name")}
-    let extended=parameter(disposition,"filename*")
-    if !extended.is_empty() {
-        let pieces=extended.split("'")
-        if pieces.len()>=3 {
-            let encoded=""
-            for i in 2..pieces.len() {if i>2 {encoded.push("'")};encoded.push(pieces[i])}
-            let decoded=try {Option.Some(std.enc.percent_decode_bytes(std.bytes.of_str(encoded))?)} catch { _ => .None }
-            if decoded is .Some(bytes) {return decoded_text(bytes,pieces[0])}
-        }
-    }
-    decode_words(filename)
-}
-
 fn mime_looks_html(raw:[u8]) -> bool {
     let text=lower(std.text.from_utf8_lossy(raw).trim_start())
     text.starts_with("<!doctype html") || text.starts_with("<html") ||
@@ -103,7 +87,7 @@ fn mime_payload(raw:[u8],id:str,depth:u64,mut remaining:u64,mut error:str) -> Op
         let .Some(data)=decode_part(body,encoding) else {error="invalid_transfer_encoding";return .None}
         if mime.starts_with("multipart/") {mime=if mime_looks_html(data) {"text/html"} else {"text/plain"}}
         let encoded=std.enc.base64_str(data.view_of(),.Standard).replace("+","-").replace("/","_").replace("=","")
-        if !filename.is_empty() || lower(disposition.split(";")[0].trim())=="attachment" {
+        if mime_named_part(disposition,content) || lower(disposition.split(";")[0].trim())=="attachment" {
             body_json=std.json.encode(MimeAttachmentData {size:data.len(),data:encoded,attachmentId:"part:${id}"})
         } else {body_json=std.json.encode(MimeData {size:data.len(),data:encoded})}
     }

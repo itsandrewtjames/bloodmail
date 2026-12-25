@@ -2,13 +2,43 @@ namespace bloodmail
 
 fn appearance_modes() -> Vec<str> {["Omarchy","System","Light","Dark"]}
 
-fn system_light() -> bool needs {std.sys.Env,std.sys.Process} {
+fn default_appearance() -> str needs {std.sys.Env,std.sys.Fs} {
+    if active_omarchy_palette().is_some() {"Omarchy"} else {"System"}
+}
+
+fn appearance_light_hint(override_theme:str,scheme:str,gtk_theme:str,colorfgbg:str) -> bool {
+    let override_name=lower(override_theme.trim())
+    if !override_name.is_empty() {return !override_name.contains("dark")}
+    let color_scheme=lower(scheme)
+    if color_scheme.contains("prefer-dark") {return false}
+    if color_scheme.contains("prefer-light") {return true}
+    let name=lower(gtk_theme)
+    if name.contains("dark") {return false}
+    if name.contains("light") || name.contains("adwaita") {return true}
+    let pieces=colorfgbg.split(";")
+    if pieces.len()>1 {
+        let bg=pieces[pieces.len()-1].trim()
+        return match bg {"7"=>true,"9"=>true,"10"=>true,"11"=>true,"12"=>true,"13"=>true,"14"=>true,"15"=>true,_=>false}
+    }
+    false
+}
+
+fn desktop_setting(key:str) -> str needs {std.sys.Process} {
     let command=std.sys.command("gsettings")
-    for arg in ["get","org.gnome.desktop.interface","color-scheme"] {std.sys.arg(mut command,arg.clone())}
+    for arg in ["get","org.gnome.desktop.interface",key.clone()] {std.sys.arg(mut command,arg.clone())}
     std.sys.timeout(mut command,300000000u64)
-    let reply=try {std.sys.Process.run(command)?} catch {_=>return false}
-    if reply.timed_out || !(reply.status is .Code {code:0}) {return false}
-    reply.stdout.contains("prefer-light") || (reply.stdout.contains("default") && !lower(std.sys.Env.var("GTK_THEME") ?? "").contains("dark"))
+    let reply=try {std.sys.Process.run(command)?} catch {_=>return ""}
+    if reply.timed_out || !(reply.status is .Code {code:0}) {return ""}
+    reply.stdout.clone()
+}
+
+fn system_light() -> bool needs {std.sys.Env,std.sys.Process} {
+    let override_theme=std.sys.Env.var("GTK_THEME") ?? ""
+    let background=std.sys.Env.var("COLORFGBG") ?? ""
+    if !override_theme.is_empty() {return appearance_light_hint(override_theme,"","",background)}
+    let scheme=desktop_setting("color-scheme")
+    let gtk=if scheme.contains("prefer-dark") || scheme.contains("prefer-light") {""} else {desktop_setting("gtk-theme")}
+    appearance_light_hint("",scheme,gtk,background)
 }
 
 fn refresh_appearance(mut s:State) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
@@ -20,7 +50,24 @@ fn refresh_appearance(mut s:State) needs {std.sys.Fs,std.sys.Process,std.sys.Env
         }
     } else if s.appearance=="Dark" {s.theme=dark_palette()}
     else if s.appearance=="Light" {s.theme=day_palette()}
-    else {s.theme=palette()}
+    else {
+        let now=std.time.wall_ns()/1000000000
+        if now>=s.theme_due {
+            s.theme_due=now+5
+            s.theme=palette()
+        }
+    }
+}
+
+test "desktop appearance honors explicit GTK and system preferences" {
+    assert !appearance_light_hint("Adwaita:dark","prefer-light","Adwaita","")
+    assert appearance_light_hint("Adwaita:light","prefer-dark","","")
+    assert !appearance_light_hint("","'prefer-dark'","Adwaita","")
+    assert appearance_light_hint("","'prefer-light'","","")
+    assert !appearance_light_hint("","'default'","Adwaita-dark","0;15")
+    assert appearance_light_hint("","","","0;15")
+    assert !appearance_light_hint("","","","15;0")
+    assert !appearance_light_hint("","","","")
 }
 
 fn preferences_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId,field:ui.StyleId,hint:ui.StyleId) {

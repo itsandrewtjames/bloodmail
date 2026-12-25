@@ -9,6 +9,7 @@ struct Mail {
     draftId: str = ""
     draftUnsafe: bool = false
     draftNeedsFiles: bool = false
+    draftRichCandidate: bool = false
     replyTo: str = ""
     messageId: str = ""
     inReplyTo: str = ""
@@ -284,8 +285,7 @@ fn mime_body(raw: [u8], depth: u64) -> BodyParts {
     let headers = std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n", "\n")
     let content = header_value(headers, "content-type")
     let disposition = lower(header_value(headers, "content-disposition"))
-    if disposition.starts_with("attachment") || !parameter(disposition, "filename").is_empty() ||
-       !parameter(disposition, "filename*").is_empty() || !parameter(content, "name").is_empty() { return result }
+    if disposition.starts_with("attachment") || mime_named_part(disposition,content) { return result }
     let type_name = lower(content.split(";")[0].trim())
     let body = raw[sep.1..]
     if type_name.starts_with("multipart/") {
@@ -324,9 +324,7 @@ fn draft_has_files(raw: [u8], depth: u64) -> bool {
     let content=header_value(headers,"content-type")
     let kind=lower(content.split(";")[0].trim())
     let disposition=header_value(headers,"content-disposition")
-    if lower(disposition.split(";")[0].trim())=="attachment" ||
-        !parameter(disposition,"filename").is_empty() || !parameter(disposition,"filename*").is_empty() ||
-        !parameter(content,"name").is_empty() || !parameter(content,"name*").is_empty() {return true}
+    if lower(disposition.split(";")[0].trim())=="attachment" || mime_named_part(disposition,content) {return true}
     if kind.starts_with("multipart/") {
         let boundary=parameter(content,"boundary")
         if boundary.is_empty() {return true}
@@ -342,7 +340,8 @@ fn draft_has_files(raw: [u8], depth: u64) -> bool {
 fn mark_draft(mut mail: Mail, raw: [u8]) {
     mail.draftId=mail.id.clone()
     mail.draftNeedsFiles=editable_draft_files(raw)
-    mail.draftUnsafe=draft_has_files(raw,0) && !mail.draftNeedsFiles
+    mail.draftRichCandidate=editable_rich_draft(raw)
+    mail.draftUnsafe=!mail.draftNeedsFiles && !editable_plain_draft(raw)
     if mime_separator(raw) is .Some(sep) {
         let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
         mail.bcc=decode_words(header_value(headers,"bcc"))

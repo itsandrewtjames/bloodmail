@@ -27,7 +27,17 @@ test "Drafts preserve Bcc and refuse editing remote attachments" {
     mark_draft(mut mail,std.bytes.of_str(raw))
     assert mail.draftId=="42.7:Drafts"
     assert mail.bcc=="hidden@example.test"
-    assert !mail.draftUnsafe
+    assert mail.draftUnsafe
+    assert mail.draftRichCandidate
+    let plain="From: ada@example.test\r\nBcc: hidden@example.test\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nHello"
+    let plain_mail=parse_mail(plain,"42.8:Drafts","Drafts",false,false)
+    mark_draft(mut plain_mail,std.bytes.of_str(plain))
+    assert !plain_mail.draftUnsafe && plain_mail.bcc=="hidden@example.test"
+    assert !editable_plain_draft(std.bytes.of_str(plain.replace("UTF-8","unknown-charset")))
+    assert !editable_plain_draft(std.bytes.of_str(plain.replace("\r\n\r\nHello","\r\nContent-Transfer-Encoding: base64\r\n\r\n%%%")))
+    assert !editable_rich_draft(std.bytes.of_str(raw.replace("Content-Type: text/html","Content-Type: text/html\r\nContent-ID: <inline>")))
+    assert !editable_rich_draft(std.bytes.of_str(raw.replace("--abc--","--wrong--")))
+    assert !editable_rich_draft(std.bytes.of_str(raw.replace("Content-Type: text/html","Content-Type: text/html; name=x.html")))
     let attached="Content-Type: multipart/related; boundary=abc\r\n\r\n--abc\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:a\">\r\n--abc\r\nContent-Type: image/png\r\nContent-ID: <a>\r\n\r\nx\r\n--abc--\r\n"
     assert draft_has_files(std.bytes.of_str(attached),0)
     let named="Content-Type: text/plain; name=notes.txt\r\n\r\nNotes"

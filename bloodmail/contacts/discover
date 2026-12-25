@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Explicit, read-only discovery of local Thunderbird and Betterbird address books."""
+import configparser
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+from urllib.parse import quote
+
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("carddav", str(Path(__file__).with_name("carddav")))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+local = importlib.util.module_from_spec(spec)
+loader.exec_module(local)
+
+
+def account_key(account):
+    if not isinstance(account, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@._:+-]{0,319}", account):
+        raise local.Failure("contacts_invalid_account")
+    return account
+
+
+def children(path):
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return []
+        with os.scandir(path) as entries:
+            return sorted((Path(entry.path) for _, entry in zip(range(2000), entries)), key=str)
+    except OSError:
+        return []
+
+
+def profiles(root):
+    if root.is_symlink() or not root.is_dir():
+        return []
+    found = children(root) + children(root / "Profiles")
+    ini = root / "profiles.ini"
+    try:
+        fd = os.open(ini, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            if not os.path.isfile(ini):
+                raise ValueError()
+            raw = f.read(65537)
+        if len(raw) > 65536:
+            raise ValueError()
+        config = configparser.ConfigParser(interpolation=None)
+        config.read_string(raw.decode("utf-8"))
+        for section in config.sections():
+            if section.lower().startswith("profile") and config.has_option(section, "Path"):
+                path = Path(config.get(section, "Path"))
+                found.append(root / path if config.get(section, "IsRelative", fallback="1") != "0" else path)
+    except (OSError, ValueError, UnicodeError, configparser.Error):
+        pass
+    result = set()
+    for path in found:
+        try:
+            # Never follow a profile symlink or an absolute path outside the selected tree.
+            if path.is_symlink() or path.resolve() != path.absolute():
+                continue
+            path.relative_to(root)
+            if path.is_dir():
+                result.add(path)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return sorted(result, key=str)[:128]
+
+
+def scan(home):
+    people = {}
+    for name in (".thunderbird", ".betterbird"):
+        root = home / name
+        for profile in profiles(root):
+            for db in children(profile):
+                if not (db.name.startswith(("abook", "history")) and db.name.endswith(".sqlite")):
+                    continue
+                try:
+                    st = db.lstat()
+                    if db.is_symlink() or not db.is_file() or st.st_size > 16 * 1024 * 1024:
+                        continue
+                    uri = "file:" + quote(str(db), safe="/") + "?mode=ro&immutable=1"
+                    with sqlite3.connect(uri, uri=True) as conn:
+                        conn.execute("PRAGMA query_only=ON")
+                        conn.execute("PRAGMA trusted_schema=OFF")
+                        rows = conn.execute("SELECT MAX(CASE WHEN name='DisplayName' THEN value ELSE '' END), "
+                                            "MAX(CASE WHEN name='PrimaryEmail' THEN value ELSE '' END), "
+                                            "MAX(CASE WHEN name='SecondEmail' THEN value ELSE '' END) "
+                                            "FROM properties GROUP BY card LIMIT 10000")
+                        for display, primary, second in rows:
+                            for email in (primary, second):
+                                if not isinstance(email, str):
+                                    continue
+                                email = local.clean_email(email)
+                                if not email:
+                                    continue
+                                key = email.lower()
+                                display = "".join(c for c in (display if isinstance(display, str) else "")
+                                                  if ord(c) >= 32 and ord(c) != 127).strip()[:128]
+                                if key not in people and len(people) < local.MAX_CONTACTS:
+                                    people[key] = {"name": display, "email": email}
+                except (OSError, sqlite3.Error, ValueError):
+                    continue
+    return sorted(people.values(), key=lambda p: (p["name"] or p["email"]).lower())
+
+
+def main(args):
+    if len(args) != 2 or args[0] not in ("read", "scan", "forget"):
+        raise local.Failure("contacts_invalid_account")
+    operation, account = args[0], account_key(args[1])
+    path = local.directory() / "local-contacts.json"
+    with local.locked(".local-contacts.lock"):
+        raw = local.private_file(path, local.LIMIT)
+        data = json.loads(raw) if raw else {"version": 1, "accounts": {}}
+        if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("accounts"), dict):
+            raise local.Failure("contacts_cache_unavailable")
+        accounts = data["accounts"]
+        if operation == "scan":
+            home = Path(os.environ.get("HOME", ""))
+            if not home.is_absolute():
+                raise local.Failure("contacts_cache_unavailable")
+            accounts[account] = {"enabled": True, "contacts": scan(home)}
+            local.atomic(path, data)
+        elif operation == "forget":
+            accounts.pop(account, None)
+            local.atomic(path, data)
+        return accounts.get(account, {"enabled": False, "contacts": []})
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main(sys.argv[1:]), separators=(",", ":")))
+    except (local.Failure, OSError, ValueError, TypeError, KeyError):
+        sys.exit(1)

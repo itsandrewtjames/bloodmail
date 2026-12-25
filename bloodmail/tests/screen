@@ -117,6 +117,22 @@ echo '{"accepted":true}'
 FIXTURE
         chmod +x "$BLOODMAIL_ROOT/providers/bloodmail-provider"
         jq '.messages|=map(.account="graph") | .messages[0].listUnsubscribe="<mailto:leave@example.test?subject=Stop&body=Remove%20me>, <https://example.org/unsubscribe>" | .messages[0].listUnsubscribePost="List-Unsubscribe=One-Click"' tests/demo.json > "$tmp/mail.json" ;;
+    remote-picture)
+        export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_ROOT/providers" "$BLOODMAIL_DIR"
+        cat >"$BLOODMAIL_ROOT/providers/public-image-worker" <<'MOCK'
+#!/usr/bin/env python3
+import os, json, sys
+from pathlib import Path
+base = Path(os.environ["BLOODMAIL_DIR"]) / ("remote-" + sys.argv[1])
+assert json.loads(base.with_suffix(".request").read_text()) == {"urls":["https://example.test/approved"]}
+(Path.home() / "requested").touch(exist_ok=False)
+base.with_suffix(".0.rgba").write_bytes(bytes([75,177,145,255]) * 200 * 72)
+base.with_suffix(".0.json").write_text('{"width":200,"height":72}')
+base.with_suffix(".ready").touch()
+MOCK
+        chmod +x "$BLOODMAIL_ROOT/providers/public-image-worker"
+        jq '.messages[0].html="<p>Before approval sample</p><img src=\"https://example.test/approved\"><img width=\"1\" src=\"https://example.test/pixel\"><p>After approval sample</p>"' tests/demo.json >"$tmp/mail.json" ;;
     email-link)
         jq '.messages[0].html="<a href=\"mailto:studio@example.org?subject=Review&amp;body=Hello&amp;cc=team@example.org\">Write to us</a>"' tests/demo.json >"$tmp/mail.json" ;;
     links)
@@ -142,6 +158,9 @@ MOCK
     mock|cloud|profiles|hydrate|forward)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
+        if [[ ${CONTACT_FIXTURE:-0} == 1 ]]; then
+            echo '{"entries":[{"account":"imap","name":"Ada","email":"ada@example.test"},{"account":"imap","name":"Lee","email":"lee@example.test"},{"account":"imap","name":"Zoe","email":"zoe@example.test"},{"account":"graph","email":"hidden@example.test"}]}' >"$BLOODMAIL_DIR/contacts.json"
+        fi
         cp worker "$BLOODMAIL_ROOT/"
         mkdir -p "$BLOODMAIL_ROOT/gcal"
         cat >"$BLOODMAIL_ROOT/gcal/bloodmail-gcal" <<'CALENDAR'
@@ -160,6 +179,10 @@ CALENDAR
 #!/bin/bash
 set -eu
 case "$*" in
+  'gmail --account reader@example.test thread-drafts thread1')
+      echo '{"drafts":[{"id":"d1","snippet":"Review tonight"}]}' ;;
+  'gmail --account reader@example.test get d1')
+      echo '{"id":"d1","folder":"Drafts","thread":"thread1","sender":"Me","subject":"Notes","body":"Review tonight","recipient":"a@example.test","draftId":"remote1"}' ;;
   'graph parts draft-files')
       if [[ -e "$HOME/hold-files" ]]; then touch "$HOME/retry-needed"; exit 2; fi
       echo '{"attachments":[{"part":"part-1","name":"review.txt","size":5,"contentType":"application/octet-stream"}]}' ;;
@@ -235,7 +258,7 @@ case "$*" in
   'imap sync')
     if [[ -f $HOME/watch-fixture ]]; then echo sync >>"$HOME/full-sync"; exit 2; fi
     jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
-  'imap send') jq -e '.recipient=="mail@example.test" and .subject=="News" and .body=="Hello"' >> "$HOME/submitted" ;;
+  'imap send') jq -e '.recipient=="mail@example.test" and .subject=="News" and .body=="Hello"' >> "$HOME/submitted" || exit 2; echo '{"ok":true}' ;;
   *) exit 2 ;;
 esac
 MOCK
@@ -249,7 +272,8 @@ if [[ -e "$HOME/signed-out" ]]; then echo '{"accounts":[]}'
 else echo '{"accounts":["reader@example.test"]}'; fi
 MOCK
             printf '%s\n' '#!/bin/bash' '[[ "$*" == "forget reader@example.test" ]] && touch "$HOME/forgot"' > "$BLOODMAIL_ROOT/contacts/google"
-            chmod +x "$BLOODMAIL_ROOT"/{gmail/bloodmail-gmail,contacts/google}
+            printf '%s\n' '#!/bin/bash' '[[ "$*" == "forget gmail:reader@example.test" ]]' > "$BLOODMAIL_ROOT/contacts/discover"
+            chmod +x "$BLOODMAIL_ROOT"/{gmail/bloodmail-gmail,contacts/google,contacts/discover}
         fi
         if [[ $DATA == hydrate || $DATA == forward ]]; then
             mkdir -p "$BLOODMAIL_ROOT/imap"
@@ -264,6 +288,10 @@ MOCK
             jq '.messages=[(.messages[0]|.account="imap:1111111111111111"),(.messages[0]|.account="imap:2222222222222222")]' tests/demo.json >"$tmp/mail.json"
         elif [[ $DATA == cloud ]]; then
             jq --arg acc "${CLOUD_ACCOUNT:-gmail:reader@example.test}" '.messages |= map(.account=$acc) | .messages[0].sender="Maya Chen <maya@example.test>"' tests/demo.json >"$tmp/mail.json"
+            if [[ ${THREAD_CARD:-0} == 1 ]]; then
+                jq '.messages[0] |= (.thread="thread1" | .unread=false)' "$tmp/mail.json" > "$tmp/thread"
+                mv "$tmp/thread" "$tmp/mail.json"
+            fi
             if [[ ${LATE_ALIAS:-0} == 1 ]]; then
                 jq '.messages[0] |= (.recipient="writer@example.test" | .cc="reader@example.test, team@example.test")' "$tmp/mail.json" >"$tmp/input"
                 mv "$tmp/input" "$tmp/mail.json"
@@ -570,6 +598,18 @@ SIGNATURE
         open-mail)
             wtype -s 250 -k l -s 300 -k Return -s 300 -M ctrl -k Return -m ctrl -s 500
             test ! -e "$tmp/opened-url" ;;
+        thread-edit)
+            [[ $DATA == cloud && ${THREAD_CARD:-0} == 1 && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 1900 -M alt -k d -m alt -s 2000 ;;
+        remote-review)
+            [[ $DATA == remote-picture && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 200 -M alt -k i -m alt -s 450
+            test ! -e "$HOME/requested" ;;
+        remote-approve)
+            [[ $DATA == remote-picture && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 200 -M ctrl -k Return -m ctrl -s 1700 -k Escape -s 600
+            test -e "$HOME/requested"
+            ! compgen -G "$BLOODMAIL_DIR/remote-*.rgba" >/dev/null ;;
         review-link)
             [[ $DATA == links ]]
             wtype -s 180 -k l -s 200 -k Return -s 300
@@ -721,6 +761,8 @@ MOCK
         alias) wtype -s 200 -M ctrl -k r -m ctrl -s 1800 -M alt -k 1 -m alt -s 300 -M ctrl -k Return -m ctrl -s 250 ;;
         sender) wtype -s 200 -M alt -k s -m alt -s 300 ;;
         contacts) wtype -s 200 -M alt -k p -m alt -s 300 ;;
+        contact-bcc) wtype -s 200 -M alt -k 3 -m alt -s 250 ;;
+        contact-cc) wtype -s 200 -M alt -k 2 -m alt -s 250 ;;
         cloud-save) wtype -s 200 -M ctrl -M shift -k s -m shift -m ctrl -s 2600 ;;
         completion) wtype -s 180 -k c -s 200 -d 80 "maya" -s 150 -k Return -s 200 -M ctrl -k s -m ctrl -s 300 ;;
         detach)

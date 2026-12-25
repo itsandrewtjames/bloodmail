@@ -1,0 +1,85 @@
+namespace bloodmail_imap
+
+// RFC 2231 permits a parameter to be split across numbered segments.
+fn mime_percent_bytes(value: str) -> Option<Vec<u8>> {
+    if value.len() > 8192 { return .None }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < value.len() {
+        if value.byte(i) == 37 {
+            if i + 2 >= value.len() { return .None }
+            let a = hex_byte(value.byte(i + 1))
+            let b = hex_byte(value.byte(i + 2))
+            if a >= 16 || b >= 16 { return .None }
+            out.push_byte((a * 16 + b).to_u8())
+            i += 3
+        } else {
+            out.push_byte(value.byte(i))
+            i += 1
+        }
+    }
+    .Some(out.into_vec())
+}
+
+fn mime_extended_start(value: str) -> Option<(str, str)> {
+    let first = position(value, "'")
+    if first == value.len() { return .None }
+    let second = from_position(value, "'", first + 1)
+    if second == value.len() || first == 0 { return .None }
+    .Some((value[0..first].clone(), value[second + 1..].clone()))
+}
+
+fn mime_parameter_extended(value: str, key: str) -> Option<str> {
+    let single = parameter(value, "${key}*")
+    if !single.is_empty() {
+        let .Some(start) = mime_extended_start(single) else { return .None }
+        let .Some(bytes) = mime_percent_bytes(start.1) else { return .None }
+        return .Some(decoded_text(bytes, start.0))
+    }
+    if parameter(value, "${key}*0").is_empty() && parameter(value, "${key}*0*").is_empty() { return .None }
+    let bytes = std.bytes.Bytes.new()
+    let charset = "utf-8"
+    let count = 0u64
+    let missing = false
+    for i in 0..32 {
+        let plain = parameter(value, "${key}*${i}")
+        let encoded = parameter(value, "${key}*${i}*")
+        if plain.is_empty() && encoded.is_empty() { missing = true; continue }
+        if missing || (!plain.is_empty() && !encoded.is_empty()) { return .None }
+        let segment = if encoded.is_empty() { plain.clone() } else { encoded.clone() }
+        if segment.len() > 8192 || bytes.len() + segment.len() > 8192 { return .None }
+        if !encoded.is_empty() {
+            let data = segment.clone()
+            if i == 0 {
+                let .Some(start) = mime_extended_start(segment) else { return .None }
+                charset = start.0
+                data = start.1
+            }
+            let .Some(decoded) = mime_percent_bytes(data) else { return .None }
+            bytes.push_bytes(decoded)
+        } else { bytes.push_str(segment) }
+        count += 1
+    }
+    if count == 0 || count == 32 && (!parameter(value, "${key}*32").is_empty() || !parameter(value, "${key}*32*").is_empty()) { return .None }
+    .Some(decoded_text(bytes.view_of(), charset))
+}
+
+fn mime_has_parameter(value: str, key: str) -> bool {
+    !parameter(value, key).is_empty() || !parameter(value, "${key}*").is_empty() ||
+        !parameter(value, "${key}*0").is_empty() || !parameter(value, "${key}*0*").is_empty()
+}
+
+fn mime_named_part(disposition: str, content: str) -> bool {
+    mime_has_parameter(disposition, "filename") || mime_has_parameter(content, "name")
+}
+
+fn mime_filename(disposition: str, content: str) -> str {
+    if mime_has_parameter(disposition, "filename") {
+        if mime_parameter_extended(disposition, "filename") is .Some(name) { return name }
+        let plain = parameter(disposition, "filename")
+        if !plain.is_empty() { return decode_words(plain) }
+    }
+    if !mime_has_parameter(content, "name") { return "" }
+    if mime_parameter_extended(content, "name") is .Some(name) { return name }
+    decode_words(parameter(content, "name"))
+}

@@ -1,0 +1,142 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct ThreadCard {id:str,snippet:str=""}
+
+@derive(std.Json)
+struct ThreadCards {drafts:Vec<ThreadCard>=[]}
+
+struct ThreadLookup {
+    account:str=""
+    thread:str=""
+    requested:str=""
+    cards:ThreadCards=ThreadCards {}
+    job:str=""
+    started:i64=0
+    failed:bool=false
+}
+
+fn thread_target(s:State) -> Option<u64> {
+    if s.detached || !s.reading || s.selected>=s.rows.len() {return .None}
+    let m=s.mail.messages[reader_index(s)]
+    if !m.account.starts_with("gmail:") || m.folder=="Drafts" || m.thread.is_empty() ||
+        s.offline.contains(m.account) || s.accounts.contains("Demo") {return .None}
+    .Some(reader_index(s))
+}
+
+fn thread_matches(s:State,m:Letter) -> bool {
+    s.thread_lookup.account==m.account && s.thread_lookup.thread==m.thread && m.folder!="Drafts"
+}
+
+fn request_thread(mut s:State,id:str,now:i64) needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Clock} {
+    if !s.thread_lookup.job.is_empty() {return}
+    let .Some(pos)=thread_target(s) else {return}
+    let m=s.mail.messages[pos]
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
+    let token="${std.time.wall_ns()}"
+    let path="${dir}/job-${token}"
+    let operation=if id.is_empty() {"thread-drafts"} else {"thread-edit"}
+    let target=if id.is_empty() {m.thread.clone()} else {id.clone()}
+    s.thread_lookup.account=m.account.clone()
+    s.thread_lookup.thread=m.thread.clone()
+    s.thread_lookup.requested=id.clone()
+    s.thread_lookup.failed=true
+    try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(target)))?} catch {_=>return}
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","${root}/worker",token,operation,m.account.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000u64)
+    let started=try {let result=std.sys.Process.run(cmd)?; !result.timed_out && (result.status is .Code {code:0})} catch {_=>false}
+    if !started {try {std.sys.Fs.remove("${path}.request")?} catch {_=>{}};return}
+    s.thread_lookup.failed=false
+    s.thread_lookup.job=path.clone()
+    s.thread_lookup.started=now
+}
+
+fn continue_thread(mut s:State,index:u64) needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Clock} {
+    if !s.panel.is_empty() || index>=s.thread_lookup.cards.drafts.len() {return}
+    let .Some(pos)=thread_target(s) else {return}
+    let m=s.mail.messages[pos]
+    if !thread_matches(s,m) {return}
+    let id=s.thread_lookup.cards.drafts[index].id.clone()
+    for draft in s.mail.messages {
+        if draft.account==m.account && draft.id==id && draft.folder=="Drafts" && draft.thread==m.thread &&
+            (draft.localEdits || !draft.sendToken.is_empty()) {
+            compose_from(mut s,"Edit",.Some(draft.clone()))
+            return
+        }
+    }
+    request_thread(mut s,id,std.time.wall_ns()/1000000000)
+}
+
+fn finish_thread_edit(mut s:State,box:Mailbox) {
+    if !s.panel.is_empty() || box.messages.len()!=1 {return}
+    let draft=box.messages[0]
+    if draft.id!=s.thread_lookup.requested || draft.account!=s.thread_lookup.account ||
+        draft.thread!=s.thread_lookup.thread || draft.folder!="Drafts" || draft.draftId.is_empty() {return}
+    for other in s.mail.messages {
+        if other.folder=="Drafts" && other.account==draft.account && (other.id==draft.id || other.draftId==draft.draftId) &&
+            (other.localEdits || !other.sendToken.is_empty() || other.id==s.window_id) {
+            s.notice="Open your existing copy in Drafts."
+            return
+        }
+    }
+    compose_from(mut s,"Edit",.Some(draft.clone()))
+    s.thread_lookup.failed=false
+}
+
+fn poll_thread(mut s:State,now:i64) needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Clock} {
+    let job=s.thread_lookup.job.clone()
+    if !job.is_empty() && !s.thread_lookup.requested.is_empty() &&
+        (!s.panel.is_empty() || !s.reading || s.selected>=s.rows.len() || !thread_matches(s,s.mail.messages[reader_index(s)])) {
+        // If the user left the thread while loading, discard this response.
+        s.thread_lookup.thread=""
+    }
+    if !job.is_empty() {
+        let ready="${job}.ready"
+        let done=try {std.sys.Fs.exists(ready)? || std.sys.Fs.exists("${job}.failed")?} catch {_=>false}
+        if !done && now-s.thread_lookup.started<240 {return}
+        s.thread_lookup.job=""
+        s.thread_lookup.failed=true
+        if thread_target(s) is .Some(pos) && thread_matches(s,s.mail.messages[pos]) {
+            if s.thread_lookup.requested.is_empty() {
+                let result:Option<ThreadCards>=try {let raw=std.sys.Fs.read_regular_bounded_nofollow(ready,262144)?; .Some(std.json.decode<ThreadCards>(raw.to_str()?)?)} catch {_=>.None}
+                if result is .Some(cards) {s.thread_lookup.cards=cards.clone();s.thread_lookup.failed=false}
+            } else if read_box(ready) is .Some(box) {finish_thread_edit(mut s,box)}
+        }
+        for suffix in [".ready",".failed",".request"] {try {std.sys.Fs.remove("${job}${suffix}")?} catch {_=>{}}}
+    }
+    let .Some(pos)=thread_target(s) else {s.thread_lookup=ThreadLookup {};return}
+    if !thread_matches(s,s.mail.messages[pos]) {
+        s.thread_lookup=ThreadLookup {}
+        if s.panel.is_empty() {request_thread(mut s,"",now)}
+    }
+}
+
+fn thread_view(s:State,m:Letter,mut v:ui.View<Msg>,btn:ui.StyleId,hint:ui.StyleId) {
+    if !thread_matches(s,m) || s.thread_lookup.cards.drafts.is_empty() {return}
+    let busy= !s.thread_lookup.job.is_empty()
+    for i in 0..s.thread_lookup.cards.drafts.len() {
+        let card=s.thread_lookup.cards.drafts[i]
+        v.col("draft-${i}",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+            v.text_box("preview","Draft · ${clipped(card.snippet,100)}",.Fill,.Hug,hint)
+            if busy {v.text_box("loading","Loading draft…",.Fill,.Hug,hint)}
+            else {v.button_box("edit",if s.thread_lookup.failed {"Retry opening draft"} else if i==0 {"Continue editing    Alt+D"} else {"Continue editing"},.Hug,.Hug,btn,.ContinueThread(i))}
+        }
+    }
+}
+
+test "thread cards never cross mailboxes or reopen a message that lost draft status" {
+    let m=Letter {account:"gmail:a@example.test",thread:"t1",id:"m",sender:"Me",subject:"Subject",body:""}
+    let s=State {path:"",theme:dark_palette(),mail:Mailbox {messages:[m.clone()]},rows:[0],reading:true,
+        thread_lookup:ThreadLookup {account:m.account.clone(),thread:"t1",requested:"d1"}}
+    let draft=Letter {id:"d1",draftId:"d",body:"Pending",folder:"Drafts",..m.clone()}
+    for bad in [Letter {account:"gmail:b@example.test",..draft.clone()},Letter {folder:"Sent",..draft.clone()},Letter {thread:"t2",..draft.clone()}] {
+        finish_thread_edit(mut s,Mailbox {messages:[bad.clone()]})
+        assert s.panel.is_empty()
+    }
+    finish_thread_edit(mut s,Mailbox {messages:[draft.clone()]})
+    assert s.panel=="Compose" && body_text(s)=="Pending" && s.provider_draft=="d"
+    s.mail.messages=[draft.clone()]
+    assert thread_target(s).is_none()
+}

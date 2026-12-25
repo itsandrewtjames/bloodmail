@@ -59,7 +59,7 @@ struct View {
     id: str, sender: str, subject: str, body: str, date: str,
     unread: bool, starred: bool, folder: str, thread: str,
     recipient: str, cc: str, replyTo: str, messageId: str, references: str,
-    bcc: str = "", html: str = "", draftId: str = "", draftUnsafe: bool = false, draftNeedsFiles: bool = false, inReplyTo: str = "",
+    bcc: str = "", html: str = "", draftId: str = "", draftUnsafe: bool = false, draftNeedsFiles: bool = false, draftRichCandidate:bool=false, inReplyTo: str = "",
     listUnsubscribe: str = "", listUnsubscribePost: str = "", fromAddress: str = "",
     hasAttachments: bool = false
 }
@@ -402,6 +402,7 @@ fn unfolded_header(p: Part, name: str) -> str {
 
 fn views_json(raw: str) -> str {
     raw.replace(",\"hasAttachments\":false","")
+        .replace(",\"draftRichCandidate\":false","")
         .replace(",\"listUnsubscribe\":\"\"","").replace(",\"listUnsubscribePost\":\"\"","")
         .replace("\"listUnsubscribe\":\"\",","").replace("\"listUnsubscribePost\":\"\",","")
         .replace(",\"fromAddress\":\"\"","").replace("\"fromAddress\":\"\",","")
@@ -460,6 +461,7 @@ fn view(m: Message) -> View {
         html: html, hasAttachments: payload_has_attachments(p, lower(html).replace("%40", "@"), 0),
         labelIds:m.labelIds.clone(),draftUnsafe: m.labelIds.contains("DRAFT") && !editable_draft(p) && !draft_with_files(p),
         draftNeedsFiles: m.labelIds.contains("DRAFT") && draft_with_files(p),
+        draftRichCandidate: m.labelIds.contains("DRAFT") && lower(p.mimeType)=="multipart/alternative" && draft_body_replaceable(p,true),
         messageId:unfolded_header(p,"message-id"),references:unfolded_header(p,"references"),subject: decoded_subject(header(p, "subject")),
         body: plain_body(p, 0) ?? m.snippet, date: if m.internalDate.is_empty() { header(p, "date") } else { m.internalDate.clone() },
         unread: m.labelIds.contains("UNREAD"), starred: m.labelIds.contains("STARRED"),
@@ -1744,7 +1746,7 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
     }
     let action = args[0]
     if !(((action == "setup" || action=="replace-client") && args.len() == 2) || ((action == "search-page" || action=="watch-inbox") && args.len()==1) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
-         ((action == "attachments" || action == "reply-info" || action == "draft-get" || action == "draft-send") && args.len() == 2 && safe_id(args[1])) ||
+         ((action == "thread-drafts" || action == "attachments" || action == "reply-info" || action == "draft-get" || action == "draft-send") && args.len() == 2 && safe_id(args[1])) ||
          (action == "create-label" && args.len() == 2 && label_path_safe(args[1])) ||
          (action == "download" && args.len() == 4 && safe_id(args[1]) && gmail_download_id(args[2])) || (action == "sync" && args.len() == 2 && folder_label(args[1]).is_some()) ||
          ((action == "login" || action == "sync" || action == "send" || action == "draft" || action == "labels" || action == "accounts" || action == "send-as") && args.len() == 1) ||
@@ -1878,6 +1880,9 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         let search = if action == "search" { args[1].clone() } else { "" }
         let .Some(inbox) = sync(store, folder, search) else { std.sys.Stdio.eprintln("Gmail sync failed."); return 1 }
         if print_json(views_json(std.json.encode(inbox))) { return 0 }
+    } else if action=="thread-drafts" {
+        let .Some(cards)=thread_cards(store,args[1]) else {return 1}
+        if print_json(std.json.encode(cards)) {return 0}
     } else if action == "reply-info" {
         let .Some(info) = reply_info(store, args[1]) else { return 1 }
         if print_json(std.json.encode(info)) { return 0 }

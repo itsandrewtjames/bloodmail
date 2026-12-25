@@ -5,7 +5,7 @@ struct DeliveryReceipt {messages:Vec<Letter>,warning:str=""}
 
 fn delivery_receipt(text:str) -> Option<DeliveryReceipt> {
     let ack=try {std.json.decode<DeliveryReceipt>(text)?} catch {_=>return .None}
-    if !ack.messages.is_empty() || (!ack.warning.is_empty() && ack.warning!="sent-copy-failed" && ack.warning!="older-copy") {return .None}
+    if !ack.messages.is_empty() || (!ack.warning.is_empty() && ack.warning!="sent-copy-failed" && ack.warning!="older-copy" && ack.warning!="sent-copy-and-older-copy") {return .None}
     .Some(ack)
 }
 
@@ -108,6 +108,7 @@ fn poll_outbox(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env} {
         if failed {receipts.push("${path}.failed")}
         if receipt is .Some(ack) {
             let separate= !m.draftId.is_empty() && (m.account=="hey" || is_imap(m.account) || is_outlook(m.account))
+            let hey_draft=m.account=="hey" && separate
             if separate {s.mail.messages[i].id="local-sent-${m.sendToken}"}
             s.mail.messages[i].deliveryUncertain=false
             s.mail.messages[i].draftId=""
@@ -116,7 +117,7 @@ fn poll_outbox(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env} {
             s.mail.messages[i].localEdits=false
             s.mail.messages[i].folder="Sent"
             s.mail.messages[i].date="Sent"
-            s.notice=if ack.warning=="sent-copy-failed" {"Sent. The server copy could not be saved. Do not resend."} else if separate || ack.warning=="older-copy" {"Sent. The online draft may still be in Drafts."} else {"Sent"}
+            s.notice=sent_notice(ack.warning,hey_draft)
         } else {
             s.mail.messages[i].deliveryUncertain= !cancelled || m.deliveryUncertain
             s.notice=if cancelled {"Queued delivery expired. Draft saved."} else {"Delivery unconfirmed. Check Sent before retrying. Draft saved."}
@@ -150,4 +151,19 @@ test "a missing or malformed delivery result cannot count as a sent message" {
     assert delivery_receipt("{\"messages\":[],\"warning\":\"unknown\"}") is .None
     assert delivery_receipt("{\"messages\":[]}") is .Some(_)
     assert delivery_receipt("{\"messages\":[],\"warning\":\"sent-copy-failed\"}") is .Some(_)
+}
+
+fn sent_notice(warning:str,hey_draft:bool) -> str {
+    if warning=="sent-copy-and-older-copy" {return "Sent. The Sent copy failed and the old draft may remain. Do not resend."}
+    if warning=="sent-copy-failed" {return "Sent. The server copy could not be saved. Do not resend."}
+    if warning=="older-copy" || hey_draft {return "Sent. The online draft may still be in Drafts."}
+    "Sent"
+}
+
+test "a combined cleanup warning is a successful delivery, never a retry" {
+    let raw=std.json.encode(DeliveryReceipt {messages:[],warning:"sent-copy-and-older-copy"})
+    let .Some(ack)=delivery_receipt(raw) else {assert false;return}
+    assert sent_notice(ack.warning,false).contains("Do not resend")
+    assert sent_notice("",false)=="Sent"
+    assert sent_notice("",true).contains("Drafts")
 }

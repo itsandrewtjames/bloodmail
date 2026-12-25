@@ -167,6 +167,14 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
                         "bcc":[{"email":"bcc@example.org"}], "attachments":[],
                         "bodyStructure":{"partId":"p1", "type":"text/plain"}})
                 data["list"][1]["attachments"] = [{"partId":"file", "type":"application/octet-stream"}]
+                if getattr(self.server, "rich_draft", False):
+                    row = data["list"][0]
+                    plain = {"partId":"p1", "type":"text/plain"}
+                    html = {"partId":"h1", "type":"text/html"}
+                    row.update(bodyStructure={"type":"multipart/alternative", "subParts":[plain, html]},
+                               textBody=[plain], htmlBody=[html])
+                    row["bodyValues"]["h1"] = {"value":"<div><h2>Hi</h2></div>",
+                                               "isTruncated":getattr(self.server, "rich_truncated", False)}
             if self.server.html_body:
                 data["list"][0]["htmlBody"] = [{"partId":"html"}]
                 data["list"][0]["bodyValues"]["html"] = {"value":"<p>Hi &amp; 雪</p>"}
@@ -619,6 +627,15 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 self.assertEqual((rows[0]["recipient"], rows[0]["cc"], rows[0]["bcc"]),
                                  ("to@example.org", "cc@example.org", "bcc@example.org"))
                 self.assertTrue(rows[1]["draftUnsafe"])
+                server.rich_draft = True
+                result = self.run_cli(["jmap", "sync"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(json.loads(result.stdout)["messages"][0]["draftRichCandidate"])
+                server.rich_truncated = True
+                result = self.run_cli(["jmap", "sync"], env)
+                self.assertNotEqual(result.returncode, 0)
+                server.rich_draft = False
+                server.rich_truncated = False
                 server.sync_draft = False
                 server.draft_mode = True
                 server.draft_records = {}
@@ -652,7 +669,7 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 server.draft_change_before_destroy = True
                 result = self.run_cli(["jmap", "draft-send", second], env, json.dumps(dict(payload, body="Reviewed")))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout), {"accepted":True})
+                self.assertEqual(json.loads(result.stdout), {"accepted":True, "warning":"older-copy"})
                 self.assertEqual(server.sent_record["bodyValues"]["body"]["value"], "Reviewed")
                 self.assertIn(second_id, server.draft_records)
                 server.draft_change_before_destroy = False
@@ -663,6 +680,13 @@ print("302" if (root / "redirect").exists() else "204", end="")
                 part = server.sent_record["attachments"][-1]
                 self.assertEqual(part, {"blobId":"blob1", "type":"image/png", "disposition":"inline", "cid":"sig1@bloodmail"})
                 self.assertEqual(server.uploads[-1][0], base64.b64decode(image["data"]))
+                server.draft_change_before_destroy = True
+                result = self.run_cli(["jmap", "draft"], env, json.dumps(dict(updated, draftId=second)))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                receipt = json.loads(result.stdout)
+                self.assertEqual(receipt["warning"], "older-copy")
+                self.assertIn(second_id, server.draft_records)
+                self.assertIn(receipt["id"].split("~")[0], server.draft_records)
                 server.calls.clear()
                 server.api_url = "https://evil.example/api"
                 result = self.run_cli(["jmap", "sync"], env)
@@ -1057,6 +1081,30 @@ print("302" if (root / "redirect").exists() else "204", end="")
             result = self.run_cli(["graph", "draft-send", "../bad"], env, json.dumps(reviewed))
             self.assertEqual(result.returncode, 2)
             self.assertFalse(calls.exists())
+
+    def test_graph_rich_candidate_requires_no_attachments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            curl = root / "curl"
+            curl.write_text(FAKE_CURL)
+            curl.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_GRAPH_TOKEN="synthetic-token")
+            compose = {"recipient":"a@example.org", "body":"Title", "htmlBody":"<div><h2>Title</h2></div>"}
+            result = self.run_cli(["graph", "draft"], env, json.dumps(compose))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (root / "sync-draft").touch()
+            result = self.run_cli(["graph", "sync"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            draft = json.loads(result.stdout)["messages"][1]
+            self.assertTrue(draft["draftUnsafe"])
+            self.assertTrue(draft["draftRichCandidate"])
+            attachment = root / "file.txt"
+            attachment.write_text("file")
+            result = self.run_cli(["graph", "draft"], env, json.dumps(dict(compose, attachments=[str(attachment)])))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = self.run_cli(["graph", "sync"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(json.loads(result.stdout)["messages"][1].get("draftRichCandidate", False))
 
     def test_graph_mailboxes_and_folder_scoped_sync(self):
         with tempfile.TemporaryDirectory() as tmp:

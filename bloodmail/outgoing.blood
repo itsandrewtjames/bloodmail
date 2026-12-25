@@ -172,3 +172,60 @@ test "reply history toggles independently of a signature and survives re-edit" {
     s.include_quote=false
     assert message_text(s)=="Reply\n\n-- \nMy name"
 }
+
+fn omit_signature(mut s:State) {
+    s.signature=""
+    s.signature_rich=ImportedSignature {}
+    s.dirty=true
+    s.panel="Compose"
+}
+
+test "two mailboxes keep their signatures while reopened drafts retain a one-time omission" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bloodmail_signatures")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s=State {theme:dark_palette(),path:std.path.join(tmp.path(),"mail.json"),mail:Mailbox {},accounts:["imap","graph"]}
+        compose(mut s,"Compose")
+        signature_lines(mut s,"One\nOffice")
+        s.edit_rich=ImportedSignature {html:"<strong>One</strong><br>Office"}
+        set_signature(mut s)
+        s.source="graph"
+        edit_format(mut s)
+        signature_lines(mut s,"Two")
+        set_signature(mut s)
+        s.signatures=[]
+        load_preferences(mut s)
+        assert signature_for(s)=="Two"
+        compose(mut s,"Compose")
+        body_set(mut s,"Hello")
+        let first=draft_message(s)
+        compose_from(mut s,"Edit",.Some(move first))
+        assert body_text(s)=="Hello"
+        assert message_text(s)=="Hello\n\n-- \nOne\nOffice"
+        assert message_html(s).contains("<strong>One</strong>")
+        omit_signature(mut s)
+        let second=draft_message(s)
+        compose_from(mut s,"Edit",.Some(move second))
+        assert message_text(s)=="Hello" && message_html(s).is_empty()
+        assert signature_for(s)=="One\nOffice"
+    }
+}
+
+test "only verified native paragraph drafts reopen with exact signature and quote" {
+    let s=State {theme:dark_palette(),mail:Mailbox {},path:"",accounts:["imap"]}
+    compose(mut s,"Compose")
+    body_set(mut s,"Check & review\nLine 2")
+    s.styles=["Heading","Bold"]
+    s.signature="One & two"
+    s.include_quote=true
+    s.body_quote="Earlier\n> Message"
+    let m=Letter {id:"draftmsg",account:"imap",folder:"Drafts",draftId:"saved",draftUnsafe:true,draftRichCandidate:true,sender:"Me",subject:"Review",body:message_text(s),html:message_html(s)}
+    s.panel=""
+    compose_from(mut s,"Edit",.Some(m.clone()))
+    assert s.panel=="Compose" && message_html(s)==m.html && message_text(s)==m.body
+    for bad in [Letter {hasAttachments:true,..m.clone()},Letter {draftRichCandidate:false,..m.clone()},Letter {body:"different",..m.clone()},Letter {draftId:"",..m.clone()}] {
+        s.panel=""
+        compose_from(mut s,"Edit",.Some(bad.clone()))
+        assert s.panel.is_empty()
+    }
+}

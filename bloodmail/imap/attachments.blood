@@ -41,19 +41,7 @@ fn decode_part(raw: [u8], encoding: str) -> Option<Vec<u8>> {
 }
 
 fn attachment_name(disposition: str, content: str) -> str {
-    let name = parameter(disposition, "filename")
-    if name.is_empty() { name = parameter(content, "name") }
-    let extended = parameter(disposition, "filename*")
-    if !extended.is_empty() {
-        let pieces = extended.split("'")
-        if pieces.len() >= 3 {
-            let encoded = ""
-            for i in 2..pieces.len() { if i > 2 { encoded.push("'") }; encoded.push(pieces[i]) }
-            let decoded = try { Option.Some(std.enc.percent_decode_bytes(std.bytes.of_str(encoded))?) } catch { _ => .None }
-            if decoded is .Some(bytes) { name = decoded_text(bytes, pieces[0]) }
-        }
-    }
-    name = decode_words(name).replace("\\", "/")
+    let name = mime_filename(disposition, content).replace("\\", "/")
     let segments = name.split("/")
     let basename = segments[segments.len() - 1]
     let result = ""
@@ -108,8 +96,7 @@ fn mime_has_attachments(raw: [u8], html: str, depth: u64) -> bool {
     }
     let cid = lower(header_value(headers, "content-id")).replace("<", "").replace(">", "")
     if kind.starts_with("image/") && (mode == "inline" || !cid.is_empty()) && cid_in_html(cid, html) { return false }
-    !parameter(disposition, "filename").is_empty() || !parameter(disposition, "filename*").is_empty() ||
-        !parameter(content, "name").is_empty() || kind == "text/calendar" ||
+    mime_named_part(disposition, content) || kind == "text/calendar" ||
         (!kind.is_empty() && !kind.starts_with("text/"))
 }
 
@@ -131,11 +118,7 @@ fn collect_attachments(raw: [u8], prefix: str, depth: u64, mut out: Vec<Attachme
         return
     }
     let disposition = header_value(headers, "content-disposition")
-    let filename = parameter(disposition, "filename")
-    let extended = parameter(disposition, "filename*")
-    let name = parameter(content, "name")
-    let is_attachment = lower(disposition).starts_with("attachment") || !filename.is_empty() ||
-        !extended.is_empty() || !name.is_empty() ||
+    let is_attachment = lower(disposition).starts_with("attachment") || mime_named_part(disposition,content) ||
         kind == "text/calendar" || (!kind.is_empty() && !kind.starts_with("text/") && !kind.starts_with("multipart/"))
     if !is_attachment { return }
     let encoding = lower(header_value(headers, "content-transfer-encoding"))

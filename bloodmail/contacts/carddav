@@ -390,7 +390,37 @@ def fetch_with_keyring(host, user, binding, account="imap"):
         return empty("contacts_auth_refused")
 
 
-def operate(operation, host="", user="", fetcher=fetch_with_keyring, account="imap"):
+def prepare(operation, account, host, user):
+    """Bind a queued job to consent before it can be started asynchronously."""
+    account = account_key(account)
+    with locked():
+        current = profile(account)
+        if not current or current[:2] != (host, user):
+            raise Failure("contacts_server_changed")
+        state = saved(account)
+        if operation == "find":
+            generation = secrets.token_hex(16)
+            put({"binding": current[2], "generation": generation, "pending": True}, account)
+        elif operation == "refresh" and state.get("enabled") and state.get("binding") == current[2]:
+            generation = state.get("generation", "")
+            if not re.fullmatch(r"[0-9a-f]{32}", generation):
+                raise Failure("contacts_server_changed")
+        else:
+            raise Failure("contacts_server_changed")
+        return {"nonce": generation}
+
+
+def cancel(account, nonce):
+    account = account_key(account)
+    with locked():
+        state = saved(account)
+        if state.get("generation") == nonce and state.get("pending"):
+            current = profile(account)
+            put({"generation": secrets.token_hex(16), "binding": current[2] if current else None}, account)
+    return empty()
+
+
+def operate(operation, host="", user="", fetcher=fetch_with_keyring, account="imap", nonce=None):
     account = account_key(account)
     with locked():
         if operation == "read":
@@ -403,7 +433,15 @@ def operate(operation, host="", user="", fetcher=fetch_with_keyring, account="im
         if not current or current[:2] != (host, user):
             return empty("contacts_server_changed")
         state = saved(account)
-        if operation == "refresh":
+        if nonce is not None:
+            if (not re.fullmatch(r"[0-9a-f]{32}", nonce) or state.get("generation") != nonce or
+                    state.get("binding") != current[2] or
+                    (operation == "find" and not state.get("pending")) or
+                    (operation == "refresh" and not state.get("enabled")) or
+                    operation not in ("find", "refresh")):
+                return empty("contacts_server_changed")
+            generation = nonce
+        elif operation == "refresh":
             if not state.get("enabled") or state.get("binding") != current[2]:
                 return empty("contacts_server_changed")
             generation = state["generation"]
@@ -434,6 +472,10 @@ def operate(operation, host="", user="", fetcher=fetch_with_keyring, account="im
 def main(args):
     if len(args) == 2 and args[0] in ("read", "forget"):
         return operate(args[0], account=args[1])
+    if len(args) == 3 and args[0] == "cancel":
+        return cancel(args[1], args[2])
+    if len(args) == 4 and args[0] in ("prepare-find", "prepare-refresh"):
+        return prepare(args[0][8:], args[1], args[2], args[3])
     if len(args) == 4 and args[0] in ("find", "refresh"):
         return operate(args[0], args[2], args[3], account=args[1])
     if len(args) == 5 and args[0] == "_fetch":
@@ -447,15 +489,15 @@ def main(args):
         if not password:
             return empty("contacts_auth_refused")
         return fetch(Transport("https://" + host + "/", user, password))
-    if len(args) == 6 and args[0] == "job" and args[2] in ("find", "refresh"):
-        _, token, operation, account, host, user = args
+    if len(args) == 7 and args[0] == "job" and args[2] in ("find", "refresh"):
+        _, token, operation, account, host, user, nonce = args
         with open(os.devnull, "r+b", buffering=0) as null:
             for fd in (0, 1, 2):
                 os.dup2(null.fileno(), fd)
         if not re.fullmatch(r"[0-9]{1,30}", token):
             raise Failure("contacts_invalid_response")
         try:
-            answer = operate(operation, host, user, account=account)
+            answer = operate(operation, host, user, account=account, nonce=nonce)
         except Failure as exc:
             answer = empty(exc.code)
         atomic(directory() / ("dav-job-" + token + ".ready"), answer)

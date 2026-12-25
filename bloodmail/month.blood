@@ -10,7 +10,8 @@ struct MonthEvent {
     eventId: u64, sourceId: str, title: str, date: str, time: str, endTime: str,
     endDate: str, allDay: bool, location: str, description: str, calendar: str,
     recurring: bool, startMs: Option<i64>, uid: str = "", guests:str="", organizer:str="", canEdit:bool=false, canReply:bool=false,
-    canManageGuests:bool=false,canTransfer:bool=false,canDrag:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,reminderMode:str="default",reminderMinutes:str=""
+    canManageGuests:bool=false,canTransfer:bool=false,canDrag:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,reminderMode:str="default",reminderMinutes:str="",simpleRepeat:Option<GoogleCalendarRepeat>=.None,
+    transparency:str="",visibility:str=""
 }
 
 struct MonthState {
@@ -46,7 +47,12 @@ struct MonthState {
     googleDeleteSeries:Option<MonthEvent>=.None
     googleMoveDestination:str=""
     googleMoveSeries:Option<MonthEvent>=.None
+    googleDragReview:bool=false
+    googleSeriesOriginal:Option<GoogleCalendarSeriesEdit>=.None
+    googleAdvanced:bool=false,googleAvailability:str="keep",googleVisibility:str="keep"
 }
+
+struct GoogleCalendarSeriesEdit {index:u64,occurrence:MonthEvent,masterSource:str}
 
 fn local_day() -> std.time.Date needs { std.sys.Clock } {
     let stamp=std.time.Timestamp {ns:std.time.wall_ns()}
@@ -117,6 +123,10 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
     s.month.googleDeleteSeries=.None
     s.month.googleMoveDestination=""
     s.month.googleMoveSeries=.None
+    s.month.googleDragReview=false
+    s.month.googleAdvanced=false
+    s.month.googleAvailability="keep"
+    s.month.googleVisibility="keep"
     s.month.selected=index
     s.month.error=""
     s.month.allDay=false
@@ -152,10 +162,18 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
     if index<s.month.rows.len() && google_calendar_id(s.month.rows[index].sourceId).is_some() && s.month.fields.len()>7 {
         month_field(mut s,7,s.month.rows[index].guests.clone())
     }
+    if s.month.googleSeriesOriginal is .Some(_) && index<s.month.rows.len() && s.month.fields.len()>=12 {
+        if s.month.rows[index].simpleRepeat is .Some(repeat) {
+            month_field(mut s,8,repeat.interval.clone())
+            month_field(mut s,10,repeat.count.clone())
+        }
+    }
 }
 
 fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     if google_guest_option(mut s,option) {return}
+    if google_calendar_series_edit_option(mut s,option) {return}
+    if google_calendar_composer_option(mut s,option) {return}
     if google_calendar_move_option(mut s,option) {return}
     if google_calendar_delete_option(mut s,option) {return}
     if option=="undo" {calendar_undo(mut s);return}
@@ -221,7 +239,8 @@ fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Cloc
     } else if option.starts_with("repeat:") {
         let repeat=option[7..option.len()]
         if repeat!="none" && repeat!="daily" && repeat!="weekdays" && repeat!="weekly" && repeat!="monthly" && repeat!="yearly" && repeat!="keep" {return}
-        if editing && s.month.rows[s.month.selected].recurring && s.month.scope=="this" {return}
+        if editing && s.month.rows[s.month.selected].recurring && s.month.scope=="this" &&
+            !(s.month.googleSeriesOriginal is .Some(_) && s.month.rows[s.month.selected].simpleRepeat is .Some(_)) {return}
         s.month.repeat=if repeat=="none" {""} else {repeat.clone()}
     }
 }
@@ -501,14 +520,22 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 } else {v.text_box("delete-loading","Waiting for Google Calendar.",.Fill,.Hug,hint)}
                 v.button_box("delete-cancel","Cancel",.Hug,.Hug,btn,.CalendarOption("cancel-delete"))
             } else if e.canEdit && s.month.fields.len()>7 {
-                if e.recurring {v.text_box("instance-help","Changes apply to this occurrence.",.Fill,.Hug,hint)}
+                if s.month.googleSeriesOriginal is .Some(_) {
+                    v.text_box("series-help","Editing the entire series. Changes can affect every occurrence.",.Fill,.Hug,hint)
+                } else if e.recurring {
+                    v.text_box("instance-help","Changes apply to this occurrence.",.Fill,.Hug,hint)
+                    if e.canEdit && !s.month.googleDragReview {
+                        v.button_box("edit-series","Edit entire series...",.Hug,.Hug,btn,.CalendarOption("google-edit-series"))
+                    }
+                }
                 let labels=["Title","Date (YYYY-MM-DD)","Start (HH:MM)","End (HH:MM)","Location","Description","Last date (YYYY-MM-DD, optional)"]
                 for i in 0..7u64 {
                     if s.month.allDay && (i==2 || i==3) {continue}
+                    if s.month.googleDragReview && (i==0 || i==4 || i==5) {continue}
                     v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
                     if !s.month.deleting && i!=5 {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
                 }
-                if e.canManageGuests {
+                if e.canManageGuests && !s.month.googleDragReview {
                     v.text_box("guest-label","Guest email addresses, separated by commas",.Fill,.Hug,hint)
                     v.text_field("guests","Guests",s.month.fields[7],ui.FieldSpec {style:field},{move c => Msg.EventEdit(7,move c)})
                     if !s.month.deleting && s.month.guestSuggestions.is_empty() {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
@@ -518,7 +545,12 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                         v.button_box("guest-suggest-${i}",label,.Fill,.Hug,if i==s.month.guestHighlight {active} else {btn},.CalendarOption("guest-pick|${i}"))
                     }
                 }
-                calendar_google_reminder_form_view(s,mut v,field,btn,active,hint)
+                if !s.month.googleDragReview {calendar_google_reminder_form_view(s,mut v,field,btn,active,hint)}
+                if !s.month.googleDragReview {google_calendar_composer_options_view(s,mut v,btn,active,hint)}
+                if s.month.googleSeriesOriginal is .Some(_) {google_calendar_series_repeat_view(s,mut v,field,btn,active,hint)}
+                if s.month.googleDragReview {
+                    v.text_box("drag-review","Review the time change and choose whether Google should notify guests.",.Fill,.Hug,hint)
+                }
                 v.button_box("notify",if s.month.notifyGuests {"Notify guests on save: on"} else {"Notify guests on save: off"},.Hug,.Hug,btn,.CalendarOption("notify-google-guests"))
                 v.button_box("save-google-event","Save event",.Hug,.Hug,active,.CalendarSave)
             } else {
@@ -545,7 +577,10 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     for answer in ["yes","maybe","no"] {v.button_box(answer,answer,.Hug,.Hug,btn,.Answer(answer.clone()))}
                 }
             }
-            if e.canTransfer && !s.month.deleting && s.month.googleMoveDestination.is_empty() {
+            if !s.month.deleting && !s.month.googleDragReview && s.month.googleMoveDestination.is_empty() {
+                calendar_google_reminder_event_view(s,mut v,btn,hint)
+            }
+            if e.canTransfer && !s.month.deleting && !s.month.googleDragReview && s.month.googleSeriesOriginal is .None && s.month.googleMoveDestination.is_empty() {
                 for i in 0..s.month.destinations.len() {
                     let choice=s.month.destinations[i]
                     if google_calendar_move_allowed(e,choice) {
@@ -553,7 +588,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     }
                 }
             }
-            if e.canDelete && !s.month.deleting && s.month.googleMoveDestination.is_empty() {
+            if e.canDelete && !s.month.deleting && !s.month.googleDragReview && s.month.googleSeriesOriginal is .None && s.month.googleMoveDestination.is_empty() {
                 v.button_box("delete-google-event","Delete event...",.Hug,.Hug,btn,.CalendarOption("delete"))
             }
         }
@@ -633,6 +668,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     v.button_box("guest-suggest-${i}",label,.Fill,.Hug,if i==s.month.guestHighlight {active} else {btn},.CalendarOption("guest-pick|${i}"))
                 }
                 calendar_google_reminder_form_view(s,mut v,field,btn,active,hint)
+                google_calendar_composer_options_view(s,mut v,btn,active,hint)
                 v.button_box("notify",if s.month.notifyGuests {"Notify guests on save: on"} else {"Notify guests on save: off"},.Hug,.Hug,btn,.CalendarOption("notify-google-guests"))
             }
             if local {

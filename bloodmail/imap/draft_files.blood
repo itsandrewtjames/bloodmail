@@ -1,5 +1,56 @@
 namespace bloodmail_imap
 
+// Reopening currently restores plain text. Refuse MIME that would lose a
+// separate HTML alternative, inline content, or an unknown transfer encoding.
+fn editable_mime_headers(raw:[u8]) -> bool {
+    let .Some(headers)=mime_headers(raw) else {return false}
+    let seen=Set.new<str>()
+    for header in headers {
+        let name=lower(header.name)
+        if (name=="content-type" || name=="content-disposition" || name=="content-id" || name=="content-transfer-encoding") &&
+            !seen.insert(name) {return false}
+    }
+    true
+}
+
+fn editable_text_draft(raw: [u8], expected:str) -> bool {
+    let .Some(sep)=mime_separator(raw) else {return false}
+    if !editable_mime_headers(raw[0..sep.0]) {return false}
+    let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
+    let content=header_value(headers,"content-type")
+    let kind=lower(content.split(";")[0].trim())
+    let disposition=header_value(headers,"content-disposition")
+    if (kind!=expected && !(kind.is_empty() && expected=="text/plain")) || !disposition.is_empty() ||
+        !header_value(headers,"content-id").is_empty() || mime_named_part(disposition,content) {return false}
+    let charset=lower(parameter(content,"charset"))
+    if !charset.is_empty() && charset!="utf-8" && charset!="us-ascii" && charset!="iso-8859-1" && charset!="latin1" {return false}
+    let encoding=lower(header_value(headers,"content-transfer-encoding"))
+    if encoding!="" && encoding!="base64" && encoding!="quoted-printable" && encoding!="7bit" && encoding!="8bit" {return false}
+    let .Some(data)=decode_part(raw[sep.1..],encoding) else {return false}
+    if charset=="iso-8859-1" || charset=="latin1" {return true}
+    try {std.bytes.to_str(data)?.len()>=0} catch {_=>false}
+}
+
+fn editable_plain_draft(raw: [u8]) -> bool {editable_text_draft(raw,"text/plain")}
+
+fn editable_rich_draft(raw:[u8]) -> bool {
+    let .Some(sep)=mime_separator(raw) else {return false}
+    if !editable_mime_headers(raw[0..sep.0]) {return false}
+    let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
+    let content=header_value(headers,"content-type")
+    if lower(content.split(";")[0].trim())!="multipart/alternative" ||
+        !header_value(headers,"content-disposition").is_empty() || !header_value(headers,"content-id").is_empty() ||
+        mime_named_part("",content) {return false}
+    let boundary=parameter(content,"boundary")
+    if boundary.is_empty() || boundary.len()>200 || !no_controls(boundary) {return false}
+    let body=raw[sep.1..]
+    let framing=std.text.from_utf8_lossy(body)
+    if !framing.starts_with("--${boundary}\r\n") || !framing.trim_end().ends_with("--${boundary}--") {return false}
+    let ranges=multipart_ranges(body,boundary)
+    ranges.len()==2 && editable_text_draft(body[ranges[0].0..ranges[0].1],"text/plain") &&
+        editable_text_draft(body[ranges[1].0..ranges[1].1],"text/html")
+}
+
 fn draft_safe_filename(name: str) -> bool {
     if name.is_empty() || name.len()>120 || name.starts_with(".") || name.starts_with("-") ||
         name.starts_with(" ") || name.ends_with(".") || name.ends_with("-") || name.ends_with(" ") {return false}
@@ -34,7 +85,7 @@ fn editable_draft_files(raw: [u8]) -> bool {
         if encoding!="" && encoding!="base64" && encoding!="quoted-printable" && encoding!="7bit" && encoding!="8bit" {return false}
         let .Some(data)=decode_part(part[psep.1..],encoding) else {return false}
         if i==0 {
-            if kind!="text/plain" || !disposition.is_empty() || !parameter(header_value(h,"content-type"),"name").is_empty() {return false}
+            if kind!="text/plain" || !editable_plain_draft(part) {return false}
             continue
         }
         let name=parameter(disposition,"filename")

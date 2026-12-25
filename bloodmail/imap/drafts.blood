@@ -97,6 +97,22 @@ fn remove_previous_draft(handle: i64, old_id: str, new_id: str, folder: str, cap
     imap_request(handle,"UID EXPUNGE ${old.uid}").is_some()
 }
 
+fn cleanup_sent_draft(id:str) -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
+    let .Some(old)=remote_id(id) else {return failure("Invalid draft identity.")}
+    let handle=imap_from_settings()
+    if handle==0 {return failure("Cannot verify the original draft.")}
+    defer Transport.close(handle)
+    let .Some(capabilities)=imap_capabilities(handle) else {return 1}
+    if !has_capability(capabilities,"uidplus") && !has_capability(capabilities,"imap4rev2") {return 1}
+    let .Some(boxes)=mailbox_list(handle,capabilities) else {return 1}
+    let .Some(folder)=draft_mailbox(boxes) else {return 1}
+    if old.folder!=folder || !select_existing_draft(handle,old.clone()) {return 1}
+    if imap_request(handle,"UID STORE ${old.uid} +FLAGS.SILENT (\\Deleted)").is_none() {return 1}
+    if imap_request(handle,"UID EXPUNGE ${old.uid}").is_none() {return 1}
+    output("{\"removed\":true}\n")
+    0
+}
+
 fn draft_header(value: str) -> bool {
     value.len()<=8192 && no_controls(value)
 }

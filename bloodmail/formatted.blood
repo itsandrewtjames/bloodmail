@@ -317,9 +317,11 @@ fn parse_reader_blocks(html:str,original:bool,signature:bool,pictures:Vec<Inline
         }
         if !closing && name=="img" && !signature {
             if pictures.is_empty() || flow.cell || placed>=24 || offset>120000 {continue}
-            let .Some(id)=visible_content_id(tag) else {continue}
+            let .Some(src)=visible_image_src(tag) else {continue}
+            let cid=inline_cid_value(src)
+            let id=cid ?? src.trim().clone()
             for picture in pictures {
-                if picture.id!=id {continue}
+                if picture.remote==cid.is_some() || picture.id!=id {continue}
                 mail_flush(mut flow)
                 if flow.blocks.len()<512 {
                     flow.blocks.push(MailBlock {kind:6,text:"",picture:.Some(picture.clone())})
@@ -617,7 +619,7 @@ fn formatted_body_width_direction(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoo
     let width=std.num.max(100.0f32,std.num.min(limit,available-12.0))
     let blocks=parse_reader_blocks(html,original,false,pictures)
     let embedded=Vec.new<u64>()
-    for block in blocks {if block.picture is .Some(pic) {embedded.push(pic.index)}}
+    for block in blocks {if block.picture is .Some(pic) {if !pic.remote {embedded.push(pic.index)}}}
     let paragraphs=Vec.new<str>()
     for i in 0..blocks.len() {blocks[i].source=source.clone();paragraphs.push(blocks[i].text.clone())}
     let rtl=resolve_body_rtl(std.text.join(paragraphs,"\n"),mode)

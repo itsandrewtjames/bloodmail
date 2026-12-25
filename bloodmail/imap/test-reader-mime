@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+import base64
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+
+
+HERE = Path(__file__).resolve().parent
+FIXTURE = runpy.run_path(str(HERE / "test-cli"))["TLSFixture"]
+TLS_GLOBALS = FIXTURE.serve_imap.__globals__
+BINARY = HERE / "bloodmail-imap"
+
+
+class ReaderMimeTests(unittest.TestCase):
+    def test_continued_filename_and_exact_download(self):
+        raw = (b"From: a@example.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n"
+               b"--x\r\nContent-Type: text/plain\r\n\r\nVisible\r\n"
+               b"--x\r\nContent-Type: text/plain; name*0*=UTF-8''priv%C3; name*1*=%A9.txt\r\n"
+               b"Content-Transfer-Encoding: base64\r\n\r\nc2VjcmV0\r\n--x--\r\n")
+        with tempfile.TemporaryDirectory() as directory:
+            message = Path(directory) / "message.eml"
+            message.write_bytes(raw)
+            identity = "local:" + str(message)
+            parts = subprocess.run([BINARY, "parts", identity], capture_output=True, check=True)
+            info = json.loads(parts.stdout)["attachments"]
+            self.assertEqual([(p["part"], p["name"], p["size"]) for p in info], [("2", "privé.txt", 6)])
+            target = Path(directory) / "saved"
+            subprocess.run([BINARY, "attachment", identity, "2", target], capture_output=True, check=True)
+            self.assertEqual(target.read_bytes(), b"secret")
+            imported = subprocess.run([BINARY, "import", message], capture_output=True, check=True)
+            mail = json.loads(imported.stdout)["messages"][0]
+            self.assertEqual(mail["body"], "Visible")
+            self.assertTrue(mail["hasAttachments"])
+
+    def test_remote_attachment_over_16_mib_within_32_mib_literal_bound(self):
+        # A synthetic attachment larger than the old 16 MiB full-message bound.
+        payload = b"x" * (17 * 1024 * 1024)
+        encoded = base64.b64encode(payload).decode("ascii")
+        message = ("From: a@example.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n"
+                   "--x\r\nContent-Type: text/plain\r\n\r\nHello\r\n"
+                   "--x\r\nContent-Type: application/octet-stream\r\n"
+                   "Content-Disposition: attachment; filename=large.bin\r\n"
+                   "Content-Transfer-Encoding: base64\r\n\r\n" + encoded + "\r\n--x--\r\n")
+        original = TLS_GLOBALS["MESSAGE"]
+        TLS_GLOBALS["MESSAGE"] = message.replace("\r\n", "\n")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                server = FIXTURE(directory, "imap")
+                env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_IMAP_HOST="localhost",
+                           BLOODMAIL_IMAP_PORT=str(server.port), BLOODMAIL_IMAP_USER="ada",
+                           BLOODMAIL_IMAP_PASSWORD="synthetic")
+                target = Path(directory) / "saved"
+                result = subprocess.run([BINARY, "attachment", "42.7:Inbox", "2", target], env=env,
+                                        capture_output=True, timeout=120)
+                server.finish()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(target.read_bytes(), payload)
+        finally:
+            TLS_GLOBALS["MESSAGE"] = original
+
+
+if __name__ == "__main__":
+    unittest.main()

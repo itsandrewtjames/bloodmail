@@ -63,16 +63,20 @@ fn light_palette(theme: ui.Theme) -> bool {
 }
 
 /// Omarchy writes current/theme below ~/.local/state even with a custom XDG state directory.
-pub fn palette() -> ui.Theme needs { std.sys.Env, std.sys.Fs } {
+fn active_omarchy_palette() -> Option<ui.Theme> needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
     let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
     for root in ["${home}/.local/state", state] {
         if root.is_empty() || root == "/.local/state" { continue }
         let path = "${root}/omarchy/current/theme/colors.toml"
         let contents = try { std.sys.Fs.read_text(path)? } catch { _ => continue }
-        if theme_color(contents, "background").is_some() { return parse_palette(contents) }
+        if theme_color(contents, "background").is_some() { return .Some(parse_palette(contents)) }
     }
-    dark_palette()
+    .None
+}
+
+pub fn palette() -> ui.Theme needs { std.sys.Env, std.sys.Fs } {
+    active_omarchy_palette() ?? dark_palette()
 }
 
 test "valid theme colors accept uppercase and lowercase hex" {

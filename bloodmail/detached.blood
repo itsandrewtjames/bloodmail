@@ -59,11 +59,13 @@ fn editing_draft(s:State) -> bool {
 
 fn clear_recovery(mut s:State) needs {std.sys.Fs} {
     s.checkpoint=""
+    s.checkpoint_retry=0
+    s.checkpoint_delay=1
     try {std.sys.Fs.remove("${s.path}.recover")?} catch { _ => {} }
 }
 
-fn checkpoint_draft(mut s:State) needs {std.sys.Clock,std.sys.Fs} {
-    if !editing_draft(s) {return}
+fn checkpoint_draft(mut s:State,now:i64) needs {std.sys.Clock,std.sys.Fs} {
+    if now<s.checkpoint_retry || !editing_draft(s) {return}
     if s.draft.is_empty() {s.draft="local-${std.time.wall_ns()}"}
     let m=draft_message(s)
     let data=std.json.encode(m)
@@ -71,18 +73,74 @@ fn checkpoint_draft(mut s:State) needs {std.sys.Clock,std.sys.Fs} {
     if write_box("${s.path}.recover",Mailbox {messages:[m.clone()]}) {
         s.draft=m.id.clone()
         s.checkpoint=data.clone()
-    } else {s.notice="Draft recovery unavailable. Check disk space."}
+        s.checkpoint_retry=0
+        s.checkpoint_delay=1
+        if s.notice=="Draft recovery unavailable. Check disk space." {s.notice=""}
+    } else {
+        s.checkpoint_retry=now+s.checkpoint_delay
+        s.checkpoint_delay=std.num.clamp(s.checkpoint_delay*2,1i64,32i64)
+        s.notice="Draft recovery unavailable. Check disk space."
+    }
 }
 
 fn restore_draft(mut s:State) needs {std.sys.Fs} {
     let .Some(saved)=read_box("${s.path}.recover") else {return}
     if saved.messages.len()!=1 || saved.messages[0].folder!="Drafts" {return}
-    if store_draft(mut s,saved.messages[0]) {s.notice="Recovered unfinished message in Drafts"}
+    // A crash between persisting a queued message and unlinking its checkpoint
+    // must leave the delivery receipt in charge of the next state.
+    let recovered=saved.messages[0]
+    for m in s.mail.messages {
+        if m.account==recovered.account && m.id==recovered.id &&
+            (m.folder=="Sent" || (m.folder=="Drafts" && !m.sendToken.is_empty())) {
+            clear_recovery(mut s)
+            return
+        }
+    }
+    if store_draft(mut s,recovered) {s.notice="Recovered unfinished message in Drafts"}
 }
 
 fn save_open_draft(mut s:State) needs {std.sys.Clock,std.sys.Fs} {
     if editing_draft(s) {
         let message=draft_message(s)
         let _=store_draft(mut s,message)
+    }
+}
+
+test "a stale checkpoint cannot overwrite a queued or sent draft" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bloodmail_recovery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let stale=Letter {account:"imap",id:"local-1",folder:"Drafts",body:"earlier",subject:"Test",sender:"Me"}
+        for folder in ["Drafts","Sent"] {
+            let current=Letter {body:"latest",folder:folder.clone(),sendToken:if folder=="Drafts" {"1234567890123456789"} else {""},..stale.clone()}
+            let s=State {path:std.path.join(tmp.path(),"mail.json"),theme:dark_palette(),mail:Mailbox {messages:[current.clone()]}}
+            assert write_box("${s.path}.recover",Mailbox {messages:[stale.clone()]})
+            restore_draft(mut s)
+            assert s.mail.messages.len()==1 && s.mail.messages[0].body=="latest"
+            assert s.mail.messages[0].sendToken==current.sendToken
+            assert read_box("${s.path}.recover").is_none()
+        }
+    }
+}
+
+test "failed recovery backs off and retries the newest edit" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bloodmail_retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s=State {path:std.path.join(tmp.path(),"missing/mail"),theme:dark_palette(),mail:Mailbox {},accounts:["imap"]}
+        compose(mut s,"Compose")
+        s.dirty=true
+        checkpoint_draft(mut s,100)
+        assert s.checkpoint_retry==101
+        checkpoint_draft(mut s,101)
+        assert s.checkpoint_retry==103
+        s.path=std.path.join(tmp.path(),"mail")
+        body_set(mut s,"Latest")
+        checkpoint_draft(mut s,102)
+        assert s.checkpoint.is_empty()
+        checkpoint_draft(mut s,103)
+        assert s.checkpoint_delay==1 && s.checkpoint_retry==0
+        let .Some(boxed)=read_box("${s.path}.recover") else {assert false;return}
+        assert boxed.messages[0].body=="Latest"
     }
 }

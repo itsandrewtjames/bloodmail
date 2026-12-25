@@ -1,0 +1,68 @@
+namespace bloodmail
+
+struct RichDraft {body:str,styles:Vec<str>,signature:str,quote:str}
+
+fn rich_draft_text(encoded:str, breaks:bool) -> Option<str> {
+    let text=if breaks {encoded.replace("<br>","\n")} else {encoded.clone()}
+    text=text.replace("&lt;","<").replace("&gt;",">").replace("&amp;","&")
+    let check=escape_mail(text)
+    if breaks {check=check.replace("\n","<br>")}
+    if check!=encoded || text.contains("\r") || (!breaks && text.contains("\n")) {return .None}
+    .Some(text)
+}
+
+fn rich_draft_segment(input:str, open:str, close:str) -> Option<(str,str)> {
+    if !input.starts_with(open) {return .None}
+    let end=try {input.find_from(close,open.len())?} catch {_=>return .None}
+    if end==input.len() {return .None}
+    .Some((input[open.len()..end].clone(),input[end+close.len()..].clone()))
+}
+
+// Only the markup emitted by message_html is editable. Other HTML stays in
+// the provider's draft so unsupported formatting cannot be discarded.
+fn rich_draft(html:str, plain:str, derived:bool) -> Option<RichDraft> {
+    if html.len()>1048576 || !html.starts_with("<div>") || !html.ends_with("</div>") || html.len()<11 {return .None}
+    let rest=html[5..html.len()-6].clone()
+    let lines=Vec.new<str>()
+    let styles=Vec.new<str>()
+    let signature=""
+    let quote=""
+    while !rest.is_empty() {
+        if lines.len()>=4096 {return .None}
+        if rest.starts_with("<br><div>-- <br>") || rest.starts_with("<br><blockquote>") {break}
+        if rest.starts_with("<br>") {
+            lines.push("");styles.push("Normal");rest=rest[4..].clone();continue
+        }
+        let found=false
+        for entry in [("<div><strong>","</strong></div>","Bold"), ("<h2>","</h2>","Heading"),
+                      ("<blockquote>","</blockquote>","Quote"), ("<pre>","</pre>","Code"),
+                      ("<div>","</div>","Normal")] {
+            if !rest.starts_with(entry.0) {continue}
+            let .Some(segment)=rich_draft_segment(rest,entry.0,entry.1) else {return .None}
+            let .Some(text)=rich_draft_text(segment.0,false) else {return .None}
+            if text.is_empty() {return .None}
+            lines.push(text);styles.push(entry.2.clone());rest=segment.1.clone();found=true;break
+        }
+        if !found {return .None}
+    }
+    if lines.is_empty() {return .None}
+    if rest.starts_with("<br><div>-- <br>") {
+        let .Some(segment)=rich_draft_segment(rest,"<br><div>-- <br>","</div>") else {return .None}
+        let .Some(text)=rich_draft_text(segment.0,true) else {return .None}
+        if text.is_empty() {return .None}
+        signature=text;rest=segment.1.clone()
+    }
+    if rest.starts_with("<br><blockquote>") {
+        let .Some(segment)=rich_draft_segment(rest,"<br><blockquote>","</blockquote>") else {return .None}
+        let .Some(text)=rich_draft_text(segment.0,true) else {return .None}
+        if text.is_empty() {return .None}
+        quote=text;rest=segment.1.clone()
+    }
+    if !rest.is_empty() {return .None}
+    let body=std.text.join(lines,"\n")
+    let expected=body.clone()
+    if !signature.is_empty() {expected.push("\n\n-- \n${signature}")}
+    if !quote.is_empty() {expected.push("\n\n${quote}")}
+    if !derived && expected.trim()!=plain.replace("\r\n","\n").trim() {return .None}
+    .Some(RichDraft {body,styles,signature,quote})
+}

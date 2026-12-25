@@ -117,16 +117,21 @@ test "CID decoding preserves case and rejects malformed escapes and controls" {
 }
 
 fn visible_content_id(tag:str) -> Option<str> {
+    inline_cid_value(visible_image_src(tag) ?? "")
+}
+
+fn visible_image_src(tag:str) -> Option<str> {
     if remote_image_hidden(tag) ||
         remote_image_small(remote_image_attr(tag, "width") ?? "") ||
         remote_image_small(remote_image_attr(tag, "height") ?? "") { return .None }
     let style = lower(remote_image_attr(tag, "style") ?? "").replace(" ", "").replace("\t", "")
     if style.contains("width:0px") || style.contains("width:1px") || style.contains("width:2px") ||
         style.contains("height:0px") || style.contains("height:1px") || style.contains("height:2px") { return .None }
-    inline_cid_value(remote_image_attr(tag, "src") ?? "")
+    remote_image_attr(tag, "src")
 }
 
 struct InlinePicture {
+    remote:bool=false
     id:str
     index:u64
     image:ui.ImageId
@@ -137,6 +142,13 @@ struct InlinePicture {
 // Rendering only consumes already decoded images for the active account and message.
 fn approved_pictures(s:State,m:Letter) -> Vec<InlinePicture> {
     let out=Vec.new<InlinePicture>()
+    if remote_matches(s.remote_images,m) {
+        for i in 0..s.remote_images.entries.len() {
+            let entry=s.remote_images.entries[i]
+            if entry.inline.is_none() {continue}
+            out.push(InlinePicture {remote:true,id:entry.url.clone(),index:i,image:entry.inline,width:entry.width,height:entry.height})
+        }
+    }
     if !reader_preview_matches(s,m) || s.reader_preview.entries.is_empty() {return out}
     let parts=Vec.new<AttachmentPart>()
     for entry in s.reader_preview.entries {parts.push(entry.part.clone())}
@@ -153,7 +165,8 @@ fn inline_picture(mut v:ui.View<Msg>,pic:InlinePicture,width:f32,index:u64) {
     let w=pic.width.to_f32()*scale
     let h=pic.height.to_f32()*scale
     let tile=v.open_col("inline-${index}",ui.Box {w:.Fixed {pt:w},h:.Fixed {pt:h}})
-    v.on_click(.Preview(.ReaderOpen(pic.index)))
+    if pic.remote {v.on_click(.RemoteImages(.Inline(pic.index)))}
+    else {v.on_click(.Preview(.ReaderOpen(pic.index)))}
     v.image("image",ui.Size {w,h},pic.image)
     v.end(move tile)
 }
@@ -167,4 +180,20 @@ test "approved inline pictures stay between paragraphs and omit hidden and exter
         assert blocks.len()==3 && blocks[0].text=="Before" && blocks[2].text=="After"
         assert blocks[1].picture.is_some()
     }
+}
+
+test "remote pixels are scoped to the message account and approved URLs, distinct from content IDs" {
+    let url="https://images.example.test/banner"
+    let html="<p>One</p><img src='${url}'><img width='1' src='${url}'><img src='cid:${url}'><p>Two</p>"
+    let m=Letter {id:"a",sender:"a",subject:"s",body:"",html:html.clone(),account:"imap"}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[m.clone()]},rows:[0]}
+    assert approved_pictures(s,m).is_empty()
+    s.remote_images=RemoteImageState {active:true,requested:true,account:"imap",identity:"a",entries:[
+        RemoteImageEntry {url:url.clone(),width:40,height:20,inline:ui.ImageId {raw:42}}]}
+    assert remote_images_current(s)
+    let blocks=parse_reader_blocks(html,false,false,approved_pictures(s,m))
+    assert blocks.len()==3 && blocks[1].picture.is_some()
+    assert approved_pictures(s,Letter {account:"graph",..m.clone()}).is_empty()
+    assert approved_pictures(s,Letter {id:"b",..m.clone()}).is_empty()
+    assert approved_pictures(s,Letter {html:"<img src='https://other.example.org/new'>",..m.clone()}).is_empty()
 }
