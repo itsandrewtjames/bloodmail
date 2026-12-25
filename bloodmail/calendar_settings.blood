@@ -1,0 +1,252 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct CalendarSource { id: str, name: str }
+
+@derive(std.Json)
+struct CalendarPreferences {
+    hidden: Vec<CalendarSource> = []
+    reminders: bool = true
+    snoozeMinutes: i64 = 5
+    dismissed: Vec<str> = []
+}
+
+@derive(std.Json)
+struct CalendarReminderKey { id: str, date: str, time: str, title: str, lead: str }
+
+@derive(std.Json)
+struct CalendarReceipt {
+    key: str, minute: i64, again: i64 = 0, title: str = ""
+}
+
+@derive(std.Json)
+struct CalendarReceiptLog { receipts: Vec<CalendarReceipt> }
+
+struct CalendarReminder {
+    receipt: CalendarReceipt, key: CalendarReminderKey
+}
+
+fn calendar_preferences_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    .Some(std.path.join(dir,"calendar-settings.json"))
+}
+
+fn calendar_preferences_read() -> CalendarPreferences needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path)=calendar_preferences_path() else {return CalendarPreferences {}}
+    try {
+        if !std.sys.Fs.exists(path)? {return CalendarPreferences {}}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,262144)?
+        let prefs=std.json.decode<CalendarPreferences>(bytes.to_str()?)?
+        prefs.snoozeMinutes=std.num.clamp(prefs.snoozeMinutes,1i64,60i64)
+        prefs
+    } catch { _ => CalendarPreferences {} }
+}
+
+fn calendar_preferences_write(prefs: CalendarPreferences) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path)=calendar_preferences_path() else {return false}
+    try {
+        std.sys.Fs.write_atomic(path,std.bytes.of_str(std.json.encode(prefs)))?
+        true
+    } catch { _ => false }
+}
+
+fn calendar_source_hidden(prefs: CalendarPreferences, id: str) -> bool {
+    for source in prefs.hidden {if source.id==id {return true}}
+    false
+}
+
+fn calendar_source_id(e: MonthEvent) -> str {
+    if e.sourceId.is_empty() && e.calendar=="Local" {return "local"}
+    let parts=e.sourceId.split(":")
+    if parts.len()>=4 && parts[0]=="google" {return "google:${parts[1]}:${parts[2]}"}
+    if parts.len()>=4 && parts[0]=="dav" {return "dav:${parts[1]}:${parts[2]}:${e.calendar}"}
+    if e.sourceId.starts_with("webcal:") {return "webcal:${e.calendar}"}
+    ""
+}
+
+fn calendar_add_source(mut sources: Vec<CalendarSource>, id: str, name: str) {
+    if id.is_empty() {return}
+    for old in sources {if old.id==id {return}}
+    sources.push(CalendarSource {id:id.clone(),name:name.clone()})
+}
+
+@derive(std.Json)
+struct CalendarChoice { id: str, name: str, supports_events: bool }
+
+fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process } {
+    let sources=Vec.new<CalendarSource>()
+    let result=calendar_call(["calendars"])
+    if result is .Some(raw) {
+        let choices=try {std.json.decode<Vec<CalendarChoice>>(raw)?} catch { _ => [] }
+        for choice in choices {
+            if !choice.supports_events {continue}
+            let parts=choice.id.split(":")
+            let id=if parts.len()>=5 && parts[0]=="dav" && parts[1]=="calendar" {
+                "dav:${parts[2]}:${parts[3]}:${choice.name}"
+            } else {choice.id.clone()}
+            calendar_add_source(mut sources,id,choice.name)
+        }
+    }
+    let feeds=calendar_call(["subscriptions"])
+    if feeds is .Some(raw) {
+        for line in raw.split("\n") {
+            let name=line.trim()
+            if !name.is_empty() && name!="No WebCal subscriptions." {calendar_add_source(mut sources,"webcal:${name}",name)}
+        }
+    }
+    for e in s.month.rows {calendar_add_source(mut sources,calendar_source_id(e),e.calendar)}
+    for source in s.month.prefs.hidden {calendar_add_source(mut sources,source.id,source.name)}
+    sources
+}
+
+fn calendar_receipts(prefs: CalendarPreferences, now: std.time.Date, minute: i64) -> Vec<CalendarReminder> needs { std.sys.Fs, std.sys.Env } {
+    let rows=Vec.new<CalendarReminder>()
+    let root=if std.sys.Env.var("XDG_DATA_HOME") is .Some(dir) {
+        if !dir.starts_with("/") {return rows}
+        std.path.join(dir,"bloodcal")
+    } else if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        std.path.join(home,".local/share/bloodcal")
+    } else {return rows}
+    let path=std.path.join(root,"reminders.json")
+    let log=try {
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,1048576)?
+        std.json.decode<CalendarReceiptLog>(bytes.to_str()?)?
+    } catch { _ => return rows }
+    let current=std.time.days_from_civil(now)*1440+minute
+    for receipt in log.receipts {
+        if receipt.title.is_empty() || receipt.minute>current || current-receipt.minute>1440 || prefs.dismissed.contains(receipt.key) {continue}
+        let key=try {std.json.decode<CalendarReminderKey>(receipt.key)?} catch { _ => continue }
+        if key.id.is_empty() || key.id.starts_with("-") || key.id.len()>4096 {continue}
+        rows.push(CalendarReminder {receipt:receipt.clone(),key})
+    }
+    rows
+}
+
+fn calendar_reminder_unique(rows: Vec<CalendarReminder>, index: u64) -> bool {
+    if index>=rows.len() {return false}
+    let count=0u64
+    for row in rows {if row.key.id==rows[index].key.id {count+=1}}
+    count==1
+}
+
+fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if option=="settings" {
+        s.month.sources=calendar_sources(s)
+        s.month.error=""
+        s.panel="Calendar settings"
+        return true
+    }
+    if option=="reminders" {
+        s.month.receipts=if s.month.prefs.reminders {calendar_receipts(s.month.prefs,local_day(),calendar_now_minute())} else {[]}
+        s.month.error=""
+        s.panel="Calendar reminders"
+        return true
+    }
+    if option=="settings-back" {
+        let day=s.month.day
+        let mode=s.month.mode.clone()
+        calendar_open(mut s,day,mode)
+        return true
+    }
+    if option=="reminders-enabled" || option.starts_with("source|") || option.starts_with("snooze-minutes|") || option.starts_with("dismiss|") {
+        let prefs=s.month.prefs.clone()
+        if option=="reminders-enabled" {
+            prefs.reminders= !prefs.reminders
+        } else if option.starts_with("source|") {
+            let i=try {std.num.parse_u64(option[7..option.len()])?} catch { _ => return true }
+            if i>=s.month.sources.len() {return true}
+            let source=s.month.sources[i]
+            let hidden=calendar_source_hidden(prefs,source.id)
+            if hidden {
+                let keep=Vec.new<CalendarSource>()
+                for old in prefs.hidden {if old.id!=source.id {keep.push(old.clone())}}
+                prefs.hidden=move keep
+            } else {prefs.hidden.push(source.clone())}
+        } else if option.starts_with("snooze-minutes|") {
+            let n=try {std.num.parse_i64(option[15..option.len()])?} catch { _ => return true }
+            if n<1 || n>60 {return true}
+            prefs.snoozeMinutes=n
+        } else {
+            let i=try {std.num.parse_u64(option[8..option.len()])?} catch { _ => return true }
+            if i>=s.month.receipts.len() {return true}
+            if prefs.dismissed.len()>=256 {let _=try {prefs.dismissed.remove(0)?} catch { _ => "" }}
+            prefs.dismissed.push(s.month.receipts[i].receipt.key.clone())
+        }
+        if !calendar_preferences_write(prefs) {s.month.error="Calendar settings could not be saved.";return true}
+        s.month.prefs=move prefs
+        s.month.error=""
+        if option.starts_with("dismiss|") {
+            s.month.receipts=calendar_receipts(s.month.prefs,local_day(),calendar_now_minute())
+        }
+        return true
+    }
+    if option.starts_with("snooze|") {
+        let i=try {std.num.parse_u64(option[7..option.len()])?} catch { _ => return true }
+        if !calendar_reminder_unique(s.month.receipts,i) {s.month.error="This reminder cannot be identified uniquely for snoozing.";return true}
+        let id=s.month.receipts[i].key.id.clone()
+        if calendar_call(["snooze",id,"${s.month.prefs.snoozeMinutes}"]).is_none() {
+            s.month.error="Snooze was not confirmed. Check BloodCal before retrying."
+        } else {
+            s.month.error=""
+            s.month.receipts=calendar_receipts(s.month.prefs,local_day(),calendar_now_minute())
+        }
+        return true
+    }
+    if option=="refresh-reminders" {
+        s.month.receipts=if s.month.prefs.reminders {calendar_receipts(s.month.prefs,local_day(),calendar_now_minute())} else {[]}
+        s.month.error=""
+        return true
+    }
+    false
+}
+
+fn calendar_now_minute() -> i64 needs { std.sys.Clock } {
+    let stamp=std.time.Timestamp {ns:std.time.wall_ns()}
+    let dt=try {std.time.local(stamp)?} catch { _ => std.time.utc(stamp) }
+    dt.time.hour.to_i64()*60+dt.time.minute.to_i64()
+}
+
+fn calendar_settings_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active: ui.StyleId, field: ui.StyleId, hint: ui.StyleId) {
+    v.scroll("calendar-settings",ui.Box {w:.Fill,h:.Fill,gap:7.0}) {mut v =>
+        v.text_box("visibility","Visible calendars",.Fill,.Hug,hint)
+        for i in 0..s.month.sources.len() {
+            let source=s.month.sources[i]
+            let shown= !calendar_source_hidden(s.month.prefs,source.id)
+            v.button_box("source-${i}","${if shown {"Shown"} else {"Hidden"}}  ·  ${source.name}",.Fill,.Hug,if shown {active} else {button},.CalendarOption("source|${i}"))
+        }
+        if s.month.sources.is_empty() {v.text_box("empty","No calendar sources found.",.Fill,.Hug,field)}
+        v.text_box("reminders","Reminder inbox",.Fill,.Hug,hint)
+        v.button_box("enabled",if s.month.prefs.reminders {"Show recent reminders: on"} else {"Show recent reminders: off"},.Fill,.Hug,button,.CalendarOption("reminders-enabled"))
+        v.text_box("delivery","Desktop delivery is controlled by BloodCal.",.Fill,.Hug,field)
+        v.text_box("snooze","Snooze duration",.Fill,.Hug,hint)
+        v.row("duration",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+            for minutes in [5i64,15i64,30i64,60i64] {
+                v.button_box("minutes-${minutes}","${minutes} min",.Hug,.Hug,if s.month.prefs.snoozeMinutes==minutes {active} else {button},.CalendarOption("snooze-minutes|${minutes}"))
+            }
+        }
+        if !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}
+        v.button_box("back","Back to calendar",.Fill,.Hug,button,.CalendarOption("settings-back"))
+    }
+}
+
+fn calendar_reminders_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active: ui.StyleId, field: ui.StyleId, hint: ui.StyleId) {
+    v.scroll("calendar-reminders",ui.Box {w:.Fill,h:.Fill,gap:8.0}) {mut v =>
+        v.text_box("label","Recent BloodCal reminders",.Fill,.Hug,hint)
+        if !s.month.prefs.reminders {v.text_box("off","Reminder inbox is off in calendar settings.",.Fill,.Hug,field)}
+        else if s.month.receipts.is_empty() {v.text_box("empty","No reminders in the last 24 hours.",.Fill,.Hug,field)}
+        for i in 0..s.month.receipts.len() {
+            let row=s.month.receipts[i]
+            let status=if row.receipt.again>0 {"Snoozed"} else {"Delivered"}
+            v.text_box("title-${i}","${row.receipt.title}  ·  ${row.key.date}  ${row.key.time}  ·  ${status}",.Fill,.Hug,field)
+            v.row("actions-${i}",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                if calendar_reminder_unique(s.month.receipts,i) {
+                    v.button_box("snooze","Snooze ${s.month.prefs.snoozeMinutes} min",.Hug,.Hug,active,.CalendarOption("snooze|${i}"))
+                }
+                v.button_box("dismiss","Dismiss here",.Hug,.Hug,button,.CalendarOption("dismiss|${i}"))
+            }
+        }
+        if !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}
+        v.button_box("refresh","Refresh",.Fill,.Hug,button,.CalendarOption("refresh-reminders"))
+        v.button_box("back","Back to calendar",.Fill,.Hug,button,.CalendarOption("settings-back"))
+    }
+}

@@ -25,6 +25,33 @@ case "$account" in
     *) exit 2 ;;
 esac
 case "$2" in
+    logout)
+        case "$account" in
+            gmail:*@*)
+                "${provider[@]}" disconnect CONFIRM | jq -ce 'select(.disconnected==true)' > "$path.tmp"
+                if ! ./contacts/google forget "${account#gmail:}" >/dev/null; then
+                    jq '.contactsCleared=false' "$path.tmp" >"$path.notice"
+                    mv "$path.notice" "$path.tmp"
+                fi ;;
+            graph|outlook|hey)
+                settings="$dir/$account.profile"
+                if [[ $account == hey ]]; then hey auth logout
+                else
+                    [[ -s $settings ]] || exit 2
+                    "${provider[@]}" logout >/dev/null
+                fi
+                if [[ -s $settings ]]; then jq '.disabled=true' "$settings" >"$path.disabled"
+                else echo '{"disabled":true}' >"$path.disabled"; fi
+                mv "$path.disabled" "$settings"
+                echo '{"disconnected":true}' >"$path.tmp" ;;
+            imap|jmap)
+                ./account-helper remove "$account"
+                echo '{"disconnected":true}' >"$path.tmp" ;;
+            *) exit 2 ;;
+        esac ;;
+    unsubscribe)
+        ./providers/bloodmail-provider unsubscribe <"$path.request" | jq -ce 'select(.accepted==true)' >"$path.tmp"
+        rm -f "$path.request" ;;
     setup|remove)
         [[ $account == imap || $account == jmap ]] || exit 2
         if [[ $2 == setup ]]; then
@@ -44,6 +71,7 @@ case "$2" in
             command -v hey >/dev/null || exit 2
             signed_in() { hey auth status --json | jq -e '.data.authenticated==true and .data.expired!=true' >/dev/null; }
             if ! signed_in; then hey auth login; signed_in; fi
+            printf '{"disabled":false}\n' > "$dir/hey.profile"
         elif [[ $account == graph || $account == outlook ]]; then
             if [[ -s $path.request ]]; then
                 if [[ -f $dir/$account.profile ]]; then
@@ -59,6 +87,9 @@ case "$2" in
             if [[ -s $path.request ]]; then mv "$path.request" "$dir/$account.profile"; fi
         else exit 2; fi
         printf '{}' >"$path.tmp" ;;
+    send-as)
+        [[ $account == gmail:* ]] || exit 2
+        "${provider[@]}" send-as | jq -ce 'select(type=="array")' > "$path.tmp" ;;
     labels)
         [[ $account == gmail:* ]] || exit 2
         "${provider[@]}" labels >"$path.tmp" ;;

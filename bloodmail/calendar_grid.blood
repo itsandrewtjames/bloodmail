@@ -23,7 +23,7 @@ fn calendar_hour(hour: i64) -> str {
     if hour<10 {"0${hour}:00"} else {"${hour}:00"}
 }
 
-fn calendar_grid_option(mut s: State, option: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+fn calendar_grid_option(mut s: State, option: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     if option.starts_with("view|") {
         let mode=option[5..option.len()].clone()
         if mode=="day" || mode=="week" || mode=="month" {
@@ -84,6 +84,10 @@ fn calendar_modes(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active: ui.
             v.button_box(mode,label,.Hug,.Hug,if s.month.mode==mode {active} else {button},.CalendarOption("view|${mode}"))
         }
     }
+    v.row("calendar-tools",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+        v.button_box("settings","Settings",.Hug,.Hug,button,.CalendarOption("settings"))
+        v.button_box("reminders","Reminders",.Hug,.Hug,button,.CalendarOption("reminders"))
+    }
 }
 
 fn calendar_blocks(rows: Vec<MonthEvent>, first: std.time.Date, days: u64) -> Vec<CalendarBlock> {
@@ -127,7 +131,7 @@ fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active:
     let first=if !week {s.month.day} else if compact {std.time.add_days(week_first,(offset/3)*3)} else {week_first}
     let days=if !week {1u64} else if !compact {7u64} else if offset/3==2 {1u64} else {3u64}
     let gutter=if v.width()<500.0 {40.0} else {52.0}
-    let scale=56.0
+    let scale=s.hour_height.to_f32()
     let muted=v.style(ui.Style {color:.Some(s.theme.text),font:ui.Font {size_pt:11.0},text_align:.Some(.Center)})
     let grid=v.style(ui.Style {text_align:.Some(.Center),color:.Some(s.theme.accent),bg:.Some(blend(s.theme.bg,s.theme.surface,0.45)),border:.Some(s.theme.border),border_w:0.5,pad:ui.Insets.zero(),hover_bg:.Some(s.theme.surface),radius:0.0})
     let current=v.style(ui.Style {bg:.Some(blend(s.theme.bg,s.theme.accent,0.16)),border:.Some(s.theme.border),border_w:0.5,pad:ui.Insets.zero(),hover_bg:.Some(s.theme.surface)})
@@ -180,7 +184,7 @@ fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active:
                     for i in 0..s.month.rows.len() {
                         let e=s.month.rows[i]
                         if e.allDay && month_contains_day(e,day) {
-                            v.button_box("event-${i}",e.title,.Fill,.Fixed {pt:23.0},event,.Event(i))
+                            v.button_box("event-${i}",e.title,.Fill,.Fixed {pt:23.0},if s.month.cursor==.Some(i) {active} else {event},.Event(i))
                         }
                     }
                     v.button_box("add","+",.Fill,.Fixed {pt:21.0},grid,.CalendarOption("slot|${std.time.format_date(day)}|all"))
@@ -219,7 +223,7 @@ fn calendar_grid_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active:
                                     let height=(block.end-block.start).to_f32()*scale/60.0
                                     if top>bottom {v.spacer("gap-${block.index}",.Fill,.Fixed {pt:top-bottom})}
                                     let e=s.month.rows[block.index]
-                                    v.button_box("event-${block.index}","${e.time} ${e.title}",.Fill,.Fixed {pt:height},event,.Event(block.index))
+                                    v.button_box("event-${block.index}","${e.time} ${e.title}",.Fill,.Fixed {pt:height},if s.month.cursor==.Some(block.index) {active} else {event},.Event(block.index))
                                     bottom=top+height
                                 }
                             }

@@ -1,0 +1,83 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct DisconnectResult {disconnected:bool=false,revoked:bool=true,keyringCleared:bool=true,contactsCleared:bool=true}
+
+enum AccountAction { Select(str), Disconnect, Confirm, Edit, Cancel }
+
+fn setup_route(name:str) -> str {
+    if name.starts_with("gmail:") {return "Connect Gmail"}
+    match name {
+        "outlook" => "Connect Outlook"
+        "graph" => "Connect Microsoft"
+        "imap" => "Connect IMAP"
+        "jmap" => "Connect JMAP"
+        "hey" => "Connect HEY"
+        _ => ""
+    }
+}
+
+fn account_action(mut s:State,action:AccountAction) needs {std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    if s.accounts.contains("Demo") {return}
+    if action is .Select(name) {
+        if !can_send(name) {return}
+        s.managed=name.clone()
+        s.notice=""
+        s.panel="Mailbox settings"
+        return
+    }
+    if s.panel!="Mailbox settings" && s.panel!="Disconnect mailbox?" {return}
+    let name=s.managed.clone()
+    if !can_send(name) {return}
+    if action is .Edit {act(mut s,setup_route(name));return}
+    if action is .Cancel {s.panel="Mailbox settings";return}
+    if !s.job.is_empty() || s.pending.is_some() || !s.window_id.is_empty() {
+        s.notice="Finish the current task or detached draft first."
+        return
+    }
+    if action is .Disconnect {s.panel="Disconnect mailbox?";return}
+    if action is .Confirm && s.panel=="Disconnect mailbox?" {
+        if launch(mut s,"logout",name) {s.notice="Disconnecting…";s.panel="Accounts"}
+        else {s.notice="Disconnect could not start."}
+    }
+}
+
+fn finish_disconnect(mut s:State,ok:bool,path:str) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} {
+    s.notice="Disconnect unconfirmed. Check the account and keyring."
+    if !ok {return}
+    let receipt=try {
+        let file=std.sys.Fs.read_regular_bounded_nofollow(path,65536)?
+        std.json.decode<DisconnectResult>(file.to_str()?)?
+    } catch { _ => return }
+    if !receipt.disconnected {return}
+    let _=s.offline.insert(s.job_account.clone())
+    s.notice=if !receipt.contactsCleared {"Disconnected. Remove the saved address book in Contacts."}
+        else if !receipt.revoked && receipt.keyringCleared {"Disconnected locally. Revoke the grant with the provider."}
+        else if !receipt.keyringCleared {"Disconnected locally. Retry keyring cleanup in mailbox settings."}
+        else {"Disconnected. Cached mail remains available."}
+    load_contacts(mut s)
+}
+
+fn account_settings(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let provider=mailbox_name(s.managed)
+    v.text_box("name",provider,.Fill,.Hug,hint)
+    if s.panel=="Disconnect mailbox?" {
+        v.text_box("local","Stop syncing and sending with this account. Cached messages and drafts will remain on this computer.",.Fill,.Hug,hint)
+        if s.managed.starts_with("gmail:") {
+            v.text_box("oauth","This also requests revocation of the Google grant, which can affect other access using the same OAuth project. Saved Google contacts will be cleared.",.Fill,.Hug,hint)
+        } else if s.managed=="hey" {
+            v.text_box("cli","This signs out the shared HEY CLI, including other apps using that session.",.Fill,.Hug,hint)
+        }
+        v.button_box("cancel","Keep connected",.Fill,.Hug,primary,.AccountAction(.Cancel))
+        v.button_box("disconnect","Disconnect mailbox",.Fill,.Hug,field,.AccountAction(.Confirm))
+    } else {
+        v.button_box("edit","Sign in or edit settings",.Fill,.Hug,primary,.AccountAction(.Edit))
+        if !s.offline.contains(s.managed) {
+            v.button_box("sync","Refresh this mailbox",.Fill,.Hug,field,.Sync(s.managed.clone()))
+            v.button_box("disconnect","Disconnect…",.Fill,.Hug,field,.AccountAction(.Disconnect))
+        } else if s.managed.starts_with("gmail:") {
+            v.button_box("retry","Retry credential cleanup…",.Fill,.Hug,field,.AccountAction(.Disconnect))
+        }
+    }
+    v.text_box("status",s.notice,.Fill,.Hug,hint)
+}

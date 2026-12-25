@@ -1,0 +1,70 @@
+namespace bloodmail
+
+enum ListAction { Options(u64), Review(u64), Request, Mail, Browser }
+
+fn list_action(mut s:State,action:ListAction) needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if action is .Options(index) {
+        if index>=s.mail.messages.len() {return}
+        s.list_message=.Some(s.mail.messages[index].clone())
+        s.links=unsubscribe_options(s.mail.messages[index])
+        s.url=""
+        s.notice=""
+        s.panel="Unsubscribe"
+        return
+    }
+    let .Some(m)=s.list_message.clone() else {return}
+    if action is .Review(i) {
+        if s.panel=="Unsubscribe" && i<s.links.len() {
+            s.url=s.links[i].clone()
+            s.panel="Review unsubscribe"
+        }
+        return
+    }
+    if s.panel!="Review unsubscribe" || !unsubscribe_options(m).contains(s.url) {return}
+    if action is .Request {
+        if !unsubscribe_one_click(m,s.url) || !can_send(m.account) || !s.job.is_empty() {
+            s.notice="Cannot submit this request right now."
+            return
+        }
+        if launch(mut s,"unsubscribe",m.account) {s.panel="";s.notice="Submitting unsubscribe request…"}
+        else {s.notice="Cannot start the unsubscribe request."}
+    } else if action is .Browser {
+        if !unsubscribe_https_host(s.url).is_empty() && open_suite(s.url) {s.panel=""}
+        else {s.notice="Cannot open the list website."}
+    } else if action is .Mail {
+        let .Some(mail)=unsubscribe_mailto(s.url) else {return}
+        compose(mut s,"Compose")
+        s.source=m.account.clone()
+        s.signature=""
+        s.fields[0].set(mail.recipient)
+        s.fields[1].set(mail.subject)
+        body_set(mut s,mail.body)
+        s.dirty=true
+    }
+}
+
+fn list_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let .Some(m)=s.list_message else {return}
+    v.text_box("sender",clipped(m.sender,65),.Fill,.Hug,hint)
+    if s.panel=="Unsubscribe" {
+        v.text_box("choice","Choose a method to review. Nothing has been sent.",.Fill,.Hug,hint)
+        v.scroll("methods",ui.Box {w:.Fill,h:.Fill,gap:7.0}) {mut v =>
+            for i in 0..s.links.len() {
+                let url=s.links[i]
+                let label=if unsubscribe_mailto(url) is .Some(mail) {"Email   ·   ${mail.recipient}"} else {"Website   ·   ${unsubscribe_https_host(url)}"}
+                v.button_box("method-${i}",clipped(label,60),.Fill,.Hug,field,.ListAction(.Review(i)))
+            }
+        }
+    } else {
+        let one_click=can_send(m.account) && unsubscribe_one_click(m,s.url)
+        let by_mail=unsubscribe_mailto(s.url).is_some()
+        v.text_box("explain",if by_mail {"Prepare a message for review before sending."} else {"Only continue if you trust this list. This address may identify you to the sender."},.Fill,.Hug,hint)
+        v.scroll("address",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+            v.text_box("destination",s.url,.Fill,.Hug,field)
+        }
+        if one_click {v.button_box("submit","Send unsubscribe request",.Fill,.Hug,primary,.ListAction(.Request))}
+        if by_mail {v.button_box("compose","Prepare email",.Fill,.Hug,primary,.ListAction(.Mail))}
+        else {v.button_box("website","Open list website",.Fill,.Hug,field,.ListAction(.Browser))}
+    }
+    if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
+}

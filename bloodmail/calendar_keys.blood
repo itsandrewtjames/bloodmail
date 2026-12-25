@@ -1,0 +1,41 @@
+namespace bloodmail
+
+fn calendar_move(mut s:State,delta:i64) needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Env} {
+    if s.panel=="Calendar" {
+        let .Some(feed)=s.agenda else {return}
+        if feed.events.is_empty() {return}
+        let index=std.num.clamp(s.agenda_index.to_i64()+delta,0i64,feed.events.len().to_i64()-1).to_u64()
+        s.agenda_index=index
+        if delta!=0 {return}
+        let item=feed.events[index].clone()
+        let date=try {std.time.parse_date(item.date)?} catch { _ => return }
+        calendar_open(mut s,date,"day")
+        for i in 0..s.month.rows.len() {
+            let e=s.month.rows[i]
+            if e.eventId==item.eventId && e.sourceId==item.sourceId && e.title==item.title && e.date==item.date && e.time==item.time {
+                s.month.cursor=.Some(i)
+                event_form(mut s,i)
+                return
+            }
+        }
+        return
+    }
+    let events=Vec.new<u64>()
+    let day=std.time.format_date(s.month.day)
+    let start=0u64
+    let cursor=s.month.cursor
+    for i in 0..s.month.rows.len() {
+        let e=s.month.rows[i]
+        if cursor==.Some(i) {start=events.len()}
+        if cursor.is_none() && e.date<day && !month_contains_day(e,s.month.day) {start+=1}
+        events.push(i)
+    }
+    if events.is_empty() {return}
+    let step=if cursor.is_none() && delta>0 {0i64} else {delta}
+    let pos=std.num.clamp(start.to_i64()+step,0i64,events.len().to_i64()-1).to_u64()
+    let index=events[pos]
+    let date=try {std.time.parse_date(s.month.rows[index].date)?} catch { _ => return }
+    if s.month.mode!="day" {s.month.day=date}
+    s.month.cursor=.Some(index)
+    if delta==0 {event_form(mut s,index)}
+}

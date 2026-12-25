@@ -58,9 +58,11 @@ fn finish_login(mut s: State, ok: bool) needs {std.sys.Fs,std.sys.Process,std.sy
     if !ok && s.job_account=="hey" {s.notice="Check that the HEY CLI is installed and finish browser sign-in.";return}
     if !ok {s.notice="Sign-in unconfirmed. Check your client settings and keyring.";return}
     if s.job_account=="gmail" {
-        for name in known_mailboxes() {if !s.accounts.contains(name) {s.accounts.push(name.clone())}}
+        let .Some(known)=known_mailboxes() else {s.notice="Signed in. Reopen to refresh the accounts list.";return}
+        for name in known {let _=s.offline.remove(name);if !s.accounts.contains(name) {s.accounts.push(name.clone())}}
         s.client_path.set("")
     } else if !s.accounts.contains(s.job_account) {s.accounts.push(s.job_account.clone())}
+    let _=s.offline.remove(s.job_account)
     if s.panel.starts_with("Connect ") {s.panel="Accounts"}
     s.notice="Signed in. Choose the mailbox to refresh."
 }

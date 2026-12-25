@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import ssl
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -125,6 +126,9 @@ class JmapPeer(http.server.BaseHTTPRequestHandler):
                  "subject": None, "receivedAt": "2026-01-02T12:00:00Z",
                  "textBody": [], "bodyValues": {}},
             ], "notFound": []}
+            if getattr(self.server, "unsubscribe", False):
+                data["list"][0].update({"header:List-Unsubscribe:asRaw":" <https://news.example.org/leave>",
+                                        "header:List-Unsubscribe-Post:asRaw":" List-Unsubscribe=One-Click"})
             if getattr(self.server, "search_pages", False):
                 data["list"] = [row for row in data["list"] if row["id"] in args["ids"]]
                 for row in data["list"]:
@@ -174,6 +178,157 @@ class ProviderTests(unittest.TestCase):
         return subprocess.run([str(PROGRAM), *args], input=data, text=True,
                               capture_output=True, env=env, timeout=45)
 
+    def test_public_image_validates_destination_and_response(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            getent = root / "getent"
+            getent.write_text("""#!/usr/bin/python3
+import pathlib, sys
+root = pathlib.Path(__file__).parent
+assert sys.argv[1:] == ["ahostsv4", "news.example.org"]
+(root / "dns").touch()
+print("10.0.0.1 STREAM" if (root / "private").exists() else "8.8.8.8 STREAM")
+""")
+            curl = root / "curl"
+            curl.write_text("""#!/usr/bin/python3
+import json, os, pathlib, sys
+root = pathlib.Path(__file__).parent
+config = sys.stdin.read()
+values = dict(line.split(" = ", 1) for line in config.splitlines() if " = " in line)
+pathlib.Path(json.loads(values["output"])).write_bytes(b"synthetic raster")
+(root / "request").write_text(json.dumps({"args":sys.argv[1:], "config":config, "env":dict(os.environ)}))
+print("302\\nimage/png" if (root / "redirect").exists() else
+      "200\\ntext/html" if (root / "html").exists() else "200\\nimage/png", end="")
+""")
+            getent.chmod(0o755)
+            curl.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_SECRET="private")
+            output = root / "image"
+            url = "https://news.example.org/image?token=private"
+            for invalid in ["http://news.example.org/image", "https://127.0.0.1/image",
+                            "https://news.example.org@evil.org/image", "https://news.example.org:443/image"]:
+                result = self.run_cli(["public-image", str(output)], env, invalid)
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse((root / "dns").exists())
+            (root / "private").touch()
+            result = self.run_cli(["public-image", str(output)], env, url)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root / "request").exists())
+            (root / "private").unlink()
+            result = self.run_cli(["public-image", str(output)], env, url)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"kind":"png"})
+            request = json.loads((root / "request").read_text())
+            self.assertIn("news.example.org:443:8.8.8.8", request["args"])
+            self.assertIn("--max-filesize", request["args"])
+            self.assertIn("--noproxy", request["args"])
+            self.assertNotIn(url, request["args"])
+            self.assertNotIn("BLOODMAIL_SECRET", request["env"])
+            self.assertNotIn("--location", request["args"])
+            result = self.run_cli(["public-image", str(output)], env, url)
+            self.assertEqual(result.returncode, 2)
+            output.unlink()
+            for mode in ["redirect", "html"]:
+                (root / mode).touch()
+                result = self.run_cli(["public-image", str(output)], env, url)
+                self.assertNotEqual(result.returncode, 0)
+                output.unlink(missing_ok=True)
+                (root / mode).unlink()
+
+    def test_public_image_worker_decodes_only_approved_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            providers, imap, data = root / "providers", root / "imap", root / "data"
+            providers.mkdir()
+            imap.mkdir()
+            data.mkdir()
+            worker = providers / "public-image-worker"
+            shutil.copy(ROOT / worker.name, worker)
+            shutil.copy(ROOT.parent / "imap" / "preview-image", imap / "preview-image")
+            fake = providers / "bloodmail-provider"
+            fake.write_text("""#!/usr/bin/python3
+import pathlib, struct, sys, zlib
+root = pathlib.Path(__file__).parent
+url = sys.stdin.read()
+with (root / "calls").open("a") as log: log.write(url + "\\n")
+assert sys.argv[1] == "public-image"
+def chunk(kind, data):
+    return struct.pack(">I",len(data)) + kind + data + struct.pack(">I",zlib.crc32(kind+data))
+png = b"\\x89PNG\\r\\n\\x1a\\n" + chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,6,0,0,0))
+png += chunk(b"IDAT",zlib.compress(b"\\x00\\xff\\x00\\x00\\xff")) + chunk(b"IEND",b"")
+pathlib.Path(sys.argv[2]).write_bytes(png)
+print('{"kind":"png"}')
+""")
+            fake.chmod(0o755)
+            env = dict(os.environ, BLOODMAIL_DIR=str(data))
+            request = data / "remote-1.request"
+            request.write_text(json.dumps({"urls":["https://news.example.org/image"]}))
+            (data / "remote-1.cancel").touch()
+            subprocess.run([str(worker), "1"], env=env, check=True, timeout=30)
+            self.assertFalse((providers / "calls").exists())
+            self.assertFalse((data / "remote-1.0.rgba").exists())
+            (data / "remote-1.ready").unlink()
+            (data / "remote-2.request").write_text(json.dumps({"urls":["https://news.example.org/image"]}))
+            subprocess.run([str(worker), "2"], env=env, check=True, timeout=30)
+            self.assertEqual((providers / "calls").read_text().splitlines(), ["https://news.example.org/image"])
+            self.assertEqual(json.loads((data / "remote-2.0.json").read_text()), {"width":1,"height":1})
+            self.assertEqual((data / "remote-2.0.rgba").read_bytes(), bytes([255, 0, 0, 255]))
+
+    def test_unsubscribe_pins_public_dns_and_refuses_redirects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            getent = root / "getent"
+            getent.write_text("""#!/usr/bin/python3
+import pathlib, sys
+root = pathlib.Path(__file__).parent
+assert sys.argv[1:] == ["ahostsv4", "news.example.org"]
+assert "BLOODMAIL_SECRET" not in __import__("os").environ
+(root / "dns").touch()
+print("127.0.0.1 STREAM" if (root / "private").exists() else "8.8.8.8 STREAM")
+if (root / "mixed").exists(): print("10.0.0.1 STREAM")
+""")
+            curl = root / "curl"
+            curl.write_text("""#!/usr/bin/python3
+import json, os, pathlib, sys
+root = pathlib.Path(__file__).parent
+config = sys.stdin.read()
+(root / "request").write_text(json.dumps({"args":sys.argv[1:], "config":config, "env":dict(os.environ)}))
+print("302" if (root / "redirect").exists() else "204", end="")
+""")
+            getent.chmod(0o755)
+            curl.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BLOODMAIL_SECRET="not-for-network")
+            url = "https://news.example.org/leave?token=private"
+            for invalid in ["http://news.example.org/leave", "https://127.0.0.1/leave",
+                            "https://news.example.org@evil.org/leave", "https://news.example.org:443/leave",
+                            "https://news.example.org/leave\n"]:
+                result = self.run_cli(["unsubscribe"], env, invalid)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse((root / "dns").exists())
+                self.assertFalse((root / "request").exists())
+            for mode in ["private", "mixed"]:
+                (root / mode).touch()
+                result = self.run_cli(["unsubscribe"], env, url)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / "request").exists())
+                (root / mode).unlink()
+            result = self.run_cli(["unsubscribe"], env, url)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"accepted":True})
+            request = json.loads((root / "request").read_text())
+            self.assertIn("--globoff", request["args"])
+            self.assertIn("--noproxy", request["args"])
+            self.assertIn("news.example.org:443:8.8.8.8", request["args"])
+            self.assertNotIn(url, request["args"])
+            self.assertIn("List-Unsubscribe=One-Click", request["config"])
+            self.assertIn(url, request["config"])
+            self.assertNotIn("BLOODMAIL_SECRET", request["env"])
+            self.assertFalse(any("Authorization" in arg or "Cookie" in arg for arg in request["args"]))
+            (root / "redirect").touch()
+            result = self.run_cli(["unsubscribe"], env, url)
+            self.assertEqual(result.returncode, 6, result.stderr)
+            self.assertEqual(result.stdout, "")
+
     def test_jmap_over_verified_tls(self):
         with tempfile.TemporaryDirectory() as tmp:
             cert = pathlib.Path(tmp) / "cert.pem"
@@ -222,6 +377,13 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([m["folder"] for m in json.loads(result.stdout)["messages"]], ["Inbox", "Archive"])
                 server.localized = False
+                server.unsubscribe = True
+                result = self.run_cli(["jmap", "sync"], env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                first = json.loads(result.stdout)["messages"][0]
+                self.assertEqual(first["listUnsubscribe"], "<https://news.example.org/leave>")
+                self.assertEqual(first["listUnsubscribePost"], "List-Unsubscribe=One-Click")
+                server.unsubscribe = False
                 server.html_body = True
                 result = self.run_cli(["jmap", "sync"], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -463,6 +625,13 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)["messages"][0]["folder"], "Inbox")
             (root / "localized").unlink()
+            (root / "unsubscribe").touch()
+            result = self.run_cli(["graph", "sync"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            first = json.loads(result.stdout)["messages"][0]
+            self.assertEqual(first["listUnsubscribe"], "<https://news.example.org/leave>, <mailto:leave@example.org>")
+            self.assertEqual(first["listUnsubscribePost"], "List-Unsubscribe=One-Click")
+            (root / "unsubscribe").unlink()
             calls_path.unlink()
             payload = {"recipient":"a@example.org","cc":"b@example.org","bcc":"c@example.org",
                        "subject":"Hello","body":"Line 1\nLine 2"}

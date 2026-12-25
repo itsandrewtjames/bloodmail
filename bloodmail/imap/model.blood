@@ -8,6 +8,8 @@ struct Mail {
     replyTo: str = ""
     messageId: str = ""
     references: str = ""
+    listUnsubscribe: str = ""
+    listUnsubscribePost: str = ""
     attachments: Vec<str> = []
     sender: str
     subject: str
@@ -67,6 +69,27 @@ fn header_value(headers: str, wanted: str) -> str {
         }
     }
     if name == wanted { value.trim() } else { "" }
+}
+
+fn header_values(headers: str, wanted: str) -> str {
+    let values = Vec.new<str>()
+    let name = ""
+    let value = ""
+    for line in headers.lines() {
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if !name.is_empty() { value.push(" "); value.push(line.trim()) }
+        } else {
+            if name == wanted && !value.trim().is_empty() { values.push(value.trim()) }
+            let colon = position(line, ":")
+            if colon == line.len() { name = ""; value = ""; continue }
+            name = lower(line[0..colon].trim())
+            value = line[(colon+1)..].trim()
+        }
+        if value.len() > 8192 || values.len() > 32 { return "" }
+    }
+    if name == wanted && !value.trim().is_empty() { values.push(value.trim()) }
+    let result = std.text.join(values, ", ")
+    if result.len() > 8192 { "" } else { result }
 }
 
 fn parameter(value: str, wanted: str) -> str {
@@ -295,6 +318,8 @@ fn parse_mail_bytes(raw: [u8], id: str, folder: str, unread: bool, starred: bool
         cc:decode_words(header_value(headers,"cc")),
         replyTo:decode_words(header_value(headers,"reply-to")),
         messageId:message_id.clone(), references:header_value(headers,"references"),
+        listUnsubscribe:header_values(headers,"list-unsubscribe"),
+        listUnsubscribePost:header_values(headers,"list-unsubscribe-post"),
         sender: decode_words(header_value(headers, "from")),
         subject: decode_words(header_value(headers, "subject")),
         body: if parts.plain.is_empty() { html_text(parts.html) } else { parts.plain },

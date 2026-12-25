@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -69,6 +70,12 @@ def fake_curl():
     with open(os.environ["MOCK_LOG"], "a") as log:
         log.write(json.dumps({"url": url, "method": method, "body": body, "header": config.get("header", "")}) + "\n")
     result = {}
+    if url == "https://oauth2.googleapis.com/revoke":
+        if os.environ.get("MOCK_REVOKE_FAIL"):
+            sys.stdout.write("{}\n400")
+            return
+        sys.stdout.write("\n200")
+        return
     if url == "https://oauth2.googleapis.com/token":
         form = urllib.parse.parse_qs(body)
         if form["grant_type"] == ["authorization_code"]:
@@ -78,8 +85,37 @@ def fake_curl():
                 sys.stdout.write("{}\n400")
                 return
         result = {"access_token": "synthetic-access", "refresh_token": "synthetic-refresh", "expires_in": 3600}
+        if os.environ.get("MOCK_CONTACTS") and form["grant_type"] == ["authorization_code"]:
+            result["scope"] = ("https://www.googleapis.com/auth/gmail.modify "
+                               "https://www.googleapis.com/auth/contacts.readonly "
+                               "https://www.googleapis.com/auth/contacts.other.readonly")
+    elif url.startswith("https://people.googleapis.com/v1/people/me/connections?"):
+        if "pageToken=" in url:
+            result = {"connections": [{"names": [{"displayName": "Grace"}],
+                                       "emailAddresses": [{"value": "grace@example.org"}]}]}
+        else:
+            result = {"connections": [{"names": [{"displayName": "Ada"}],
+                                       "emailAddresses": [{"value": "ada@example.org"}]}],
+                      "nextPageToken": "next+page"}
+    elif url.startswith("https://people.googleapis.com/v1/otherContacts?"):
+        result = {"otherContacts": [{"emailAddresses": [{"value": "ada@example.org"},
+                                                        {"value": "other@example.org"}]}]}
     elif url.endswith("/profile"):
         result = {"emailAddress": os.environ.get("MOCK_EMAIL", "me@example.com")}
+    elif url.endswith("/settings/sendAs"):
+        if os.environ.get("MOCK_ALIASES_FAIL"):
+            sys.stdout.write("{}\n403")
+            return
+        result = {"sendAs": [
+            {"sendAsEmail": os.environ.get("MOCK_EMAIL", "me@example.com"), "displayName": "Primary",
+             "isPrimary": True, "verificationStatus": "pending"},
+            {"sendAsEmail": "support@example.org", "displayName": "Support 世界",
+             "isDefault": True, "verificationStatus": "accepted", "replyToAddress": "reply@example.org"},
+            {"sendAsEmail": "waiting@example.org", "verificationStatus": "pending"},
+            {"sendAsEmail": "unknown@example.org"},
+            {"sendAsEmail": "invalid", "verificationStatus": "accepted"},
+            {"sendAsEmail": "SUPPORT@example.org", "verificationStatus": "accepted"},
+        ]}
     elif url.endswith("/labels"):
         result = {"labels": [{"id": "Label_1", "name": "Work"}]}
     elif url.endswith("/drafts?maxResults=100") or "/drafts?maxResults=100&pageToken=" in url:
@@ -145,6 +181,10 @@ def fake_curl():
                           {"mimeType": "application/octet-stream", "filename": "file.bin", "body": {"attachmentId": "att1", "size": 4}}]
             }
         }
+        if mid == "m2" and not matching:
+            result["payload"]["headers"].extend([
+                {"name": "List-Unsubscribe", "value": "<mailto:list@example.com>,\r\n <https://example.com/unsubscribe>"},
+                {"name": "List-Unsubscribe-Post", "value": "List-Unsubscribe=One-Click"}])
     elif url.endswith("/messages/send"):
         result = {"id": "sent1", "threadId": "thread1"}
     elif url.endswith(("/modify", "/trash", "/untrash")):
@@ -158,10 +198,36 @@ def fake_curl():
     sys.stdout.write(json.dumps(result) + "\n200")
 
 
+def fake_secret():
+    args = sys.argv[2:]
+    path = args[args.index("gmail-store") + 1]
+    directory = Path(os.environ["MOCK_KEYRING"])
+    directory.mkdir(exist_ok=True)
+    item = directory / hashlib.sha256(path.encode()).hexdigest()
+    if args[0] == "store":
+        item.write_text(sys.stdin.read())
+    elif args[0] == "lookup":
+        if not item.exists():
+            return 1
+        sys.stdout.write(item.read_text())
+    elif args[0] == "clear":
+        fail_path = os.environ.get("MOCK_KEYRING_FAIL_PATH", "")
+        if os.environ.get("MOCK_KEYRING_CLEAR_FAIL") or (fail_path and path.endswith(fail_path)) or not item.exists():
+            return 1
+        item.unlink()
+    else:
+        return 2
+    return 0
+
+
 def fake_open(url):
     query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
     assert query["code_challenge_method"] == ["S256"]
-    assert query["scope"] == ["https://www.googleapis.com/auth/gmail.modify"]
+    expected = ["https://www.googleapis.com/auth/gmail.modify"]
+    if os.environ.get("MOCK_CONTACTS") and "login_hint" in query:
+        expected.extend(["https://www.googleapis.com/auth/contacts.readonly",
+                         "https://www.googleapis.com/auth/contacts.other.readonly"])
+    assert query["scope"][0].split(" ") == expected
     Path(os.environ["MOCK_CHALLENGE"]).write_text(query["code_challenge"][0])
     callback = query["redirect_uri"][0] + "?" + urllib.parse.urlencode({"state": query["state"][0], "code": "synthetic-code"})
     subprocess.Popen([sys.executable, str(HERE), "--callback", callback], stdin=subprocess.DEVNULL,
@@ -229,6 +295,54 @@ class ProviderTest(unittest.TestCase):
         self.assertIn("grant_type=refresh_token", self.requests()[-2]["body"])
         self.assertGreater(json.loads(store.read_text())["expires_at"], 0)
 
+    def test_list_unsubscribe_headers_are_unfolded_and_optional(self):
+        self.connect()
+        first = json.loads(self.cli("get", "m1").stdout)
+        self.assertNotIn("listUnsubscribe", first)
+        self.assertNotIn("listUnsubscribePost", first)
+        second = json.loads(self.cli("get", "m2").stdout)
+        self.assertEqual(second["listUnsubscribe"], "<mailto:list@example.com>, <https://example.com/unsubscribe>")
+        self.assertEqual(second["listUnsubscribePost"], "List-Unsubscribe=One-Click")
+        synced = json.loads(self.cli("sync").stdout)["messages"]
+        self.assertEqual(synced[1]["listUnsubscribe"], second["listUnsubscribe"])
+
+    def test_google_contacts_require_consent_and_stay_bound_to_account(self):
+        self.connect()
+        app = self.root / "app"
+        (app / "contacts").mkdir(parents=True)
+        (app / "gmail").mkdir()
+        for name in ("carddav", "google"):
+            shutil.copy2(BINARY.parent.parent / "contacts" / name, app / "contacts" / name)
+        shutil.copy2(BINARY, app / "gmail" / BINARY.name)
+        data = self.root / "contacts-state"
+        data.mkdir(mode=0o700)
+        self.env.update(BLOODMAIL_ROOT=str(app), BLOODMAIL_DIR=str(data), MOCK_CONTACTS="1",
+                        PYTHONDONTWRITEBYTECODE="1")
+        adapter = app / "contacts" / "google"
+
+        def contact_command(*args, ok=True):
+            result = subprocess.run([str(adapter), *args], env=self.env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+            return json.loads(result.stdout) if result.stdout else None
+
+        before = len(self.requests())
+        self.cli("--account", "me@example.com", "contacts-list", "a" * 32, ok=False)
+        self.assertEqual(len(self.requests()), before)
+        nonce = contact_command("grant", "me@example.com")["nonce"]
+        contact_command("validate", "other@example.com", nonce, ok=False)
+        contact_command("job", "123", "find", "me@example.com", nonce)
+        result = contact_command("read", "me@example.com")
+        self.assertTrue(result["enabled"])
+        self.assertEqual([c["email"] for c in result["contacts"]],
+                         ["ada@example.org", "grace@example.org", "other@example.org"])
+        self.assertFalse(contact_command("read", "other@example.com")["enabled"])
+        self.assertEqual(sum(r["url"].startswith("https://people.googleapis.com/") for r in self.requests()), 3)
+        contact_command("forget", "me@example.com")
+        contact_command("validate", "me@example.com", nonce, ok=False)
+        self.cli("--account", "me@example.com", "contacts-list", nonce, ok=False)
+        self.assertFalse(contact_command("read", "me@example.com")["enabled"])
+        self.assertEqual(sum(r["url"].startswith("https://people.googleapis.com/") for r in self.requests()), 3)
+
     def test_actions_and_send(self):
         self.connect()
         expected = {
@@ -264,6 +378,114 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(message["Cc"], "c@example.com")
         self.assertEqual(message["Bcc"], "b@example.com")
         self.assertEqual(message.get_content(), "Hello\nWorld")
+
+    def test_send_as_is_verified_and_reply_to_is_preserved(self):
+        self.connect()
+        aliases = json.loads(self.cli("--account", "me@example.com", "send-as").stdout)
+        self.assertEqual([a["email"] for a in aliases], ["me@example.com", "support@example.org"])
+        self.assertTrue(aliases[0]["isPrimary"])
+        self.assertEqual(aliases[1]["replyToAddress"], "reply@example.org")
+        self.assertTrue(aliases[1]["isDefault"])
+        compose = {"recipient": "a@example.com", "body": "Hello",
+                   "fromAddress": "SUPPORT@example.org", "replyTo": "reply@example.org, other@example.org"}
+        for action in ("send", "draft"):
+            self.cli("--account", "me@example.com", action, data=json.dumps(compose))
+            request = self.requests()[-1]
+            value = json.loads(request["body"])
+            raw = value["raw"] if action == "send" else value["message"]["raw"]
+            message = BytesParser(policy=policy.default).parsebytes(unb64(raw))
+            self.assertEqual(message["From"].addresses[0].addr_spec, "support@example.org")
+            self.assertEqual(message["From"].addresses[0].display_name, "Support 世界")
+            self.assertEqual([a.addr_spec for a in message["Reply-To"].addresses],
+                             ["reply@example.org", "other@example.org"])
+            if action == "draft":
+                reopened = json.loads(self.cli("draft-get", json.loads(request["body"]).get("id", "draft1")).stdout)
+                self.assertEqual(reopened["fromAddress"], "support@example.org")
+                self.assertEqual(reopened["replyTo"], compose["replyTo"])
+        for address in ("waiting@example.org", "unknown@example.org", "evil@example.org", "x\r\nBcc: y"):
+            before = len(self.requests())
+            self.cli("send", data=json.dumps(dict(compose, fromAddress=address)), ok=False)
+            self.assertFalse(any(r["url"].endswith("/messages/send") for r in self.requests()[before:]))
+        before = len(self.requests())
+        self.cli("send", data=json.dumps(dict(compose, replyTo="x@example.org\r\nBcc: y@example.org")), ok=False)
+        self.assertEqual(len(self.requests()), before)
+        self.env["MOCK_ALIASES_FAIL"] = "1"
+        self.cli("send-as", ok=False)
+        self.cli("send", data=json.dumps(dict(compose, fromAddress="support@example.org")), ok=False)
+        self.cli("send", data=json.dumps(dict(compose, fromAddress="me@example.com")))
+
+    def test_disconnect_requires_confirmation_and_preserves_other_accounts(self):
+        self.connect()
+        self.env["MOCK_EMAIL"] = "other@example.com"
+        self.cli("login")
+        first = self.root / "state" / "account-me@example.com.json"
+        second = self.root / "state" / "account-other@example.com.json"
+        data = json.loads(first.read_text())
+        data["refresh_token"] = "first-synthetic-refresh"
+        first.write_text(json.dumps(data))
+        before = len(self.requests())
+        self.cli("--account", "me@example.com", "disconnect", ok=False)
+        self.cli("--account", "me@example.com", "disconnect", "yes", ok=False)
+        self.cli("disconnect", "CONFIRM", ok=False)
+        self.assertEqual(len(self.requests()), before)
+        result = json.loads(self.cli("--account", "me@example.com", "disconnect", "CONFIRM").stdout)
+        self.assertEqual(result, {"disconnected": True, "revoked": True, "keyringCleared": True})
+        self.assertEqual(self.requests()[-1]["url"], "https://oauth2.googleapis.com/revoke")
+        self.assertEqual(urllib.parse.parse_qs(self.requests()[-1]["body"]), {"token": ["first-synthetic-refresh"]})
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
+        self.assertEqual(json.loads(self.cli("accounts").stdout)["accounts"], ["other@example.com"])
+        self.cli("--account", "me@example.com", "sync", ok=False)
+        self.cli("--account", "other@example.com", "sync")
+        self.env["MOCK_REVOKE_FAIL"] = "1"
+        result = json.loads(self.cli("--account", "other@example.com", "disconnect", "CONFIRM").stdout)
+        self.assertEqual(result, {"disconnected": True, "revoked": False, "keyringCleared": True})
+        self.assertEqual(json.loads(self.cli("accounts").stdout)["accounts"], [])
+        self.cli("--account", "other@example.com", "sync", ok=False)
+        self.env.pop("MOCK_REVOKE_FAIL")
+        self.cli("login")
+
+    def test_disconnect_keyring_failure_leaves_only_a_disabled_retry(self):
+        script = self.bin / "secret-tool"
+        script.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " +
+                          shlex.quote(str(HERE)) + ' --fake-secret "$@"\n')
+        script.chmod(0o755)
+        self.env.update(DBUS_SESSION_BUS_ADDRESS="synthetic", MOCK_KEYRING=str(self.root / "keyring"))
+        self.connect()
+        account = self.root / "state" / "account-me@example.com.json"
+        self.assertTrue(json.loads(account.read_text())["keyring"])
+        self.env["MOCK_KEYRING_CLEAR_FAIL"] = "1"
+        result = json.loads(self.cli("--account", "me@example.com", "disconnect", "CONFIRM").stdout)
+        self.assertEqual(result, {"disconnected": True, "revoked": True, "keyringCleared": False})
+        disabled = json.loads(account.read_text())
+        self.assertTrue(disabled["disabled"])
+        self.assertFalse(disabled["access_token"] or disabled["refresh_token"] or disabled["client_secret"])
+        self.assertEqual(json.loads(self.cli("accounts").stdout)["accounts"], [])
+        self.cli("--account", "me@example.com", "sync", ok=False)
+        self.env.pop("MOCK_KEYRING_CLEAR_FAIL")
+        result = json.loads(self.cli("--account", "me@example.com", "disconnect", "CONFIRM").stdout)
+        self.assertTrue(result["keyringCleared"])
+        self.assertFalse(result["revoked"])
+        self.assertFalse(account.exists())
+        self.assertEqual(list((self.root / "keyring").iterdir()), [])
+
+    def test_disconnect_retries_only_uncleared_keyring_entries(self):
+        script = self.bin / "secret-tool"
+        script.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " +
+                          shlex.quote(str(HERE)) + ' --fake-secret "$@"\n')
+        script.chmod(0o755)
+        self.env.update(DBUS_SESSION_BUS_ADDRESS="synthetic", MOCK_KEYRING=str(self.root / "keyring"))
+        self.connect()
+        self.env["MOCK_KEYRING_FAIL_PATH"] = "/account.json"
+        result = json.loads(self.cli("--account", "me@example.com", "disconnect", "CONFIRM").stdout)
+        self.assertFalse(result["keyringCleared"])
+        account = self.root / "state" / "account-me@example.com.json"
+        self.assertFalse(json.loads(account.read_text())["keyring"])
+        self.env.pop("MOCK_KEYRING_FAIL_PATH")
+        result = json.loads(self.cli("--account", "me@example.com", "disconnect", "CONFIRM").stdout)
+        self.assertTrue(result["keyringCleared"])
+        self.assertFalse(account.exists())
+        self.assertEqual(list((self.root / "keyring").iterdir()), [])
 
     def test_accounts_search_drafts_and_attachments(self):
         self.connect()
@@ -529,7 +751,9 @@ class ProviderTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--fake-curl":
+    if len(sys.argv) > 1 and sys.argv[1] == "--fake-secret":
+        sys.exit(fake_secret())
+    elif len(sys.argv) > 1 and sys.argv[1] == "--fake-curl":
         fake_curl()
     elif len(sys.argv) > 1 and sys.argv[1] == "--fake-open":
         fake_open(sys.argv[2])

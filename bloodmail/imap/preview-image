@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+import ctypes as c
+import ctypes.util
+import json
+import os
+import resource
+import stat
+import sys
+
+MAX_BYTES = 16 * 1024 * 1024
+MAX_EDGE = 1024
+MAX_PIXELS = 40_000_000
+KINDS = ("png", "jpeg", "gif", "webp", "bmp")
+
+
+def signature(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data.startswith(b"BM"):
+        return "bmp"
+    return ""
+
+
+def function(lib, name, result, args):
+    f = getattr(lib, name)
+    f.restype, f.argtypes = result, args
+    return f
+
+
+def decode(data, kind):
+    pix = c.CDLL(ctypes.util.find_library("gdk_pixbuf-2.0") or "libgdk_pixbuf-2.0.so.0")
+    obj = c.CDLL(ctypes.util.find_library("gobject-2.0") or "libgobject-2.0.so.0")
+    ptr, integer, size = c.c_void_p, c.c_int, c.c_size_t
+    new = function(pix, "gdk_pixbuf_loader_new_with_type", ptr, [c.c_char_p, ptr])
+    set_size = function(pix, "gdk_pixbuf_loader_set_size", None, [ptr, integer, integer])
+    write = function(pix, "gdk_pixbuf_loader_write", integer, [ptr, ptr, size, ptr])
+    close = function(pix, "gdk_pixbuf_loader_close", integer, [ptr, ptr])
+    get = function(pix, "gdk_pixbuf_loader_get_pixbuf", ptr, [ptr])
+    unref = function(obj, "g_object_unref", None, [ptr])
+    connect = function(obj, "g_signal_connect_data", c.c_ulong, [ptr, c.c_char_p, ptr, ptr, ptr, integer])
+    loader = new(kind.encode(), None)
+    if not loader:
+        raise ValueError("Raster decoder unavailable.")
+    valid = [False]
+    callback_type = c.CFUNCTYPE(None, ptr, integer, integer, ptr)
+
+    @callback_type
+    def prepared(handle, width, height, _):
+        if width <= 0 or height <= 0 or width > 16384 or height > 16384 or width * height > MAX_PIXELS:
+            set_size(handle, 1, 1)
+            return
+        valid[0] = True
+        scale = max(width, height) / MAX_EDGE
+        if scale > 1:
+            set_size(handle, max(1, round(width / scale)), max(1, round(height / scale)))
+
+    connect(loader, b"size-prepared", c.cast(prepared, ptr), None, None, 0)
+    try:
+        for offset in range(0, len(data), 16384):
+            chunk = data[offset:offset + 16384]
+            if not write(loader, c.c_char_p(chunk), len(chunk), None):
+                raise ValueError("Invalid image.")
+        if not close(loader, None) or not valid[0]:
+            raise ValueError("Invalid image dimensions.")
+        image = get(loader)
+        if not image:
+            raise ValueError("No image frame.")
+        width = function(pix, "gdk_pixbuf_get_width", integer, [ptr])(image)
+        height = function(pix, "gdk_pixbuf_get_height", integer, [ptr])(image)
+        channels = function(pix, "gdk_pixbuf_get_n_channels", integer, [ptr])(image)
+        bits = function(pix, "gdk_pixbuf_get_bits_per_sample", integer, [ptr])(image)
+        stride = function(pix, "gdk_pixbuf_get_rowstride", integer, [ptr])(image)
+        pixels = function(pix, "gdk_pixbuf_get_pixels", ptr, [ptr])(image)
+        if not (0 < width <= MAX_EDGE and 0 < height <= MAX_EDGE and channels in (3, 4) and bits == 8 and
+                stride >= width * channels and pixels):
+            raise ValueError("Invalid raster.")
+        rgba = bytearray()
+        for y in range(height):
+            row = c.string_at(pixels + y * stride, width * channels)
+            if channels == 4:
+                rgba.extend(row)
+            else:
+                expanded = bytearray(width * 4)
+                expanded[0::4], expanded[1::4], expanded[2::4] = row[0::3], row[1::3], row[2::3]
+                expanded[3::4] = b"\xff" * width
+                rgba.extend(expanded)
+        return width, height, rgba
+    finally:
+        unref(loader)
+
+
+def main():
+    if len(sys.argv) != 4 or sys.argv[1] not in KINDS:
+        return 2
+    resource.setrlimit(resource.RLIMIT_AS, (1024 * 1024 * 1024,) * 2)
+    resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
+    kind, source, destination = sys.argv[1:]
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+            return 1
+        data = stream.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES or signature(data) != kind:
+        return 1
+    width, height, rgba = decode(data, kind)
+    out = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(out, "wb") as stream:
+        stream.write(rgba)
+    print(json.dumps({"width": width, "height": height}))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, AttributeError, TypeError):
+        sys.exit(1)

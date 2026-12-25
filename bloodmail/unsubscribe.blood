@@ -1,0 +1,132 @@
+namespace bloodmail
+
+struct UnsubscribeMail { recipient: str, subject: str, body: str }
+
+fn unsubscribe_https_host(url: str) -> str {
+    if !url.starts_with("https://") || url.len() > 8192 { return "" }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 32 || c >= 127 || c == 34 || c == 35 || c == 60 || c == 62 || c == 92 { return "" }
+    }
+    let end = 8u64
+    while end < url.len() && url.byte(end) != 47 && url.byte(end) != 63 { end += 1 }
+    let host = lower(url[8..end].clone())
+    if host.len() > 253 || !host.contains(".") || host.starts_with(".") || host.ends_with(".") { return "" }
+    let labels = host.split(".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return "" }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) { return "" }
+        }
+    }
+    let suffix = labels[labels.len()-1]
+    for i in 0..suffix.len() { if suffix.byte(i) < 97 || suffix.byte(i) > 122 { return "" } }
+    if suffix == "localhost" || suffix == "local" || suffix == "internal" || suffix == "home" || suffix == "lan" { return "" }
+    host
+}
+
+fn unsubscribe_unescape(raw: str) -> Option<str> {
+    let bytes = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == 37 {
+            if i + 2 >= raw.len() { return .None }
+            let hi = hex_digit(raw.byte(i+1))
+            let lo = hex_digit(raw.byte(i+2))
+            if hi.is_none() || lo.is_none() { return .None }
+            let .Some(a) = hi else { return .None }
+            let .Some(b) = lo else { return .None }
+            bytes.push_byte(a*16+b)
+            i += 3
+        } else {
+            bytes.push_byte(c)
+            i += 1
+        }
+    }
+    try { .Some(bytes.to_str()?.clone()) } catch { _ => .None }
+}
+
+fn unsubscribe_mailto(url: str) -> Option<UnsubscribeMail> {
+    if !lower(url).starts_with("mailto:") || url.len() > 8192 { return .None }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 32 || c >= 127 || c == 35 || c == 60 || c == 62 || c == 92 { return .None }
+    }
+    let parts = url[7..].clone().split("?")
+    if parts.len() > 2 { return .None }
+    let .Some(address) = unsubscribe_unescape(parts[0]) else { return .None }
+    if address.len() > 320 || !address.contains("@") { return .None }
+    let address_parts = address.split("@")
+    if address_parts.len() != 2 || address_parts[0].is_empty() || address_parts[1].is_empty() { return .None }
+    for i in 0..address.len() {
+        let c = address.byte(i)
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+            c == 64 || c == 46 || c == 95 || c == 43 || c == 45) { return .None }
+    }
+    let subject = "Unsubscribe"
+    let body = ""
+    let seen = Set.new<str>()
+    if parts.len() == 2 {
+        for pair in parts[1].split("&") {
+            let fields = pair.split("=")
+            if fields.len() < 2 { return .None }
+            let key = lower(fields[0])
+            if (key != "subject" && key != "body") || !seen.insert(key.clone()) { return .None }
+            let raw = pair[(fields[0].len()+1)..].clone()
+            let .Some(value) = unsubscribe_unescape(raw) else { return .None }
+            for i in 0..value.len() {
+                let c = value.byte(i)
+                if c == 127 || (c < 32 && !(key == "body" && (c == 9 || c == 10 || c == 13))) { return .None }
+            }
+            if key == "subject" { subject = value } else { body = value }
+        }
+    }
+    .Some(UnsubscribeMail { recipient: address, subject, body })
+}
+
+fn unsubscribe_options(m: Letter) -> Vec<str> {
+    let out = Vec.new<str>()
+    let raw = m.listUnsubscribe
+    if raw.len() > 8192 { return out }
+    let at = 0u64
+    while at < raw.len() && out.len() < 16 {
+        let start = try { raw.find_from("<", at)? } catch { _ => break }
+        let end = try { raw.find_from(">", start+1)? } catch { _ => break }
+        let url = raw[(start+1)..end].trim().clone()
+        at = end + 1
+        if (!unsubscribe_https_host(url).is_empty() || unsubscribe_mailto(url).is_some()) && !out.contains(url) {
+            out.push(move url)
+        }
+    }
+    out
+}
+
+fn unsubscribe_one_click(m: Letter, url: str) -> bool {
+    lower(m.listUnsubscribePost.trim()) == "list-unsubscribe=one-click" &&
+        !unsubscribe_https_host(url).is_empty() && unsubscribe_options(m).contains(url)
+}
+
+test "Unsubscribe destinations require explicit safe schemes and exact one-click declaration" {
+    let m = Letter {id:"1", sender:"a", subject:"s", body:"", listUnsubscribe:"<javascript:alert(1)>, <http://example.org>, <https://news.example.org/leave?a=1&b=2>, <mailto:leave@example.org?subject=Leave%20list>, <https://news.example.org/leave?a=1&b=2>", listUnsubscribePost:"List-Unsubscribe=One-Click"}
+    let urls = unsubscribe_options(m)
+    assert urls.len() == 2
+    assert unsubscribe_one_click(m, urls[0])
+    assert !unsubscribe_one_click(m, urls[1])
+    assert !unsubscribe_one_click(Letter {listUnsubscribePost:"", ..m.clone()}, urls[0])
+    assert unsubscribe_https_host("https://127.0.0.1/a").is_empty()
+    assert unsubscribe_https_host("https://example.org@evil.org/a").is_empty()
+    assert unsubscribe_https_host("https://example.org:443/a").is_empty()
+    assert unsubscribe_https_host("https://example.org\\@evil.org/a").is_empty()
+}
+
+test "Mailto unsubscribe is composed without injected headers" {
+    let .Some(mail) = unsubscribe_mailto("mailto:leave+list@example.org?subject=Leave%20list&body=Hello%0D%0Athere") else { assert false; return }
+    assert mail.recipient == "leave+list@example.org"
+    assert mail.subject == "Leave list"
+    assert mail.body == "Hello\r\nthere"
+    assert unsubscribe_mailto("mailto:leave@example.org?subject=x%0ABcc%3Aevil@example.org").is_none()
+    assert unsubscribe_mailto("mailto:leave@example.org?bcc=evil@example.org").is_none()
+    assert unsubscribe_mailto("mailto:leave@example.org?subject=%ZZ").is_none()
+}

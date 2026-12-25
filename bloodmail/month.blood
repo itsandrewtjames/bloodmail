@@ -12,7 +12,11 @@ struct MonthState {
     now: std.time.Date = first_day()
     minute: i64 = 0
     mode: str = "month"
+    prefs: CalendarPreferences = CalendarPreferences {}
+    sources: Vec<CalendarSource> = []
+    receipts: Vec<CalendarReminder> = []
     rows: Vec<MonthEvent> = []
+    cursor:Option<u64> = .None
     selected: u64 = 0
     fields: Vec<ui.TextField> = []
     baseline: Vec<str> = []
@@ -47,21 +51,23 @@ fn calendar_call(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
     } catch { _ => .None }
 }
 
-fn calendar_open(mut s: State, day: std.time.Date, mode: str) needs { std.sys.Process, std.sys.Clock } {
+fn calendar_open(mut s: State, day: std.time.Date, mode: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     s.panel="Month"
     let stamp=std.time.Timestamp {ns:std.time.wall_ns()}
     let dt=try {std.time.local(stamp)?} catch { _ => std.time.utc(stamp) }
-    s.month=MonthState {day, mode:mode.clone(), now:dt.date, minute:dt.time.hour.to_i64()*60+dt.time.minute.to_i64()}
+    s.month=MonthState {day, mode:mode.clone(), now:dt.date, minute:dt.time.hour.to_i64()*60+dt.time.minute.to_i64(), prefs:calendar_preferences_read()}
     let start=if mode=="day" {day} else if mode=="week" {calendar_week_start(day)} else {monday_grid(day)}
     let span=if mode=="day" {0i64} else if mode=="week" {6i64} else {41i64}
     let data=calendar_call(["events","list","--from",std.time.format_date(start),"--to",std.time.format_date(std.time.add_days(start,span))])
     if data is .Some(raw) {
         let rows=try {std.json.decode<Vec<MonthEvent>>(raw)?} catch { _ => {s.month.error="Cannot read calendar data.";return} }
-        s.month.rows=move rows
+        let visible=Vec.new<MonthEvent>()
+        for row in rows {if !calendar_source_hidden(s.month.prefs,calendar_source_id(row)) {visible.push(row.clone())}}
+        s.month.rows=move visible
     } else {s.month.error="BloodCal is unavailable."}
 }
 
-fn month_open(mut s: State, day: std.time.Date) needs { std.sys.Process, std.sys.Clock } {
+fn month_open(mut s: State, day: std.time.Date) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     calendar_open(mut s,day,"month")
 }
 
@@ -103,7 +109,8 @@ fn event_form(mut s: State, index: u64) {
     }
 }
 
-fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Clock } {
+fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if calendar_settings_option(mut s,option) {return}
     if calendar_grid_option(mut s,option) {return}
     let editing=s.month.selected<s.month.rows.len()
     if option=="all-day" {
@@ -145,7 +152,7 @@ fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Cloc
     }
 }
 
-fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock } {
+fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let args=Vec.new<str>()
     args.push("events")
     if s.panel=="Confirm RSVP" {
@@ -269,7 +276,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 if !month_contains_day(e,day) {continue}
                 found=true
                 let time=if e.allDay {"All day"} else {e.time.clone()}
-                v.button_box("event-${i}","${time}    ${e.title}",.Fill,.Hug,field,.Event(i))
+                v.button_box("event-${i}","${time}    ${e.title}",.Fill,.Hug,if s.month.cursor==.Some(i) {active} else {field},.Event(i))
             }
             if !found && s.month.error.is_empty() {v.text("empty","No events scheduled",text)}
         }

@@ -113,6 +113,15 @@ fn jmap_recipient_fields(raw: str, index: u64) -> bool {
     } catch { _ => false }
 }
 
+fn jmap_header(raw: str, index: u64, key: str) -> str {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(raw))
+    try {
+        let row = cursor.field("methodResponses")?.index(0)?.index(1)?.field("list")?.index(index)?
+        let value = row.opt_str(key)? ?? ""
+        unsubscribe_header_join("", value)
+    } catch { _ => "" }
+}
+
 fn jmap_editable(email: Email, recipients_complete: bool) -> bool {
     if draft_stamp(email.id, email.blobId).is_empty() || !recipients_complete ||
         !email.htmlBody.is_empty() || email.textBody.len() != 1 { return false }
@@ -128,7 +137,7 @@ fn jmap_editable(email: Email, recipients_complete: bool) -> bool {
     !value.isTruncated && !value.isEncodingProblem
 }
 
-fn jmap_message(email: Email, boxes: Vec<Mailbox>, recipients_complete: bool) -> Option<Message> {
+fn jmap_message(email: Email, boxes: Vec<Mailbox>, recipients_complete: bool, unsubscribe: str, post: str) -> Option<Message> {
     let drafts = mailbox_role(boxes, "drafts") ?? ""
     let in_drafts = !drafts.is_empty() && (email.mailboxIds.lookup(drafts) ?? false)
     let flagged_draft = email.keywords.lookup("$$draft") ?? false
@@ -166,6 +175,7 @@ fn jmap_message(email: Email, boxes: Vec<Mailbox>, recipients_complete: bool) ->
     .Some(Message {
         id: email.id.clone(), thread: email.threadId.clone(), sender: sender,
         recipient: jmap_address_list(email.to), cc: jmap_address_list(email.cc), bcc: jmap_address_list(email.bcc),
+        listUnsubscribe: unsubscribe.clone(), listUnsubscribePost: post.clone(),
         draftId: if email.keywords.lookup("$$draft") ?? false { draft_stamp(email.id, email.blobId) } else { "" },
         draftUnsafe: (flagged_draft || in_drafts) &&
             (!flagged_draft || !in_drafts || email.mailboxIds.len() != 1 || !jmap_editable(email, recipients_complete)),
@@ -227,7 +237,7 @@ fn jmap_messages(search: str) -> Option<Messages> needs { std.sys.Env, std.sys.P
         position += query.ids.len()
         let args = GetArgs {
             accountId: account.clone(), ids: query.ids.clone(),
-            properties: ["id", "threadId", "mailboxIds", "keywords", "from", "subject", "receivedAt", "textBody", "htmlBody", "bodyValues", "blobId", "bodyStructure", "attachments", "to", "cc", "bcc"]
+            properties: ["id", "threadId", "mailboxIds", "keywords", "from", "subject", "receivedAt", "textBody", "htmlBody", "bodyValues", "blobId", "bodyStructure", "attachments", "to", "cc", "bcc", "header:List-Unsubscribe:asRaw", "header:List-Unsubscribe-Post:asRaw"]
         }
         let .Some(raw_emails) = jmap_call(session.apiUrl, token, "Email/get", std.json.encode(args)) else { return .None }
         let .Some(emails) = jmap_response<Emails>(raw_emails, "Email/get") else { return .None }
@@ -240,7 +250,9 @@ fn jmap_messages(search: str) -> Option<Messages> needs { std.sys.Env, std.sys.P
             for id in excluded { if email.mailboxIds.lookup(id) ?? false { skip = true } }
             if skip { continue }
             let complete = if email.keywords.lookup("$$draft") ?? false { jmap_recipient_fields(raw_emails, i) } else { false }
-            let .Some(message) = jmap_message(email, boxes, complete) else { return .None }
+            let unsubscribe = jmap_header(raw_emails, i, "header:List-Unsubscribe:asRaw")
+            let post = jmap_header(raw_emails, i, "header:List-Unsubscribe-Post:asRaw")
+            let .Some(message) = jmap_message(email, boxes, complete, unsubscribe, post) else { return .None }
             if !search.is_empty() {
                 size += search_row_size(message)
                 if size > 50331648 || messages.len() >= 10000 { return .None }

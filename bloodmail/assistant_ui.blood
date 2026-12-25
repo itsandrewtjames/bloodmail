@@ -199,9 +199,9 @@ fn assistant_matches(record: AssistantRecord, m: Letter) -> bool {
 }
 
 fn open_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs } {
-    if !s.assistant.job.is_empty() || s.rows.is_empty() || s.selected >= s.rows.len() { return }
+    if !s.assistant.job.is_empty() {return}
     if !load_assistant_preferences(mut s) {s.notice="Assistant settings are unavailable.";return}
-    let m = s.mail.messages[s.rows[s.selected]]
+    let .Some(m)=assistant_context(s) else {return}
     if s.assistant.record is .Some(record) {
         if assistant_matches(record, m) { return }
     }
@@ -277,7 +277,7 @@ fn assistant_command(mut s: State, question: str) -> bool needs { std.sys.Env, s
 }
 
 fn ask_mail(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !s.assistant.job.is_empty() || s.rows.is_empty() || s.selected >= s.rows.len() { return }
+    if !s.assistant.job.is_empty() {return}
     open_assistant(mut s)
     let question = s.assistant.question.value.trim().clone()
     if question.is_empty() {
@@ -287,7 +287,7 @@ fn ask_mail(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
     }
     if assistant_command(mut s, question) { return }
     let .Some(record) = s.assistant.record else { s.notice = "Assistant history is unavailable."; return }
-    let m = s.mail.messages[s.rows[s.selected]]
+    let .Some(m)=assistant_context(s) else {return}
     if !assistant_matches(record, m) { s.notice = "Select the original message first."; return }
     let .Some(provider)=assistant_provider(s.assistant.agent) else {
         s.notice="System default is unsupported. Choose OpenCode, Codex or Claude."
@@ -366,12 +366,12 @@ fn poll_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
 fn apply_assistant_draft(mut s: State) {
     let .Some(draft) = s.assistant.draft else { return }
     let .Some(record) = s.assistant.record else { return }
-    if s.rows.is_empty() || s.selected >= s.rows.len() { return }
-    let m = s.mail.messages[s.rows[s.selected]]
+    let .Some(m)=assistant_context(s) else {return}
     if !assistant_matches(record, m) {
         s.notice = "Select the original message to review its draft."
         return
     }
+    if s.editor_context.is_some() {s.panel="Review suggestion";return}
     compose(mut s, "Reply")
     s.fields[1].set(draft.subject)
     body_set(mut s,draft.body)
@@ -385,12 +385,12 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
     let btn = control(mut v, p, false)
     let selected = control(mut v, p, true)
     let field = v.style(ui.Style {bg:.Some(p.surface),color:.Some(p.text),text_align:.Some(.Left),radius:7.0,pad:ui.Insets.xy(12.0,7.0),font:ui.Font {size_pt:14.0}})
-    v.text_box("privacy","Sending shares the selected message and chat with the chosen CLI provider.",.Fill,.Hug,hint)
-    if s.rows.is_empty() || s.selected >= s.rows.len() {
+    v.text_box("privacy",if s.editor_context.is_some() {"Sending shares your subject, typed body and chat with the selected CLI. Attachments and quoted history stay out."} else {"Sending shares the selected message and chat with the chosen CLI provider."},.Fill,.Hug,hint)
+    if s.editor_context.is_none() && (s.rows.is_empty() || s.selected >= s.rows.len()) {
         v.text_box("empty","Select a message first.",.Fill,.Hug,text)
         return
     }
-    let m = s.mail.messages[s.rows[s.selected]]
+    let .Some(m)=assistant_context(s) else {return}
     v.text_box("source","${m.sender} · ${m.subject}",.Fill,.Hug,text)
     v.row("agents",ui.Box {w:.Fill,gap:8.0}) { mut v =>
         for agent in ["system", "opencode", "codex", "claude"] {
@@ -439,7 +439,7 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
         if !s.assistant.page.is_empty() && s.assistant.question.value.is_empty() {
             v.button_box("back","Back to chat",.Fill,.Hug,btn,.AssistantAsk)
         } else {
-            let label = if s.assistant.question.value.trim().starts_with("/") { "Run local command" } else { "Send selected message to ${s.assistant.agent}" }
+            let label = if s.assistant.question.value.trim().starts_with("/") { "Run local command" } else if s.editor_context.is_some() {"Share draft with ${s.assistant.agent}"} else { "Send selected message to ${s.assistant.agent}" }
             v.button_box("ask",label,.Fill,.Hug,selected,.AssistantAsk)
         }
         if s.assistant.record is .Some(record) {

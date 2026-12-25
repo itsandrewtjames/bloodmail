@@ -39,6 +39,7 @@ case ${1:-} in
       profile="$dir/$1.profile"
       if [[ ${2:-} == login && -n ${BLOODMAIL_LOGIN_PROFILE:-} ]]; then profile=$BLOODMAIL_LOGIN_PROFILE; fi
       if [[ -s $profile ]]; then
+          if jq -e '.disabled==true' "$profile" >/dev/null && [[ ${2:-} != login ]]; then exit 2; fi
           client=$(jq -er .client "$profile")
           address=$(jq -er .account "$profile")
           if [[ $1 == graph ]]; then
@@ -51,7 +52,8 @@ case ${1:-} in
           fi
       fi
       exec "$root/providers/bloodmail-provider" "$@" ;;
-  hey) exec "$root/providers/bloodmail-provider" "$@" ;;
+  hey) if [[ -f $dir/hey.profile ]] && jq -e '.disabled==true' "$dir/hey.profile" >/dev/null; then exit 2; fi
+       exec "$root/providers/bloodmail-provider" "$@" ;;
   --help) echo "bloodmail [--demo | --compose | mailto:URL | default status|enable|undo | import PATH | sync gmail|imap|outlook|graph|jmap|hey | gmail setup CLIENT.json | gmail login]"; exit ;;
 esac
 exec 9>"$file.lock"

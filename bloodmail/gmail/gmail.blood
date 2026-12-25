@@ -9,12 +9,12 @@ struct Client { client_id: str, client_secret: str }
 @derive(std.Json)
 struct Store {
     client_id: str = "", client_secret: str = "", access_token: str = "",
-    refresh_token: str = "", expires_at: i64 = 0, email: str = "", keyring: bool = false
+    refresh_token: str = "", expires_at: i64 = 0, email: str = "", keyring: bool = false, contacts: bool = false, disabled: bool = false
 }
 
 @derive(std.Json)
 struct Token {
-    access_token: str, expires_in: i64, refresh_token: Option<str> = .None
+    access_token: str, expires_in: i64, refresh_token: Option<str> = .None, scope: str = ""
 }
 
 @derive(std.Json)
@@ -56,7 +56,8 @@ struct View {
     id: str, sender: str, subject: str, body: str, date: str,
     unread: bool, starred: bool, folder: str, thread: str,
     recipient: str, cc: str, replyTo: str, messageId: str, references: str,
-    bcc: str = "", html: str = "", draftId: str = "", draftUnsafe: bool = false, inReplyTo: str = ""
+    bcc: str = "", html: str = "", draftId: str = "", draftUnsafe: bool = false, inReplyTo: str = "",
+    listUnsubscribe: str = "", listUnsubscribePost: str = "", fromAddress: str = ""
 }
 
 @derive(std.Json)
@@ -287,12 +288,35 @@ fn editable_draft(p: Part) -> bool {
     size == decoded.len().to_i64()
 }
 
+fn unfolded_header(p: Part, name: str) -> str {
+    let raw=header(p,name)
+    if raw.len()>8192 {return ""}
+    raw.replace("\r","").replace("\n","").trim().clone()
+}
+
+fn views_json(raw: str) -> str {
+    raw.replace(",\"listUnsubscribe\":\"\"","").replace(",\"listUnsubscribePost\":\"\"","")
+        .replace("\"listUnsubscribe\":\"\",","").replace("\"listUnsubscribePost\":\"\",","")
+        .replace(",\"fromAddress\":\"\"","").replace("\"fromAddress\":\"\",","")
+}
+
+fn sender_address(raw: str) -> str {
+    let text = raw.trim()
+    let parts = std.text.split(text, "<")
+    let address = if parts.len() == 1 { text.clone() }
+        else if parts.len() == 2 && parts[1].ends_with(">") { parts[1][0..parts[1].len()-1].trim().clone() }
+        else { "" }
+    if safe_email(address) { address } else { "" }
+}
+
 fn view(m: Message) -> View {
     let p = m.payload ?? Part {}
     View {
         id: m.id.clone(), sender: header(p, "from"),
+        fromAddress: if m.labelIds.contains("DRAFT") { sender_address(header(p, "from")) } else { "" },
         recipient:header(p,"to"),cc:header(p,"cc"),bcc:header(p,"bcc"),replyTo:header(p,"reply-to"),
         inReplyTo:header(p,"in-reply-to"),
+        listUnsubscribe:unfolded_header(p,"list-unsubscribe"),listUnsubscribePost:unfolded_header(p,"list-unsubscribe-post"),
         html: html_body(p, 0) ?? "",
         labelIds:m.labelIds.clone(),draftUnsafe: m.labelIds.contains("DRAFT") && !editable_draft(p),
         messageId:header(p,"message-id"),references:header(p,"references"),subject: decoded_subject(header(p, "subject")),
@@ -343,7 +367,7 @@ fn store_path(dir: str) -> str { std.path.join(dir, "account.json") }
 
 fn account_path(dir: str, email: str) -> str { std.path.join(dir, "account-${lower(email)}.json") }
 
-fn load_file(dir: str, path: str) -> Option<Store> needs { std.sys.Fs } {
+fn read_store(dir: str, path: str) -> Option<Store> needs { std.sys.Fs } {
     if !private_dir(dir) { return .None }
     let private_file = try {
         let st = std.sys.Fs.lstat(path)?
@@ -354,6 +378,11 @@ fn load_file(dir: str, path: str) -> Option<Store> needs { std.sys.Fs } {
         let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?.to_str()?
         .Some(std.json.decode<Store>(raw)?)
     } catch { _ => .None }
+}
+
+fn load_file(dir: str, path: str) -> Option<Store> needs { std.sys.Fs } {
+    let .Some(store) = read_store(dir, path) else { return .None }
+    if store.disabled { .None } else { .Some(store) }
 }
 
 fn load(dir: str) -> Option<Store> needs { std.sys.Fs } { load_file(dir, store_path(dir)) }
@@ -391,6 +420,14 @@ fn unlock(path: str, store: Store) -> Option<Store> needs { std.sys.Process } {
     if store.keyring { keyring_read(path) } else { .Some(store.clone()) }
 }
 
+fn private_file_mode(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    for arg in ["600", "--", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 3000000000)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    !result.timed_out && (result.status is .Code { code: 0 })
+}
+
 fn save_file(dir: str, path: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if !private_dir(dir) { return false }
     let disk = store.clone()
@@ -401,11 +438,7 @@ fn save_file(dir: str, path: str, store: Store) -> bool needs { std.sys.Fs, std.
     let raw = std.json.encode(disk)
     let written = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(raw))?; true } catch { _ => false }
     if !written { return false }
-    let cmd = std.sys.command("chmod")
-    for arg in ["600", "--", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
-    std.sys.timeout(mut cmd, 3000000000)
-    let result = try { std.sys.Process.run(cmd)? } catch { _ => return false }
-    !result.timed_out && (result.status is .Code { code: 0 })
+    private_file_mode(path)
 }
 
 fn save(dir: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } { save_file(dir, store_path(dir), store) }
@@ -419,7 +452,10 @@ fn lock(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
 }
 
 fn http(method: str, url: str, bearer: str, body: str, form: bool) -> Option<str> needs { std.sys.Process } {
-    if !url.starts_with("https://gmail.googleapis.com/gmail/v1/") && url != "https://oauth2.googleapis.com/token" { return .None }
+    if !url.starts_with("https://gmail.googleapis.com/gmail/v1/") &&
+        !url.starts_with("https://people.googleapis.com/v1/people/me/connections?") &&
+        !url.starts_with("https://people.googleapis.com/v1/otherContacts?") &&
+        url != "https://oauth2.googleapis.com/token" && url != "https://oauth2.googleapis.com/revoke" { return .None }
     if !bearer.is_empty() && !safe_token(bearer) { return .None }
     if !body.is_empty() && body.byte(0) == 64 { return .None }
     let config = "url = ${std.json.encode(url)}\nrequest = ${std.json.encode(method)}\nsilent\nshow-error\nmax-time = 30\nmax-filesize = 41943040\nwrite-out = \"\\n%{http_code}\"\n"
@@ -441,6 +477,94 @@ fn http(method: str, url: str, bearer: str, body: str, form: bool) -> Option<str
     let end = raw.len() - 4
     if raw.byte(end) != 10 || raw.byte(end+1) != 50 || end > 41943040 { return .None }
     .Some(raw[0..end].clone())
+}
+
+@derive(std.Json)
+struct SendAsEntry {
+    sendAsEmail: str = "", displayName: str = "", isPrimary: bool = false,
+    isDefault: bool = false, verificationStatus: str = "", replyToAddress: str = ""
+}
+
+@derive(std.Json)
+struct SendAsResponse { sendAs: Vec<SendAsEntry> = [] }
+
+@derive(std.Json)
+struct Alias {
+    email: str, displayName: str, isPrimary: bool, isDefault: bool, replyToAddress: str
+}
+
+fn send_as(store: Store) -> Option<Vec<Alias>> needs { std.sys.Process } {
+    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs", store.access_token, "", false) else { return .None }
+    let response = try { std.json.decode<SendAsResponse>(raw)? } catch { _ => return .None }
+    let aliases = Vec.new<Alias>()
+    let seen = Set.new<str>()
+    for entry in response.sendAs {
+        let email = entry.sendAsEmail.trim().clone()
+        let primary = lower(email) == lower(store.email)
+        if safe_email(email) && (primary || lower(entry.verificationStatus) == "accepted") && seen.insert(lower(email)) {
+            let name = entry.displayName.trim().clone()
+            aliases.push(Alias { email, displayName: if name.len() <= 256 && header_safe(name) { name } else { "" },
+                isPrimary: primary, isDefault: entry.isDefault, replyToAddress: if safe_email(entry.replyToAddress) { entry.replyToAddress.clone() } else { "" } })
+        }
+    }
+    .Some(aliases)
+}
+
+fn selected_sender(store: Store, requested: str) -> Option<Alias> needs { std.sys.Process } {
+    if requested.is_empty() || lower(requested) == lower(store.email) {
+        return .Some(Alias { email: store.email.clone(), displayName: "", isPrimary: true, isDefault: false, replyToAddress: "" })
+    }
+    if !safe_email(requested) { return .None }
+    let .Some(aliases) = send_as(store) else { return .None }
+    for alias in aliases {
+        if lower(alias.email) == lower(requested) { return .Some(alias.clone()) }
+    }
+    .None
+}
+
+@derive(std.Json)
+struct LabelInfo { id: str, name: str }
+
+@derive(std.Json)
+struct LabelList { labels: Vec<LabelInfo> = [] }
+
+@derive(std.Json)
+struct LabelCreate { name: str, labelListVisibility: str = "labelShow", messageListVisibility: str = "show" }
+
+fn label_parent_name(name: str) -> str {
+    let parts = name.split("/")
+    if parts.len() <= 1 { return "" }
+    let parent = parts[0].clone()
+    for i in 1..parts.len()-1 { parent.push("/"); parent.push(parts[i]) }
+    parent
+}
+
+fn label_path_safe(name: str) -> bool {
+    if name.is_empty() || name.len() > 225 || !header_safe(name) { return false }
+    let parts = name.split("/")
+    if parts.len() > 32 { return false }
+    for part in parts {
+        if part.is_empty() || part.trim() != part { return false }
+    }
+    true
+}
+
+fn create_label(store: Store, name: str) -> Option<LabelInfo> needs { std.sys.Process } {
+    if !label_path_safe(name) { return .None }
+    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/labels", store.access_token, "", false) else { return .None }
+    let list = try { std.json.decode<LabelList>(raw)? } catch { _ => return .None }
+    let parent = label_parent_name(name)
+    let parent_exists = parent.is_empty()
+    for label in list.labels {
+        if lower(label.name) == lower(name) { return .None }
+        if !parent.is_empty() && lower(label.name) == lower(parent) && label.id.starts_with("Label_") { parent_exists = true }
+    }
+    if !parent_exists { return .None }
+    let body = std.json.encode(LabelCreate { name: name.clone() })
+    let .Some(response) = http("POST", "https://gmail.googleapis.com/gmail/v1/users/me/labels", store.access_token, body, false) else { return .None }
+    let created = try { std.json.decode<LabelInfo>(response)? } catch { _ => return .None }
+    if !safe_id(created.id) || !created.id.starts_with("Label_") || created.name != name { return .None }
+    .Some(created)
 }
 
 fn token_request(body: str) -> Option<Token> needs { std.sys.Process } {
@@ -578,7 +702,8 @@ fn sync(store: Store, folder: str, search: str) -> Option<Inbox> needs { std.sys
 @derive(std.Json)
 struct Compose {
     recipient: str = "", subject: str = "", body: str = "", htmlBody: str = "", cc: str = "", bcc: str = "",
-    threadId: str = "", inReplyTo: str = "", references: str = "", attachments: Vec<str> = [], draftId: str = ""
+    threadId: str = "", inReplyTo: str = "", references: str = "", attachments: Vec<str> = [], draftId: str = "",
+    fromAddress: str = "", replyTo: str = ""
 }
 
 @derive(std.Json)
@@ -674,11 +799,24 @@ fn compose_body(c: Compose) -> str {
     body
 }
 
-fn compose_raw(c: Compose, sender: str, files: Vec<OutgoingFile>) -> Option<str> {
-    if !safe_email(sender) || !header_safe(c.inReplyTo) || !header_safe(c.references) || (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
+fn reply_addresses_safe(s: str) -> bool {
+    if s.is_empty() { return true }
+    if !header_safe(s) { return false }
+    for address in s.split(",") {
+        if !safe_email(address.trim()) { return false }
+    }
+    true
+}
+
+fn compose_raw(c: Compose, sender: str, display_name: str, files: Vec<OutgoingFile>) -> Option<str> {
+    if !safe_email(sender) || !reply_addresses_safe(c.replyTo) || !header_safe(c.inReplyTo) || !header_safe(c.references) || (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
        !header_safe(c.recipient) || !header_safe(c.cc) ||
        !header_safe(c.bcc) || !header_safe(c.subject) || c.body.len() + c.htmlBody.len() > 8388608 { return .None }
-    let raw = "From: ${sender}\r\n"
+    let raw = "From: "
+    if !display_name.is_empty() && display_name.len() <= 256 && header_safe(display_name) {
+        raw.push("=?UTF-8?B?${mime64(display_name)}?= <${sender}>\r\n")
+    } else { raw.push("${sender}\r\n") }
+    if !c.replyTo.is_empty() { raw.push("Reply-To: ${c.replyTo}\r\n") }
     if !c.recipient.is_empty() { raw.push("To: ${c.recipient}\r\n") }
     if !c.cc.is_empty() { raw.push("Cc: ${c.cc}\r\n") }
     if !c.bcc.is_empty() { raw.push("Bcc: ${c.bcc}\r\n") }
@@ -871,43 +1009,148 @@ fn setup(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.s
 @derive(std.Json)
 struct Profile { emailAddress: str }
 
-fn login(dir: str) -> bool needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
-    let .Some(disk) = load(dir) else { return false }
-    let .Some(store) = unlock(store_path(dir), disk) else { return false }
-    if !safe_token(store.client_id) || !safe_token(store.client_secret) { return false }
-    let a = try { std.rand.below(10000000000000000000u64)? } catch { _ => return false }
-    let b = try { std.rand.below(10000000000000000000u64)? } catch { _ => return false }
-    let c = try { std.rand.below(10000000000000000000u64)? } catch { _ => return false }
-    let d = try { std.rand.below(10000000000000000000u64)? } catch { _ => return false }
+fn authorize(store: Store, expected: str, contacts: bool) -> Option<Store> needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
+    if !safe_token(store.client_id) || !safe_token(store.client_secret) { return .None }
+    let a = try { std.rand.below(10000000000000000000u64)? } catch { _ => return .None }
+    let b = try { std.rand.below(10000000000000000000u64)? } catch { _ => return .None }
+    let c = try { std.rand.below(10000000000000000000u64)? } catch { _ => return .None }
+    let d = try { std.rand.below(10000000000000000000u64)? } catch { _ => return .None }
     let verifier = encode64(std.crypto.sha256(std.bytes.of_str("${a}-${b}-${c}-${d}")))
     let challenge = encode64(std.crypto.sha256(std.bytes.of_str(verifier)))
     let state = "${a}-${b}"
     let code = ""
     let redirect = ""
     {
-        let .Some(listener) = mail_listener() else { return false }
+        let .Some(listener) = mail_listener() else { return .None }
         defer MailSocket.close(listener.fd)
         redirect = "http://127.0.0.1:${listener.port}/"
-        let url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=${escape(store.client_id)}&redirect_uri=${escape(redirect)}&response_type=code&scope=${escape("https://www.googleapis.com/auth/gmail.modify")}&access_type=offline&prompt=consent&state=${state}&code_challenge=${challenge}&code_challenge_method=S256"
+        let scope = if contacts {
+            "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/contacts.readonly https://www.googleapis.com/auth/contacts.other.readonly"
+        } else {"https://www.googleapis.com/auth/gmail.modify"}
+        let hint = if expected.is_empty() {""} else {"&login_hint=${escape(expected)}"}
+        let url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=${escape(store.client_id)}&redirect_uri=${escape(redirect)}&response_type=code&scope=${escape(scope)}&access_type=offline&prompt=consent&state=${state}&code_challenge=${challenge}&code_challenge_method=S256${hint}"
         std.sys.Stdio.eprintln("Open this URL to connect Gmail.\n${url}")
         let cmd = std.sys.command("xdg-open")
         std.sys.arg(mut cmd, url)
         std.sys.timeout(mut cmd, 5000000000)
         let _ = try { std.sys.Process.run(cmd)?; true } catch { _ => false }
-        let .Some(received) = mail_callback(listener.fd, state) else { return false }
-        if received.is_empty() { return false }
+        let .Some(received) = mail_callback(listener.fd, state) else { return .None }
+        if received.is_empty() { return .None }
         code = received
     }
     let body = "client_id=${escape(store.client_id)}&client_secret=${escape(store.client_secret)}&code=${escape(code)}&redirect_uri=${escape(redirect)}&grant_type=authorization_code&code_verifier=${escape(verifier)}"
-    let .Some(token) = token_request(body) else { return false }
-    let .Some(refresh) = token.refresh_token else { return false }
-    if !safe_token(token.access_token) || !safe_token(refresh) || token.expires_in <= 0 || token.expires_in > 86400 { return false }
-    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/profile", token.access_token, "", false) else { return false }
-    let profile = try { std.json.decode<Profile>(raw)? } catch { _ => return false }
-    if !safe_email(profile.emailAddress) { return false }
-    let updated = Store { access_token: token.access_token, refresh_token: refresh, expires_at: now() + token.expires_in, email: profile.emailAddress.clone(), ..store }
-    if !save_file(dir, account_path(dir, profile.emailAddress), updated) { return false }
-    save(dir, updated)
+    let .Some(token) = token_request(body) else { return .None }
+    let .Some(refresh) = token.refresh_token else { return .None }
+    if !safe_token(token.access_token) || !safe_token(refresh) || token.expires_in <= 0 || token.expires_in > 86400 { return .None }
+    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/profile", token.access_token, "", false) else { return .None }
+    let profile = try { std.json.decode<Profile>(raw)? } catch { _ => return .None }
+    if !safe_email(profile.emailAddress) { return .None }
+    if !expected.is_empty() && lower(profile.emailAddress)!=lower(expected) {return .None}
+    if contacts && (!scope_has(token.scope,"https://www.googleapis.com/auth/gmail.modify") ||
+        !scope_has(token.scope,"https://www.googleapis.com/auth/contacts.readonly") ||
+        !scope_has(token.scope,"https://www.googleapis.com/auth/contacts.other.readonly")) {return .None}
+    .Some(Store { access_token: token.access_token, refresh_token: refresh, expires_at: now() + token.expires_in,
+        email: profile.emailAddress.clone(), contacts, ..store.clone() })
+}
+
+fn scope_has(scopes: str, scope: str) -> bool {
+    for item in scopes.split(" ") {if item==scope {return true}}
+    false
+}
+
+fn login(dir: str) -> bool needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
+    let .Some(disk)=load(dir) else {return false}
+    let .Some(store)=unlock(store_path(dir),disk) else {return false}
+    let .Some(updated)=authorize(store,"",false) else {return false}
+    if !save_file(dir,account_path(dir,updated.email),updated) {return false}
+    save(dir,updated)
+}
+
+fn contacts_permitted(email: str, nonce: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if !safe_email(email) || !safe_id(nonce) {return false}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    let cmd=std.sys.command("${root}/contacts/google")
+    for arg in ["validate",email.clone(),nonce.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,3000000000u64)
+    try {let out=std.sys.Process.run(cmd)?; !out.timed_out && (out.status is .Code {code:0})} catch { _ => false }
+}
+
+fn contacts_login(dir: str, email: str, nonce: str) -> bool needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
+    if !contacts_permitted(email,nonce) {return false}
+    let path=account_path(dir,email)
+    let store={
+        let .Some(fd)=lock(dir) else {return false}
+        defer std.sys.Fs.close_quiet(move fd)
+        let .Some(disk)=load_file(dir,path) else {return false}
+        let .Some(value)=unlock(path,disk) else {return false}
+        if lower(value.email)!=lower(email) {return false}
+        value
+    }
+    let .Some(updated)=authorize(store,email,true) else {return false}
+    let .Some(fd)=lock(dir) else {return false}
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(disk)=load_file(dir,path) else {return false}
+    let .Some(current)=unlock(path,disk) else {return false}
+    if current.client_id!=updated.client_id || current.refresh_token!=store.refresh_token ||
+        !contacts_permitted(email,nonce) {return false}
+    save_file(dir,path,updated)
+}
+
+@derive(std.Json)
+struct PeopleName { displayName: str = "" }
+
+@derive(std.Json)
+struct PeopleEmail { value: str = "" }
+
+@derive(std.Json)
+struct PeoplePerson { names: Vec<PeopleName> = [], emailAddresses: Vec<PeopleEmail> = [] }
+
+@derive(std.Json)
+struct PeoplePage { connections: Vec<PeoplePerson> = [], otherContacts: Vec<PeoplePerson> = [], nextPageToken: str = "" }
+
+@derive(std.Json)
+struct GoogleContact { name: str, email: str }
+
+@derive(std.Json)
+struct GoogleContacts { contacts: Vec<GoogleContact> = [] }
+
+fn people_contacts(store: Store, nonce: str) -> Option<GoogleContacts> needs { std.sys.Process, std.sys.Env } {
+    if !store.contacts {return .None}
+    let result=GoogleContacts {}
+    let seen=Set.new<str>()
+    let total=0u64
+    for kind in ["connections","otherContacts"] {
+        let page=""
+        let pages=Set.new<str>()
+        let finished=false
+        for _ in 0..50u64 {
+            if !contacts_permitted(store.email,nonce) {return .None}
+            let base=if kind=="connections" {
+                "https://people.googleapis.com/v1/people/me/connections?personFields=names%2CemailAddresses&pageSize=1000"
+            } else {"https://people.googleapis.com/v1/otherContacts?readMask=names%2CemailAddresses&pageSize=1000"}
+            let url=if page.is_empty() {base} else {"${base}&pageToken=${escape(page)}"}
+            let .Some(raw)=http("GET",url,store.access_token,"",false) else {return .None}
+            total+=raw.len()
+            if total>16777216 {return .None}
+            let response=try {std.json.decode<PeoplePage>(raw)?} catch { _ => return .None }
+            let people=if kind=="connections" {response.connections} else {response.otherContacts}
+            for person in people {
+                let name=if person.names.is_empty() {""} else {person.names[0].displayName.clone()}
+                for address in person.emailAddresses {
+                    let email=address.value.trim().clone()
+                    if safe_email(email) && seen.insert(lower(email)) {
+                        if result.contacts.len()>=10000 {return .None}
+                        result.contacts.push(GoogleContact {name:if name.len()<=256 {name.clone()} else {""},email})
+                    }
+                }
+            }
+            if response.nextPageToken.is_empty() {finished=true;break}
+            if !safe_token(response.nextPageToken) || !pages.insert(response.nextPageToken.clone()) {return .None}
+            page=response.nextPageToken.clone()
+        }
+        if !finished {return .None}
+    }
+    .Some(result)
 }
 
 fn print_json(raw: str) -> bool needs { std.sys.Stdio } {
@@ -987,19 +1230,86 @@ fn download(store: Store, id: str, attachment: str, dest: str) -> bool needs { s
 }
 
 @derive(std.Json)
-struct Accounts { accounts: Vec<str> }
+struct Accounts { accounts: Vec<str>, cleanup: Vec<str> = [] }
+
+fn keyring_clear(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("secret-tool")
+    for arg in ["clear", "application", "bloodmail", "gmail-store", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 10000000000u64)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    !result.timed_out && (result.status is .Code { code: 0 })
+}
+
+fn unlink_store(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("rm")
+    for arg in ["-f", "--", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 3000000000u64)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    !result.timed_out && (result.status is .Code { code: 0 })
+}
+
+fn disable_store(path: str, disk: Store) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let disabled = Store { email: disk.email.clone(), keyring: disk.keyring, disabled: true }
+    let written = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(disabled)))?; true } catch { _ => false }
+    written && private_file_mode(path)
+}
+
+@derive(std.Json)
+struct DisconnectResult { disconnected: bool, revoked: bool, keyringCleared: bool }
+
+fn disconnect(dir: str, email: str) -> Option<DisconnectResult> needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileOutput } {
+    if !safe_email(email) { return .None }
+    let path = account_path(dir, email)
+    let .Some(disk) = read_store(dir, path) else { return .None }
+    if lower(disk.email) != lower(email) { return .None }
+    let stored: Option<Store> = if disk.disabled { .None } else { unlock(path, disk) }
+    let default_disk = read_store(dir, store_path(dir))
+    let default_matches = if default_disk is .Some(d) { lower(d.email) == lower(email) } else { false }
+    if default_matches {
+        let .Some(d) = default_disk else { return .None }
+        if !disable_store(store_path(dir), d) { return .None }
+    }
+    if !disable_store(path, disk) { return .None }
+    let revoked = false
+    if stored is .Some(store) {
+        if safe_token(store.refresh_token) {
+            revoked = http("POST", "https://oauth2.googleapis.com/revoke", "", "token=${escape(store.refresh_token)}", true).is_some()
+        }
+    }
+    let cleared = !disk.keyring || keyring_clear(path)
+    let default_cleared = true
+    if default_matches {
+        let .Some(d) = default_disk else { return .None }
+        default_cleared = !d.keyring || keyring_clear(store_path(dir))
+        if default_cleared {
+            let restored = false
+            if stored is .Some(store) {
+                if safe_token(store.client_id) && safe_token(store.client_secret) {
+                    restored = save(dir, Store { client_id: store.client_id, client_secret: store.client_secret })
+                }
+            }
+            if !restored { let _ = unlink_store(store_path(dir)) }
+        }
+    }
+    if cleared && default_cleared { let _ = unlink_store(path) }
+    else if cleared { let _ = disable_store(path, Store { keyring: false, ..disk.clone() }) }
+    .Some(DisconnectResult { disconnected: true, revoked, keyringCleared: cleared && default_cleared })
+}
 
 fn accounts(dir: str) -> Accounts needs { std.sys.Fs } {
     let result = Vec.new<str>()
+    let cleanup = Vec.new<str>()
     let entries = try { std.sys.Fs.list(dir)? } catch { _ => return Accounts { accounts: result } }
     for entry in entries {
         let name = entry.name
         if name.starts_with("account-") && name.ends_with(".json") && name.len() > 13 {
             let email = name[8..name.len()-5]
-            if safe_email(email) && load_file(dir, account_path(dir, email)).is_some() { result.push(email.clone()) }
+            if safe_email(email) && read_store(dir, account_path(dir, email)) is .Some(disk) && lower(disk.email) == lower(email) {
+                if disk.disabled { cleanup.push(email.clone()) } else { result.push(email.clone()) }
+            }
         }
     }
-    Accounts { accounts: result }
+    Accounts { accounts: result, cleanup }
 }
 
 fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
@@ -1010,8 +1320,11 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
     let action = args[0]
     if !((action == "setup" && args.len() == 2) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
          ((action == "attachments" || action == "reply-info" || action == "draft-get" || action == "draft-send") && args.len() == 2 && safe_id(args[1])) ||
+         (action == "create-label" && args.len() == 2 && label_path_safe(args[1])) ||
          (action == "download" && args.len() == 4 && safe_id(args[1]) && safe_id(args[2])) || (action == "sync" && args.len() == 2 && folder_label(args[1]).is_some()) ||
-         ((action == "login" || action == "sync" || action == "send" || action == "draft" || action == "labels" || action == "accounts") && args.len() == 1) ||
+         ((action == "login" || action == "sync" || action == "send" || action == "draft" || action == "labels" || action == "accounts" || action == "send-as") && args.len() == 1) ||
+         (action == "disconnect" && args.len() == 2 && args[1] == "CONFIRM" && safe_email(email)) ||
+         ((action=="contacts-login" || action=="contacts-list") && args.len()==2 && safe_id(args[1]) && safe_email(email)) ||
          (action == "label" && args.len() == 4 && safe_id(args[1]) && (args[2] == "add" || args[2] == "remove") && safe_id(args[3])) ||
          ((action == "get" || action == "archive" || action == "unarchive" || action=="spam" || action=="unspam" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && args.len() == 2)) {
         std.sys.Stdio.eprintln("Invalid Gmail command or arguments.")
@@ -1031,7 +1344,8 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
             if n == 0 { break }
         }
         let c = try { std.json.decode<Compose>(bytes.to_str()?)? } catch { _ => { std.sys.Stdio.eprintln("Invalid message JSON."); return 2 } }
-        if (action != "draft" && c.recipient.trim().is_empty()) || !header_safe(c.recipient) || !header_safe(c.cc) ||
+        if (action != "draft" && c.recipient.trim().is_empty()) || !reply_addresses_safe(c.replyTo) ||
+           (!c.fromAddress.is_empty() && !safe_email(c.fromAddress)) || !header_safe(c.recipient) || !header_safe(c.cc) ||
            !header_safe(c.bcc) || !header_safe(c.subject) || !header_safe(c.inReplyTo) || !header_safe(c.references) ||
            (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
            (!c.draftId.is_empty() && (action != "draft" || !safe_id(c.draftId))) || c.body.len() + c.htmlBody.len() > 8388608 {
@@ -1046,6 +1360,23 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         compose = .Some(c)
     }
     let .Some(dir) = state_dir() else { std.sys.Stdio.eprintln("No Gmail state directory."); return 1 }
+    if action=="contacts-login" {
+        if contacts_login(dir,email,args[1]) {return 0}
+        std.sys.Stdio.eprintln("Google Contacts authorization failed or was canceled.")
+        return 1
+    }
+    if action=="contacts-list" {
+        if !contacts_permitted(email,args[1]) {return 1}
+        let store={
+            let .Some(fd)=lock(dir) else {return 1}
+            defer std.sys.Fs.close_quiet(move fd)
+            let .Some(value)=active_store(dir,email) else {return 1}
+            value
+        }
+        let .Some(result)=people_contacts(store,args[1]) else {return 1}
+        if print_json(std.json.encode(result)) {return 0}
+        return 1
+    }
     let .Some(fd) = lock(dir) else { std.sys.Stdio.eprintln("Gmail state is busy or unavailable."); return 1 }
     defer std.sys.Fs.close_quiet(move fd)
     if action == "setup" {
@@ -1062,12 +1393,36 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         if print_json(std.json.encode(accounts(dir))) { return 0 }
         return 1
     }
+    if action == "disconnect" {
+        let .Some(result) = disconnect(dir, email) else {
+            std.sys.Stdio.eprintln("Gmail account could not be disconnected. Check local state.")
+            return 1
+        }
+        if print_json(std.json.encode(result)) { return 0 }
+        return 1
+    }
     let .Some(store) = active_store(dir, email) else { std.sys.Stdio.eprintln("Gmail is not connected or token refresh failed. Check Secret Service and account setup."); return 1 }
+    if action == "create-label" {
+        let .Some(created) = create_label(store, args[1]) else {
+            std.sys.Stdio.eprintln("Label creation was not confirmed. Refresh labels before retrying.")
+            return 1
+        }
+        if print_json(std.json.encode(created)) { return 0 }
+        return 1
+    }
+    if action == "send-as" {
+        let .Some(aliases) = send_as(store) else {
+            std.sys.Stdio.eprintln("Gmail Send As could not be loaded with the current authorization.")
+            return 1
+        }
+        if print_json(std.json.encode(aliases)) { return 0 }
+        return 1
+    }
     if action == "sync" || action == "search" {
         let folder = if action == "search" { "all" } else if args.len() == 2 { args[1] } else { "inbox" }
         let search = if action == "search" { args[1].clone() } else { "" }
         let .Some(inbox) = sync(store, folder, search) else { std.sys.Stdio.eprintln("Gmail sync failed."); return 1 }
-        if print_json(std.json.encode(inbox)) { return 0 }
+        if print_json(views_json(std.json.encode(inbox))) { return 0 }
     } else if action == "reply-info" {
         let .Some(info) = reply_info(store, args[1]) else { return 1 }
         if print_json(std.json.encode(info)) { return 0 }
@@ -1091,13 +1446,17 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
     } else if action == "get" {
         let .Some(message) = get_message(store, args[1]) else { std.sys.Stdio.eprintln("Gmail message could not be fetched."); return 1 }
         let .Some(result) = draft_ids(store, Inbox { messages: [message] }) else { return 1 }
-        if print_json(std.json.encode(result.messages[0])) { return 0 }
+        if print_json(views_json(std.json.encode(result.messages[0]))) { return 0 }
     } else if action == "draft-get" {
         let .Some(message) = get_draft(store, args[1]) else { std.sys.Stdio.eprintln("Gmail draft could not be fetched."); return 1 }
-        if print_json(std.json.encode(message)) { return 0 }
+        if print_json(views_json(std.json.encode(message))) { return 0 }
     } else if action == "send" || action == "draft" || action == "draft-send" {
         let .Some(c) = compose else { return 2 }
-        let .Some(raw) = compose_raw(c, store.email, files) else { std.sys.Stdio.eprintln("Invalid message or sender."); return 2 }
+        let .Some(sender) = selected_sender(store, c.fromAddress) else {
+            std.sys.Stdio.eprintln("Choose a verified Send As address for this Gmail account.")
+            return 2
+        }
+        let .Some(raw) = compose_raw(c, sender.email, sender.displayName, files) else { std.sys.Stdio.eprintln("Invalid message or sender."); return 2 }
         let response = if action == "draft-send" { send_draft(store, args[1], raw, c.threadId) }
             else if action == "draft" && !c.draftId.is_empty() { update_draft(store, c.draftId, raw, c.threadId) }
             else { send_message(store, raw, c.threadId, action == "draft") }
@@ -1170,7 +1529,18 @@ test "Gmail message mapping uses labels and decodes nested text" {
 
 test "Gmail compose rejects header injection" {
     let good = Compose { recipient: "a@example.com", subject: "Hello", body: "World" }
-    assert compose_raw(good, "me@example.com", []).is_some()
+    assert compose_raw(good, "me@example.com", "", []).is_some()
     let bad = Compose { recipient: "a@example.com\r\nBcc: b@example.com" }
-    assert compose_raw(bad, "me@example.com", []).is_none()
+    assert compose_raw(bad, "me@example.com", "", []).is_none()
+}
+
+test "Gmail retains unfolded list unsubscribe headers and omits absent ones" {
+    let p=Part {headers:[Header {name:"List-Unsubscribe",value:"<mailto:list@example.org>,\r\n <https://example.org/u>"},
+        Header {name:"List-Unsubscribe-Post",value:"List-Unsubscribe=One-Click"}]}
+    let message=Message {id:"m1",payload:.Some(p)}
+    let mapped=view(message)
+    assert mapped.listUnsubscribe=="<mailto:list@example.org>, <https://example.org/u>"
+    assert mapped.listUnsubscribePost=="List-Unsubscribe=One-Click"
+    let absent=views_json(std.json.encode(view(Message {id:"m2"})))
+    assert !absent.contains("listUnsubscribe")
 }

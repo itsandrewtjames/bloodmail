@@ -1,14 +1,14 @@
 namespace bloodmail
 
 @derive(std.Json)
-struct Envelope { htmlBody:str = "", recipient: str, subject: str, body: str, cc: str, bcc: str, threadId: str = "", inReplyTo: str = "", references: str = "", draftId: str = "", attachments: Vec<str> = [] }
+struct Envelope { fromAddress:str="", replyTo:str="", htmlBody:str = "", recipient: str, subject: str, body: str, cc: str, bcc: str, threadId: str = "", inReplyTo: str = "", references: str = "", draftId: str = "", attachments: Vec<str> = [] }
 
 fn cloud_drafts(source:str) -> bool {
     source.starts_with("gmail:") || source=="graph" || source=="jmap"
 }
 
 fn envelope(m:Letter) -> str {
-    std.json.encode(Envelope {htmlBody:m.html.clone(),draftId:m.draftId.clone(),recipient:m.recipient.clone(),subject:m.subject.clone(),body:m.body.clone(),cc:m.cc.clone(),bcc:m.bcc.clone(),threadId:m.thread.clone(),inReplyTo:m.inReplyTo.clone(),references:m.references.clone(),attachments:m.localFiles.clone()})
+    std.json.encode(Envelope {fromAddress:m.fromAddress.clone(),replyTo:m.replyTo.clone(),htmlBody:m.html.clone(),draftId:m.draftId.clone(),recipient:m.recipient.clone(),subject:m.subject.clone(),body:m.body.clone(),cc:m.cc.clone(),bcc:m.bcc.clone(),threadId:m.thread.clone(),inReplyTo:m.inReplyTo.clone(),references:m.references.clone(),attachments:m.localFiles.clone()})
 }
 
 fn can_send(source: str) -> bool {
@@ -16,11 +16,15 @@ fn can_send(source: str) -> bool {
 }
 
 fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    if s.offline.contains(account) && op!="setup" && op!="login" && op!="logout" {return false}
     if !s.job.is_empty() || (!can_send(account) && !(op=="login" && account=="gmail")) { return false }
     let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
     let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
     let token = "${std.time.wall_ns()}"
     let path = "${dir}/job-${token}"
+    if op=="unsubscribe" {
+        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(s.url))?} catch { _ => return false }
+    }
     if op=="search" {
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(s.search_query))?} catch { _ => return false }
     }
@@ -114,6 +118,11 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     if s.job_op=="login" {try {std.sys.Fs.remove("${s.job}.code")?} catch { _ => {} }}
     s.job = ""
     if s.job_op=="labels" || s.job_op=="label" {finish_labels(mut s,ready,ok)}
+    else if s.job_op=="send-as" {finish_senders(mut s,ready,ok)}
+    else if s.job_op=="logout" {finish_disconnect(mut s,ok,ready)}
+    else if s.job_op=="unsubscribe" {
+        s.notice=if ok {"List accepted the unsubscribe request."} else {"Unsubscribe unconfirmed. Check with the sender before retrying."}
+    }
     else if s.job_op=="setup" || s.job_op=="remove" {finish_setup(mut s,ok)}
     else if s.job_op=="login" {finish_login(mut s,ok)}
     else if s.job_op=="draft" {
@@ -187,7 +196,7 @@ fn background_sync(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Env, std.
         !s.panel.is_empty() || !s.checked.is_empty() || s.accounts.contains("Demo") { return }
     s.next_check=now+300
     let eligible=Vec.new<str>()
-    for name in s.accounts { if can_send(name) { eligible.push(name.clone()) } }
+    for name in s.accounts { if can_send(name) && !s.offline.contains(name) { eligible.push(name.clone()) } }
     if eligible.is_empty() { return }
     let index=s.check_index % eligible.len()
     s.check_index=index+1

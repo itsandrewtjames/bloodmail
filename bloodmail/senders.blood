@@ -1,0 +1,79 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct SenderAlias {
+    email:str, displayName:str="", isPrimary:bool=false, isDefault:bool=false, replyToAddress:str=""
+}
+
+struct SenderChoice {
+    alias:str=""
+    reply:ui.TextField=ui.TextField {}
+    aliases:Vec<SenderAlias> = []
+}
+
+enum SenderAction { Show, Fetch, Select(u64), Reply(ui.FieldChange), Done }
+
+fn sender_name(s:State) -> str {
+    if s.sender.alias.is_empty() {mailbox_name(s.source)} else {s.sender.alias.clone()}
+}
+
+fn sender_valid(s:State) -> bool {
+    s.sender.reply.value.trim().is_empty() || contact_email_valid(s.sender.reply.value.trim())
+}
+
+fn sender_action(mut s:State,move action:SenderAction) needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process} {
+    match move action {
+        .Show => {s.panel="Sender";s.notice=""}
+        .Fetch => {
+            let account=s.source.clone()
+            if !account.starts_with("gmail:") || !launch(mut s,"send-as",account) {s.notice="Wait for the current mailbox operation."}
+        }
+        .Select(i) => {
+            if i<s.sender.aliases.len() {
+                let choice=s.sender.aliases[i].clone()
+                s.sender.alias=if choice.isPrimary {""} else {choice.email.clone()}
+                s.sender.reply.set(choice.replyToAddress)
+                s.dirty=true
+                s.notice=""
+            }
+        }
+        .Reply(c) => {let _=s.sender.reply.apply_change(c);s.dirty=true}
+        .Done => {
+            if !sender_valid(s) {s.notice="Use a single email address for replies.";return}
+            s.panel="Compose";s.notice=""
+        }
+    }
+}
+
+fn finish_senders(mut s:State,ready:str,ok:bool) needs {std.sys.Fs} {
+    if s.source!=s.job_account || s.panel!="Sender" {return}
+    s.notice="Could not load aliases. Check Gmail permissions."
+    if !ok {return}
+    let values=try {
+        let data=std.sys.Fs.read_regular_bounded_nofollow(ready,262144)?
+        std.json.decode<Vec<SenderAlias>>(data.to_str()?)?
+    } catch { _ => return }
+    s.sender.aliases=values.clone()
+    s.notice=if values.is_empty() {"No verified addresses found."} else {""}
+}
+
+fn senders_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    v.text_box("current","From    ${sender_name(s)}",.Fill,.Hug,hint)
+    if s.accounts.len()>1 && s.provider_draft.is_empty() {
+        v.button_box("cycle","Switch mailbox",.Fill,.Hug,btn,.Source)
+    }
+    if s.source.starts_with("gmail:") {
+        v.text_box("reply","Reply-To",.Fill,.Hug,hint)
+        v.text_field("address","Same as sender",s.sender.reply,ui.FieldSpec {style:field},{move c => Msg.SenderAction(.Reply(move c))})
+        v.button_box("list","Load Gmail sending addresses",.Fill,.Hug,btn,.SenderAction(.Fetch))
+        v.scroll("aliases",ui.Box {w:.Fill,h:.Fill,gap:5.0}) {mut v =>
+            for i in 0..s.sender.aliases.len() {
+                let alias=s.sender.aliases[i]
+                let name=if alias.displayName.is_empty() {alias.email.clone()} else {"${alias.displayName}   ·   ${alias.email}"}
+                v.button_box("alias-${i}",name,.Fill,.Hug,if alias.email==sender_name(s) {primary} else {field},.SenderAction(.Select(i)))
+            }
+        }
+    }
+    if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
+    v.button_box("done","Done",.Fill,.Hug,primary,.SenderAction(.Done))
+}

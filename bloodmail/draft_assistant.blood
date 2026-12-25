@@ -1,0 +1,53 @@
+namespace bloodmail
+
+fn assistant_context(s:State) -> Option<Letter> {
+    if s.editor_context is .Some(draft) {return .Some(draft.clone())}
+    if s.rows.is_empty() || s.selected>=s.rows.len() {return .None}
+    .Some(s.mail.messages[s.rows[s.selected]].clone())
+}
+
+fn ask_about_draft(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    if s.panel!="Compose" || !s.assistant.job.is_empty() {s.notice="Wait for the assistant to finish.";return}
+    if s.draft.is_empty() {s.draft="local-${std.time.wall_ns()}"}
+    s.editor_context=.Some(Letter {id:"compose-${s.draft}",account:s.source.clone(),sender:"My draft",
+        subject:s.fields[1].value.clone(),body:body_text(s)})
+    s.panel="Assistant"
+    s.notice=""
+    open_assistant(mut s)
+}
+
+fn close_assistant(mut s:State) {
+    s.panel=if s.editor_context.is_some() {"Compose"} else {""}
+    s.editor_context=.None
+    s.notice=""
+}
+
+fn replace_draft_text(mut s:State) {
+    let .Some(item)=s.editor_context else {return}
+    let .Some(record)=s.assistant.record else {return}
+    let .Some(draft)=s.assistant.draft.clone() else {return}
+    if s.panel!="Review suggestion" || !assistant_matches(record,item) || s.draft.is_empty() || item.id!="compose-${s.draft}" || s.source!=item.account {return}
+    s.fields[1].set(draft.subject)
+    body_set(mut s,draft.body)
+    s.dirty=true
+    close_assistant(mut s)
+    s.notice="Suggestion applied. Review before sending."
+}
+
+fn review_suggestion(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let .Some(draft)=s.assistant.draft else {return}
+    let text=ink(mut v,s.theme.text,15.0,false)
+    v.scroll("suggestion",ui.Box {w:.Fill,h:.Fill,gap:8.0}) {mut v =>
+        v.text_box("new-label","Proposed text",.Fill,.Hug,hint)
+        v.text_box("subject",draft.subject,.Fill,.Hug,text)
+        v.text_box("body",draft.body,.Fill,.Hug,text)
+        v.text_box("was","Current draft",.Fill,.Hug,hint)
+        v.text_box("old-subject",s.fields[1].value,.Fill,.Hug,text)
+        v.text_box("old-body",body_text(s),.Fill,.Hug,text)
+    }
+    v.text_box("scope","Replace the subject and body with plain text. Recipients, files, signature and quoted history stay unchanged.",.Fill,.Hug,hint)
+    v.row("actions",ui.Box {w:.Fill,gap:7.0}) {mut v =>
+        v.button_box("cancel","Keep draft",.Fill,.Hug,btn,.AssistantClose)
+        v.button_box("apply","Replace text",.Fill,.Hug,primary,.ReplaceDraftText)
+    }
+}

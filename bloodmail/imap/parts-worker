@@ -6,19 +6,20 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import sys
 
 HERE = Path(__file__).resolve().parent
 
 
-def run(*args, env):
+def run(*args, env, timeout=180):
     account = sys.argv[2]
     program = [str(HERE / "mail-parts")]
     if account in ("graph", "outlook", "jmap"):
         program = [str(HERE.parent / "run-linux"), account]
     if account == "imap":
         program = [str(HERE.parent / "account-helper"), "run", account, *program]
-    result = subprocess.run([*program, *args], env=env, capture_output=True, timeout=180)
+    result = subprocess.run([*program, *args], env=env, capture_output=True, timeout=timeout)
     if result.returncode:
         raise ValueError("Mail operation failed.")
     return json.loads(result.stdout)
@@ -72,7 +73,7 @@ def hydrate(base, token, identity, env):
     selected = request["attachments"]
     if not isinstance(selected, list) or not 1 <= len(selected) <= MAX_FORWARD_FILES:
         raise ValueError("Invalid forwarding selection.")
-    current = forward_parts(run("parts", identity, env=env))
+    current = forward_parts(run("parts", identity, env=env, timeout=25))
     by_id = {item["part"]: item for item in current}
     seen, total = set(), 0
     for item in selected:
@@ -86,26 +87,75 @@ def hydrate(base, token, identity, env):
     stage = base.parent / ("forward-" + token)
     stage.mkdir(mode=0o700)
     try:
-        paths, actual = [], 0
+        paths, sizes, actual = [], [], 0
         for index, item in enumerate(selected):
             folder = stage / str(index)
             folder.mkdir(mode=0o700)
             path = folder / item["name"]
-            run("attachment", identity, item["part"], str(path), env=env)
+            run("attachment", identity, item["part"], str(path), env=env, timeout=25)
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("Invalid attachment.")
                 actual += info.st_size
+                sizes.append(info.st_size)
                 if actual > MAX_FORWARD_BYTES:
                     raise ValueError("Attachments exceed the size limit.")
             finally:
                 os.close(fd)
             paths.append(str(path))
-        return {"paths": paths, "attachments": selected}
+        return {"paths": paths, "sizes": sizes, "attachments": selected}
     except BaseException:
         shutil.rmtree(stage)
+        raise
+
+
+def preview_kind(item):
+    mime = item["contentType"].split(";")[0].strip().lower()
+    known = {"image/png": "png", "image/jpeg": "jpeg", "image/jpg": "jpeg",
+             "image/pjpeg": "jpeg", "image/gif": "gif", "image/webp": "webp", "image/bmp": "bmp"}
+    if mime in known:
+        return known[mime]
+    if mime not in ("", "application/octet-stream"):
+        return ""
+    ext = item["name"].rsplit(".", 1)[-1].lower() if "." in item["name"] else ""
+    return {"png": "png", "jpg": "jpeg", "jpeg": "jpeg", "gif": "gif",
+            "webp": "webp", "bmp": "bmp"}.get(ext, "")
+
+
+def preview(base, identity, env):
+    cancel = Path(str(base) + ".cancel")
+    if cancel.exists():
+        raise ValueError("Preview cancelled.")
+    expected = forward_request(base)["attachment"]
+    items = run("parts", identity, env=env, timeout=25)["attachments"]
+    matches = [item for item in items if item.get("part") == expected["part"]]
+    if len(matches) != 1 or any(matches[0].get(key) != expected.get(key)
+                                 for key in ("part", "name", "contentType", "size")):
+        raise ValueError("Attachment changed.")
+    item = matches[0]
+    forward_parts({"attachments": [item]})
+    kind = preview_kind(item)
+    if not kind or item["size"] > 16 * 1024 * 1024:
+        raise ValueError("Unsupported image.")
+    output = str(base) + ".rgba"
+    try:
+        with tempfile.TemporaryDirectory(prefix="preview-", dir=base.parent) as directory:
+            source = str(Path(directory) / "source")
+            run("attachment", identity, item["part"], source, env=env, timeout=25)
+            if cancel.exists():
+                raise ValueError("Preview cancelled.")
+            result = subprocess.run([str(HERE / "preview-image"), kind, source, output],
+                                    capture_output=True, timeout=15)
+            if result.returncode or cancel.exists():
+                raise ValueError("Invalid image.")
+            return json.loads(result.stdout)
+    except BaseException:
+        try:
+            os.unlink(output)
+        except FileNotFoundError:
+            pass
         raise
 
 
@@ -130,17 +180,19 @@ def main():
         elif operation == "save":
             result = run("attachment", identity, part, destination, env=env)
         elif operation == "forward-list":
-            result = {"attachments": forward_parts(run("parts", identity, env=env))}
+            result = {"attachments": forward_parts(run("parts", identity, env=env, timeout=25))}
         elif operation == "forward-fetch":
             result = hydrate(base, token, identity, env)
+        elif operation == "preview":
+            result = preview(base, identity, env)
         else:
             raise ValueError("Unknown operation.")
         raw = json.dumps(result, ensure_ascii=False).encode()
         suffix = ".ready"
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         raw = b"failed"
         suffix = ".failed"
-    if operation == "forward-fetch":
+    if operation in ("forward-fetch", "preview"):
         try:
             Path(str(base) + ".request").unlink()
         except FileNotFoundError:

@@ -16,6 +16,8 @@ export WAYLAND_DISPLAY=wayland-1
 mkdir -p "$tmp/bin"
 printf '#!/bin/sh\necho "[]"\n' > "$tmp/bin/bloodcal"
 chmod +x "$tmp/bin/bloodcal"
+printf '#!/bin/sh\necho "$1" > "$HOME/opened-url"\n' > "$tmp/bin/xdg-open"
+chmod +x "$tmp/bin/xdg-open"
 if [[ -n ${LOCAL_CALENDAR:-} ]]; then
     [[ $LOCAL_CALENDAR = /* ]] || exit 2
     printf '#!/bin/bash\nexec env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_DATA_HOME="$XDG_DATA_HOME" "$LOCAL_CALENDAR" "$@"\n' > "$tmp/bin/bloodcal"
@@ -38,6 +40,10 @@ case ${DATA:-demo} in
         export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
         ./run-linux import "$PWD/imap/fixtures/invitation.eml"
         cp "$BLOODMAIL_DIR/mail.json" "$tmp/mail.json" ;;
+    unsubscribe)
+        jq '.messages[0].listUnsubscribe="<mailto:leave@example.test?subject=Stop&body=Remove%20me>, <https://example.test/unsubscribe>" | .messages[0].listUnsubscribePost="List-Unsubscribe=One-Click"' tests/demo.json > "$tmp/mail.json" ;;
+    links)
+        jq '.messages[0].html="<p>Read <a href=\"https://example.test/report\">this report</a>.</p><img src=\"https://example.test/pixel\">"' tests/demo.json >"$tmp/mail.json" ;;
     rich)
         jq '.messages[0].html="<h1>Lakefront review</h1><p>Open the notes before the review.</p><h2>Next steps</h2><ul><li>Approve the proofs</li><li>Book the studio</li></ul><blockquote>Thanks for your help.</blockquote><script>Never display me</script><img src=\"https://example.test/pixel\">"' tests/demo.json >"$tmp/mail.json" ;;
     setup)
@@ -62,6 +68,8 @@ MOCK
 set -eu
 case "$*" in
   'gmail --account reader@example.test draft'|'graph draft'|'jmap draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted"; echo '{"id":"draft-7"}' ;;
+  'gmail --account reader@example.test disconnect CONFIRM') touch "$HOME/signed-out"; echo '{"disconnected":true}' ;;
+  'gmail --account reader@example.test send-as') echo '[{"email":"writer@example.test","displayName":"Studio","replyToAddress":"replies@example.test"}]' ;;
   'gmail --account reader@example.test archive b'|'gmail --account reader@example.test unarchive b') echo "$*" >> "$HOME/actions" ;;
   'gmail --account reader@example.test archive c') exit 6 ;;
   'imap sync') jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
@@ -70,6 +78,17 @@ case "$*" in
 esac
 MOCK
         chmod +x "$BLOODMAIL_ROOT/run-linux"
+        if [[ $DATA == cloud && ${CLOUD_ACCOUNT:-gmail} == gmail ]]; then
+            mkdir -p "$BLOODMAIL_ROOT"/{gmail,contacts}
+            cat > "$BLOODMAIL_ROOT/gmail/bloodmail-gmail" <<'MOCK'
+#!/bin/bash
+[[ $1 == accounts ]] || exit 2
+if [[ -e "$HOME/signed-out" ]]; then echo '{"accounts":[]}'
+else echo '{"accounts":["reader@example.test"]}'; fi
+MOCK
+            printf '%s\n' '#!/bin/bash' '[[ "$*" == "forget reader@example.test" ]] && touch "$HOME/forgot"' > "$BLOODMAIL_ROOT/contacts/google"
+            chmod +x "$BLOODMAIL_ROOT"/{gmail/bloodmail-gmail,contacts/google}
+        fi
         if [[ $DATA == cloud ]]; then
             jq --arg acc "${CLOUD_ACCOUNT:-gmail:reader@example.test}" '.messages |= map(.account=$acc) | .messages[0].sender="Maya Chen <maya@example.test>"' tests/demo.json >"$tmp/mail.json"
         else
@@ -98,7 +117,31 @@ for k in "${@:2}"; do
             sleep .3
             "$POINTER" ${k#shift-click:}
             wait "$modifier" ;;
+        no-browser) test ! -e "$tmp/opened-url" ;;
+        list-browser) grep -Fxq "https://example.test/unsubscribe" "$tmp/opened-url" ;;
+        web-message)
+            [[ $DATA == cloud ]]
+            wtype -s 200 -k b -s 450
+            grep -Fxq 'https://mail.google.com/mail/u/0/#all/a1' "$tmp/opened-url" ;;
+        quote-off) wtype -s 150 -M alt -k q -m alt -s 200 ;;
+        review-link)
+            [[ $DATA == links ]]
+            wtype -s 180 -k l -s 200 -k Return -s 300
+            test ! -e "$tmp/opened-url" ;;
         accounts) wtype -s 200 -M ctrl -k comma -m ctrl -s 250 ;;
+        disconnect)
+            cp "$tmp/mail.json" "$tmp/before-disconnect.json"
+            wtype -M alt -k 1 -m alt -s 240 -k d -s 240 -M ctrl -k Return -m ctrl -s 1500
+            test -e "$HOME/forgot"
+            kill -TERM "$pid"
+            wait "$pid" || true
+            ./bloodmail "$tmp/mail.json" &
+            pid=$!
+            sleep 1
+            kill -0 "$pid"
+            wtype -k e -s 500
+            test ! -e "$HOME/actions"
+            cmp "$tmp/before-disconnect.json" "$tmp/mail.json" ;;
         assistant) wtype -s 200 -M alt -k g -m alt -s 250 ;;
         month) wtype -s 180 -M alt -k m -m alt -s 400 ;;
         attach)
@@ -140,6 +183,8 @@ for k in "${@:2}"; do
             sleep 1
             wtype -s 180 -k z -s 2300
             grep -q 'unarchive b' "$tmp/actions" ;;
+        alias) wtype -s 200 -M ctrl -k r -m ctrl -s 1800 -M alt -k 1 -m alt -s 300 -M ctrl -k Return -m ctrl -s 250 ;;
+        sender) wtype -s 200 -M alt -k s -m alt -s 300 ;;
         contacts) wtype -s 200 -M alt -k p -m alt -s 300 ;;
         cloud-save) wtype -s 200 -M ctrl -M shift -k s -m shift -m ctrl -s 2600 ;;
         completion) wtype -s 180 -k c -s 200 -d 80 "maya" -s 150 -k Return -s 200 -M ctrl -k s -m ctrl -s 300 ;;

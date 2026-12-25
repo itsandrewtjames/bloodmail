@@ -67,3 +67,46 @@ test -s "$dir/job-12.ready"
 echo '{"body":"Reviewed","draftId":"j~2"}' >"$dir/job-13.queued"
 "$tmp/worker" 13 queue jmap 0
 test -s "$dir/job-13.ready"
+
+mkdir -p "$tmp/providers"
+cat > "$tmp/providers/bloodmail-provider" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $* == unsubscribe && $(cat) == 'https://example.test/unsubscribe?id=123' ]]
+echo '{"accepted":true}'
+MOCK
+chmod +x "$tmp/providers/bloodmail-provider"
+printf %s 'https://example.test/unsubscribe?id=123' >"$dir/job-14.request"
+"$tmp/worker" 14 unsubscribe imap
+jq -e .accepted "$dir/job-14.ready"
+[[ ! -e $dir/job-14.request ]]
+
+mkdir -p "$tmp/contacts"
+cat > "$tmp/contacts/google" <<'MOCK'
+#!/bin/bash
+[[ $* == 'forget reader@example.test' ]]
+MOCK
+chmod +x "$tmp/contacts/google"
+cat > "$tmp/run-linux" <<'MOCK'
+#!/bin/bash
+set -eu
+case "$*" in
+    'gmail --account reader@example.test disconnect CONFIRM') echo '{"disconnected":true,"revoked":false,"keyringCleared":true}' ;;
+    'outlook logout') echo '{"signedIn":false}' ;;
+    *) exit 2 ;;
+esac
+MOCK
+"$tmp/worker" 15 logout gmail:reader@example.test
+jq -e '.disconnected and (.revoked|not) and (.contactsCleared!=false)' "$dir/job-15.ready"
+echo '{"account":"reader@example.test","client":"test"}' >"$dir/outlook.profile"
+"$tmp/worker" 16 logout outlook
+jq -e '.disabled and .account=="reader@example.test"' "$dir/outlook.profile"
+
+cat > "$tmp/run-linux" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $* == "gmail --account reader@example.test send-as" ]]
+echo '[{"email":"writer@example.test","displayName":"Studio"}]'
+MOCK
+"$tmp/worker" 17 send-as gmail:reader@example.test
+jq -e '.[0].email=="writer@example.test"' "$dir/job-17.ready"

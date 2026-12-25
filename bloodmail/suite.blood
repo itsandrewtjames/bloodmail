@@ -34,7 +34,9 @@ fn draw_agenda(s: State, mut v: ui.View<Msg>, label: ui.StyleId, btn: ui.StyleId
                         let when = if item.allDay {"All day"} else if item.inProgress {"Now"} else {item.time.clone()}
                         v.row("${kind}-${i}",ui.Box {w:.Fill,gap:8.0,align:.Center}) { mut v =>
                             v.text_box("date","${item.date}  ${when}",.Fixed {pt:168.0},.Hug,label)
-                            v.text_box("title",item.title,.Fill,.Hug,ink(mut v,s.theme.text,14.0,false))
+                            if kind=="Events" {
+                                v.button_box("title",item.title,.Fill,.Hug,if i==s.agenda_index {ink(mut v,s.theme.accent,14.0,true)} else {btn},.AgendaEvent(i))
+                            } else {v.text_box("title",item.title,.Fill,.Hug,ink(mut v,s.theme.text,14.0,false))}
                             if !item.finished && item.meeting.starts_with("https://") {
                                 v.button_box("join","Join",.Hug,.Hug,btn,.Join(item.meeting.clone()))
                             }
@@ -65,16 +67,16 @@ fn open_suite(target: str) -> bool needs { std.sys.Process } {
 @derive(std.Json)
 struct Addresses { accounts: Vec<str> }
 
-fn known_mailboxes() -> Vec<str> needs { std.sys.Process, std.sys.Env } {
-    let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else {return []}
+fn known_mailboxes() -> Option<Vec<str>> needs { std.sys.Process, std.sys.Env } {
+    let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
     let cmd = std.sys.command("${root}/gmail/bloodmail-gmail")
     std.sys.arg(mut cmd,"accounts")
     std.sys.timeout(mut cmd,2000000000u64)
-    let result = try {std.sys.Process.run(cmd)?} catch { _ => return [] }
-    let parsed = try {std.json.decode<Addresses>(result.stdout)?} catch { _ => return [] }
+    let result = try {std.sys.Process.run(cmd)?} catch { _ => return .None }
+    let parsed = try {std.json.decode<Addresses>(result.stdout)?} catch { _ => return .None }
     let out = Vec.new<str>()
     for id in parsed.accounts {out.push("gmail:${id}")}
-    out
+    .Some(out)
 }
 
 fn check_compose(mut s: State) needs { std.sys.Fs, std.sys.Env } {

@@ -1,0 +1,222 @@
+namespace bloodmail
+
+struct PreviewEntry {
+    part: AttachmentPart
+    cache: str = ""
+    width: u64 = 0
+    height: u64 = 0
+}
+
+struct PreviewState {
+    active: bool = false
+    entries: Vec<PreviewEntry> = []
+    selected: u64 = 0
+    image: ui.ImageId = ui.ImageId.none()
+    job: str = ""
+    job_index: u64 = 0
+    started: i64 = 0
+    zoom: u64 = 100
+    notice: str = ""
+}
+
+@derive(std.Json)
+struct PreviewRequest { attachment: AttachmentPart }
+
+@derive(std.Json)
+struct PreviewDimensions { width: u64 = 0, height: u64 = 0 }
+
+enum PreviewMsg { Open(u64), Load, Step(i64), Zoom(i64), Close }
+
+fn preview_kind(part: AttachmentPart) -> str {
+    let mime=lower(part.contentType.split(";")[0].trim())
+    if mime=="image/png" {return "png"}
+    if mime=="image/jpeg" || mime=="image/jpg" || mime=="image/pjpeg" {return "jpeg"}
+    if mime=="image/gif" {return "gif"}
+    if mime=="image/webp" {return "webp"}
+    if mime=="image/bmp" {return "bmp"}
+    if !mime.is_empty() && mime!="application/octet-stream" {return ""}
+    let names=part.name.replace("\\","/").split("/")
+    let pieces=lower(names[names.len()-1]).split(".")
+    if pieces.len()<2 {return ""}
+    let ext=pieces[pieces.len()-1]
+    if ext=="jpg" || ext=="jpeg" {return "jpeg"}
+    if ext=="png" || ext=="gif" || ext=="webp" || ext=="bmp" {return ext.clone()}
+    ""
+}
+
+fn preview_label(name: str) -> str {
+    let parts=name.replace("\\","/").split("/")
+    let last=parts[parts.len()-1].replace("\r"," ").replace("\n"," ").replace("\t"," ").trim().clone()
+    if last.is_empty() {"Image"} else {clipped(last,80)}
+}
+
+fn preview_release(mut s: State) needs { ui.WindowHost } {
+    if !s.preview.image.is_none() && s.image_host!=0 {
+        let _=ui.WindowHost.release_image(s.image_host,s.preview.image.raw.to_u64())
+    }
+    s.preview.image=ui.ImageId.none()
+}
+
+fn preview_show(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    preview_release(mut s)
+    if s.preview.selected>=s.preview.entries.len() || s.image_host==0 {return}
+    let entry=s.preview.entries[s.preview.selected]
+    if entry.cache.is_empty() {return}
+    let expected=entry.width*entry.height*4
+    if entry.width==0 || entry.height==0 || entry.width>1024 || entry.height>1024 {return}
+    let bytes=try {std.sys.Fs.read_regular_bounded_nofollow(entry.cache,4194304)?.into_vec()} catch { _ => {s.preview.notice="Cannot read the image preview.";return} }
+    if bytes.len()!=expected {s.preview.notice="Invalid image preview.";return}
+    let raw=ui.WindowHost.image(s.image_host,0,bytes.view_of(),entry.width,entry.height).to_u32()
+    s.preview.image=ui.ImageId {raw}
+    if s.preview.image.is_none() {s.preview.notice="The image renderer is unavailable."}
+}
+
+fn preview_remove(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() {try {std.sys.Fs.remove(path)?} catch { _ => {} }}
+}
+
+fn preview_close(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    preview_release(mut s)
+    for entry in s.preview.entries {preview_remove(entry.cache)}
+    s.preview.active=false
+    if s.preview.job.is_empty() {s.preview=PreviewState {}}
+    else {
+        try {std.sys.Fs.write_atomic("${s.preview.job}.cancel",std.bytes.of_str("cancel"))?} catch { _ => {} }
+    }
+    s.panel="Attachments"
+}
+
+fn preview_open(mut s: State, index: u64) {
+    if !s.preview.job.is_empty() {s.attachments.notice="Wait for the image preview to finish.";return}
+    if index>=s.attachments.items.len() || preview_kind(s.attachments.items[index]).is_empty() {return}
+    let next=PreviewState {active:true}
+    let indices=Vec.new<u64>()
+    let chosen=0u64
+    for i in 0..s.attachments.items.len() {
+        if preview_kind(s.attachments.items[i]).is_empty() {continue}
+        if i==index {chosen=indices.len()}
+        indices.push(i)
+    }
+    let first=if chosen>=12 {chosen-11} else {0}
+    for i in first..indices.len() {
+        if next.entries.len()==12 {break}
+        if i==chosen {next.selected=next.entries.len()}
+        next.entries.push(PreviewEntry {part:s.attachments.items[indices[i]].clone()})
+    }
+    if next.entries.is_empty() {return}
+    s.preview=move next
+    s.panel="Image preview"
+}
+
+fn preview_load(mut s: State) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if !s.preview.active || !s.preview.job.is_empty() || s.preview.selected>=s.preview.entries.len() {return false}
+    let entry=s.preview.entries[s.preview.selected]
+    if !entry.cache.is_empty() || entry.part.size>16777216 {return false}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return false}
+    let token="${std.time.wall_ns()}"
+    let job="${dir}/parts-${token}"
+    let request=std.json.encode(PreviewRequest {attachment:entry.part.clone()})
+    let wrote=try {std.sys.Fs.write_atomic("${job}.request",std.bytes.of_str(request))?;true} catch { _ => false }
+    if !wrote {return false}
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","${root}/imap/parts-worker",token,s.attachments.account.clone(),"preview",
+        s.attachments.identity.clone(),entry.part.part.clone(),""] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000u64)
+    let started=try {let r=std.sys.Process.run(cmd)?; !r.timed_out && (r.status is .Code {code:0})} catch { _ => false }
+    if !started {preview_remove("${job}.request");return false}
+    s.preview.job=job
+    s.preview.job_index=s.preview.selected
+    s.preview.started=std.time.wall_ns()/1000000000
+    s.preview.notice="Loading image…"
+    true
+}
+
+fn handle_preview(mut s: State, move msg: PreviewMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    match move msg {
+        .Open(i) => preview_open(mut s,i)
+        .Close => preview_close(mut s)
+        .Load => {
+            if !preview_load(mut s) {s.preview.notice="Could not load this image. The limit is 16 MiB."}
+        }
+        .Step(delta) => {
+            let count=s.preview.entries.len()
+            if count==0 {return}
+            let next=(s.preview.selected.to_i64()+delta%count.to_i64()+count.to_i64())%count.to_i64()
+            s.preview.selected=next.to_u64()
+            s.preview.zoom=100
+            s.preview.notice=if s.preview.job.is_empty() {""} else {"Loading image…"}
+            preview_show(mut s)
+        }
+        .Zoom(delta) => {
+            let n=if delta>0 {s.preview.zoom*5/4} else {s.preview.zoom*4/5}
+            s.preview.zoom=std.num.clamp(n.to_i64(),10i64,800i64).to_u64()
+        }
+    }
+}
+
+fn poll_preview(mut s: State) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    if s.preview.job.is_empty() {return}
+    let job=s.preview.job.clone()
+    let ready="${job}.ready"
+    let failed="${job}.failed"
+    let ok=try {std.sys.Fs.exists(ready)?} catch { _ => false }
+    let bad=try {std.sys.Fs.exists(failed)?} catch { _ => false }
+    if !ok && !bad && std.time.wall_ns()/1000000000-s.preview.started<100 {return}
+    let index=s.preview.job_index
+    let cache="${job}.rgba"
+    let dims=if ok {
+        try {std.json.decode<PreviewDimensions>(std.sys.Fs.read_regular_bounded_nofollow(ready,4096)?.to_str()?)?}
+            catch { _ => PreviewDimensions {} }
+    } else {PreviewDimensions {}}
+    if s.preview.active && index<s.preview.entries.len() && dims.width>0 && dims.height>0 &&
+        dims.width<=1024 && dims.height<=1024 {
+        s.preview.entries[index].cache=cache
+        s.preview.entries[index].width=dims.width
+        s.preview.entries[index].height=dims.height
+        s.preview.notice=""
+        if s.preview.selected==index {preview_show(mut s)}
+    } else {
+        preview_remove(cache)
+        if s.preview.active {s.preview.notice="Image could not be loaded or is unsupported."}
+    }
+    preview_remove(ready)
+    preview_remove(failed)
+    preview_remove("${job}.cancel")
+    preview_remove("${job}.request")
+    s.preview.job=""
+    if !s.preview.active {s.preview=PreviewState {}}
+}
+
+fn preview_view(s: State, mut v: ui.View<Msg>) {
+    let p=s.theme
+    let label=ink(mut v,p.text,15.0,true)
+    let hint=ink(mut v,p.accent,13.0,false)
+    let btn=control(mut v,p,false)
+    let active=control(mut v,p,true)
+    if s.preview.entries.is_empty() {return}
+    let entry=s.preview.entries[s.preview.selected]
+    v.text_box("name",preview_label(entry.part.name),.Fill,.Hug,label)
+    v.text_box("position","${s.preview.selected+1} / ${s.preview.entries.len()}    ·    ${s.preview.zoom}%",.Fill,.Hug,hint)
+    v.row("nav",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+        v.button_box("previous","Previous",.Hug,.Hug,btn,.Preview(.Step(-1)))
+        v.button_box("next","Next",.Hug,.Hug,btn,.Preview(.Step(1)))
+        if !s.preview.image.is_none() {
+            v.button_box("out","−",.Hug,.Hug,btn,.Preview(.Zoom(-1)))
+            v.button_box("in","+",.Hug,.Hug,btn,.Preview(.Zoom(1)))
+        }
+    }
+    if !s.preview.notice.is_empty() {v.text_box("notice",s.preview.notice,.Fill,.Hug,hint)}
+    if !s.preview.image.is_none() && entry.width>0 && entry.height>0 {
+        let scale=if entry.width*260>entry.height*420 {420.0/entry.width.to_f32()} else {260.0/entry.height.to_f32()}
+        let zoom=s.preview.zoom.to_f32()/100.0
+        v.scroll("image-area",ui.Box {w:.Fill,h:.Fixed {pt:300.0}}) {mut v =>
+            v.image("image",ui.Size {w:entry.width.to_f32()*scale*zoom,h:entry.height.to_f32()*scale*zoom},s.preview.image)
+        }
+    } else if entry.part.size>16777216 {
+        v.text_box("large","Image exceeds the 16 MiB preview limit.",.Fill,.Hug,hint)
+    } else if s.preview.job.is_empty() {
+        v.button_box("load","Load image",.Hug,.Hug,active,.Preview(.Load))
+    }
+    v.button_box("close","Back to attachments",.Hug,.Hug,btn,.Preview(.Close))
+}

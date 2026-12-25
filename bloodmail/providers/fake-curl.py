@@ -147,6 +147,11 @@ elif "/in/messages?" in url:
         result["@odata.nextLink"] = "https://evil.example/steal"
     if (root / "html-body").exists():
         result["value"][0]["body"] = {"contentType":"html", "content":"<p>Hello &amp; 雪</p><script>bad()</script>"}
+    if (root / "unsubscribe").exists():
+        result["value"][0]["internetMessageHeaders"] = [
+            {"name":"List-Unsubscribe", "value":"<https://news.example.org/leave>"},
+            {"name":"List-Unsubscribe", "value":"<mailto:leave@example.org>"},
+            {"name":"List-Unsubscribe-Post", "value":"List-Unsubscribe=One-Click"}]
 elif "/child/messages?" in url:
     result = {"value":[]}
     if (root / "sync-draft").exists():

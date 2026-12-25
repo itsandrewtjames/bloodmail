@@ -19,13 +19,16 @@ struct GraphBody { content: str, contentType: str = "text" }
 struct GraphFlag { flagStatus: str }
 
 @derive(std.Json)
+struct GraphHeader { name: str, value: str }
+
+@derive(std.Json)
 struct GraphMessage {
     id: str, conversationId: str = "", subject: Option<str> = .None,
     r#from: Option<GraphSender> = .None, body: Option<GraphBody> = .None,
     receivedDateTime: str = "", isRead: bool = false, flag: Option<GraphFlag> = .None,
     isDraft: Option<bool> = .None, changeKey: str = "", hasAttachments: Option<bool> = .None, parentFolderId: str = "",
     toRecipients: Option<Vec<GraphSender>> = .None, ccRecipients: Option<Vec<GraphSender>> = .None,
-    bccRecipients: Option<Vec<GraphSender>> = .None
+    bccRecipients: Option<Vec<GraphSender>> = .None, internetMessageHeaders: Option<Vec<GraphHeader>> = .None
 }
 
 @derive(std.Json)
@@ -111,9 +114,19 @@ fn graph_message(row: GraphMessage, folder: str, editable: bool) -> Message {
     }
     let starred = false
     if row.flag is .Some(flag) { starred = flag.flagStatus == "flagged" }
+    let unsubscribe = ""
+    let post = ""
+    if row.internetMessageHeaders is .Some(headers) {
+        for header in headers {
+            let name = std.text.ascii_lower_str(header.name)
+            if name == "list-unsubscribe" { unsubscribe = unsubscribe_header_join(unsubscribe, header.value) }
+            if name == "list-unsubscribe-post" { post = unsubscribe_header_join(post, header.value) }
+        }
+    }
     Message {
         id: row.id.clone(), thread: row.conversationId.clone(), sender: sender,
         recipient: graph_address_list(row.toRecipients), cc: graph_address_list(row.ccRecipients), bcc: graph_address_list(row.bccRecipients),
+        listUnsubscribe: unsubscribe, listUnsubscribePost: post,
         draftId: if (row.isDraft ?? false) && !row.changeKey.is_empty() { draft_stamp(row.id, row.changeKey) } else { "" },
         draftUnsafe: ((row.isDraft ?? false) || folder == "Drafts") && !editable,
         subject: (row.subject ?? "").clone(), body: body, date: row.receivedDateTime.clone(),
@@ -157,7 +170,7 @@ fn graph_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
             folders = updated
         }
         let base = std.text.join([path.clone(), "/messages"], "")
-        let url = std.text.join([base.clone(), "?$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients"], "")
+        let url = std.text.join([base.clone(), "?$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients,internetMessageHeaders"], "")
         let completed = false
         for _ in 0..1000 {
             let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\", outlook.body-content-type=\"html\"") else { return .None }
@@ -428,7 +441,7 @@ fn graph_search(query: str) -> Option<Messages> needs { std.sys.Env, std.sys.Pro
     if folders.len() >= 2048 { return .None }
     let base = "https://graph.microsoft.com/v1.0/me/messages"
     let url = std.text.join([base.clone(), "?$$search=", graph_escape(phrase),
-        "&$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients,parentFolderId"], "")
+        "&$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag,isDraft,changeKey,hasAttachments,toRecipients,ccRecipients,bccRecipients,parentFolderId,internetMessageHeaders"], "")
     let messages = Vec.new<Message>()
     let size = 0u64
     let seen = Set.new<str>()

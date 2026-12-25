@@ -1,0 +1,231 @@
+namespace bloodmail
+
+enum ForwardPhase { Empty, Choosing, Review }
+
+struct ForwardAdded { index: u64, path: str }
+
+struct ForwardFiles {
+    identity: str = ""
+    account: str = ""
+    phase: ForwardPhase = .Empty
+    items: Vec<AttachmentPart> = []
+    selected: Vec<u64> = []
+    paths: Vec<str> = []
+    sizes: Vec<u64> = []
+    added: Vec<ForwardAdded> = []
+    job: str = ""
+    stage: str = ""
+    operation: str = ""
+    started: i64 = 0
+    notice: str = ""
+}
+
+@derive(std.Json)
+struct ForwardResult {
+    attachments: Vec<AttachmentPart> = []
+    paths: Vec<str> = []
+    sizes: Vec<u64> = []
+}
+
+@derive(std.Json)
+struct ForwardSelection { attachments: Vec<AttachmentPart> }
+
+enum ForwardFilesMsg { Open, Close, Toggle(u64), Load, Choose, Attach }
+
+fn forward_begin(mut s: State, m: Letter) {
+    s.forward_files=ForwardFiles {}
+    if !m.account.starts_with("gmail:") && m.account!="imap" && m.account!="graph" &&
+        m.account!="outlook" && m.account!="jmap" && !(m.account=="Local" && m.id.starts_with("local:/")) {return}
+    s.forward_files.identity=if m.account.starts_with("gmail:") {"gmail:${m.id}"} else {m.id.clone()}
+    s.forward_files.account=m.account.clone()
+}
+
+fn forward_display_path(path: str) -> str {
+    let parts=path.split("/")
+    if parts.len()<4 {return path.clone()}
+    let folder=parts[parts.len()-3].clone()
+    let index=parts[parts.len()-2].clone()
+    if !folder.starts_with("forward-") || folder.len()<=8 || index.is_empty() {return path.clone()}
+    for i in 8..folder.len() {if folder.byte(i)<48 || folder.byte(i)>57 {return path.clone()}}
+    for i in 0..index.len() {if index.byte(i)<48 || index.byte(i)>57 {return path.clone()}}
+    parts[parts.len()-1].clone()
+}
+
+fn forward_added(s: State, index: u64) -> bool {
+    for item in s.forward_files.added {
+        if item.index==index && s.picker.files.contains(item.path) {return true}
+    }
+    false
+}
+
+fn forward_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if !s.forward_files.job.is_empty() {return false}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return false}
+    let token="${std.time.wall_ns()}"
+    let job="${dir}/parts-${token}"
+    if operation=="forward-fetch" {
+        let items=Vec.new<AttachmentPart>()
+        for index in s.forward_files.selected {
+            if index>=s.forward_files.items.len() {return false}
+            items.push(s.forward_files.items[index].clone())
+        }
+        if items.is_empty() {return false}
+        let request=std.json.encode(ForwardSelection {attachments:move items})
+        let wrote=try {std.sys.Fs.write_atomic("${job}.request",std.bytes.of_str(request))?;true} catch { _ => false }
+        if !wrote {return false}
+        s.forward_files.stage="${dir}/forward-${token}"
+    }
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","${root}/imap/parts-worker",token,s.forward_files.account.clone(),operation.clone(),
+        s.forward_files.identity.clone(),"",""] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000u64)
+    let started=try {let res=std.sys.Process.run(cmd)?; !res.timed_out && (res.status is .Code {code:0})} catch { _ => false }
+    if !started {
+        if operation=="forward-fetch" {try {std.sys.Fs.remove("${job}.request")?} catch { _ => {} }}
+        return false
+    }
+    s.forward_files.job=job
+    s.forward_files.operation=operation.clone()
+    s.forward_files.started=std.time.wall_ns()/1000000000
+    s.forward_files.notice=if operation=="forward-list" {"Loading attachment names…"} else {"Loading selected files…"}
+    true
+}
+
+fn handle_forward_files(mut s: State, move msg: ForwardFilesMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    match move msg {
+        .Open => {
+            if s.forward_files.identity.is_empty() {return}
+            s.panel="Forward files"
+            if (s.forward_files.phase is .Empty) && s.forward_files.job.is_empty() {
+                if !forward_launch(mut s,"forward-list") {s.forward_files.notice="Could not load attachment names."}
+            }
+        }
+        .Close => {s.panel="Compose"}
+        .Toggle(i) => {
+            if !(s.forward_files.phase is .Choosing) || !s.forward_files.job.is_empty() || i>=s.forward_files.items.len() || forward_added(s,i) {return}
+            let next=Vec.new<u64>()
+            if s.forward_files.selected.contains(i) {
+                for index in s.forward_files.selected {if index!=i {next.push(index)}}
+                s.forward_files.selected=move next
+                s.forward_files.notice=""
+            } else {
+                let total=s.forward_files.items[i].size
+                if total>2097152 {s.forward_files.notice="Select files totaling 2 MiB or less.";return}
+                for index in s.forward_files.selected {total+=s.forward_files.items[index].size}
+                if s.forward_files.selected.len()>=10 || total>2097152 {
+                    s.forward_files.notice="Select up to 10 files totaling 2 MiB."
+                    return
+                }
+                s.forward_files.selected.push(i)
+                s.forward_files.notice=""
+            }
+        }
+        .Load => {
+            if !(s.forward_files.phase is .Choosing) || s.forward_files.selected.is_empty() || !s.forward_files.job.is_empty() {return}
+            if !forward_launch(mut s,"forward-fetch") {s.forward_files.notice="Could not load selected files."}
+        }
+        .Choose => {
+            if !s.forward_files.job.is_empty() {return}
+            s.forward_files.phase=.Choosing
+            s.forward_files.paths=[]
+            s.forward_files.sizes=[]
+            s.forward_files.selected=[]
+            s.forward_files.notice=""
+        }
+        .Attach => {
+            if !(s.forward_files.phase is .Review) || s.forward_files.paths.len()!=s.forward_files.selected.len() || !s.forward_files.job.is_empty() {return}
+            for i in 0..s.forward_files.paths.len() {
+                let path=s.forward_files.paths[i].clone()
+                if !s.picker.files.contains(path) {s.picker.files.push(path.clone())}
+                s.forward_files.added.push(ForwardAdded {index:s.forward_files.selected[i],path})
+            }
+            s.dirty=true
+            s.forward_files.phase=.Choosing
+            s.forward_files.paths=[]
+            s.forward_files.sizes=[]
+            s.forward_files.selected=[]
+            s.forward_files.notice="Selected files added to the draft."
+            s.panel="Compose"
+        }
+    }
+}
+
+fn poll_forward_files(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    if s.forward_files.job.is_empty() {return}
+    let job=s.forward_files.job.clone()
+    let ready="${job}.ready"
+    let failed="${job}.failed"
+    let ok=try {std.sys.Fs.exists(ready)?} catch { _ => false }
+    let bad=try {std.sys.Fs.exists(failed)?} catch { _ => false }
+    if !ok && !bad && std.time.wall_ns()/1000000000-s.forward_files.started<360 {return}
+    if ok {
+        let result=try {
+            let data=std.sys.Fs.read_regular_bounded_nofollow(ready,1048576)?
+            std.json.decode<ForwardResult>(data.to_str()?)?
+        } catch { _ => ForwardResult {} }
+        if s.forward_files.operation=="forward-list" {
+            s.forward_files.items=result.attachments
+            s.forward_files.phase=.Choosing
+            s.forward_files.notice=if s.forward_files.items.is_empty() {"No original attachments found."} else {""}
+        } else {
+            let valid=result.paths.len()==s.forward_files.selected.len() && result.sizes.len()==result.paths.len() && !result.paths.is_empty()
+            if valid {
+                for i in 0..result.paths.len() {
+                    let index=s.forward_files.selected[i]
+                    if index>=s.forward_files.items.len() || result.paths[i]!="${s.forward_files.stage}/${i}/${s.forward_files.items[index].name}" {
+                        s.forward_files.notice="Could not verify the loaded files."
+                        s.forward_files.job=""
+                        return
+                    }
+                }
+                s.forward_files.paths=result.paths
+                s.forward_files.sizes=result.sizes
+                s.forward_files.phase=.Review
+                s.forward_files.notice=""
+            } else {s.forward_files.notice="Could not verify the loaded files."}
+        }
+    } else {
+        s.forward_files.notice=if s.forward_files.operation=="forward-list" {"Could not load attachment names."}
+            else {"Could not load selected files. The original attachments may have changed."}
+    }
+    if ok || bad {try {std.sys.Fs.remove(if ok {ready} else {failed})?} catch { _ => {} }}
+    s.forward_files.job=""
+    s.forward_files.operation=""
+}
+
+fn forward_files_view(s: State, mut v: ui.View<Msg>) {
+    let p=s.theme
+    let label=ink(mut v,p.text,15.0,true)
+    let hint=ink(mut v,p.accent,13.0,false)
+    let btn=control(mut v,p,false)
+    let active=control(mut v,p,true)
+    v.scroll("forward-files",ui.Box {w:.Fill,h:.Fill,gap:9.0}) {mut v =>
+        if !s.forward_files.notice.is_empty() {v.text_box("notice",s.forward_files.notice,.Fill,.Hug,hint)}
+        if (s.forward_files.phase is .Choosing) {
+            v.text_box("heading","Choose original attachments to forward",.Fill,.Hug,label)
+            v.text_box("limits","Select up to 10 files, totaling 2 MiB. Selection does not download files.",.Fill,.Hug,hint)
+            for i in 0..s.forward_files.items.len() {
+                let item=s.forward_files.items[i]
+                let added=forward_added(s,i)
+                let prefix=if added {"Added"} else if s.forward_files.selected.contains(i) {"Selected"} else {"Select"}
+                v.button_box("file-${i}","${prefix}    ${item.name}    ${item.size} bytes",.Fill,.Hug,
+                    if added || s.forward_files.selected.contains(i) {active} else {btn},.ForwardFiles(.Toggle(i)))
+            }
+            if !s.forward_files.selected.is_empty() && s.forward_files.job.is_empty() {
+                v.button_box("load","Load selected files for review",.Hug,.Hug,active,.ForwardFiles(.Load))
+            }
+        } else if (s.forward_files.phase is .Review) {
+            v.text_box("heading","Review files to forward",.Fill,.Hug,label)
+            for i in 0..s.forward_files.selected.len() {
+                let item=s.forward_files.items[s.forward_files.selected[i]]
+                v.text_box("review-${i}","${item.name}    ${s.forward_files.sizes[i]} bytes",.Fill,.Hug,hint)
+            }
+            v.button_box("attach","Add reviewed files to draft",.Hug,.Hug,active,.ForwardFiles(.Attach))
+            v.button_box("choose","Change selection",.Hug,.Hug,btn,.ForwardFiles(.Choose))
+        } else if s.forward_files.job.is_empty() {
+            v.button_box("retry","Load original attachment names",.Hug,.Hug,active,.ForwardFiles(.Open))
+        }
+        v.button_box("back","Back to compose",.Hug,.Hug,btn,.ForwardFiles(.Close))
+    }
+}

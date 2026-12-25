@@ -40,8 +40,37 @@ struct DavState {
     notice: str = ""
 }
 
+@derive(std.Json)
+struct GoogleResult {
+    enabled: bool = false
+    pending: bool = false
+    contacts: Vec<DavPerson> = []
+    fetchedAt: i64 = 0
+    error: str = ""
+    nonce: str = ""
+}
+
+@derive(std.Json)
+struct GoogleGrant { nonce: str }
+
+@derive(std.Json)
+struct GoogleLink { url: str }
+
+struct GoogleBook {
+    account: str
+    result: GoogleResult = GoogleResult {}
+    job: str = ""
+    started: i64 = 0
+    next_check: i64 = 0
+    next_refresh: i64 = 0
+    url: str = ""
+    discard: bool = false
+    notice: str = ""
+}
+
 struct ContactsState {
     dav: DavState = DavState {}
+    google: Vec<GoogleBook> = []
     entries: Vec<ContactEntry> = []
     account: str = ""
     page: str = "Books"
@@ -60,7 +89,7 @@ struct ContactsState {
 enum ContactsMsg {
     OpenPicker, OpenBooks, NextAccount, Query(ui.FieldChange), New, Edit(u64),
     Field(u64,ui.FieldChange), Save, Remove, ConfirmRemove, Pick(u64,u64),
-    Import, ReadFile, Back, DavFind, DavRefresh, DavForget
+    Import, ReadFile, Back, DavFind, DavRefresh, DavForget, GoogleAsk, GoogleConfirm, GoogleRefresh, GoogleForget
 }
 
 fn contact_email_valid(email: str) -> bool {
@@ -98,6 +127,146 @@ fn contact_store_read(path: str) -> Option<str> needs { std.sys.Fs } {
         if !std.sys.Fs.exists(path)? {return .Some("")}
         .Some(std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?)
     } catch { _ => .None }
+}
+
+fn google_index(s: State, account: str) -> Option<u64> {
+    for i in 0..s.contacts.google.len() {
+        if s.contacts.google[i].account==account {return .Some(i)}
+    }
+    .None
+}
+
+fn google_raw(operation: str, account: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if !account.starts_with("gmail:") || account.len()<=6 {return .None}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return .None}
+    let cmd=std.sys.command("${root}/contacts/google")
+    for arg in [operation.clone(),account[6..].clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,3000000000u64)
+    try {
+        let out=std.sys.Process.run(cmd)?
+        if out.timed_out || !(out.status is .Code {code:0}) || out.stdout.len()>16777216 {return .None}
+        .Some(out.stdout.clone())
+    } catch { _ => .None }
+}
+
+fn load_google_book(mut s: State, i: u64) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let account=s.contacts.google[i].account.clone()
+    let result:Option<GoogleResult>=if google_raw("read",account) is .Some(raw) {
+        try {.Some(std.json.decode<GoogleResult>(raw)?)} catch { _ => .None }
+    } else {.None}
+    s.contacts.google[i].result=result ?? GoogleResult {error:"contacts_unavailable"}
+    let now=std.time.wall_ns()/1000000000
+    s.contacts.google[i].next_check=now+30
+    if s.contacts.google[i].result.enabled {
+        s.contacts.google[i].next_refresh=std.num.max(s.contacts.google[i].next_refresh,s.contacts.google[i].result.fetchedAt+1800)
+    }
+}
+
+fn load_google(mut s: State) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if s.accounts.contains("Demo") {return}
+    for account in s.accounts {
+        if !account.starts_with("gmail:") || google_index(s,account).is_some() {continue}
+        s.contacts.google.push(GoogleBook {account:account.clone()})
+        load_google_book(mut s,s.contacts.google.len()-1)
+    }
+}
+
+fn google_error(code: str) -> str {
+    match code {
+        "contacts_authorization_failed" => "Google authorization was canceled or did not grant the requested permissions."
+        "contacts_unavailable" => "Google Contacts could not be read. Check authorization and try again."
+        "" => ""
+        _ => "Google Contacts could not be read."
+    }
+}
+
+fn start_google(mut s: State, finding: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(i)=google_index(s,s.contacts.account) else {return}
+    if !s.contacts.google[i].job.is_empty() {return}
+    if !finding && !s.contacts.google[i].result.enabled {return}
+    let account=s.contacts.google[i].account.clone()
+    let nonce=if finding {
+        let .Some(raw)=google_raw("grant",account) else {s.contacts.google[i].notice="Cannot record Google Contacts consent.";return}
+        let grant=try {std.json.decode<GoogleGrant>(raw)?} catch { _ => {s.contacts.google[i].notice="Cannot record Google Contacts consent.";return} }
+        grant.nonce.clone()
+    } else {s.contacts.google[i].result.nonce.clone()}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return}
+    let token="${std.time.wall_ns()}"
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","${root}/contacts/google","job",token.clone(),if finding {"find"} else {"refresh"},account[6..].clone(),nonce] {
+        std.sys.arg(mut cmd,arg.clone())
+    }
+    std.sys.timeout(mut cmd,2000000000u64)
+    let started=try {let out=std.sys.Process.run(cmd)?;!out.timed_out && (out.status is .Code {code:0})} catch { _ => false }
+    if !started {
+        if finding {let _=google_raw("forget",account);load_google_book(mut s,i)}
+        s.contacts.google[i].notice="Cannot start Google Contacts."
+        return
+    }
+    s.contacts.google[i].job=token
+    s.contacts.google[i].started=std.time.wall_ns()/1000000000
+    s.contacts.google[i].next_refresh=s.contacts.google[i].started+1800
+    s.contacts.google[i].discard=false
+    s.contacts.google[i].notice=""
+    load_google_book(mut s,i)
+}
+
+fn forget_google(mut s: State) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(i)=google_index(s,s.contacts.account) else {return}
+    let .Some(raw)=google_raw("forget",s.contacts.google[i].account) else {
+        s.contacts.google[i].notice="Could not stop using Google Contacts.";return
+    }
+    let result=try {std.json.decode<GoogleResult>(raw)?} catch { _ => {s.contacts.google[i].notice="Could not stop using Google Contacts.";return} }
+    s.contacts.google[i].result=result
+    s.contacts.google[i].discard=true
+    s.contacts.google[i].url=""
+    s.contacts.google[i].notice="Stopped using Google Contacts."
+}
+
+fn poll_google(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if s.accounts.contains("Demo") {return}
+    load_google(mut s)
+    let now=std.time.wall_ns()/1000000000
+    for i in 0..s.contacts.google.len() {
+        if !s.accounts.contains(s.contacts.google[i].account) {continue}
+        if !s.contacts.google[i].job.is_empty() {
+            let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {continue}
+            let path="${dir}/google-job-${s.contacts.google[i].job}"
+            let ready="${path}.ready"
+            let exists=try {std.sys.Fs.exists(ready)?} catch { _ => false }
+            if !exists && now-s.contacts.google[i].started<850 {
+                if s.contacts.google[i].url.is_empty() {
+                    let link:Option<GoogleLink>=try {
+                        let raw=std.sys.Fs.read_regular_bounded_nofollow("${path}.url",8192)?.to_str()?
+                        .Some(std.json.decode<GoogleLink>(raw)?)
+                    } catch { _ => .None }
+                    if link is .Some(l) && l.url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?") {
+                        s.contacts.google[i].url=l.url.clone()
+                    }
+                }
+                continue
+            }
+            let error=if exists {
+                let raw=try {std.sys.Fs.read_regular_bounded_nofollow(ready,4096)?.to_str()?} catch { _ => "" }
+                try {std.json.decode<GoogleResult>(raw)?.error.clone()} catch { _ => "contacts_unavailable" }
+            } else {"contacts_unavailable"}
+            if exists {try {std.sys.Fs.remove(ready)?} catch { _ => {} }}
+            let discarded=s.contacts.google[i].discard
+            s.contacts.google[i].job=""
+            s.contacts.google[i].url=""
+            s.contacts.google[i].discard=false
+            load_google_book(mut s,i)
+            if !discarded {s.contacts.google[i].notice=google_error(error)}
+            continue
+        }
+        if now>=s.contacts.google[i].next_check {load_google_book(mut s,i)}
+        if !s.detached && s.contacts.google[i].result.enabled && now>=s.contacts.google[i].next_refresh {
+            let previous=s.contacts.account.clone()
+            s.contacts.account=s.contacts.google[i].account.clone()
+            start_google(mut s,false)
+            s.contacts.account=previous
+        }
+    }
 }
 
 fn dav_host_valid(host: str) -> bool {
@@ -197,6 +366,7 @@ fn forget_dav(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, st
 }
 
 fn poll_contacts(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    poll_google(mut s)
     if s.accounts.contains("Demo") || !s.accounts.contains("imap") {return}
     let now=std.time.wall_ns()/1000000000
     if !s.contacts.dav.job.is_empty() {
@@ -230,6 +400,7 @@ fn load_contacts(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process,
     s.contacts=ContactsState {}
     if s.accounts.contains("Demo") {s.contacts.writable=true;return}
     load_dav(mut s)
+    load_google(mut s)
     let .Some(path)=contact_store_path() else {return}
     let .Some(raw)=contact_store_read(path) else {s.contacts.notice="Cannot read the contacts file. It was left unchanged.";return}
     if !raw.is_empty() {
@@ -321,6 +492,11 @@ fn contacts_rows(s: State, account: str, query: str) -> Vec<ContactRow> {
     for i in 0..s.contacts.entries.len() {
         let entry=s.contacts.entries[i]
         if entry.account==account {contact_row_add(mut all,mut seen,entry.name,entry.email,true,i)}
+    }
+    if google_index(s,account) is .Some(i) && s.contacts.google[i].result.enabled {
+        for person in s.contacts.google[i].result.contacts {
+            contact_row_add(mut all,mut seen,person.name,person.email,false,0)
+        }
     }
     if account=="imap" && s.contacts.dav.result.enabled {
         for person in s.contacts.dav.result.contacts {
@@ -432,7 +608,7 @@ fn contacts_default_account(s: State) -> str {
 
 fn close_contacts(mut s: State) {
     if s.contacts.page=="Remove" {s.contacts.page="Edit";return}
-    if s.contacts.page=="Edit" || s.contacts.page=="Import" {
+    if s.contacts.page=="Edit" || s.contacts.page=="Import" || s.contacts.page=="Google consent" {
         s.contacts.page=if s.contacts.picking {"Picker"} else {"Books"}
         s.contacts.notice=""
         return
@@ -541,6 +717,12 @@ fn handle_contacts(mut s: State, msg: ContactsMsg) needs { std.sys.Fs, std.sys.E
         .DavFind => {start_dav(mut s,"find")}
         .DavRefresh => {start_dav(mut s,"refresh")}
         .DavForget => {forget_dav(mut s)}
+        .GoogleAsk => {if s.contacts.account.starts_with("gmail:") {s.contacts.page="Google consent";s.contacts.notice=""}}
+        .GoogleConfirm => {
+            if s.contacts.page=="Google consent" {s.contacts.page="Books";start_google(mut s,true)}
+        }
+        .GoogleRefresh => {start_google(mut s,false)}
+        .GoogleForget => {forget_google(mut s)}
         .Back => {close_contacts(mut s)}
     }
 }
@@ -594,6 +776,24 @@ fn contacts_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.Style
                 v.button_box("import","Import vCard…",.Hug,.Hug,btn,.Contacts(.Import))
             }
         }
+        if !s.contacts.picking && s.contacts.account.starts_with("gmail:") {
+            if google_index(s,s.contacts.account) is .Some(i) {
+                let book=s.contacts.google[i]
+                v.text_box("google-title","Google Contacts",.Fill,.Hug,hint)
+                if !book.job.is_empty() || book.result.pending {
+                    v.text_box("google-pending","Waiting for Google authorization or contacts…",.Fill,.Hug,hint)
+                    if !book.url.is_empty() {v.button_box("google-link","Open Google authorization",.Fill,.Hug,btn,.Join(book.url.clone()))}
+                    v.button_box("google-stop","Cancel and stop using",.Fill,.Hug,btn,.Contacts(.GoogleForget))
+                } else if book.result.enabled {
+                    v.text_box("google-count","${book.result.contacts.len()} addresses from this Gmail account",.Fill,.Hug,hint)
+                    v.button_box("google-refresh","Refresh Google Contacts",.Fill,.Hug,btn,.Contacts(.GoogleRefresh))
+                    v.button_box("google-stop","Stop using Google Contacts",.Fill,.Hug,btn,.Contacts(.GoogleForget))
+                } else {
+                    v.button_box("google-ask","Connect Google Contacts…",.Fill,.Hug,btn,.Contacts(.GoogleAsk))
+                }
+                if !book.notice.is_empty() {v.text_box("google-notice",book.notice,.Fill,.Hug,hint)}
+            }
+        }
     } else if s.contacts.page=="Edit" {
         v.text_field("name","Name",s.contacts.name,ui.FieldSpec {style:field},{move c => Msg.Contacts(.Field(0,move c))})
         v.text_field("email","Email address",s.contacts.email,ui.FieldSpec {style:field},{move c => Msg.Contacts(.Field(1,move c))})
@@ -603,6 +803,11 @@ fn contacts_view(s: State, mut v: ui.View<Msg>, field: ui.StyleId, btn: ui.Style
     } else if s.contacts.page=="Remove" {
         v.text_box("confirm","Remove this saved contact from the address book? Addresses in mail remain available.",.Fill,.Hug,hint)
         v.button_box("remove","Remove saved contact",.Fill,.Hug,primary,.Contacts(.ConfirmRemove))
+        v.button_box("back","Cancel",.Fill,.Hug,btn,.Contacts(.Back))
+    } else if s.contacts.page=="Google consent" {
+        v.text_box("google-consent","Connect Google Contacts for ${mailbox_name(s.contacts.account)}? Google will ask you to allow read-only access to saved and other contacts. BloodMail will use them for recipient suggestions and refresh them at most every 30 minutes while open.",.Fill,.Hug,hint)
+        v.text_box("google-permission","Your Gmail authorization is also requested to keep mail working. Stopping here prevents future contact reads. You can revoke the Google account permission separately in your Google Account.",.Fill,.Hug,hint)
+        v.button_box("google-confirm","Continue to Google",.Fill,.Hug,primary,.Contacts(.GoogleConfirm))
         v.button_box("back","Cancel",.Fill,.Hug,btn,.Contacts(.Back))
     } else if s.contacts.page=="Import" {
         v.text_box("help","Import addresses from a local UTF-8 vCard (.vcf) file. Existing saved addresses are kept.",.Fill,.Hug,hint)

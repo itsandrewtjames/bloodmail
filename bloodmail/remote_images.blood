@@ -1,0 +1,337 @@
+namespace bloodmail
+
+struct RemoteImageEntry {
+    url: str
+    cache: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    done: bool = false
+}
+
+struct RemoteImageState {
+    active: bool = false
+    account: str = ""
+    identity: str = ""
+    entries: Vec<RemoteImageEntry> = []
+    selected: u64 = 0
+    image: ui.ImageId = ui.ImageId.none()
+    job: str = ""
+    started: i64 = 0
+    requested: bool = false
+    zoom: u64 = 100
+    notice: str = ""
+}
+
+@derive(std.Json)
+struct RemoteImageRequest { urls: Vec<str> }
+
+@derive(std.Json)
+struct RemoteImageDimensions { width: u64 = 0, height: u64 = 0 }
+
+enum RemoteImageMsg { Select(u64), Load, Zoom(i64), Close }
+
+fn remote_image_attr(tag: str, wanted: str) -> Option<str> {
+    let i = 0u64
+    while i < tag.len() && !link_space(tag.byte(i)) { i += 1 }
+    while i < tag.len() {
+        while i < tag.len() && link_space(tag.byte(i)) { i += 1 }
+        if i == tag.len() || tag.byte(i) == 47 { return .None }
+        let start = i
+        while i < tag.len() && !link_space(tag.byte(i)) && tag.byte(i) != 61 && tag.byte(i) != 47 { i += 1 }
+        if i == start { return .None }
+        let name = lower(tag[start..i].clone())
+        while i < tag.len() && link_space(tag.byte(i)) { i += 1 }
+        let value = ""
+        if i < tag.len() && tag.byte(i) == 61 {
+            i += 1
+            while i < tag.len() && link_space(tag.byte(i)) { i += 1 }
+            if i == tag.len() { return .None }
+            let q = tag.byte(i)
+            let quoted = q == 34 || q == 39
+            if quoted { i += 1 }
+            let first = i
+            while i < tag.len() {
+                if (quoted && tag.byte(i) == q) || (!quoted && link_space(tag.byte(i))) { break }
+                i += 1
+            }
+            if quoted && i == tag.len() { return .None }
+            value = mail_entities(tag[first..i].clone())
+            if quoted { i += 1 }
+        }
+        if name == wanted { return .Some(value) }
+    }
+    .None
+}
+
+fn remote_image_small(value: str) -> bool {
+    let size = lower(value.trim()).replace("px", "")
+    let n = try { std.num.parse_u64(size)? } catch { _ => return false }
+    n <= 2
+}
+
+fn remote_image_hidden(tag: str) -> bool {
+    if remote_image_attr(tag, "hidden").is_some() { return true }
+    let style = lower(remote_image_attr(tag, "style") ?? "").replace(" ", "").replace("\t", "")
+    let declarations = ";${style};"
+    style.contains("display:none") || style.contains("visibility:hidden") || style.contains("visibility:collapse") ||
+        declarations.contains(";opacity:0;") || declarations.contains(";opacity:0.0;")
+}
+
+fn remote_image_sources(m: Letter) -> Vec<str> {
+    let urls = Vec.new<str>()
+    let html = m.html
+    let limit = html.floor_char_boundary(std.num.min(html.len(), 120000u64))
+    let i = 0u64
+    let hidden = ""
+    let depth = 0u64
+    while i < limit && urls.len() < 24 {
+        if html.byte(i) != 60 { i += 1; continue }
+        if html[i..].starts_with("<!--") {
+            i = try { html.find_from("-->", i+4)? + 3 } catch { _ => limit }
+            continue
+        }
+        let end = mail_tag_end(html, i+1)
+        if end >= limit { break }
+        let tag = html[(i+1)..end].trim().clone()
+        i = end + 1
+        let closing = tag.starts_with("/")
+        let start = if closing { 1u64 } else { 0u64 }
+        let n = start
+        while n < tag.len() && !link_space(tag.byte(n)) && tag.byte(n) != 47 { n += 1 }
+        let name = lower(tag[start..n].clone())
+        if !hidden.is_empty() {
+            if name == hidden {
+                if closing {
+                    depth -= 1
+                    if depth == 0 { hidden = "" }
+                } else if !tag.ends_with("/") { depth += 1 }
+            }
+            continue
+        }
+        if closing { continue }
+        if name == "script" || name == "style" || name == "head" || name == "template" ||
+            name == "iframe" || name == "object" || name == "svg" || name == "noscript" ||
+            (name != "img" && name != "br" && name != "hr" && name != "input" && name != "meta" &&
+             name != "link" && !tag.ends_with("/") && remote_image_hidden(tag)) {
+            hidden = name
+            depth = 1
+            continue
+        }
+        if name != "img" { continue }
+        if remote_image_hidden(tag) ||
+            remote_image_small(remote_image_attr(tag, "width") ?? "") ||
+            remote_image_small(remote_image_attr(tag, "height") ?? "") { continue }
+        let style = lower(remote_image_attr(tag, "style") ?? "").replace(" ", "").replace("\t", "")
+        if style.contains("width:0px") || style.contains("width:1px") || style.contains("width:2px") ||
+            style.contains("height:0px") || style.contains("height:1px") || style.contains("height:2px") { continue }
+        let url = (remote_image_attr(tag, "src") ?? "").trim().clone()
+        if !unsubscribe_https_host(url).is_empty() && !urls.contains(url) { urls.push(move url) }
+    }
+    urls
+}
+
+fn remote_images_remove(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() { try { std.sys.Fs.remove(path)? } catch { _ => {} } }
+}
+
+fn remote_images_release(mut s: State) needs { ui.WindowHost } {
+    if !s.remote_images.image.is_none() && s.image_host != 0 {
+        let _ = ui.WindowHost.release_image(s.image_host, s.remote_images.image.raw.to_u64())
+    }
+    s.remote_images.image = ui.ImageId.none()
+}
+
+fn remote_images_show(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    remote_images_release(mut s)
+    let index = s.remote_images.selected
+    if index >= s.remote_images.entries.len() || s.image_host == 0 { return }
+    let entry = s.remote_images.entries[index]
+    if entry.cache.is_empty() || entry.width == 0 || entry.height == 0 || entry.width > 1024 || entry.height > 1024 { return }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(entry.cache, 4194304)?.into_vec() }
+        catch { _ => { s.remote_images.notice = "Cannot read the image."; return } }
+    if bytes.len() != entry.width * entry.height * 4 { s.remote_images.notice = "Invalid image."; return }
+    let raw = ui.WindowHost.image(s.image_host, 0, bytes.view_of(), entry.width, entry.height).to_u32()
+    s.remote_images.image = ui.ImageId { raw }
+    if s.remote_images.image.is_none() { s.remote_images.notice = "The image renderer is unavailable." }
+}
+
+fn remote_images_open(mut s: State, index: u64) needs { std.sys.Fs, ui.WindowHost } {
+    if index >= s.mail.messages.len() || !s.remote_images.job.is_empty() { return }
+    let m = s.mail.messages[index]
+    let urls = remote_image_sources(m)
+    if urls.is_empty() { return }
+    remote_images_release(mut s)
+    for entry in s.remote_images.entries { remote_images_remove(entry.cache) }
+    let state = RemoteImageState { active: true, account: m.account.clone(), identity: m.id.clone() }
+    for url in urls { state.entries.push(RemoteImageEntry { url: url.clone() }) }
+    s.remote_images = move state
+    s.panel = "Remote images"
+}
+
+fn remote_images_current(s: State) -> bool {
+    for m in s.mail.messages {
+        if m.account != s.remote_images.account || m.id != s.remote_images.identity { continue }
+        let urls = remote_image_sources(m)
+        if urls.len() != s.remote_images.entries.len() { return false }
+        for i in 0..urls.len() { if urls[i] != s.remote_images.entries[i].url { return false } }
+        return true
+    }
+    false
+}
+
+fn remote_images_load(mut s: State) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if !s.remote_images.active || s.remote_images.requested || !s.remote_images.job.is_empty() ||
+        !remote_images_current(s) || s.remote_images.entries.is_empty() { return false }
+    let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
+    let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
+    let token = "${std.time.wall_ns()}"
+    let job = "${dir}/remote-${token}"
+    let urls = Vec.new<str>()
+    for entry in s.remote_images.entries { urls.push(entry.url.clone()) }
+    let request = std.json.encode(RemoteImageRequest { urls })
+    let wrote = try { std.sys.Fs.write_atomic("${job}.request", std.bytes.of_str(request))?; true } catch { _ => false }
+    if !wrote { return false }
+    let cmd = std.sys.command("setsid")
+    for arg in ["-f", "${root}/providers/public-image-worker", token] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 2000000000)
+    let started = try { let r = std.sys.Process.run(cmd)?; !r.timed_out && (r.status is .Code {code:0}) } catch { _ => false }
+    if !started { remote_images_remove("${job}.request"); return false }
+    s.remote_images.job = job
+    s.remote_images.started = std.time.wall_ns() / 1000000000
+    s.remote_images.requested = true
+    s.remote_images.notice = "Loading approved images."
+    true
+}
+
+fn remote_images_close(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    remote_images_release(mut s)
+    for entry in s.remote_images.entries { remote_images_remove(entry.cache) }
+    if s.remote_images.job.is_empty() { s.remote_images = RemoteImageState {} }
+    else {
+        s.remote_images.active = false
+        try { std.sys.Fs.write_atomic("${s.remote_images.job}.cancel", std.bytes.of_str("cancel"))? } catch { _ => {} }
+    }
+    s.panel = ""
+}
+
+fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    match move msg {
+        .Select(i) => {
+            if i >= s.remote_images.entries.len() { return }
+            s.remote_images.selected = i
+            s.remote_images.zoom = 100
+            remote_images_show(mut s)
+        }
+        .Load => {
+            if !remote_images_load(mut s) && !s.remote_images.requested {
+                s.remote_images.notice = "Could not start image loading. Reopen the gallery if the message changed."
+            }
+        }
+        .Zoom(delta) => {
+            let n = if delta > 0 { s.remote_images.zoom * 5 / 4 } else { s.remote_images.zoom * 4 / 5 }
+            s.remote_images.zoom = std.num.clamp(n.to_i64(), 10i64, 800i64).to_u64()
+        }
+        .Close => remote_images_close(mut s)
+    }
+}
+
+fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let job = s.remote_images.job.clone()
+    if job.is_empty() { return }
+    let ready = try { std.sys.Fs.exists("${job}.ready")? } catch { _ => false }
+    for i in 0..s.remote_images.entries.len() {
+        let meta = "${job}.${i}.json"
+        let exists = try { std.sys.Fs.exists(meta)? } catch { _ => false }
+        if !exists { continue }
+        let dims = try { std.json.decode<RemoteImageDimensions>(std.sys.Fs.read_regular_bounded_nofollow(meta, 4096)?.to_str()?)? }
+            catch { _ => RemoteImageDimensions {} }
+        remote_images_remove(meta)
+        let cache = "${job}.${i}.rgba"
+        if s.remote_images.active && dims.width > 0 && dims.height > 0 && dims.width <= 1024 && dims.height <= 1024 {
+            s.remote_images.entries[i].cache = cache
+            s.remote_images.entries[i].width = dims.width
+            s.remote_images.entries[i].height = dims.height
+            if s.remote_images.selected == i { remote_images_show(mut s) }
+        } else { remote_images_remove(cache) }
+        s.remote_images.entries[i].done = true
+    }
+    let elapsed = std.time.wall_ns() / 1000000000 - s.remote_images.started
+    if !ready && elapsed < 160 { return }
+    for i in 0..s.remote_images.entries.len() { s.remote_images.entries[i].done = true }
+    for i in 0..24 {
+        remote_images_remove("${job}.${i}.json")
+        remote_images_remove("${job}.${i}.json.tmp")
+        if !s.remote_images.active || i >= s.remote_images.entries.len() || s.remote_images.entries[i].cache.is_empty() {
+            remote_images_remove("${job}.${i}.rgba")
+        }
+    }
+    remote_images_remove("${job}.ready")
+    remote_images_remove("${job}.ready.tmp")
+    remote_images_remove("${job}.request")
+    remote_images_remove("${job}.cancel")
+    s.remote_images.job = ""
+    if !s.remote_images.active { s.remote_images = RemoteImageState {}; return }
+    let loaded = 0u64
+    for entry in s.remote_images.entries { if !entry.cache.is_empty() { loaded += 1 } }
+    s.remote_images.notice = "${loaded} of ${s.remote_images.entries.len()} images loaded."
+}
+
+fn remote_images_view(s: State, mut v: ui.View<Msg>) {
+    let p = s.theme
+    let label = ink(mut v, p.text, 15.0, true)
+    let hint = ink(mut v, p.accent, 13.0, false)
+    let btn = control(mut v, p, false)
+    let active = control(mut v, p, true)
+    let state = s.remote_images
+    if state.entries.is_empty() { return }
+    v.text_box("privacy", "Remote images can tell senders when you read this message. Load only if you trust these destinations.", .Fill, .Hug, hint)
+    v.scroll("destinations", ui.Box {w:.Fill,h:.Fixed {pt:120.0},gap:4.0}) { mut v =>
+        for i in 0..state.entries.len() {
+            let entry = state.entries[i]
+            let status = if !entry.cache.is_empty() { "Loaded" } else if entry.done { "Unavailable" } else { "" }
+            v.button_box("remote-${i}", "${i+1}. ${unsubscribe_https_host(entry.url)}  ${status}", .Fill, .Hug,
+                if i == state.selected { active } else { btn }, .RemoteImages(.Select(i)))
+        }
+    }
+    let entry = state.entries[state.selected]
+    v.text_box("address", entry.url, .Fill, .Hug, label)
+    if !state.notice.is_empty() { v.text_box("notice", state.notice, .Fill, .Hug, hint) }
+    if !state.requested { v.button_box("load", "Load images from these destinations", .Fill, .Hug, active, .RemoteImages(.Load)) }
+    if !state.image.is_none() && entry.width > 0 && entry.height > 0 {
+        let scale = if entry.width * 260 > entry.height * 420 { 420.0 / entry.width.to_f32() }
+            else { 260.0 / entry.height.to_f32() }
+        let zoom = state.zoom.to_f32() / 100.0
+        v.scroll("remote-picture", ui.Box {w:.Fill,h:.Fixed {pt:300.0}}) { mut v =>
+            v.image("image", ui.Size {w:entry.width.to_f32()*scale*zoom,h:entry.height.to_f32()*scale*zoom}, state.image)
+        }
+        v.row("zoom", ui.Box {w:.Fill,gap:6.0}) { mut v =>
+            v.button_box("out", "−", .Hug, .Hug, btn, .RemoteImages(.Zoom(-1)))
+            v.button_box("in", "+", .Hug, .Hug, btn, .RemoteImages(.Zoom(1)))
+        }
+    }
+    v.button_box("close", "Back to message", .Hug, .Hug, btn, .RemoteImages(.Close))
+}
+
+test "Remote images exclude active content, trackers and unsafe destinations" {
+    let m = Letter {id:"1",sender:"a",subject:"s",body:"",
+        html:"<script><img src='https://hidden.example.org/a'></script><div style='display:none'><div></div><img src='https://hidden.example.org/b'></div><img width='1' src='https://track.example.org/p'><img src='http://bad.example.org/a'><img src='https://127.0.0.1/a'><img src='https://news.example.org/a?x=1&amp;y=2'><img src='https://news.example.org/a?x=1&amp;y=2'>"}
+    let urls = remote_image_sources(m)
+    assert urls.len() == 1 && urls[0] == "https://news.example.org/a?x=1&y=2"
+}
+
+test "Remote gallery opens and navigates without loading a message's images" {
+    provide { std.sys.Host, ui.WindowHost } {
+    let first = Letter {id:"1",account:"imap",sender:"a",subject:"s",body:"",
+        html:"<img src='https://news.example.org/one'><img src='https://news.example.org/two'>"}
+    let s = State {theme:dark_palette(),path:"",mail:Mailbox {messages:[first]}}
+    remote_images_open(mut s, 0)
+    assert s.panel == "Remote images"
+    assert s.remote_images.entries.len() == 2 && s.remote_images.job.is_empty() && !s.remote_images.requested
+    handle_remote_images(mut s, .Select(1))
+    assert s.remote_images.selected == 1 && s.remote_images.image.is_none()
+    s.mail.messages[0].html = "<img src='https://other.example.org/changed'>"
+    assert !remote_images_current(s)
+    handle_remote_images(mut s, .Close)
+    assert !s.remote_images.active && s.panel.is_empty()
+    }
+}

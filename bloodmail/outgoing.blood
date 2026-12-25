@@ -44,8 +44,9 @@ fn escape_mail(text:str) -> str {
 
 fn message_text(s:State) -> str {
     let body=body_text(s)
-    if s.signature.is_empty() {return body}
-    "${body}\n\n-- \n${s.signature}"
+    if !s.signature.is_empty() {body.push("\n\n-- \n${s.signature}")}
+    if s.include_quote && !s.body_quote.is_empty() {body.push("\n\n${s.body_quote}")}
+    body
 }
 
 fn message_html(s:State) -> str {
@@ -64,6 +65,10 @@ fn message_html(s:State) -> str {
     if !s.signature.is_empty() {
         let sign=escape_mail(s.signature).replace("\n","<br>")
         html.push("<br><div>-- <br>${sign}</div>")
+    }
+    if s.include_quote && !s.body_quote.is_empty() {
+        let quote=escape_mail(s.body_quote).replace("\n","<br>")
+        html.push("<br><blockquote>${quote}</blockquote>")
     }
     html.push("</div>")
     html
@@ -99,4 +104,47 @@ test "outgoing formatting never evaluates user markup and keeps a text alternati
     s.styles[0]="Heading"
     assert message_html(s)=="<div><h2>&lt;img src=x&gt;</h2><div>next</div><br><div>-- <br>A &amp; B</div></div>"
     assert message_text(s)=="<img src=x>\nnext\n\n-- \nA & B"
+}
+
+fn quoted_history(m:Letter) -> str {
+    let text=m.body.trim().clone()
+    if text.is_empty() && !m.html.is_empty() {
+        let blocks=Vec.new<str>()
+        for block in mail_blocks(m.html) {blocks.push(block.text.clone())}
+        text=std.text.join(blocks,"\n")
+    }
+    if text.is_empty() {return ""}
+    let sender=m.sender.replace("\r"," ").replace("\n"," ")
+    let date=m.date.replace("\r"," ").replace("\n"," ")
+    let lead=if date.is_empty() {"${sender} wrote:"} else {"On ${date}, ${sender} wrote:"}
+    let history=text.replace("\r\n","\n").replace("\r","\n").replace("\n","\n> ")
+    "${lead}\n> ${history}"
+}
+
+fn editable_body(m:Letter) -> str {
+    let text=m.body.clone()
+    if m.includeQuote && !m.bodyQuote.is_empty() {
+        let suffix="\n\n${m.bodyQuote}"
+        if text.ends_with(suffix) {text=text[0..text.len()-suffix.len()].clone()}
+    }
+    if !m.signature.is_empty() {
+        let suffix="\n\n-- \n${m.signature}"
+        if text.ends_with(suffix) {text=text[0..text.len()-suffix.len()].clone()}
+    }
+    text
+}
+
+test "reply history toggles independently of a signature and survives re-edit" {
+    let item=Letter {id:"id",account:"imap",sender:"A",subject:"Topic",date:"Today",body:"<old>\nline two"}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[item.clone()]},rows:[0]}
+    compose(mut s,"Reply")
+    s.signature="My name"
+    body_set(mut s,"Reply")
+    s.styles=["Bold"]
+    assert message_text(s)=="Reply\n\n-- \nMy name\n\nOn Today, A wrote:\n> <old>\n> line two"
+    assert message_html(s).contains("&lt;old&gt;")
+    let draft=Letter {body:message_text(s),bodyQuote:s.body_quote.clone(),includeQuote:true,signature:s.signature.clone(),..item.clone()}
+    assert editable_body(draft)=="Reply"
+    s.include_quote=false
+    assert message_text(s)=="Reply\n\n-- \nMy name"
 }

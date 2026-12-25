@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Consent and account-bound snapshots for Google People suggestions."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parent.parent
+loader = importlib.machinery.SourceFileLoader("carddav", str(Path(__file__).with_name("carddav")))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+local = importlib.util.module_from_spec(spec)
+loader.exec_module(local)
+
+
+def email_key(email):
+    if len(email) > 254 or not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", email):
+        raise local.Failure("contacts_invalid_account")
+    return email.lower()
+
+
+def state():
+    raw = local.private_file(local.directory() / "google-contacts.json", local.LIMIT)
+    if raw is None:
+        return {}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("accounts"), dict):
+            raise ValueError()
+        return data["accounts"]
+    except (ValueError, UnicodeError):
+        raise local.Failure("contacts_cache_unavailable")
+
+
+def save(accounts):
+    local.atomic(local.directory() / "google-contacts.json", {"version": 1, "accounts": accounts})
+
+
+def blank():
+    return {"enabled": False, "pending": False, "contacts": [], "fetchedAt": 0, "error": ""}
+
+
+def public(record):
+    return dict({key: record.get(key, value) for key, value in blank().items()},
+                nonce=record.get("generation", ""))
+
+
+def allowed(email, nonce):
+    email = email_key(email)
+    if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+        return False
+    with local.locked(".google-contacts.lock"):
+        record = state().get(email, {})
+        return record.get("generation") == nonce and (record.get("enabled") or record.get("pending"))
+
+
+def read(email):
+    email = email_key(email)
+    with local.locked(".google-contacts.lock"):
+        return public(state().get(email, {}))
+
+
+def grant(email):
+    email = email_key(email)
+    with local.locked(".google-contacts.lock"):
+        accounts = state()
+        nonce = secrets.token_hex(16)
+        accounts[email] = dict(blank(), pending=True, generation=nonce)
+        save(accounts)
+        return {"nonce": nonce}
+
+
+def forget(email):
+    email = email_key(email)
+    with local.locked(".google-contacts.lock"):
+        accounts = state()
+        accounts.pop(email, None)
+        save(accounts)
+    return blank()
+
+
+def finish(email, nonce, result, error, finding):
+    with local.locked(".google-contacts.lock"):
+        accounts = state()
+        record = accounts.get(email, {})
+        if record.get("generation") != nonce:
+            return blank()
+        if result is not None:
+            contacts = []
+            seen = set()
+            for person in result.get("contacts", []):
+                if not isinstance(person, dict):
+                    continue
+                address, name = person.get("email", ""), person.get("name", "")
+                if not isinstance(address, str) or not isinstance(name, str):
+                    continue
+                try:
+                    key = email_key(address)
+                except local.Failure:
+                    continue
+                if key in seen:
+                    continue
+                seen.add(key)
+                name = "".join(c for c in name if ord(c) >= 32 and ord(c) != 127)
+                contacts.append({"name": name if len(name.encode()) <= 256 else "", "email": address})
+                if len(contacts) >= local.MAX_CONTACTS:
+                    break
+            record = dict(enabled=True, pending=False, contacts=contacts, fetchedAt=int(time.time()),
+                          error="", generation=nonce)
+        elif finding:
+            record = dict(blank(), error=error, generation=nonce)
+        else:
+            record = dict(record, error=error)
+        accounts[email] = record
+        save(accounts)
+        return public(record)
+
+
+def publish_url(token, line):
+    prefix = "https://accounts.google.com/o/oauth2/v2/auth?"
+    try:
+        url = line.decode("utf-8").strip()
+    except UnicodeError:
+        return
+    if not url.startswith(prefix) or len(url) > 8192 or any(ord(c) < 32 for c in url):
+        return
+    local.atomic(local.directory() / ("google-job-" + token + ".url"), {"url": url})
+
+
+def run_child(args, email, nonce, token, seconds, login=False):
+    command = [str(ROOT / "gmail" / "bloodmail-gmail"), "--account", email, *args, nonce]
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
+                                   stderr=subprocess.PIPE if login else subprocess.DEVNULL)
+        reader = None
+        if login:
+            def capture():
+                previous = b""
+                while True:
+                    line = process.stderr.readline(8193)
+                    if not line:
+                        break
+                    if previous == b"Open this URL to connect Gmail.":
+                        try:
+                            publish_url(token, line)
+                        except (OSError, local.Failure):
+                            pass
+                    previous = line.strip()
+                process.stderr.close()
+            reader = threading.Thread(target=capture, daemon=True)
+            reader.start()
+        deadline = time.monotonic() + seconds
+        try:
+            while process.poll() is None:
+                if time.monotonic() >= deadline or not allowed(email, nonce):
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                    return None
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if reader:
+                reader.join(timeout=2)
+        if process.returncode:
+            return None
+        output.seek(0)
+        raw = output.read(local.LIMIT + 1)
+        if len(raw) > local.LIMIT:
+            return None
+        if login:
+            return {}
+        try:
+            result = json.loads(raw)
+            return result if isinstance(result, dict) and isinstance(result.get("contacts"), list) else None
+        except (ValueError, UnicodeError):
+            return None
+
+
+def perform(operation, email, nonce, token):
+    email = email_key(email)
+    if not allowed(email, nonce):
+        return blank()
+    with local.locked(".google-contacts.lock"):
+        record = state().get(email, {})
+        if record.get("generation") != nonce or (operation == "find" and not record.get("pending")) or (
+                operation == "refresh" and not record.get("enabled")):
+            return blank()
+    try:
+        if operation == "find" and run_child(["contacts-login"], email, nonce, token, 630, login=True) is None:
+            return finish(email, nonce, None, "contacts_authorization_failed", True)
+        if not allowed(email, nonce):
+            return blank()
+        result = run_child(["contacts-list"], email, nonce, token, 180)
+        return finish(email, nonce, result, "contacts_unavailable" if result is None else "", operation == "find")
+    except OSError:
+        return finish(email, nonce, None, "contacts_unavailable", operation == "find")
+
+
+def main(args):
+    if len(args) == 2 and args[0] in ("read", "grant", "forget"):
+        return {"read": read, "grant": grant, "forget": forget}[args[0]](args[1])
+    if len(args) == 3 and args[0] == "validate":
+        return 0 if allowed(args[1], args[2]) else 1
+    if len(args) == 5 and args[0] == "job" and args[2] in ("find", "refresh"):
+        _, token, operation, email, nonce = args
+        if not re.fullmatch(r"[0-9]{1,30}", token):
+            raise local.Failure("contacts_invalid_account")
+        with open(os.devnull, "r+b", buffering=0) as null:
+            for fd in (0, 1, 2):
+                os.dup2(null.fileno(), fd)
+        result = perform(operation, email, nonce, token)
+        local.atomic(local.directory() / ("google-job-" + token + ".ready"),
+                     {"error": result.get("error", "")})
+        (local.directory() / ("google-job-" + token + ".url")).unlink(missing_ok=True)
+        return None
+    raise local.Failure("contacts_invalid_account")
+
+
+if __name__ == "__main__":
+    try:
+        result = main(sys.argv[1:])
+    except (local.Failure, OSError, ValueError, TypeError, KeyError):
+        sys.exit(1)
+    if isinstance(result, int):
+        sys.exit(result)
+    if result is not None:
+        print(json.dumps(result, separators=(",", ":")))
