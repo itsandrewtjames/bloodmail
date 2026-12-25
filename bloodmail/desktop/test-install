@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class InstallTest(unittest.TestCase):
+    def test_staged_install(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for optional in (False, True):
+                stage = root / ("with-options" if optional else "default")
+                prefix = "/opt/Blood Mail"
+                env = dict(os.environ, PREFIX=prefix, DESTDIR=str(stage),
+                           HOME=str(root / "unused-home"), XDG_CONFIG_HOME="/config")
+                options = ["--with-mailto", "--omarchy-theme"] if optional else []
+                subprocess.run([str(ROOT / "install-linux"), *options], env=env, check=True,
+                               capture_output=True, text=True)
+                installed = stage / prefix.lstrip("/")
+                lib = installed / "lib/bloodmail"
+                for name in ("bloodmail", "run-linux", "worker", "mailto-draft",
+                             "gmail/bloodmail-gmail", "imap/bloodmail-imap", "imap/mail-parts",
+                             "providers/bloodmail-provider", "providers/bloodmail-provider.bin",
+                             "assistant/bloodmail-assistant", "assistant/worker"):
+                    self.assertTrue((lib / name).is_file(), name)
+                    self.assertTrue(os.access(lib / name, os.X_OK), name)
+                self.assertTrue((lib / "tests/demo.json").is_file())
+                link = installed / "bin/bloodmail"
+                self.assertEqual(os.readlink(link), "../lib/bloodmail/run-linux")
+                desktop_path = installed / "share/applications/bloodmail.desktop"
+                if validator := shutil.which("desktop-file-validate"):
+                    subprocess.run([validator, str(desktop_path)], check=True, capture_output=True, text=True)
+                desktop = desktop_path.read_text()
+                self.assertIn('Exec="/opt/Blood Mail/bin/bloodmail"', desktop)
+                self.assertEqual("MimeType=x-scheme-handler/mailto;" in desktop, optional)
+                self.assertEqual(" %u" in desktop, optional)
+                self.assertTrue((installed / "share/pixmaps/bloodmail.svg").is_file())
+                self.assertTrue((installed / "share/bloodmail/icons/papercraft/bloodmail.svg.tpl").is_file())
+                self.assertEqual((stage / "config/omarchy/icons/papercraft/bloodmail.svg.tpl").exists(), optional)
+                result = subprocess.run([str(link), "--help"], env=env | {"XDG_DATA_HOME": str(root / "data")},
+                                        check=True, capture_output=True, text=True)
+                self.assertIn("bloodmail", result.stdout)
+                self.assertFalse((root / "unused-home").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

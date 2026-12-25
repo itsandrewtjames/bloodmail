@@ -1,0 +1,109 @@
+namespace bloodmail_imap
+
+@derive(std.Json)
+struct Mailbox { name: str, role: str, delimiter: str }
+
+@derive(std.Json)
+struct Mailboxes { mailboxes: Vec<Mailbox> }
+
+struct ImapToken { value: str, rest: str }
+
+fn imap_token(input: str) -> Option<ImapToken> {
+    let s = input.trim()
+    if s.is_empty() { return .None }
+    if !s.starts_with("\"") {
+        let end = position(s, " ")
+        return .Some(ImapToken { value: s[0..end].clone(), rest: s[end..].clone() })
+    }
+    let value = ""
+    let i = 1u64
+    while i < s.len() {
+        if s.byte(i) == 34 {
+            return .Some(ImapToken { value, rest: s[(i + 1)..].clone() })
+        }
+        if s.byte(i) == 92 {
+            i += 1
+            if i >= s.len() { return .None }
+        }
+        let end = i + 1
+        while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+        value.push(s[i..end])
+        i = end
+    }
+    .None
+}
+
+fn mailbox_role(flags: str, name: str) -> str {
+    if lower(name) == "inbox" { return "inbox" }
+    for flag in lower(flags).split(" ") {
+        if flag == "\\archive" || flag == "\\all" { return "archive" }
+        if flag == "\\trash" { return "trash" }
+        if flag == "\\sent" { return "sent" }
+        if flag == "\\drafts" { return "drafts" }
+        if flag == "\\junk" { return "junk" }
+        if flag == "\\flagged" { return "flagged" }
+    }
+    ""
+}
+
+fn has_capability(lines: Vec<str>, capability: str) -> bool {
+    for line in lines {
+        let words = lower(line).split(" ")
+        if words.len() < 2 || words[0] != "*" || words[1] != "capability" { continue }
+        for word in words { if word == capability { return true } }
+    }
+    false
+}
+
+fn list_mailboxes(handle: i64, special: bool) -> Option<Vec<Mailbox>> needs { Transport } {
+    let request = if special { "LIST \"\" \"*\" RETURN (SPECIAL-USE)" } else { "LIST \"\" \"*\"" }
+    if !write_wire(handle, "B001 ${request}\r\n") { return .None }
+    let boxes = Vec.new<Mailbox>()
+    for _ in 0..10000 {
+        let .Some(line) = read_line(handle) else { return .None }
+        if line.starts_with("B001 ") {
+            return if line.starts_with("B001 OK") { .Some(boxes) } else { .None }
+        }
+        if !lower(line).starts_with("* list ") { continue }
+        let open = position(line, "(")
+        let close = from_position(line, ")", open + 1)
+        if open == line.len() || close == line.len() { return .None }
+        let flags = line[(open + 1)..close]
+        let .Some(delimiter) = imap_token(line[(close + 1)..]) else { return .None }
+        let .Some(name_token) = imap_token(delimiter.rest) else { return .None }
+        let name = name_token.value
+        if literal_size(line) is .Some(n) {
+            let .Some(literal) = read_literal(handle, n) else { return .None }
+            name = literal
+            let .Some(end) = read_line(handle) else { return .None }
+            if !end.is_empty() { return .None }
+        }
+        if name.is_empty() || !no_controls(name) { return .None }
+        boxes.push(Mailbox { name: name.clone(), role: mailbox_role(flags, name),
+            delimiter: if delimiter.value == "NIL" { "" } else { delimiter.value } })
+    }
+    .None
+}
+
+fn mailbox_list(handle: i64, capabilities: Vec<str>) -> Option<Vec<Mailbox>> needs { Transport } {
+    list_mailboxes(handle, has_capability(capabilities, "special-use"))
+}
+
+fn imap_capabilities(handle: i64) -> Option<Vec<str>> needs { Transport } {
+    imap_request(handle, "CAPABILITY")
+}
+
+fn imap_from_settings() -> i64 needs { Transport, std.sys.Env } {
+    imap_connect(setting("BLOODMAIL_IMAP_HOST", ""), port_setting("BLOODMAIL_IMAP_PORT", 993),
+        setting("BLOODMAIL_IMAP_USER", ""), setting("BLOODMAIL_IMAP_PASSWORD", ""))
+}
+
+fn mailboxes_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
+    let handle = imap_from_settings()
+    if handle == 0 { return failure("IMAP connection or authentication failed.") }
+    defer Transport.close(handle)
+    let .Some(capabilities) = imap_capabilities(handle) else { return failure("IMAP capabilities unavailable.") }
+    let .Some(mailboxes) = mailbox_list(handle, capabilities) else { return failure("IMAP mailbox listing failed.") }
+    output("${std.json.encode(Mailboxes { mailboxes })}\n")
+    0
+}

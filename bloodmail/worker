@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Started by the native application, outside the Wayland event loop.
+set -euo pipefail
+umask 077
+cd "$(dirname "$(readlink -f "$0")")"
+[[ $# == 3 && $1 =~ ^[0-9]+$ ]] || exit 2
+dir="${XDG_DATA_HOME:-$HOME/.local/share}/bloodmail"
+path="$dir/job-$1"
+exec </dev/null >/dev/null 2>&1
+trap 'rm -f "$path.request" "$path.tmp"; printf failed >"$path.failed"' EXIT
+account=$3
+case "$account" in
+    imap|jmap|graph|hey) provider=(./run-linux "$account") ;;
+    gmail:*@*) provider=(./run-linux gmail --account "${account#gmail:}") ;;
+    *) exit 2 ;;
+esac
+case "$2" in
+    sync)
+        "${provider[@]}" sync | jq -ce --arg account "$account" '
+           if (.messages|type)!="array" then error("Invalid mail") else . end |
+           .messages |= map(del(.localFiles) | .account=$account |
+             if (.date|test("^[0-9]{13}$")) then .date=(.date|tonumber / 1000|strflocaltime("%Y-%m-%d %H:%M")) else . end)' >"$path.tmp" ;;
+    apply-read|apply-unread|apply-star|apply-unstar|apply-archive|apply-restore|apply-trash)
+        id=$(<"$path.request")
+        [[ -n $id && $id != -* && $account != hey ]] || exit 2
+        if [[ $account == graph || $account == jmap ]]; then provider+=(action); fi
+        "${provider[@]}" "${2#apply-}" "$id" >/dev/null
+        rm -f "$path.request"
+        printf '{}' >"$path.tmp" ;;
+    send)
+        "${provider[@]}" send <"$path.request" >/dev/null
+        rm -f "$path.request"
+        printf '{"messages":[]}' >"$path.tmp" ;;
+    *) exit 2 ;;
+esac
+mv "$path.tmp" "$path.ready"
+trap - EXIT

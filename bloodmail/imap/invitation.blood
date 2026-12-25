@@ -1,0 +1,141 @@
+namespace bloodmail_imap
+
+@derive(std.Json)
+struct Invitation {
+    uid: str = ""
+    method: str = ""
+    summary: str = ""
+    start: str = ""
+    end: str = ""
+    timezone: str = ""
+    location: str = ""
+    description: str = ""
+    organizer: str = ""
+    attendees: Vec<str> = []
+    recurrence: str = ""
+    recurrenceId: str = ""
+    status: str = ""
+}
+
+@derive(std.Json)
+struct Invitations { events: Vec<Invitation> }
+
+fn ics_unescape(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 92 && i + 1 < s.len() {
+            let c = s.byte(i + 1)
+            if c == 110 || c == 78 { out.push("\n"); i += 2; continue }
+            if c == 44 || c == 59 || c == 92 { out.push_byte(c); i += 2; continue }
+        }
+        let end = i + 1
+        while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+        out.push(s[i..end])
+        i = end
+    }
+    out
+}
+
+fn ics_colon(line: str) -> u64 {
+    let quoted = false
+    for i in 0..line.len() {
+        if line.byte(i) == 34 { quoted = !quoted }
+        else if line.byte(i) == 58 && !quoted { return i }
+    }
+    line.len()
+}
+
+fn ics_parameter(head: str, name: str) -> str {
+    let fields = head.split(";")
+    for i in 1..fields.len() {
+        let eq = position(fields[i], "=")
+        if eq == fields[i].len() || lower(fields[i][0..eq].clone()) != name { continue }
+        let val = fields[i][(eq + 1)..]
+        let out = ""
+        if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") {
+            out.push(val[1..(val.len() - 1)])
+        } else { out.push(val) }
+        return out
+    }
+    ""
+}
+
+fn ics_lines(s: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    for line in s.replace("\r\n", "\n").lines() {
+        if (line.starts_with(" ") || line.starts_with("\t")) && !lines.is_empty() {
+            let last = lines.pop() ?? ""
+            let next = last.clone()
+            next.push(line[1..])
+            lines.push(next)
+        } else { lines.push(line.clone()) }
+    }
+    lines
+}
+
+fn parse_invitations(data: [u8], mut events: Vec<Invitation>) {
+    let text = std.text.from_utf8_lossy(data)
+    let method = ""
+    let current = Invitation {}
+    let in_event = false
+    let nested = 0u64
+    for line in ics_lines(text) {
+        let colon = ics_colon(line)
+        if colon == line.len() { continue }
+        let head = ""
+        head.push(line[0..colon])
+        let key = lower(head.split(";")[0])
+        let value = ics_unescape(line[(colon + 1)..])
+        if key == "begin" {
+            if !in_event && lower(value) == "vevent" {
+                in_event = true
+                current = Invitation { method: method.clone() }
+                nested = 0
+            } else if in_event { nested += 1 }
+            continue
+        }
+        if key == "end" {
+            if in_event && nested > 0 { nested -= 1; continue }
+            if in_event && lower(value) == "vevent" {
+                events.push(current)
+                current = Invitation {}
+                in_event = false
+            }
+            continue
+        }
+        if !in_event {
+            if key == "method" { method = value }
+            continue
+        }
+        if nested != 0 { continue }
+        if key == "uid" { current.uid = value }
+        else if key == "summary" { current.summary = value }
+        else if key == "dtstart" {
+            current.start = value
+            current.timezone = ics_parameter(head, "tzid")
+        } else if key == "dtend" { current.end = value }
+        else if key == "location" { current.location = value }
+        else if key == "description" { current.description = value }
+        else if key == "organizer" { current.organizer = value }
+        else if key == "attendee" { current.attendees.push(value) }
+        else if key == "rrule" { current.recurrence = value }
+        else if key == "recurrence-id" { current.recurrenceId = value }
+        else if key == "status" { current.status = value }
+    }
+}
+
+fn invitation_command(id: str) -> u8 needs { Transport, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(raw) = source_message(id) else { return failure("Cannot retrieve message or ID is stale.") }
+    let attachments = Vec.new<Attachment>()
+    collect_attachments(raw, "", 0, mut attachments)
+    let events = Vec.new<Invitation>()
+    for attachment in attachments {
+        if attachment.info.contentType == "text/calendar" || attachment.info.contentType == "application/ics" ||
+           attachment.info.contentType == "application/icalendar" {
+            parse_invitations(attachment.data, mut events)
+        }
+    }
+    output("${std.json.encode(Invitations { events })}\n")
+    0
+}

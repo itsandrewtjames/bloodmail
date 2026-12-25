@@ -1,0 +1,250 @@
+namespace bloodmail_imap
+
+fn ascii_local_punctuation(c: u8) -> bool {
+    let allowed = ".!#$%&'*+-/=?^_`{|}~"
+    for i in 0..allowed.len() { if allowed.byte(i) == c { return true } }
+    false
+}
+
+fn address_valid(address: str) -> bool {
+    if address.is_empty() || address.len() > 254 || address.contains("..") { return false }
+    let at = position(address, "@")
+    if at == 0 || at == address.len() || at > 64 { return false }
+    let local = ""
+    local.push(address[0..at])
+    let domain = ""
+    domain.push(address[(at + 1)..])
+    if local.starts_with(".") || local.ends_with(".") || domain.is_empty() ||
+       domain.starts_with(".") || domain.ends_with(".") { return false }
+    for i in 0..local.len() {
+        let c = local.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+             ascii_local_punctuation(c)) { return false }
+    }
+    for label in domain.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45) { return false }
+        }
+    }
+    true
+}
+
+fn addresses(s: str, required: bool) -> Option<Vec<str>> {
+    let list = Vec.new<str>()
+    if s.trim().is_empty() { return if required { .None } else { .Some(list) } }
+    for item in s.split(",") {
+        let address = item.trim()
+        if !address_valid(address) { return .None }
+        list.push(address)
+    }
+    .Some(list)
+}
+
+fn smtp_response(handle: i64, expected: str) -> bool needs { Transport } {
+    for _ in 0..100 {
+        let .Some(line) = read_line(handle) else { return false }
+        if line.len() < 4 || !line.starts_with(expected) { return false }
+        if line.byte(3) == 32 { return true }
+        if line.byte(3) != 45 { return false }
+    }
+    false
+}
+
+fn smtp_request(handle: i64, request: str, expected: str) -> bool needs { Transport } {
+    write_wire(handle, "${request}\r\n") && smtp_response(handle, expected)
+}
+
+fn smtp_connect(host: str, port: u64, user: str, password: str) -> i64 needs { Transport } {
+    if host.is_empty() || port == 0 || (user.is_empty() != password.is_empty()) ||
+       !no_controls(user) || !no_controls(password) { return 0 }
+    let handle = Transport.open(std.bytes.of_str(host), port)
+    if handle == 0 { return 0 }
+    if port == 465 && Transport.tls(handle, std.bytes.of_str(host)) != 1 { Transport.close(handle); return 0 }
+    if !smtp_response(handle, "220") || !smtp_request(handle, "EHLO bloodmail.local", "250") {
+        Transport.close(handle); return 0
+    }
+    if port != 465 {
+        if !smtp_request(handle, "STARTTLS", "220") ||
+           Transport.tls(handle, std.bytes.of_str(host)) != 1 ||
+           !smtp_request(handle, "EHLO bloodmail.local", "250") { Transport.close(handle); return 0 }
+    }
+    if !user.is_empty() {
+        let credential = std.bytes.Bytes.new()
+        credential.push_byte(0)
+        credential.push_str(user)
+        credential.push_byte(0)
+        credential.push_str(password)
+        let token = std.enc.base64_str(credential.view_of(), .Standard)
+        if !smtp_request(handle, "AUTH PLAIN ${token}", "235") { Transport.close(handle); return 0 }
+    }
+    handle
+}
+
+fn encoded_subject(subject: str) -> str {
+    if subject.is_empty() { return "" }
+    let out = ""
+    let at = 0u64
+    while at < subject.len() {
+        let end = if subject.len() - at > 42 { at + 42 } else { subject.len() }
+        while end > at && !subject.is_char_boundary(end) { end -= 1 }
+        if !out.is_empty() { out.push("\r\n ") }
+        out.push("=?UTF-8?B?")
+        out.push(std.enc.base64_str(std.bytes.of_str(subject[at..end]), .Standard))
+        out.push("?=")
+        at = end
+    }
+    out
+}
+
+fn encoded_binary(data: [u8]) -> str {
+    let encoded = std.enc.base64_str(data, .Standard)
+    let out = ""
+    let at = 0u64
+    while at < encoded.len() {
+        let end = if encoded.len() - at > 76 { at + 76 } else { encoded.len() }
+        out.push(encoded[at..end])
+        out.push("\r\n")
+        at = end
+    }
+    out
+}
+
+struct OutgoingFile { name: str, data: Vec<u8> }
+
+fn load_files(paths: Vec<str>) -> Option<Vec<OutgoingFile>> needs { Transport } {
+    if paths.len() > 10 { return .None }
+    let files = Vec.new<OutgoingFile>()
+    let remaining = 16777216u64
+    for path in paths {
+        if !path.starts_with("/") || path.len() >= 4096 || !no_controls(path) { return .None }
+        let segments = path.split("/")
+        let name = segments[segments.len() - 1]
+        if name.is_empty() || name.len() > 255 { return .None }
+        let buffer = std.bytes.Bytes.zeroed(remaining + 1)
+        let n = Transport.load(std.bytes.of_str(path), mut buffer.slice_mut(0, remaining + 1))
+        if n < 0 || n.to_u64() > remaining { return .None }
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(buffer.view_of()[0..n.to_u64()])
+        files.push(OutgoingFile { name: name.clone(), data: data.into_vec() })
+        remaining -= n.to_u64()
+    }
+    .Some(files)
+}
+
+fn filename_parameters(name: str) -> str {
+    let fallback = std.bytes.Bytes.new()
+    let extended = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        fallback.push_byte(if alnum || c == 32 || c == 45 || c == 46 || c == 95 { c } else { 95 })
+        if alnum || c == 45 || c == 46 || c == 95 {
+            extended.push_byte(c)
+        } else {
+            extended.push_byte(37)
+            extended.push_byte(std.enc.hex_digit_upper((c / 16).to_u64()))
+            extended.push_byte(std.enc.hex_digit_upper((c % 16).to_u64()))
+        }
+    }
+    let plain = std.text.from_utf8_lossy(fallback.view_of())
+    let encoded = std.text.from_utf8_lossy(extended.view_of())
+    if plain == name { "filename=\"${plain}\"" } else { "filename*=UTF-8''${encoded}" }
+}
+
+fn file_content_type(name: str) -> str {
+    let parts = lower(name).split(".")
+    let extension = parts[parts.len() - 1]
+    match extension {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "ics" => "text/calendar",
+        "zip" => "application/zip",
+        "json" => "application/json",
+        _ => "application/octet-stream"
+    }
+}
+
+fn encoded_body(body: str) -> str {
+    let normal = body.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    encoded_binary(std.bytes.of_str(normal))
+}
+
+fn compose(outgoing: Outgoing, sender: str, to: Vec<str>, cc: Vec<str>, files: Vec<OutgoingFile>) -> Option<str>
+    needs { std.sys.Clock, std.sys.Random } {
+    let random = try { std.rand.below(1000000000)? } catch { _ => return .None }
+    let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
+    let date = std.time.format_civil(std.time.utc(stamp), "%a, %d %b %Y %H:%M:%S +0000")
+    let message = "From: <${sender}>\r\nTo: ${std.text.join(to, ", ")}\r\n"
+    if !cc.is_empty() { message.push("Cc: ${std.text.join(cc, ", ")}\r\n") }
+    for field in [outgoing.inReplyTo.clone(),outgoing.references.clone()] {
+        if field.len()>960 || field.contains("\n") || field.contains("\r") { return .None }
+    }
+    if !outgoing.inReplyTo.is_empty() { message.push("In-Reply-To: ${outgoing.inReplyTo}\r\n") }
+    if !outgoing.references.is_empty() { message.push("References: ${outgoing.references}\r\n") }
+    message.push("Subject: ${encoded_subject(outgoing.subject)}\r\n")
+    message.push("Date: ${date}\r\nMessage-ID: <${stamp.ns}.${random}@bloodmail.local>\r\n")
+    message.push("MIME-Version: 1.0\r\n")
+    if files.is_empty() {
+        message.push("Content-Type: text/plain; charset=UTF-8\r\n")
+        message.push("Content-Transfer-Encoding: base64\r\n\r\n")
+        message.push(encoded_body(outgoing.body))
+    } else {
+        let boundary = "=_bloodmail_${stamp.ns}_${random}"
+        message.push("Content-Type: multipart/mixed; boundary=\"${boundary}\"\r\n\r\n")
+        message.push("--${boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n")
+        message.push("Content-Transfer-Encoding: base64\r\n\r\n")
+        message.push(encoded_body(outgoing.body))
+        for file in files {
+            message.push("--${boundary}\r\nContent-Type: ${file_content_type(file.name)}\r\n")
+            message.push("Content-Disposition: attachment; ${filename_parameters(file.name)}\r\n")
+            message.push("Content-Transfer-Encoding: base64\r\n\r\n")
+            message.push(encoded_binary(file.data))
+        }
+        message.push("--${boundary}--\r\n")
+    }
+    .Some(message)
+}
+
+fn send_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let input = try { std.sys.Stdio.read_all_bytes(20971520)? } catch { _ => return failure("Cannot read outgoing message.") }
+    let json = try { input.to_str()? } catch { _ => return failure("Outgoing message must be UTF-8 JSON.") }
+    let outgoing = try { std.json.decode<Outgoing>(json)? } catch { _ => return failure("Invalid outgoing message JSON.") }
+    if !no_controls(outgoing.subject) || outgoing.subject.len() > 8192 || outgoing.body.len() > 16777216 {
+        return failure("Invalid outgoing subject or body.")
+    }
+    let host = setting("BLOODMAIL_SMTP_HOST", "")
+    let port = port_setting("BLOODMAIL_SMTP_PORT", 587)
+    let user = setting("BLOODMAIL_SMTP_USER", "")
+    let password = setting("BLOODMAIL_SMTP_PASSWORD", "")
+    let sender = setting("BLOODMAIL_SMTP_FROM", user)
+    if !address_valid(sender) { return failure("Set a valid SMTP sender address.") }
+    let .Some(to) = addresses(outgoing.recipient, true) else { return failure("Invalid To address.") }
+    let .Some(cc) = addresses(outgoing.cc, false) else { return failure("Invalid Cc address.") }
+    let .Some(bcc) = addresses(outgoing.bcc, false) else { return failure("Invalid Bcc address.") }
+    let .Some(files) = load_files(outgoing.attachments) else {
+        return failure("Cannot read attachments. Use absolute regular files without links, up to 10 files and 16 MiB total.")
+    }
+    let .Some(message) = compose(outgoing, sender, to, cc, files) else { return failure("Cannot compose message.") }
+    let handle = smtp_connect(host, port, user, password)
+    if handle == 0 { return failure("SMTP connection or authentication failed.") }
+    defer Transport.close(handle)
+    if !smtp_request(handle, "MAIL FROM:<${sender}>", "250") { return failure("SMTP sender rejected.") }
+    for list in [to, cc, bcc] {
+        for recipient in list {
+            if !smtp_request(handle, "RCPT TO:<${recipient}>", "250") { return failure("SMTP recipient rejected.") }
+        }
+    }
+    if !smtp_request(handle, "DATA", "354") { return failure("SMTP DATA rejected.") }
+    if !write_wire(handle, "${message}.\r\n") || !smtp_response(handle, "250") {
+        return failure("SMTP delivery unconfirmed. Check Sent mail before retrying.")
+    }
+    output("{\"ok\":true}\n")
+    0
+}

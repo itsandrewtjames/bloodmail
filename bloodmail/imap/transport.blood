@@ -1,0 +1,108 @@
+namespace bloodmail_imap
+
+fn setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+fn port_setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let value = setting(name, "")
+    if value.is_empty() { return fallback }
+    let port = try { std.num.parse_u64(value)? } catch { _ => return 0 }
+    if port == 0 || port > 65535 { 0 } else { port }
+}
+
+fn write_wire(handle: i64, data: str) -> bool needs { Transport } {
+    Transport.write(handle, std.bytes.of_str(data)) == 1
+}
+
+fn read_line(handle: i64) -> Option<str> needs { Transport } {
+    let buf = [0u8; 65536]
+    let n = Transport.line(handle, mut buf)
+    if n <= 0 { return .None }
+    .Some(std.text.from_utf8_lossy(buf[0..n.to_u64()]).trim())
+}
+
+fn read_literal_bytes(handle: i64, length: u64) -> Option<Vec<u8>> needs { Transport } {
+    if length > 16777216 { return .None }
+    let bytes = std.bytes.Bytes.new()
+    let buf = [0u8; 8192]
+    while bytes.len() < length {
+        let count = if length - bytes.len() < 8192 { length - bytes.len() } else { 8192 }
+        let n = Transport.read(handle, mut buf[0..count])
+        if n <= 0 { return .None }
+        bytes.push_bytes(buf[0..n.to_u64()])
+    }
+    .Some(bytes.into_vec())
+}
+
+fn read_literal(handle: i64, length: u64) -> Option<str> needs { Transport } {
+    let .Some(bytes) = read_literal_bytes(handle, length) else { return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+fn no_controls(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) == 127 { return false } }
+    true
+}
+
+fn quoted_imap(s: str) -> Option<str> {
+    if !no_controls(s) { return .None }
+    let out = "\""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 || c == 92 { out.push("\\") }
+        let end = i + 1
+        if s.is_char_boundary(i) {
+            let end = end
+            while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+            out.push(s[i..end])
+        }
+    }
+    out.push("\"")
+    .Some(out)
+}
+
+fn literal_size(line: str) -> Option<u64> {
+    if !line.ends_with("}") { return .None }
+    let parts = line.split("{")
+    if parts.len() < 2 { return .None }
+    let tail = parts[parts.len() - 1]
+    if tail.len() < 2 { return .None }
+    let digits = tail[0..(tail.len() - 1)]
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() { if digits.byte(i) < 48 || digits.byte(i) > 57 { return .None } }
+    try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+}
+
+fn imap_request(handle: i64, command: str) -> Option<Vec<str>> needs { Transport } {
+    if !write_wire(handle, "B001 ${command}\r\n") { return .None }
+    let lines = Vec.new<str>()
+    for _ in 0..10000 {
+        let .Some(line) = read_line(handle) else { return .None }
+        if line.starts_with("B001 ") {
+            if line.starts_with("B001 OK") { return .Some(lines) }
+            return .None
+        }
+        if literal_size(line).is_some() { return .None }
+        lines.push(line)
+    }
+    .None
+}
+
+fn imap_connect(host: str, port: u64, user: str, password: str) -> i64 needs { Transport } {
+    let .Some(q_user) = quoted_imap(user) else { return 0 }
+    let .Some(q_password) = quoted_imap(password) else { return 0 }
+    if host.is_empty() || user.is_empty() || password.is_empty() || port == 0 { return 0 }
+    let handle = Transport.open(std.bytes.of_str(host), port)
+    if handle == 0 { return 0 }
+    if port == 993 && Transport.tls(handle, std.bytes.of_str(host)) != 1 { Transport.close(handle); return 0 }
+    let .Some(greeting) = read_line(handle) else { Transport.close(handle); return 0 }
+    if !lower(greeting).starts_with("* ok") { Transport.close(handle); return 0 }
+    if port != 993 {
+        if imap_request(handle, "STARTTLS").is_none() || Transport.tls(handle, std.bytes.of_str(host)) != 1 {
+            Transport.close(handle); return 0
+        }
+    }
+    if imap_request(handle, "LOGIN ${q_user} ${q_password}").is_none() { Transport.close(handle); return 0 }
+    handle
+}

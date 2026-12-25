@@ -1,0 +1,39 @@
+namespace bloodmail_provider
+
+@derive(std.Json)
+struct Message {
+    id: str, sender: str, subject: str, body: str, date: str,
+    unread: bool, starred: bool, folder: str, thread: str
+}
+
+@derive(std.Json)
+struct Messages { messages: Vec<Message> }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() == 4 && (args[0] == "graph" || args[0] == "jmap") && args[1] == "action" {
+            if !valid_action(args[2]) || !valid_message_id(args[3]) { return 2 }
+            return if args[0] == "graph" { graph_action(args[2], args[3]) } else { jmap_action(args[2], args[3]) }
+        }
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("Usage: bloodmail-provider <jmap|graph|hey> <sync|send>")
+            return 2
+        }
+        if args[1] == "sync" {
+            let result = if args[0] == "jmap" { jmap_sync() }
+                else if args[0] == "graph" { graph_sync() }
+                else if args[0] == "hey" { hey_sync() }
+                else { return 2 }
+            let .Some(messages) = result else { return failed() }
+            return emit(std.json.encode(messages))
+        }
+        if args[0] == "graph" && args[1] == "login" { return graph_login() }
+        if args[0] == "graph" && args[1] == "logout" { return graph_logout() }
+        if args[0] == "graph" && args[1] == "send" { return graph_send() }
+        if args[0] == "hey" && args[1] == "send" { return hey_send() }
+        if args[0] == "jmap" && args[1] == "send" { return jmap_send() }
+        std.sys.Stdio.eprintln("Unsupported provider operation.")
+        2
+    }
+}

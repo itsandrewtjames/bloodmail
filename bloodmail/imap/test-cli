@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+import json
+from email import policy
+from email.parser import BytesParser
+import os
+from pathlib import Path
+import subprocess
+import shutil
+import socket
+import ssl
+import threading
+import tempfile
+import unittest
+
+BINARY = Path(__file__).resolve().parent / "bloodmail-imap"
+MESSAGE = """From: =?UTF-8?Q?Ada_Mail?= <ada@example.test>
+Subject: =?UTF-8?B?SGVsbG8g4pyT?=
+Date: Tue, 23 Dec 2025 10:00:00 +0000
+Message-ID: <a@example.test>
+Content-Type: multipart/alternative; boundary="example"
+
+--example
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: quoted-printable
+
+Hello=20world
+--example
+Content-Type: text/html
+
+<p>Hello HTML</p>
+--example--
+"""
+
+class ImportTests(unittest.TestCase):
+    def run_import(self, path):
+        result = subprocess.run([BINARY, "import", path], capture_output=True, text=True, check=True)
+        return json.loads(result.stdout)["messages"]
+
+    def test_eml(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "message.eml"
+            path.write_bytes(MESSAGE.replace("\n", "\r\n").encode())
+            messages = self.run_import(path)
+            self.assertEqual(len(messages), 1)
+            message = messages[0]
+            self.assertEqual(message["sender"], "Ada Mail <ada@example.test>")
+            self.assertEqual(message["subject"], "Hello ✓")
+            self.assertEqual(message["body"], "Hello world")
+            self.assertEqual(message["thread"], "<a@example.test>")
+            self.assertTrue(message["unread"])
+            self.assertFalse(message["starred"])
+            self.assertEqual(message["folder"], "Inbox")
+
+    def test_maildir_flags_and_thread(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for part in ("cur", "new", "tmp"):
+                (root / part).mkdir()
+            (root / "cur" / "one:2,FS").write_text(MESSAGE)
+            (root / "new" / "two").write_text(MESSAGE.replace(
+                "Message-ID: <a@example.test>",
+                "Message-ID: <b@example.test>\nReferences: <a@example.test> <b@example.test>"))
+            messages = self.run_import(root)
+            self.assertEqual(len(messages), 2)
+            seen = next(message for message in messages if message["starred"])
+            self.assertFalse(seen["unread"])
+            new = next(message for message in messages if message["unread"])
+            self.assertEqual(new["thread"], "<a@example.test>")
+            self.assertNotEqual(seen["id"], new["id"])
+
+    def test_missing_file_fails_without_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([BINARY, "import", Path(directory) / "missing"], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+
+class TLSFixture:
+    def __init__(self, directory, protocol, capabilities="IMAP4rev1 MOVE SPECIAL-USE UIDPLUS", validity=42):
+        self.protocol = protocol
+        self.capabilities = capabilities
+        self.validity = validity
+        self.commands = []
+        self.errors = []
+        self.cert = str(Path(directory) / "cert.pem")
+        self.key = str(Path(directory) / "key.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", self.key, "-out", self.cert, "-days", "1",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"],
+                       check=True, capture_output=True)
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(self.cert, self.key)
+        self.socket = socket.socket()
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(1)
+        self.socket.settimeout(10)
+        self.port = self.socket.getsockname()[1]
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        try:
+            connection, _ = self.socket.accept()
+            connection.settimeout(10)
+            with connection:
+                stream = connection.makefile("rb")
+                if self.protocol == "imap":
+                    connection.sendall(b"* OK test server\r\n")
+                    line = stream.readline()
+                    self.commands.append(line.decode().strip())
+                    if line != b"B001 STARTTLS\r\n":
+                        raise AssertionError(line)
+                    connection.sendall(b"B001 OK start TLS\r\n")
+                else:
+                    connection.sendall(b"220 localhost ready\r\n")
+                    line = stream.readline()
+                    self.commands.append(line.decode().strip())
+                    if not line.startswith(b"EHLO "):
+                        raise AssertionError(line)
+                    connection.sendall(b"250-localhost\r\n250 STARTTLS\r\n")
+                    line = stream.readline()
+                    self.commands.append(line.decode().strip())
+                    if line != b"STARTTLS\r\n":
+                        raise AssertionError(line)
+                    connection.sendall(b"220 begin TLS\r\n")
+                stream.close()
+                with self.context.wrap_socket(connection, server_side=True) as tls:
+                    stream = tls.makefile("rb")
+                    if self.protocol == "imap":
+                        self.serve_imap(tls, stream)
+                    else:
+                        self.serve_smtp(tls, stream)
+        except Exception as error:
+            self.errors.append(error)
+        finally:
+            self.socket.close()
+
+    def serve_imap(self, connection, stream):
+        while line := stream.readline():
+            command = line.decode().strip()
+            self.commands.append(command)
+            if command.startswith("B001 LOGIN "):
+                connection.sendall(b"B001 OK logged in\r\n")
+            elif command in ('B001 EXAMINE "Inbox"', 'B001 SELECT "Inbox"', 'B001 SELECT "Archive"'):
+                connection.sendall(f"* OK [UIDVALIDITY {self.validity}] stable\r\nB001 OK selected\r\n".encode())
+            elif command == "B001 CAPABILITY":
+                connection.sendall(f"* CAPABILITY {self.capabilities}\r\nB001 OK capability\r\n".encode())
+            elif command in ('B001 LIST "" "*" RETURN (SPECIAL-USE)', 'B001 LIST "" "*"'):
+                connection.sendall(b'* LIST (\\HasNoChildren) "/" "Inbox"\r\n'
+                                   b'* LIST (\\Archive) "/" "Archive"\r\n'
+                                   b'* LIST (\\Trash) "/" "Trash"\r\nB001 OK list\r\n')
+            elif command == "B001 UID FETCH 7 (UID FLAGS)":
+                connection.sendall(b"* 1 FETCH (UID 7 FLAGS ())\r\nB001 OK fetch\r\n")
+            elif command.startswith(("B001 UID STORE 7 ", "B001 UID MOVE 7 ",
+                                     "B001 UID COPY 7 ", "B001 UID EXPUNGE 7")):
+                connection.sendall(b"B001 OK changed\r\n")
+            elif command == "B001 UID SEARCH ALL":
+                connection.sendall(b"* SEARCH 7\r\nB001 OK search\r\n")
+            elif command == "B001 UID FETCH 7 (UID FLAGS BODY.PEEK[])":
+                message = MESSAGE.replace("\n", "\r\n").encode()
+                connection.sendall(b"* 1 FETCH (UID 7 FLAGS (\\Flagged) BODY[] {" +
+                                   str(len(message)).encode() + b"}\r\n" +
+                                   message + b")\r\nB001 OK fetch\r\n")
+            else:
+                raise AssertionError(command)
+
+    def serve_smtp(self, connection, stream):
+        while line := stream.readline():
+            command = line.decode().strip()
+            self.commands.append(command)
+            if command.startswith("EHLO "):
+                connection.sendall(b"250-localhost\r\n250 AUTH PLAIN\r\n")
+            elif command.startswith("AUTH PLAIN "):
+                connection.sendall(b"235 authenticated\r\n")
+            elif command.startswith("MAIL FROM:") or command.startswith("RCPT TO:"):
+                connection.sendall(b"250 accepted\r\n")
+            elif command == "DATA":
+                connection.sendall(b"354 continue\r\n")
+                data = b""
+                while (part := stream.readline()) != b".\r\n":
+                    if not part:
+                        raise AssertionError("incomplete SMTP message")
+                    data += part
+                self.message = data
+                connection.sendall(b"250 queued\r\n")
+            else:
+                raise AssertionError(command)
+
+    def finish(self):
+        self.thread.join(12)
+        if self.thread.is_alive():
+            raise AssertionError("server did not finish")
+        if self.errors:
+            raise self.errors[0]
+
+class NetworkTests(unittest.TestCase):
+    def test_imap_starttls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "imap")
+            env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_IMAP_HOST="localhost",
+                       BLOODMAIL_IMAP_PORT=str(server.port), BLOODMAIL_IMAP_USER="ada",
+                       BLOODMAIL_IMAP_PASSWORD="synthetic")
+            result = subprocess.run([BINARY, "sync"], env=env, capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            messages = json.loads(result.stdout)["messages"]
+            self.assertEqual(len(messages), 1)
+            self.assertEqual(messages[0]["id"], "42.7:Inbox")
+            self.assertEqual(messages[0]["body"], "Hello world")
+            self.assertTrue(messages[0]["starred"])
+            self.assertTrue(messages[0]["unread"])
+
+    def test_smtp_starttls_and_bcc_privacy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "smtp")
+            env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_SMTP_HOST="localhost",
+                       BLOODMAIL_SMTP_PORT=str(server.port), BLOODMAIL_SMTP_USER="ada",
+                       BLOODMAIL_SMTP_PASSWORD="synthetic", BLOODMAIL_SMTP_FROM="ada@example.test")
+            outgoing = dict(recipient="one@example.test", cc="two@example.test",
+                            bcc="hidden@example.test", subject="Hello ✓", body="First line\nSecond line")
+            result = subprocess.run([BINARY, "send"], input=json.dumps(outgoing), env=env,
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"ok": True})
+            self.assertIn("RCPT TO:<hidden@example.test>", server.commands)
+            message = BytesParser(policy=policy.default).parsebytes(server.message)
+            self.assertEqual(message["Subject"], "Hello ✓")
+            self.assertIsNone(message["Bcc"])
+            self.assertEqual(message.get_content(), "First line\r\nSecond line")
+
+    def test_invalid_address_does_not_connect(self):
+        outgoing = dict(recipient="one@example.test\r\nRCPT TO:<bad@example.test>",
+                        subject="test", body="test")
+        env = dict(os.environ, BLOODMAIL_SMTP_FROM="ada@example.test", BLOODMAIL_SMTP_HOST="127.0.0.1",
+                   BLOODMAIL_SMTP_PORT="1")
+        result = subprocess.run([BINARY, "send"], input=json.dumps(outgoing), env=env,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Invalid To address", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def imap_env(self, server):
+        return dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_IMAP_HOST="localhost",
+                    BLOODMAIL_IMAP_PORT=str(server.port), BLOODMAIL_IMAP_USER="ada",
+                    BLOODMAIL_IMAP_PASSWORD="synthetic")
+
+    def test_mailboxes_and_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "imap")
+            result = subprocess.run([BINARY, "mailboxes"], env=self.imap_env(server),
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            boxes = json.loads(result.stdout)["mailboxes"]
+            self.assertEqual([(box["name"], box["role"]) for box in boxes],
+                             [("Inbox", "inbox"), ("Archive", "archive"), ("Trash", "trash")])
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "imap")
+            result = subprocess.run([BINARY, "archive", "42.7:Inbox"], env=self.imap_env(server),
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('B001 UID MOVE 7 "Archive"', server.commands)
+
+    def test_stale_id_and_unsafe_move_do_not_mutate(self):
+        for validity, capabilities in ((43, "IMAP4rev1 MOVE"), (42, "IMAP4rev1 SPECIAL-USE")):
+            with self.subTest(validity=validity), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap", capabilities, validity)
+                result = subprocess.run([BINARY, "trash", "42.7:Inbox"], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any("UID MOVE" in command or "UID COPY" in command or
+                                     "UID STORE" in command or "UID EXPUNGE" in command
+                                     for command in server.commands))
+
+    def test_uidplus_fallback_and_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = TLSFixture(directory, "imap", "IMAP4rev1 UIDPLUS")
+            result = subprocess.run([BINARY, "restore", "42.7:Archive", "Inbox"],
+                                    env=self.imap_env(server), capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('B001 UID COPY 7 "Inbox"', server.commands)
+            self.assertIn("B001 UID STORE 7 +FLAGS.SILENT (\\Deleted)", server.commands)
+            self.assertIn("B001 UID EXPUNGE 7", server.commands)
+        for action, flag in (("read", "+FLAGS.SILENT (\\Seen)"),
+                             ("unread", "-FLAGS.SILENT (\\Seen)"),
+                             ("star", "+FLAGS.SILENT (\\Flagged)"),
+                             ("unstar", "-FLAGS.SILENT (\\Flagged)")):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap")
+                result = subprocess.run([BINARY, action, "42.7:Inbox"], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"B001 UID STORE 7 {flag}", server.commands)
+
+class AttachmentTests(unittest.TestCase):
+    def test_extract_binary_to_new_private_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "mail.eml"
+            source.write_bytes(b'From: a@example.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n'
+                               b'--x\r\nContent-Type: text/plain\r\n\r\nHello\r\n'
+                               b'--x\r\nContent-Type: application/octet-stream\r\n'
+                               b'Content-Disposition: attachment; filename="data.bin"\r\n'
+                               b'Content-Transfer-Encoding: base64\r\n\r\nAP+AQQ==\r\n--x--\r\n')
+            ident = "local:" + str(source)
+            listed = subprocess.run([BINARY, "parts", ident], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(listed.stdout)["attachments"],
+                             [{"part": "2", "name": "data.bin", "contentType": "application/octet-stream", "size": 4}])
+            destination = root / "saved.bin"
+            saved = subprocess.run([BINARY, "attachment", ident, "2", destination], capture_output=True, text=True)
+            self.assertEqual(saved.returncode, 0, saved.stderr)
+            self.assertEqual(destination.read_bytes(), bytes([0, 255, 128, 65]))
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+            retry = subprocess.run([BINARY, "attachment", ident, "2", destination], capture_output=True)
+            self.assertNotEqual(retry.returncode, 0)
+            self.assertEqual(destination.read_bytes(), bytes([0, 255, 128, 65]))
+            (root / "link").symlink_to(root, target_is_directory=True)
+            linked = subprocess.run([BINARY, "attachment", ident, "2", root / "link" / "other"], capture_output=True)
+            self.assertNotEqual(linked.returncode, 0)
+            self.assertFalse((root / "other").exists())
+
+    def test_worker_inspects_local_invitation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "invite.eml"
+            source.write_text("From: a@example.test\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\n"
+                              "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:meeting-1\r\n"
+                              "SUMMARY:Lunch\r\nDTSTART;TZID=Europe/London:20261225T120000\r\n"
+                              "ATTENDEE:mailto:ada@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+            env = dict(os.environ, BLOODMAIL_DIR=directory)
+            worker = BINARY.parent / "parts-worker"
+            subprocess.run([worker, "123", "Local", "inspect", "local:" + str(source), "", ""],
+                           env=env, check=True, timeout=15)
+            result = json.loads((root / "parts-123.ready").read_text())
+            self.assertEqual(result["events"][0]["summary"], "Lunch")
+            self.assertEqual(result["events"][0]["timezone"], "Europe/London")
+            self.assertEqual(result["events"][0]["attendees"], ["mailto:ada@example.test"])
+            self.assertEqual(result["attachments"][0]["contentType"], "text/calendar")
+
+    def test_raw_latin1_body_and_quoted_filename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "latin.eml"
+            source.write_bytes(b"From: a@example.test\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\ncaf\xe9")
+            result = subprocess.run([BINARY, "import", source], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(result.stdout)["messages"][0]["body"], "café")
+
+    def test_gmail_helper_uses_account_and_secure_save(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            imap = root / "imap"
+            gmail = root / "gmail"
+            imap.mkdir()
+            gmail.mkdir()
+            shutil.copy(BINARY.parent / "mail-parts", imap / "mail-parts")
+            (imap / "bloodmail-imap").symlink_to(BINARY)
+            fake = gmail / "bloodmail-gmail"
+            fake.write_text("""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+assert args[:2] == ["--account", "ada@example.test"]
+args = args[2:]
+if args == ["attachments", "abc"]:
+    print(json.dumps({"attachments": [{"id": "part1", "filename": "a.bin", "mimeType": "application/octet-stream", "size": 3}]}))
+elif args[:3] == ["download", "abc", "part1"]:
+    from pathlib import Path
+    Path(args[3]).write_bytes(bytes([0, 255, 65]))
+else:
+    sys.exit(1)
+""")
+            fake.chmod(0o700)
+            env = dict(os.environ, BLOODMAIL_GMAIL_ACCOUNT="ada@example.test")
+            helper = imap / "mail-parts"
+            listed = subprocess.run([helper, "parts", "gmail:abc"], env=env,
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(listed.stdout)["attachments"][0]["part"], "part1")
+            dest = root / "out.bin"
+            saved = subprocess.run([helper, "attachment", "gmail:abc", "part1", dest], env=env,
+                                   capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(saved.stdout), {"ok": True})
+            self.assertEqual(dest.read_bytes(), bytes([0, 255, 65]))
+
+    def test_smtp_sends_binary_attachments_and_preserves_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "résumé.pdf"
+            second = root / "data.bin"
+            first.write_bytes(b"%PDF-\x00\xff")
+            second.write_bytes(bytes(range(256)))
+            server = TLSFixture(directory, "smtp")
+            env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_SMTP_HOST="localhost",
+                       BLOODMAIL_SMTP_PORT=str(server.port), BLOODMAIL_SMTP_USER="ada",
+                       BLOODMAIL_SMTP_PASSWORD="synthetic", BLOODMAIL_SMTP_FROM="ada@example.test")
+            outgoing = dict(recipient="one@example.test", subject="Files", body="Read these",
+                            attachments=[str(first), str(second)])
+            result = subprocess.run([BINARY, "send"], input=json.dumps(outgoing), env=env,
+                                    capture_output=True, text=True, timeout=15)
+            server.finish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            message = BytesParser(policy=policy.default).parsebytes(server.message)
+            self.assertEqual(message.get_body().get_content(), "Read these")
+            parts = list(message.iter_attachments())
+            self.assertEqual(len(parts), 2)
+            self.assertEqual(parts[0].get_content_type(), "application/pdf")
+            self.assertEqual(parts[0].get_filename(), "résumé.pdf")
+            self.assertEqual(parts[0].get_payload(decode=True), first.read_bytes())
+            self.assertEqual(parts[1].get_filename(), "data.bin")
+            self.assertEqual(parts[1].get_payload(decode=True), second.read_bytes())
+            self.assertIn(b"filename*=UTF-8''r%C3%A9sum%C3%A9.pdf", server.message)
+            self.assertNotIn(str(root).encode(), server.message)
+
+    def test_attachment_paths_reject_links_relative_and_oversize_before_connect(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.write_bytes(b"data")
+            (root / "link").symlink_to(source)
+            (root / "dirlink").symlink_to(root, target_is_directory=True)
+            large = root / "large"
+            with large.open("wb") as stream:
+                stream.truncate(16777217)
+            env = dict(os.environ, BLOODMAIL_SMTP_FROM="ada@example.test",
+                       BLOODMAIL_SMTP_HOST="127.0.0.1", BLOODMAIL_SMTP_PORT="1")
+            for path in ("relative", str(root / "link"), str(root / "dirlink" / "source"), str(large)):
+                with self.subTest(path=path):
+                    outgoing = dict(recipient="one@example.test", subject="Files", body="Test", attachments=[path])
+                    result = subprocess.run([BINARY, "send"], input=json.dumps(outgoing), env=env,
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Cannot read attachments", result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+if __name__ == "__main__":
+    unittest.main()

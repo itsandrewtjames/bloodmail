@@ -1,0 +1,31 @@
+namespace bloodmail_provider
+
+test "Provider credentials require an HTTPS origin and a single header value" {
+    assert (origin("https://mail.example:443/api") ?? "") == "https://mail.example:443"
+    assert origin("http://mail.example/api").is_none()
+    assert origin("https://mail.example@evil.example/api").is_none()
+    assert origin("https://mail.example/api#fragment").is_none()
+    assert safe_token("token-123")
+    assert !safe_token("token\r\nInjected: yes")
+}
+
+test "JMAP responses must match the requested method and call id" {
+    let raw = "{\"methodResponses\":[[\"Email/query\",{\"ids\":[\"m1\"],\"queryState\":\"s1\"},\"0\"]]}"
+    let .Some(query) = jmap_response<Query>(raw, "Email/query") else { assert false; return }
+    assert query.ids.len() == 1 && query.ids[0] == "m1"
+    assert jmap_response<Query>(raw, "Email/get").is_none()
+    assert jmap_response<Query>("{\"methodResponses\":[[\"Email/query\",{\"ids\":[],\"queryState\":\"s\"},\"wrong\"]]}", "Email/query").is_none()
+}
+
+test "Provider identifiers and recipients cannot become URL or CLI options" {
+    assert graph_escape("a/b+c=") == "a%2Fb%2Bc%3D"
+    assert pointer_segment("a~/b") == "a~0~1b"
+    assert !valid_address("-a@example.org")
+    assert !valid_address("a@example.org\r\nBcc: b@example.org")
+    assert graph_recipients("a@example.org, b@example.org").is_some()
+}
+
+test "HEY topic extraction stops at the first non-digit" {
+    assert (hey_topic("https://app.hey.com/topics/123?x=1") ?? "") == "123"
+    assert hey_topic("https://app.hey.com/topics/not-an-id").is_none()
+}

@@ -1,0 +1,166 @@
+namespace bloodmail
+
+struct MonthState {
+    day: std.time.Date = first_day()
+    rows: Vec<Appointment> = []
+    selected: u64 = 0
+    fields: Vec<ui.TextField> = []
+    answer: str = ""
+    error: str = ""
+}
+
+fn local_day() -> std.time.Date needs { std.sys.Clock } {
+    let stamp=std.time.Timestamp {ns:std.time.wall_ns()}
+    let dt=try {std.time.local(stamp)?} catch { _ => std.time.utc(stamp) }
+    dt.date
+}
+
+fn monday_grid(day: std.time.Date) -> std.time.Date {
+    let first=std.time.add_days(day,1-day.day.to_i64())
+    let offset=(std.time.days_from_civil(first)+3)%7
+    std.time.add_days(first,-((offset+7)%7))
+}
+
+fn calendar_call(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd=std.sys.command("bloodcal")
+    for a in args {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,8000000000u64)
+    try {
+        let res=std.sys.Process.run(cmd)?
+        if res.timed_out || !(res.status is .Code {code:0}) {return .None}
+        .Some(res.stdout.clone())
+    } catch { _ => .None }
+}
+
+fn month_open(mut s: State, day: std.time.Date) needs { std.sys.Process } {
+    s.panel="Month"
+    s.month=MonthState {day}
+    let start=monday_grid(day)
+    let data=calendar_call(["events","list","--from",std.time.format_date(start),"--to",std.time.format_date(std.time.add_days(start,41))])
+    if data is .Some(raw) {
+        let rows=try {std.json.decode<Vec<Appointment>>(raw)?} catch { _ => {s.month.error="Cannot read calendar data.";return} }
+        s.month.rows=move rows
+    } else {s.month.error="BloodCal is unavailable."}
+}
+
+fn event_form(mut s: State, index: u64) {
+    s.month.fields=[]
+    s.month.selected=index
+    s.month.error=""
+    if index<s.month.rows.len() {
+        let e=s.month.rows[index]
+        s.panel="Event"
+        if e.calendar!="Local" || e.sourceId.starts_with("google:") || e.sourceId.starts_with("dav:") || e.eventId==0 || e.recurring || e.allDay {return}
+    } else {s.panel="New event"}
+    let values=["",std.time.format_date(s.month.day),"09:00","10:00",""]
+    if index<s.month.rows.len() {
+        let e=s.month.rows[index]
+        values=[e.title.clone(),e.date.clone(),e.time.clone(),e.endTime.clone(),e.location.clone()]
+    }
+    for value in values {let f=ui.TextField {};f.set(value);s.month.fields.push(move f)}
+}
+
+fn calendar_save(mut s: State) needs { std.sys.Process } {
+    let args=Vec.new<str>()
+    args.push("events")
+    if s.panel=="Confirm RSVP" {
+        let e=s.month.rows[s.month.selected]
+        if !e.sourceId.starts_with("google:") {return}
+        args.push("respond")
+        args.push(e.sourceId.clone())
+        args.push(s.month.answer.clone())
+    } else {
+        if s.month.fields.len()!=5 {return}
+        if s.month.selected<s.month.rows.len() {
+            let e=s.month.rows[s.month.selected]
+            if e.calendar!="Local" || e.eventId==0 {return}
+            args.push("update")
+            args.push("${e.eventId}")
+        } else {args.push("create")}
+        let options=["--title","--date","--start","--end","--location"]
+        for i in 0..5u64 {
+            let value=s.month.fields[i].value.trim()
+            if (i!=4 && value.is_empty()) || value.starts_with("--") {s.month.error="Check the event details.";return}
+            if i==4 && value.is_empty() && s.panel=="New event" {continue}
+            args.push(options[i].clone())
+            args.push(value.clone())
+        }
+    }
+    if calendar_call(args).is_some() {let day=s.month.day; month_open(mut s,day)}
+    else {s.month.error="Change unconfirmed. Check BloodCal before trying again."}
+}
+
+fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,field: ui.StyleId,hint: ui.StyleId) {
+    let day=s.month.day
+    let date=std.time.format_date(day)
+    let text=ink(mut v,s.theme.text,14.0,false)
+    if s.panel=="Month" {
+        let names=["January","February","March","April","May","June","July","August","September","October","November","December"]
+        v.row("nav",ui.Box {w:.Fill,gap:5.0,align:.Center}) {mut v =>
+            v.text_box("date","${names[day.month.to_u64()-1]} ${day.year}",.Fill,.Hug,hint)
+            v.button_box("prev","Prev",.Hug,.Hug,btn,.Month(-1))
+            v.button_box("today","Today",.Hug,.Hug,btn,.Month(0))
+            v.button_box("next","Next",.Hug,.Hug,btn,.Month(1))
+        }
+        let start=monday_grid(day)
+        let weekday=v.style(ui.Style {text_align:.Some(.Center),color:.Some(s.theme.accent),font:ui.Font {size_pt:13.0}})
+        let cell=v.style(ui.Style {text_align:.Some(.Center),bg:.Some(s.theme.surface),color:.Some(s.theme.text),hover_bg:.Some(s.theme.bg),radius:5.0,font:ui.Font {size_pt:13.0}})
+        let busy=v.style(ui.Style {text_align:.Some(.Center),bg:.Some(s.theme.bg),color:.Some(s.theme.accent),radius:5.0,font:ui.Font {size_pt:13.0}})
+        v.row("week",ui.Box {w:.Fill,gap:3.0}) {mut v =>
+            for name in ["Mo","Tu","We","Th","Fr","Sa","Su"] { v.text_box(name,name,.Fill,.Hug,weekday) }
+        }
+        for w in 0..6u64 {
+            v.row("week-${w}",ui.Box {w:.Fill,gap:3.0}) {mut v =>
+                for d in 0..7u64 {
+                    let n=std.time.add_days(start,(7*w+d).to_i64())
+                    let key=std.time.format_date(n)
+                    let marked=false
+                    for e in s.month.rows {if e.date==key {marked=true;break}}
+                    if n.month!=day.month { v.spacer(key,.Fill,.Fixed {pt:27.0}) }
+                    else { v.button_box(key,"${n.day.to_i64()}",.Fill,.Fixed {pt:27.0},if key==date {active} else if marked {busy} else {cell},.Day(n)) }
+                }
+            }
+        }
+        v.row("add",ui.Box {w:.Fill,align:.Center}) {mut v =>
+            v.text_box("day",date,.Fill,.Hug,hint)
+            v.button_box("new","New event",.Hug,.Hug,btn,.Event(s.month.rows.len()))
+        }
+        v.scroll("events-${date}",ui.Box {w:.Fill,h:.Fill,gap:5.0}) {mut v =>
+            let found=false
+            for i in 0..s.month.rows.len() {
+                let e=s.month.rows[i]
+                if e.date!=date {continue}
+                found=true
+                let time=if e.allDay {"All day"} else {e.time.clone()}
+                v.button_box("event-${i}","${time}    ${e.title}",.Fill,.Hug,field,.Event(i))
+            }
+            if !found && s.month.error.is_empty() {v.text("empty","No events scheduled",text)}
+        }
+    } else if !s.month.fields.is_empty() {
+        let labels=["Title","Date (YYYY-MM-DD)","Start (HH:MM)","End (HH:MM)","Location"]
+        for i in 0..5u64 {
+            v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
+        }
+        v.button_box("save","Save to local BloodCal",.Hug,.Hug,active,.CalendarSave)
+    } else {
+        let e=s.month.rows[s.month.selected]
+        v.text_box("title-detail",e.title,.Fill,.Hug,hint)
+        v.text_box("details","${e.date}    ${e.time}    ${e.calendar}\n${e.location}",.Fill,.Hug,text)
+        if s.panel=="Confirm RSVP" {
+            v.button_box("confirm","Send RSVP    ${s.month.answer}",.Hug,.Hug,active,.CalendarSave)
+        } else if e.sourceId.starts_with("google:") {
+            v.text_box("hint","RSVP for supported Google invitations",.Fill,.Hug,hint)
+            v.row("answers",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                for answer in ["yes","maybe","no"] {v.button_box(answer,answer,.Hug,.Hug,btn,.Answer(answer.clone()))}
+            }
+        }
+        v.button_box("open","Open BloodCal",.Hug,.Hug,btn,.OpenCalendar)
+    }
+    if !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}
+}
+
+test "calendar grid starts Monday across year boundaries" {
+    let day=std.time.parse_date("2026-01-15")?
+    assert std.time.format_date(monday_grid(day))=="2025-12-29"
+}
+fn first_day() -> std.time.Date { std.time.Date {year:1970, month:1, day:1} }

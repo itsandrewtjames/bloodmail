@@ -1,0 +1,51 @@
+# BloodMail providers
+
+The executable runs a native Blood package for JMAP, Microsoft Graph and the official HEY CLI. The launcher builds the package on first use. Run `./build` after editing sources. Blood 0.0.19 and curl are required for JMAP and Graph. HEY requires the official `hey` executable and its existing sign-in. Keep access tokens in the environment of the invoking process.
+
+## Commands
+
+```sh
+./build
+./bloodmail-provider jmap sync
+./bloodmail-provider graph sync
+./bloodmail-provider hey sync
+```
+
+Sync writes a JSON object with a `messages` array. Each message has string fields `id`, `sender`, `subject`, `body`, `date`, `folder` and `thread`, and boolean fields `unread` and `starred`. Dates retain the provider's timestamp. Failures exit nonzero without printing a partial result.
+
+Set `BLOODMAIL_JMAP_URL` to the trusted HTTPS session URL and `BLOODMAIL_JMAP_TOKEN` to its bearer access token. The session's API URL must have the same origin. The caller is responsible for obtaining and refreshing the JMAP token. Graph uses the fixed Microsoft Graph origin. Tokens are never passed in process arguments.
+
+## Microsoft Graph sign-in
+
+Set `BLOODMAIL_GRAPH_CLIENT_ID` to the public client's application GUID and `BLOODMAIL_GRAPH_ACCOUNT` to the expected email address. Run `./bloodmail-provider graph login` and follow the device-code prompt on stderr. The signed-in account must match the configured address. The application needs delegated `Mail.ReadWrite`, `Mail.Send`, `User.Read` and `offline_access` permissions, with public client flows enabled. Linux Secret Service and `secret-tool` are required. The refresh token is stored in the system keyring and refreshed automatically for each operation. A rotated token is saved before the access token is used.
+
+Run `./bloodmail-provider graph logout` to remove the saved token. Alternatively, set `BLOODMAIL_GRAPH_TOKEN` to supply an access token directly. This overrides the keyring for operations until the variable is unset.
+
+## Message actions
+
+```sh
+./bloodmail-provider graph action read <message-id>
+./bloodmail-provider jmap action archive <message-id>
+```
+
+Supported actions are `read`, `unread`, `star`, `unstar`, `archive`, `restore` and `trash`. Use the ID returned by sync. A confirmed or already-satisfied action returns `{"applied":true}`. An unconfirmed write exits 6. Sync before retrying. Restore moves mail to the Inbox. JMAP needs the corresponding mailbox roles.
+
+## Sending
+
+Each provider accepts one JSON object on standard input.
+
+```sh
+./bloodmail-provider graph send < message.json
+./bloodmail-provider jmap send < message.json
+./bloodmail-provider hey send < message.json
+```
+
+The object contains `recipient`, `subject`, `body` and optional `cc` and `bcc` strings. Recipient lists contain bare email addresses separated by commas or semicolons. Bodies are plain text. Graph and JMAP also accept an optional `attachments` array of absolute file paths. Files must be regular files with no symbolic links in the path. The limit is 10 files and 2 MiB combined. HEY rejects attachments. A successful response is `{"accepted":true}`. Acceptance does not prove delivery. Exit 6 means the result may be uncertain. Check Sent and Drafts before retrying. The program never retries a send.
+
+JMAP requires a submission account matching the mail account, a Drafts mailbox and a Sent mailbox. If the account has several identities, set `BLOODMAIL_JMAP_IDENTITY` to the desired identity ID. JMAP creates a draft, submits it and requests a move to Sent after submission. Graph requires mail read and send permissions as appropriate. HEY delegates authorization and submission to its CLI.
+
+## Verification and limits
+
+Run `blood check`, `blood test` and `./test` in this directory. The integration tests use a local TLS JMAP peer and synthetic Graph and HEY executables. They do not contact real accounts.
+
+Sync covers visible Graph folders and their children, JMAP mailboxes and HEY's named boxes. HEY has no star state. Sync has bounded pagination and response sizes. JMAP bodies larger than the requested 4 MiB limit fail sync if the server reports truncation. JMAP cross-origin API and upload endpoints, JMAP token refresh, HTML composition, incremental sync, and HEY message actions are not implemented here. Live provider compatibility remains unverified.

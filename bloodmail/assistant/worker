@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+[[ $# == 1 && $1 =~ ^/.*/turn-[0-9]+$ ]] || exit 2
+path=$1
+# Provider credentials belong only to the mail processes.
+for key in "${!BLOODMAIL_@}"; do unset "$key"; done
+root=$(dirname "$(readlink -f "$0")")
+exec </dev/null >/dev/null 2>&1
+trap 'rm -f "$path.request" "$path.tmp"; printf failed >"$path.failed"' EXIT
+"$root/bloodmail-assistant" ask <"$path.request" >"$path.tmp"
+rm -f "$path.request"
+mv "$path.tmp" "$path.ready"
+trap - EXIT

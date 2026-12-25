@@ -1,0 +1,129 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct Letter {
+    id: str
+    sender: str
+    subject: str
+    body: str
+    date: str = ""
+    folder: str = "Inbox"
+    thread: str = ""
+    unread: bool = true
+    starred: bool = false
+    account: str = "Local"
+    recipient: str = ""
+    cc: str = ""
+    bcc: str = ""
+    replyTo: str = ""
+    messageId: str = ""
+    inReplyTo: str = ""
+    references: str = ""
+    localFiles: Vec<str> = []
+    due: i64 = 0
+}
+
+@derive(std.Json)
+struct Mailbox { messages: Vec<Letter> = [] }
+
+fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+fn folder_match(m: Letter, box: str) -> bool {
+    match box {
+        "Unread" => m.unread && m.folder == "Inbox"
+        "Starred" => m.starred && m.folder != "Trash"
+        "All mail" => m.folder != "Trash" && m.folder != "Spam"
+        _ => m.folder == box
+    }
+}
+
+fn matches(m: Letter, query: str) -> bool {
+    if query.is_empty() { return true }
+    for word in lower(query).split(" ") {
+        if word.is_empty() { continue }
+        if word == "is:starred" { if !m.starred { return false } }
+        else if word == "is:unread" { if !m.unread { return false } }
+        else if word=="is:read" { if m.unread { return false } }
+        else if word.starts_with("subject:") { if !lower(m.subject).contains(word[8..]) {return false} }
+        else if word.starts_with("to:") { if !lower(m.recipient).contains(word[3..]) && !lower(m.cc).contains(word[3..]) {return false} }
+        else if word.starts_with("in:") { if lower(m.folder)!=word[3..] {return false} }
+        else if word.starts_with("from:") {
+            if !lower(m.sender).contains(word[5..]) { return false }
+        } else if !lower(m.subject).contains(word) && !lower(m.sender).contains(word) &&
+            !lower(m.body).contains(word) && !lower(m.recipient).contains(word) { return false }
+    }
+    true
+}
+
+fn related(a: Letter, b: Letter) -> bool {
+    a.account == b.account && (a.id == b.id || (!a.thread.is_empty() && a.thread == b.thread))
+}
+
+fn visible(mail: Mailbox, box: str, query: str, account: str) -> Vec<u64> {
+    let seen = Set.new<str>()
+    let out = Vec.new<u64>()
+    for i in 0..mail.messages.len() {
+        let m = mail.messages[i]
+        if !account.is_empty() && m.account != account { continue }
+        if query.is_empty() {
+            if !folder_match(m,box) {continue}
+        } else {
+            if (m.folder=="Spam" || m.folder=="Trash") && !lower(query).contains("in:") && box!=m.folder {continue}
+            if !matches(m,query) {continue}
+        }
+        if !m.thread.is_empty() {
+            let key = "${m.account.len()}:${m.account}${m.thread}"
+            if seen.contains(key) { continue }
+            seen.insert(key)
+        }
+        out.push(i)
+    }
+    out
+}
+
+fn read_box(path: str) -> Option<Mailbox> needs { std.sys.Fs } {
+    try {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864)?
+        .Some(std.json.decode<Mailbox>(data.to_str()?)?)
+    } catch { _ => .None }
+}
+
+fn write_box(path: str, mail: Mailbox) -> bool needs { std.sys.Fs } {
+    let data = std.json.encode(mail)
+    if data.len() > 67108864 { return false }
+    let file = try { std.sys.AtomicFile.create(path, 384)? } catch { _ => return false }
+    try { file.write_all(std.bytes.of_str(data))? } catch { _ => { file.abort(); return false } }
+    try { file.commit()?; true } catch { _ => false }
+}
+
+test "search combines text and flags" {
+    let item = Letter {id: "1", sender: "Lee", subject: "Draft", body: "Budget"}
+    assert matches(item, "from:lee budget is:unread")
+    assert !matches(item, "is:starred")
+    assert !matches(item, "from:someone")
+}
+
+test "thread grouping never crosses accounts" {
+    let a = Letter {id:"1", sender:"A", subject:"Hi", body:"", thread:"x"}
+    let b = Letter {id:"2", ..a.clone()}
+    let c = Letter {account:"Work", ..a.clone()}
+    assert related(a,b)
+    assert !related(a,c)
+    let mail = Mailbox {messages:[a,b,c]}
+    assert visible(mail,"Inbox","","").len() == 2
+    assert visible(mail,"Inbox","","Work").len() == 1
+}
+
+test "query searches archived mail but requires explicit Trash scope" {
+    let m=Letter {id:"1",sender:"A",recipient:"team@test",subject:"Status",body:"Hi",folder:"Archive",unread:false}
+    let mail=Mailbox {messages:[m.clone(),Letter {id:"2",folder:"Trash",..m.clone()}]}
+    assert visible(mail,"Inbox","subject:status to:team is:read","").len()==1
+    assert visible(mail,"Inbox","in:trash status","")[0]==1
+}

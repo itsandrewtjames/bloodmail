@@ -1,0 +1,402 @@
+namespace bloodmail
+
+enum Msg {
+    Tick, Pick(u64), Step(i64), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
+    Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), Answer(str), CalendarSave
+}
+
+struct State {
+    month: MonthState = MonthState {}
+    picker: Picker = Picker {}
+    attachments: AttachmentState = AttachmentState {}
+    assistant: AssistantState = AssistantState {}
+    agenda: Option<Agenda> = .None
+    theme: ui.Theme
+    path: str
+    mail: Mailbox
+    folder: str = "Inbox"
+    selected: u64 = 0
+    rows: Vec<u64> = []
+    account: str = ""
+    accounts: Vec<str> = []
+    panel: str = ""
+    notice: str = ""
+    searching: bool = false
+    query: ui.TextField = ui.TextField {}
+    dirty: bool = false
+    line: u64 = 0
+    lines: Vec<str> = [""]
+    fields: Vec<ui.TextField> = []
+    draft: str = ""
+    parent: str = ""
+    refs: str = ""
+    reply_thread: str = ""
+    undo: Option<Mailbox> = .None
+    reading: bool = false
+    remote: Option<Letter> = .None
+    auto_sync: bool = false
+    check_index: u64 = 0
+    next_check: i64 = 0
+    job_account: str = ""
+    job: str = ""
+    job_op: str = ""
+    job_start: i64 = 0
+    pending: Option<Letter> = .None
+    send_at: i64 = 0
+    sidebar: bool = true
+    zoom: i64 = 15
+    checked: Vec<u64> = []
+    source: str = ""
+}
+
+fn refresh(mut s: State) {
+    s.checked = []
+    s.rows = visible(s.mail, s.folder, s.query.value, s.account)
+    if s.selected >= s.rows.len() { s.selected = if s.rows.is_empty() { 0 } else { s.rows.len()-1 } }
+    if s.rows.is_empty() { s.reading = false }
+}
+
+fn persist(mut s: State, old: Mailbox) -> bool needs { std.sys.Fs } {
+    if !write_box(s.path, s.mail) {
+        s.mail = old.clone()
+        s.notice = "Couldn't save changes. Check disk space and permissions."
+        refresh(mut s)
+        return false
+    }
+    refresh(mut s)
+    true
+}
+
+fn compose(mut s: State, kind: str) {
+    if s.pending.is_some() { s.notice="Undo the outgoing message or wait for delivery."; return }
+    s.fields = []
+    for _ in 0..5u64 { s.fields.push(ui.TextField {}) }
+    s.picker=Picker {}
+    s.dirty=false
+    body_set(mut s,"")
+    s.draft = ""
+    s.reply_thread = ""
+    s.parent=""
+    s.refs=""
+    s.source = s.account.clone()
+    if s.source.is_empty() && !s.accounts.is_empty() { s.source = s.accounts[0].clone() }
+    if kind != "Compose" && !s.rows.is_empty() {
+        let m = s.mail.messages[s.rows[s.selected]]
+        s.source = m.account.clone()
+        if m.folder == "Drafts" {
+            s.draft = m.id.clone()
+            if m.id.starts_with("local-") { s.picker.files=m.localFiles.clone() }
+            s.reply_thread = m.thread.clone()
+            s.parent=m.inReplyTo.clone()
+            s.refs=m.references.clone()
+            s.fields[0].set(m.recipient)
+            s.fields[1].set(m.subject)
+            body_set(mut s,m.body)
+            s.fields[3].set(m.cc)
+            s.fields[4].set(m.bcc)
+        } else if kind == "Forward" {
+            s.fields[1].set("Fwd: ${m.subject}")
+            body_set(mut s,"Forwarded from ${m.sender}\n\n${m.body}")
+        } else {
+            let dest = mailbox_address(if m.replyTo.is_empty() {m.sender.clone()} else {m.replyTo.clone()})
+            s.fields[0].set(dest)
+            s.parent=m.messageId.clone()
+            s.refs="${m.references} ${m.messageId}".trim().clone()
+            s.fields[1].set(if m.subject.starts_with("Re:") {m.subject.clone()} else {"Re: ${m.subject}"})
+            s.reply_thread = m.thread.clone()
+            if kind == "Reply all" { s.fields[3].set(reply_copies(m,dest)) }
+        }
+    }
+    s.notice = ""
+    s.panel = "Compose"
+}
+
+fn draft_message(s: State) -> Letter needs { std.sys.Clock } {
+    let stamp = std.time.wall_ns()
+    Letter { id: if s.draft.is_empty() { "local-${stamp}" } else { s.draft.clone() },
+        sender:"Me", account:s.source.clone(), recipient:s.fields[0].value.clone(),
+        subject:s.fields[1].value.clone(), body:body_text(s),
+        cc:s.fields[3].value.clone(), bcc:s.fields[4].value.clone(),
+        localFiles:s.picker.files.clone(),inReplyTo:s.parent.clone(),references:s.refs.clone(),date:"Draft", folder:"Drafts", unread:false, thread:s.reply_thread.clone() }
+}
+
+fn store_draft(mut s: State, m: Letter) -> bool needs { std.sys.Fs } {
+    let before = s.mail.clone()
+    let out = Vec.new<Letter>()
+    out.push(m.clone())
+    for item in s.mail.messages {
+        if item.folder != "Drafts" || item.id != m.id || item.account != m.account { out.push(item.clone()) }
+    }
+    s.mail.messages = move out
+    if !persist(mut s,before) { return false }
+    s.undo = .None
+    s.draft = m.id.clone()
+    true
+}
+
+fn open_row(mut s: State, pos: u64) needs { std.sys.Fs } {
+    if pos >= s.rows.len() { return }
+    s.selected = pos
+    s.reading = true
+    let i = s.rows[pos]
+    if s.mail.messages[i].folder == "Drafts" { compose(mut s,"Edit"); return }
+    if s.mail.messages[i].unread && s.folder != "Unread" {
+        let before = s.mail.clone()
+        s.mail.messages[i].unread = false
+        let _ = persist(mut s,before)
+    }
+}
+
+fn act(mut s: State, op: str) needs { std.sys.Fs, std.sys.Clock } {
+    if op == "Mailboxes" || op == "Accounts" || op == "Help" || op == "Commands" { s.panel = op.clone(); return }
+    if s.pending.is_some() { s.notice="Undo the outgoing message or wait for delivery."; return }
+    if op == "Server actions" && !s.rows.is_empty() {
+        let m=s.mail.messages[s.rows[s.selected]]
+        if !can_send(m.account) || m.account=="hey" || m.id.starts_with("local-") { s.notice="Server changes unavailable for this message."; return }
+        if !s.job.is_empty() { s.notice="Wait for the current operation."; return }
+        s.remote=.Some(m.clone())
+        s.panel="Server actions"
+        return
+    }
+    if op == "Assistant" && !s.rows.is_empty() { s.panel="Assistant"; return }
+    if op == "Compose" { compose(mut s,op); return }
+    if op == "Undo" {
+        if s.undo is .Some(old) {
+            let before = s.mail.clone()
+            s.mail = old.clone()
+            if persist(mut s,before) { s.undo = .None; s.notice = "Undone" }
+        }
+        return
+    }
+    if s.rows.is_empty() { return }
+    if op == "Reply" || op == "Reply all" || op == "Forward" { compose(mut s,op); return }
+    let before = s.mail.clone()
+    let index = s.rows[s.selected]
+    let target = before.messages[index]
+    for i in 0..s.mail.messages.len() {
+        let m = before.messages[i]
+        if s.checked.is_empty() {
+            if !related(m,target) || m.folder != target.folder { continue }
+        } else if !s.checked.contains(i) { continue }
+        if op == "Star" { s.mail.messages[i].starred = !target.starred }
+        else if op == "Read" { s.mail.messages[i].unread = false }
+        else if op == "Unread" { s.mail.messages[i].unread = true }
+        else if op == "Snooze" {
+            s.mail.messages[i].due = std.time.wall_ns() / 1000000000 + 3600
+            s.mail.messages[i].folder = "Snoozed"
+        } else if op == "Archive" || op == "Trash" || op == "Spam" || op == "Inbox" {
+            s.mail.messages[i].folder = if target.folder == op { "Inbox" } else { op.clone() }
+            s.mail.messages[i].due = 0
+        } else { return }
+    }
+    if persist(mut s,before) { s.undo = .Some(before.clone()); s.notice = "Updated locally" }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    match msg {
+        .Tick => {
+            s.theme = palette()
+            let now = std.time.wall_ns() / 1000000000
+            poll_job(mut s,now)
+            poll_assistant(mut s)
+            poll_attachments(mut s)
+            check_compose(mut s)
+            background_sync(mut s,now)
+            for i in 0..s.mail.messages.len() {
+                let m = s.mail.messages[i]
+                if m.folder == "Snoozed" && m.due > 0 && m.due <= now {
+                    s.mail.messages[i].folder = "Inbox"
+                    s.mail.messages[i].due = 0
+                    let _ = write_box(s.path,s.mail)
+                    refresh(mut s)
+                }
+            }
+            cmds.after(std.time.millis(1000), .Tick)
+        }
+        .Pick(pos) => open_row(mut s,pos)
+        .Step(delta) => {
+            if !s.rows.is_empty() {
+                s.selected = std.num.clamp(s.selected.to_i64()+delta,0i64,s.rows.len().to_i64()-1).to_u64()
+            }
+        }
+        .Sync(source) => {
+            if s.pending.is_some() {s.notice="Finish the pending send first."; return move cmds}
+            s.panel = ""
+            let account = if source.is_empty() { s.account.clone() } else { source.clone() }
+            if account.is_empty() && s.accounts.len()==1 { account=s.accounts[0].clone() }
+            if s.accounts.contains("Demo") { s.notice = "Demo mail stays offline." }
+            else if account.is_empty() { s.panel="Accounts" }
+            else if !launch(mut s,"sync",account) { s.notice="Another job is running or the mailbox is offline." }
+        }
+        .AssistantEdit(c) => { let _ = s.assistant.question.apply_change(c) }
+        .AssistantAgent(agent) => select_assistant(mut s,agent)
+        .AssistantAsk => ask_mail(mut s)
+        .AssistantApply => apply_assistant_draft(mut s)
+        .AssistantClose => { s.panel="" }
+        .Remote(op) => {
+            if s.panel=="Server actions" && s.remote is .Some(m) {
+                let source=m.account.clone()
+                s.panel=""
+                if !launch(mut s,"apply-${op}",source) { s.notice="Could not start server action." }
+            }
+        }
+        .Parts(part) => handle_parts(mut s,move part)
+        .Attach => {
+            s.panel="Attach files"
+            let path=if s.picker.base.is_empty() {std.sys.Env.var("HOME") ?? "/"} else {s.picker.base.clone()}
+            visit(mut s,path)
+            cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("location").child("path"))
+        }
+        .Visit(path) => {
+            if path==".." {
+                let dir=try {std.path.parent(s.picker.base)?} catch { _ => "/" }
+                visit(mut s,dir)
+            } else {visit(mut s,path)}
+        }
+        .Detach(i) => {
+            let files=Vec.new<str>()
+            for pos in 0..s.picker.files.len() { if i!=pos {files.push(s.picker.files[pos].clone())} }
+            s.picker.files=move files
+            s.dirty=true
+        }
+        .FilePath(c) => {let _=s.picker.path.apply_change(c)}
+        .AutoSync => { s.auto_sync = !s.auto_sync; s.next_check=0 }
+        .Source => {
+            let next = ""
+            for account in s.accounts {
+                if !can_send(account) { continue }
+                if next.is_empty() { next = account.clone() }
+                if account == s.source { next = "" }
+            }
+            if next.is_empty() { for account in s.accounts { if can_send(account) { next=account.clone(); break } } }
+            if !next.is_empty() && next!=s.source { s.source=move next; s.reply_thread=""; s.parent=""; s.refs=""; s.dirty=true }
+        }
+        .Calendar => {
+            s.panel = "Calendar"
+            s.agenda = load_agenda()
+        }
+        .Month(n) => {let day=if n==0 {local_day()} else {std.time.add_months(s.month.day,n)}; month_open(mut s,day)}
+        .Day(day) => {s.month.day=day}
+        .Event(index) => event_form(mut s,index)
+        .EventEdit(i,c) => {let _=s.month.fields[i].apply_change(c)}
+        .Answer(answer) => {s.month.answer=answer.clone();s.panel="Confirm RSVP"}
+        .CalendarSave => calendar_save(mut s)
+        .OpenCalendar => {
+            if open_suite("BloodCal") {s.panel=""} else {s.notice="Cannot open BloodCal"}
+        }
+        .Join(url) => { if open_suite(url) {s.panel=""} }
+        .UndoSend => {
+            if s.pending.is_some() && s.job.is_empty() {
+                s.pending = .None
+                s.notice = "Send canceled. Draft saved."
+            }
+        }
+        .Zoom(d) => { s.zoom = if d==0 {15} else { std.num.clamp(s.zoom+d,11i64,30i64) } }
+        .Sidebar => { s.sidebar = !s.sidebar }
+        .Mark(all) => {
+            if all {
+                if s.checked.len()==s.rows.len() { s.checked=[] } else { s.checked=s.rows.clone() }
+            } else if !s.rows.is_empty() {
+                let index=s.rows[s.selected]
+                if !s.checked.contains(index) { s.checked.push(index) }
+                else { let keep=Vec.new<u64>(); for i in s.checked { if i!=index {keep.push(i)} }; s.checked=move keep }
+            }
+        }
+        .Box(box) => {
+            s.panel = ""
+            s.folder = box.clone()
+            s.query.set("")
+            s.searching = false
+            s.reading = false
+            s.selected = 0
+            refresh(mut s)
+        }
+        .Account => {
+            let next = ""
+            if s.account.is_empty() && !s.accounts.is_empty() { next = s.accounts[0].clone() }
+            for i in 0..s.accounts.len() {
+                if s.accounts[i] == s.account && i+1 < s.accounts.len() { next = s.accounts[i+1].clone() }
+            }
+            s.account = move next
+            s.selected = 0
+            refresh(mut s)
+        }
+        .Search => {
+            s.searching = true
+            cmds.focus(ui.key("window").child("base").child("top").child("search"))
+        }
+        .Filter(change) => {
+            let _ = s.query.apply_change(change)
+            s.selected = 0
+            refresh(mut s)
+        }
+        .Act(op) => {
+            s.panel = ""
+            act(mut s,op)
+            if s.panel == "Compose" {
+                let key = if s.fields[0].value.is_empty() { "field-0" } else { "field-2" }
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child(key))
+            }
+        }
+        .Close => {
+            if s.panel=="Confirm RSVP" { s.panel="Event" }
+            else if s.panel=="Event" || s.panel=="New event" { s.panel="Month";s.month.error="" }
+            else if s.panel=="Attach files" || s.panel == "Confirm" || s.panel == "Save draft?" { s.panel = "Compose" }
+            else if s.panel == "Compose" { s.panel = if s.dirty { "Save draft?" } else { "" } }
+            else if !s.panel.is_empty() { s.panel = "" }
+            else if s.searching { s.searching = false; s.query.set(""); refresh(mut s) }
+            else { s.reading = false; s.notice = "" }
+        }
+        .Discard => { s.panel=""; s.notice="Changes discarded" }
+        .Line(delta) => {
+            change_line(mut s,delta)
+            cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("field-2"))
+        }
+        .Edit(i,c) => { if i < s.fields.len() { let prior=s.fields[i].value.clone(); let _ = s.fields[i].apply_change(c); if prior!=s.fields[i].value { s.dirty=true } } }
+        .Save => {
+            let m = draft_message(s)
+            if store_draft(mut s,m) { s.panel = ""; s.notice = "Draft saved locally" }
+        }
+        .Send => {
+            if s.pending.is_some() || !s.job.is_empty() {s.notice="Wait for the current job to finish."}
+            else if !s.picker.files.is_empty() && s.source=="hey" { s.notice="Remove attachments before sending via HEY." }
+            else if !can_send(s.source) { s.notice = "Local mailbox. Save as draft instead." }
+            else if !s.fields[0].value.contains("@") { s.notice = "Enter a recipient address" }
+            else { s.panel = "Confirm" }
+        }
+        .Confirm => {
+            let m = draft_message(s)
+            if store_draft(mut s,m) {
+                s.send_at = std.time.wall_ns() / 1000000000 + 10
+                s.pending = .Some(m.clone())
+                s.notice = "Sending in 10 seconds"
+                s.panel = ""
+            }
+        }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Stdio.eprintln("Use the BloodMail launcher."); return 2 }
+        let .Some(mail) = read_box(args[0]) else { std.sys.Stdio.eprintln("Cannot read mailbox. File unchanged."); return 1 }
+        let state = State { path:args[0].clone(), theme:palette(), mail:move mail }
+        for m in state.mail.messages { if !state.accounts.contains(m.account) { state.accounts.push(m.account.clone()) } }
+        if !state.accounts.contains("Demo") {
+            for id in known_mailboxes() { if !state.accounts.contains(id) {state.accounts.push(id.clone())} }
+        }
+        state.auto_sync=(std.sys.Env.var("BLOODMAIL_AUTO_SYNC") ?? "")=="1"
+        refresh(mut state)
+        provide { ui.WindowHost } {
+            let win = ui.Window.open(1180.0,740.0,"BloodMail",if light_palette(state.theme) { .Light } else { .Dark },.Standard {})
+            if !win.is_open() { return 2u8 }
+            defer win.close()
+            let scene = ui.Scene.new<Msg>(1180.0,740.0)
+            ui.dispatch_with(mut scene, mut state, Msg.Tick, draw, { mut st, move msg, move cmd => on(mut st, move msg, move cmd) })
+            win.run_with(mut scene, mut state,16,draw,{ mut st, move msg, move cmd => on(mut st, move msg, move cmd) })
+            0u8
+        }
+    }
+}

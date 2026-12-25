@@ -1,0 +1,63 @@
+namespace bloodmail
+
+fn body_set(mut s: State, text: str) {
+    s.lines = text.replace("\r\n","\n").split("\n")
+    if s.lines.is_empty() { s.lines.push("") }
+    s.line = 0
+    s.fields[2].set(s.lines[0])
+}
+
+fn body_text(s: State) -> str {
+    let lines = s.lines.clone()
+    lines[s.line] = s.fields[2].value.clone()
+    std.text.join(lines,"\n")
+}
+
+fn change_line(mut s: State, delta: i64) {
+    s.lines[s.line] = s.fields[2].value.clone()
+    if delta==0 {
+        s.line=s.lines.len()
+        s.lines.push("")
+        s.dirty=true
+    } else {
+        s.line = std.num.clamp(s.line.to_i64()+delta,0i64,s.lines.len().to_i64()-1).to_u64()
+    }
+    s.fields[2].set(s.lines[s.line])
+}
+
+test "paragraphs survive editing and blank lines" {
+    let s = State { theme:dark_palette(),path:"",mail:Mailbox {} }
+    compose(mut s,"Compose")
+    body_set(mut s,"hello\r\n\r\nworld")
+    change_line(mut s,1)
+    change_line(mut s,1)
+    s.fields[2].set("there")
+    change_line(mut s,0)
+    s.fields[2].set("goodbye")
+    assert body_text(s)=="hello\n\nthere\ngoodbye"
+}
+
+fn mailbox_address(raw: str) -> str {
+    let parts = raw.split("<")
+    if parts.len()==2 && parts[1].contains(">") { return parts[1].split(">")[0].trim().clone() }
+    raw.trim().clone()
+}
+
+fn reply_copies(m: Letter, dest: str) -> str {
+    let copies=Vec.new<str>()
+    let seen=Set.new<str>()
+    let _=seen.insert(lower(dest))
+    let _=seen.insert(lower(m.account.replace("gmail:","")))
+    for list in [m.recipient.clone(),m.cc.clone()] {
+        for entry in list.split(",") {
+            let address=mailbox_address(entry)
+            if address.contains("@") && seen.insert(lower(address)) { copies.push(move address) }
+        }
+    }
+    std.text.join(copies,", ")
+}
+
+test "reply all excludes Gmail identity and repeated recipients" {
+    let m=Letter {id:"id",sender:"a@a.test",subject:"s",body:"",account:"gmail:me@a.test", recipient:"Me <me@a.test>, B <b@a.test>",cc:"b@a.test, A@a.test"}
+    assert reply_copies(m,m.sender)=="b@a.test"
+}

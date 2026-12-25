@@ -1,0 +1,161 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct Envelope { recipient: str, subject: str, body: str, cc: str, bcc: str, threadId: str = "", inReplyTo: str = "", references: str = "", attachments: Vec<str> = [] }
+
+fn can_send(source: str) -> bool {
+    source.starts_with("gmail:") || source == "imap" || source == "graph" || source == "jmap" || source == "hey"
+}
+
+fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    if !s.job.is_empty() || !can_send(account) { return false }
+    let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
+    let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
+    let token = "${std.time.wall_ns()}"
+    let path = "${dir}/job-${token}"
+    if op.starts_with("apply-") {
+        let .Some(m) = s.remote else { return false }
+        try { std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(m.id))? } catch { _ => return false }
+    }
+    if op == "send" {
+        let .Some(m) = s.pending else { return false }
+        let data = std.json.encode(Envelope {recipient:m.recipient.clone(),subject:m.subject.clone(),body:m.body.clone(),cc:m.cc.clone(),bcc:m.bcc.clone(),threadId:m.thread.clone(),inReplyTo:m.inReplyTo.clone(),references:m.references.clone(),attachments:m.localFiles.clone()})
+        try { std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(data))? } catch { _ => return false }
+    }
+    let cmd = std.sys.command("setsid")
+    for arg in ["-f","${root}/worker",token,op.clone(),account.clone()] { std.sys.arg(mut cmd,arg.clone()) }
+    std.sys.timeout(mut cmd,2000000000u64)
+    let started = try {let res=std.sys.Process.run(cmd)?; !res.timed_out && (res.status is .Code {code:0})} catch { _ => false }
+    if !started {
+        try { std.sys.Fs.remove("${path}.request")? } catch { _ => {} }
+        return false
+    }
+    s.job = path.clone()
+    s.job_start = std.time.wall_ns() / 1000000000
+    s.job_account = account.clone()
+    s.job_op = op.clone()
+    s.notice = if op=="send" {"Sending…"} else {"Checking ${account}…"}
+    true
+}
+
+fn merge_mail(old: Mailbox, fresh: Mailbox) -> Mailbox {
+    let result = Mailbox {}
+    let seen = Set.new<str>()
+    for item in fresh.messages {
+        let key = "${item.account.len()}:${item.account}${item.id}"
+        if !seen.insert(key) { continue }
+        let row = item.clone()
+        for prior in old.messages {
+            if prior.account == item.account && prior.id == item.id {
+                row.folder = prior.folder.clone()
+                row.unread = prior.unread
+                row.starred = prior.starred
+                row.due = prior.due
+                break
+            }
+        }
+        result.messages.push(move row)
+    }
+    for item in old.messages {
+        if !seen.contains("${item.account.len()}:${item.account}${item.id}") { result.messages.push(item.clone()) }
+    }
+    result
+}
+
+fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if s.job.is_empty() {
+        if s.pending is .Some(m) {
+            if now < s.send_at { return }
+            let source = m.account.clone()
+            if !launch(mut s,"send",source) { s.pending = .None; s.notice = "Could not start delivery. Draft saved." }
+        }
+        return
+    }
+    let ready = "${s.job}.ready"
+    let failed = "${s.job}.failed"
+    let ok = try { std.sys.Fs.exists(ready)? } catch { _ => false }
+    let bad = try { std.sys.Fs.exists(failed)? } catch { _ => false }
+    if !ok && !bad && now - s.job_start < 240 { return }
+    s.job = ""
+    if s.job_op.starts_with("apply-") {
+        if ok && s.remote is .Some(m) {
+            let old = s.mail.clone()
+            for i in 0..s.mail.messages.len() {
+                if s.mail.messages[i].id!=m.id || s.mail.messages[i].account!=m.account { continue }
+                match s.job_op {
+                    "apply-read" => { s.mail.messages[i].unread=false }
+                    "apply-unread" => { s.mail.messages[i].unread=true }
+                    "apply-star" => { s.mail.messages[i].starred=true }
+                    "apply-unstar" => { s.mail.messages[i].starred=false }
+                    "apply-trash" => { s.mail.messages[i].folder="Trash" }
+                    "apply-restore" => { s.mail.messages[i].folder="Inbox" }
+                    "apply-archive" => { s.mail.messages[i].folder="Archive" }
+                    _ => {}
+                }
+            }
+            s.undo=.None
+            if persist(mut s,old) {s.notice="Updated on server"}
+        } else { s.notice="Change unconfirmed. Check your mailbox before retrying." }
+        s.remote=.None
+    } else if s.job_op == "send" {
+        if ok && s.pending is .Some(m) {
+            for i in 0..s.mail.messages.len() {
+                if s.mail.messages[i].account == m.account && s.mail.messages[i].id == m.id && s.mail.messages[i].folder == "Drafts" {
+                    s.mail.messages[i].folder = "Sent"
+                    s.mail.messages[i].date = "Sent"
+                    break
+                }
+            }
+            s.notice = if write_box(s.path,s.mail) { "Sent" } else { "Sent. Local cache update failed." }
+            refresh(mut s)
+        } else { s.notice = "Delivery unconfirmed. Check Sent before retrying. Draft saved." }
+        s.pending = .None
+    } else if ok && read_box(ready) is .Some(fresh) {
+        let before = s.mail.clone()
+        let selected: Option<Letter> = if s.rows.is_empty() { .None } else { .Some(before.messages[s.rows[s.selected]].clone()) }
+        s.mail = merge_mail(before,fresh)
+        if persist(mut s,before) {
+            if selected is .Some(previous) {
+                for pos in 0..s.rows.len() {
+                    if related(previous,s.mail.messages[s.rows[pos]]) { s.selected=pos; break }
+                }
+            }
+            if !s.accounts.contains(s.job_account) {s.accounts.push(s.job_account.clone())}
+            notify_new(before,fresh)
+            s.notice = "Updated ${fresh.messages.len()} messages"
+            s.undo = .None
+            for item in fresh.messages { if !s.accounts.contains(item.account) {s.accounts.push(item.account.clone())} }
+        }
+    } else { s.notice = "Sync failed. Your cached mail is unchanged." }
+    try { std.sys.Fs.remove(if ok {ready} else {failed})? } catch { _ => {} }
+}
+
+test "offline sources cannot submit outgoing messages" {
+    assert !can_send("Demo")
+    assert !can_send("Local")
+    assert !can_send("other")
+}
+
+test "merging snapshots preserves drafts and isolates equal provider ids" {
+    let a = Letter { id:"1", account:"gmail",sender:"Name",subject:"Subject",body:"Hello",folder:"Archive" }
+    let b = Letter {account:"graph", ..a.clone()}
+    let old = Mailbox { messages:[a.clone(),b] }
+    let fresh = Mailbox {messages:[Letter {body:"Updated",folder:"Inbox",..a.clone()}]}
+    let out = merge_mail(old,fresh)
+    assert out.messages.len()==2
+    assert out.messages[0].body=="Updated" && out.messages[0].folder=="Archive"
+    assert out.messages[1].account=="graph"
+}
+
+fn background_sync(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !s.auto_sync || now<s.next_check || !s.job.is_empty() || s.pending.is_some() ||
+        !s.panel.is_empty() || !s.checked.is_empty() || s.accounts.contains("Demo") { return }
+    s.next_check=now+300
+    let eligible=Vec.new<str>()
+    for name in s.accounts { if can_send(name) { eligible.push(name.clone()) } }
+    if eligible.is_empty() { return }
+    let index=s.check_index % eligible.len()
+    s.check_index=index+1
+    s.next_check=now+std.num.max(15i64,300i64/eligible.len().to_i64())
+    let _ = launch(mut s,"sync",eligible[index])
+}

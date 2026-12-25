@@ -1,0 +1,92 @@
+namespace bloodmail_provider
+
+fn origin(url: str) -> Option<str> {
+    if !url.starts_with("https://") || url.len() > 8192 { return .None }
+    let tail = url[8..url.len()].clone()
+    let end = try { tail.find("/")? } catch { _ => tail.len() }
+    let authority = tail[0..end].clone()
+    if authority.is_empty() { return .None }
+    for i in 0..authority.len() {
+        let c = authority.byte(i)
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 45 || c == 58) { return .None }
+    }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 32 || c == 127 || c == 35 || c == 92 { return .None }
+    }
+    .Some(std.text.join(["https://", authority], ""))
+}
+
+fn safe_token(token: str) -> bool {
+    if token.is_empty() || token.len() > 8192 { return false }
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if c < 33 || c > 126 { return false }
+    }
+    true
+}
+
+struct HttpResult { status: u64, body: str }
+
+fn transport(method: str, url: str, token: str, body: str, prefer: str, form: bool, upload_path: str, upload_mime: str) -> Option<HttpResult> needs { std.sys.Env, std.sys.Process } {
+    if origin(url).is_none() || (!token.is_empty() && !safe_token(token)) { return .None }
+    let config = std.text.join([
+        "url = ", std.json.encode(url), "\nrequest = ", std.json.encode(method),
+        "\nsilent\nmax-time = 30\nmax-filesize = 33554432\nwrite-out = \"\\n%{http_code}\"\n"
+    ], "")
+    if !token.is_empty() {
+        config.push("header = ")
+        config.push(std.json.encode(std.text.join(["Authorization: Bearer ", token.clone()], "")))
+        config.push("\n")
+    }
+    if !prefer.is_empty() {
+        config.push("header = ")
+        config.push(std.json.encode(std.text.join(["Prefer: ", prefer.clone()], "")))
+        config.push("\n")
+    }
+    if !upload_path.is_empty() {
+        config.push("header = ")
+        config.push(std.json.encode(std.text.join(["Content-Type: ", upload_mime.clone()], "")))
+        config.push("\ndata-binary = ")
+        config.push(std.json.encode(std.text.join(["@", upload_path.clone()], "")))
+        config.push("\n")
+    } else if !body.is_empty() {
+        config.push(if form { "header = \"Content-Type: application/x-www-form-urlencoded\"\ndata-binary = " } else { "header = \"Content-Type: application/json\"\ndata-binary = " })
+        config.push(std.json.encode(body))
+        config.push("\n")
+    }
+    let cmd = std.sys.command("curl")
+    let environment = Vec.new<str>()
+    for key in ["PATH", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"] {
+        if std.sys.Env.var(key) is .Some(value) { environment.push(std.text.join([key.clone(), "=", value], "")) }
+    }
+    cmd.env = .Some(environment)
+    for arg in ["-q", "--globoff", "--proto", "=https", "--config", "-"] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 35000000000)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => return .None }
+    let wrote = try { child.write_all(std.bytes.of_str(config))?; true } catch { _ => false }
+    child.close_stdin()
+    let out = try { child.close()? } catch { _ => return .None }
+    if !wrote || out.timed_out || !(out.status is .Code { code: 0 }) { return .None }
+    let raw = out.stdout
+    if raw.len() < 4 { return .None }
+    let end = raw.len() - 4
+    if raw.byte(end) != 10 { return .None }
+    let status = try { std.num.parse_u64(raw[end+1..raw.len()].clone())? } catch { _ => return .None }
+    .Some(HttpResult { status: status, body: raw[0..end].clone() })
+}
+
+fn request(method: str, url: str, token: str, body: str, prefer: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if !safe_token(token) { return .None }
+    let .Some(result) = transport(method, url, token, body, prefer, false, "", "") else { return .None }
+    if result.status >= 200 && result.status < 300 { .Some(result.body) } else { .None }
+}
+
+fn emit(value: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(value))?; 0u8 } catch { _ => 4u8 }
+}
+
+fn failed() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Provider request failed or returned invalid data.")
+    4
+}

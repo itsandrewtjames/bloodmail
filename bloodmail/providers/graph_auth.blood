@@ -1,0 +1,190 @@
+namespace bloodmail_provider
+
+struct GraphAuth { client: str, account: str }
+
+@derive(std.Json)
+struct DeviceGrant {
+    device_code: str, user_code: str, verification_uri: str, expires_in: u64, interval: u64 = 5
+}
+
+@derive(std.Json)
+struct OAuthReply {
+    access_token: Option<str> = .None, refresh_token: Option<str> = .None, error: Option<str> = .None
+}
+
+@derive(std.Json)
+struct GraphIdentity { mail: Option<str> = .None, userPrincipalName: Option<str> = .None }
+
+fn ascii_lower(value: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(value)
+    let lower = "abcdefghijklmnopqrstuvwxyz"
+    let letters = std.bytes.of_str(lower)
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c >= 65 && c <= 90 {
+            let n = c.to_u64() - 65
+            out.push(std.bytes.to_str(letters[n..n+1]) ?? "")
+        } else {
+            out.push(std.bytes.to_str(bytes[i..i+1]) ?? "")
+        }
+    }
+    out
+}
+
+fn client_guid(value: str) -> bool {
+    if value.len() != 36 { return false }
+    for i in 0..36 {
+        let c = value.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return false }
+        } else if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
+fn graph_auth() -> Option<GraphAuth> needs { std.sys.Env } {
+    let client = std.sys.Env.var("BLOODMAIL_GRAPH_CLIENT_ID") ?? ""
+    let account = std.sys.Env.var("BLOODMAIL_GRAPH_ACCOUNT") ?? ""
+    if !client_guid(client) || !valid_address(account) { return .None }
+    .Some(GraphAuth { client: ascii_lower(client), account: ascii_lower(account) })
+}
+
+fn keyring_command(action: str, auth: GraphAuth) -> std.sys.Command {
+    let cmd = std.sys.command("secret-tool")
+    if action == "store" {
+        std.sys.arg(mut cmd, "store")
+        std.sys.arg(mut cmd, "--label=BloodMail Microsoft Graph")
+    } else { std.sys.arg(mut cmd, action.clone()) }
+    for arg in ["application", "bloodmail", "graph-client", auth.client.clone(), "graph-account", auth.account.clone()] {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    cmd
+}
+
+fn keyring_read(auth: GraphAuth) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = keyring_command("lookup", auth)
+    cmd.env = .Some(hey_environment())
+    std.sys.timeout(mut cmd, 20000000000)
+    let out = try { std.sys.run_bytes(cmd, 16384)? } catch { _ => return .None }
+    if out.truncated || out.timed_out || !(out.status is .Code { code: 0 }) { return .None }
+    let token = try { std.bytes.to_str(out.stdout)? } catch { _ => return .None }
+    let trimmed = token.trim()
+    if !safe_token(trimmed) { return .None }
+    .Some(trimmed.clone())
+}
+
+fn keyring_store(auth: GraphAuth, token: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if !safe_token(token) { return false }
+    let cmd = keyring_command("store", auth)
+    cmd.env = .Some(hey_environment())
+    std.sys.timeout(mut cmd, 20000000000)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => return false }
+    let wrote = try { child.write_all(std.bytes.of_str(token))?; true } catch { _ => false }
+    child.close_stdin()
+    let out = try { child.close()? } catch { _ => return false }
+    wrote && !out.timed_out && (out.status is .Code { code: 0 })
+}
+
+fn oauth_post(endpoint: str, body: str) -> Option<HttpResult> needs { std.sys.Env, std.sys.Process } {
+    let url = if endpoint == "device" {
+        "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode"
+    } else if endpoint == "token" {
+        "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+    } else { return .None }
+    transport("POST", url, "", body, "", true, "", "")
+}
+
+fn oauth_reply(body: str) -> Option<OAuthReply> {
+    try { .Some(std.json.decode<OAuthReply>(body)?) } catch { _ => .None }
+}
+
+fn oauth_scope() -> str {
+    graph_escape("offline_access https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/User.Read")
+}
+
+fn graph_token() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("BLOODMAIL_GRAPH_TOKEN") is .Some(token) {
+        if safe_token(token) { return .Some(token.clone()) }
+        return .None
+    }
+    let .Some(auth) = graph_auth() else { return .None }
+    let .Some(refresh) = keyring_read(auth) else { return .None }
+    let body = std.text.join([
+        "client_id=", auth.client.clone(), "&grant_type=refresh_token&refresh_token=", graph_escape(refresh),
+        "&scope=", oauth_scope()
+    ], "")
+    let .Some(result) = oauth_post("token", body) else { return .None }
+    if result.status < 200 || result.status >= 300 { return .None }
+    let .Some(reply) = oauth_reply(result.body) else { return .None }
+    let .Some(access) = reply.access_token else { return .None }
+    if !safe_token(access) { return .None }
+    if reply.refresh_token is .Some(rotated) {
+        if !keyring_store(auth, rotated) { return .None }
+    }
+    .Some(access)
+}
+
+fn graph_login() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let .Some(auth) = graph_auth() else {
+        std.sys.Stdio.eprintln("Set a Graph client GUID and account address before signing in.")
+        return 2
+    }
+    let body = std.text.join(["client_id=", auth.client.clone(), "&scope=", oauth_scope()], "")
+    let .Some(result) = oauth_post("device", body) else { return failed() }
+    if result.status < 200 || result.status >= 300 { return failed() }
+    let device = try { std.json.decode<DeviceGrant>(result.body)? } catch { _ => return failed() }
+    if !safe_token(device.device_code) || !safe_token(device.user_code) || device.user_code.len() > 64 ||
+        device.expires_in == 0 || device.expires_in > 3600 || device.interval == 0 || device.interval > 60 ||
+        (device.verification_uri != "https://microsoft.com/devicelogin" && device.verification_uri != "https://www.microsoft.com/devicelogin") {
+        return failed()
+    }
+    std.sys.Stdio.eprintln(std.text.join(["Open https://microsoft.com/devicelogin and enter ", device.user_code.clone()], ""))
+    let started = std.time.wall_ns()
+    let interval = device.interval
+    let poll_body = std.text.join([
+        "client_id=", auth.client.clone(), "&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=",
+        graph_escape(device.device_code)
+    ], "")
+    for _ in 0..3600 {
+        if std.time.wall_ns() - started >= device.expires_in.to_i64() * 1000000000 { break }
+        std.time.sleep(std.time.Duration { ns: interval.to_i64() * 1000000000 })
+        if std.time.wall_ns() - started >= device.expires_in.to_i64() * 1000000000 { break }
+        let .Some(response) = oauth_post("token", poll_body) else { return failed() }
+        let .Some(reply) = oauth_reply(response.body) else { return failed() }
+        if response.status >= 200 && response.status < 300 {
+            let .Some(access) = reply.access_token else { return failed() }
+            let .Some(refresh) = reply.refresh_token else { return failed() }
+            if !safe_token(access) || !safe_token(refresh) { return failed() }
+            let .Some(raw_identity) = request("GET", "https://graph.microsoft.com/v1.0/me?$$select=mail,userPrincipalName", access, "", "") else { return failed() }
+            let identity = try { std.json.decode<GraphIdentity>(raw_identity)? } catch { _ => return failed() }
+            if ascii_lower(identity.mail ?? "") != auth.account && ascii_lower(identity.userPrincipalName ?? "") != auth.account {
+                std.sys.Stdio.eprintln("The signed-in Graph account does not match the configured address.")
+                return 4
+            }
+            if !keyring_store(auth, refresh) {
+                std.sys.Stdio.eprintln("Could not save the Graph sign-in to the system keyring.")
+                return 4
+            }
+            return emit("{\"signedIn\":true}")
+        }
+        let error = reply.error ?? ""
+        if error != "authorization_pending" && error != "slow_down" { return failed() }
+        if error == "slow_down" {
+            if interval >= 55 { return failed() }
+            interval += 5
+        }
+    }
+    std.sys.Stdio.eprintln("Graph sign-in expired.")
+    4
+}
+
+fn graph_logout() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(auth) = graph_auth() else { return 2 }
+    let cmd = keyring_command("clear", auth)
+    cmd.env = .Some(hey_environment())
+    std.sys.timeout(mut cmd, 20000000000)
+    let result = try { std.sys.run_bytes(cmd, 16384)? } catch { _ => return failed() }
+    if result.timed_out || !(result.status is .Code { code: 0 }) { return failed() }
+    emit("{\"signedIn\":false}")
+}

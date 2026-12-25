@@ -1,0 +1,209 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct AttachmentPart {
+    part: str
+    name: str
+    contentType: str
+    size: u64
+}
+
+@derive(std.Json)
+struct AttachmentEvent {
+    uid: str = ""
+    method: str = ""
+    summary: str = ""
+    start: str = ""
+    end: str = ""
+    timezone: str = ""
+    location: str = ""
+    description: str = ""
+    organizer: str = ""
+    attendees: Vec<str> = []
+    recurrence: str = ""
+    recurrenceId: str = ""
+    status: str = ""
+}
+
+@derive(std.Json)
+struct AttachmentResult {
+    attachments: Vec<AttachmentPart> = []
+    events: Vec<AttachmentEvent> = []
+}
+
+struct AttachmentState {
+    identity: str = ""
+    account: str = ""
+    items: Vec<AttachmentPart> = []
+    events: Vec<AttachmentEvent> = []
+    selected: u64 = 0
+    destination: ui.TextField = ui.TextField {}
+    job: str = ""
+    operation: str = ""
+    started: i64 = 0
+    notice: str = ""
+}
+
+enum AttachmentMsg {
+    Open, Close, Select(u64), Destination(ui.FieldChange), Save
+}
+
+fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !s.attachments.job.is_empty() { return false }
+    let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
+    let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
+    let token = "${std.time.wall_ns()}"
+    let job = "${dir}/parts-${token}"
+    let part = if s.attachments.selected < s.attachments.items.len() {
+        s.attachments.items[s.attachments.selected].part.clone()
+    } else { "" }
+    let cmd = std.sys.command("setsid")
+    for arg in ["-f", "${root}/imap/parts-worker", token, s.attachments.account.clone(), operation.clone(),
+        s.attachments.identity.clone(), part, s.attachments.destination.value.clone()] {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    std.sys.timeout(mut cmd, 2000000000u64)
+    let started = try { let r = std.sys.Process.run(cmd)?; !r.timed_out && (r.status is .Code { code: 0 }) } catch { _ => false }
+    if !started { return false }
+    s.attachments.job = job
+    s.attachments.operation = operation.clone()
+    s.attachments.started = std.time.wall_ns() / 1000000000
+    s.attachments.notice = if operation == "inspect" { "Loading attachments..." } else { "Saving attachment..." }
+    true
+}
+
+fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match move msg {
+        .Open => {
+            if !s.attachments.job.is_empty() { s.notice = "Wait for the attachment operation to finish."; return }
+            if s.rows.is_empty() || s.selected >= s.rows.len() { return }
+            let m = s.mail.messages[s.rows[s.selected]]
+            let identity = if m.account.starts_with("gmail:") { "gmail:${m.id}" }
+                else { m.id.clone() }
+            s.attachments = AttachmentState { identity, account: m.account.clone() }
+            s.panel = "Attachments"
+            if !m.account.starts_with("gmail:") && m.account != "imap" && !m.id.starts_with("local:/") {
+                s.attachments.notice = "Attachments are unavailable for this message."
+                return
+            }
+            if !parts_launch(mut s, "inspect") { s.attachments.notice = "Could not start attachment lookup." }
+        }
+        .Close => { s.panel = "" }
+        .Select(i) => {
+            if i < s.attachments.items.len() && s.attachments.job.is_empty() {
+                s.attachments.selected = i
+                s.attachments.destination.set("")
+                s.attachments.notice = ""
+            }
+        }
+        .Destination(change) => { let _ = s.attachments.destination.apply_change(change) }
+        .Save => {
+            if s.attachments.selected >= s.attachments.items.len() || !s.attachments.job.is_empty() { return }
+            if !s.attachments.destination.value.starts_with("/") {
+                s.attachments.notice = "Enter a new absolute file path."
+                return
+            }
+            if !parts_launch(mut s, "save") { s.attachments.notice = "Could not start attachment download." }
+        }
+    }
+}
+
+fn poll_attachments(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    if s.attachments.job.is_empty() { return }
+    let ready = "${s.attachments.job}.ready"
+    let failed = "${s.attachments.job}.failed"
+    let ok = try { std.sys.Fs.exists(ready)? } catch { _ => false }
+    let bad = try { std.sys.Fs.exists(failed)? } catch { _ => false }
+    if !ok && !bad && std.time.wall_ns() / 1000000000 - s.attachments.started < 240 { return }
+    if ok && s.attachments.operation == "inspect" {
+        let result = try {
+            let data = std.sys.Fs.read_regular_bounded_nofollow(ready, 1048576)?
+            std.json.decode<AttachmentResult>(data.to_str()?)?
+        } catch { _ => AttachmentResult {} }
+        s.attachments.items = result.attachments
+        s.attachments.events = result.events
+        s.attachments.notice = if s.attachments.items.is_empty() && s.attachments.events.is_empty() {
+            "No attachments or invitations found."
+        } else { "" }
+    } else if ok {
+        s.attachments.notice = "Attachment saved."
+        s.attachments.destination.set("")
+    } else {
+        s.attachments.notice = if s.attachments.operation == "save" {
+            "Save failed or is unconfirmed. Check the destination before retrying."
+        } else { "Could not load attachments or invitations." }
+    }
+    if ok || bad { try { std.sys.Fs.remove(if ok { ready } else { failed })? } catch { _ => {} } }
+    s.attachments.job = ""
+    s.attachments.operation = ""
+}
+
+fn render_attachments(s: State, mut v: ui.View<Msg>) {
+    let p = s.theme
+    let label = ink(mut v, p.text, 15.0, true)
+    let hint = ink(mut v, p.accent, 13.0, false)
+    let text = ink(mut v, p.text, 14.0, false)
+    let button = control(mut v, p, false)
+    let active = control(mut v, p, true)
+    let field = v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),pad:ui.Insets.xy(10.0,8.0),radius:6.0,font:ui.Font {size_pt:14.0}})
+    v.scroll("parts-content", ui.Box {w:.Fill,h:.Fill,gap:9.0}) { mut v =>
+        if !s.attachments.notice.is_empty() { v.text_box("notice",s.attachments.notice,.Fill,.Hug,hint) }
+        if !s.attachments.items.is_empty() {
+            v.text_box("heading","Choose a file",.Fill,.Hug,label)
+            for i in 0..s.attachments.items.len() {
+                let item = s.attachments.items[i]
+                v.button_box("part-${i}","${clipped(item.name,70)}    ${item.contentType}    ${item.size} bytes",
+                    .Fill,.Hug,if i==s.attachments.selected { active } else { button },.Parts(.Select(i)))
+            }
+            v.text_field("destination","New absolute destination path",s.attachments.destination,ui.FieldSpec {style:field},
+                { move change => Msg.Parts(.Destination(move change)) })
+            v.button_box("save-part","Save attachment",.Hug,.Hug,active,.Parts(.Save))
+        }
+        for i in 0..s.attachments.events.len() {
+            let event = s.attachments.events[i]
+            v.text_box("invite-${i}",if event.summary.is_empty() { "Calendar invitation" } else { event.summary.clone() },.Fill,.Hug,label)
+            v.text_box("time-${i}","${invitation_time(event.start)}  –  ${invitation_time(event.end)}    ${event.timezone}",.Fill,.Hug,text)
+            if !event.location.is_empty() { v.text_box("location-${i}",event.location,.Fill,.Hug,text) }
+            if !event.organizer.is_empty() { let host=event.organizer.replace("mailto:",""); v.text_box("organizer-${i}","Organizer    ${host}",.Fill,.Hug,text) }
+            for j in 0..event.attendees.len() {
+                let guest=event.attendees[j].replace("mailto:",""); v.text_box("attendee-${i}-${j}","Guest    ${guest}",.Fill,.Hug,text)
+            }
+            if !event.description.is_empty() { v.text_box("description-${i}",event.description,.Fill,.Hug,text) }
+        }
+    }
+}
+
+test "Attachment lookup loads files and invitation details" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let raw = "{\"attachments\":[{\"part\":\"2\",\"name\":\"agenda.txt\",\"contentType\":\"text/plain\",\"size\":13}],\"events\":[{\"summary\":\"Project review\",\"start\":\"20261228T140000\"}]}"
+        let wrote = try { std.sys.Fs.write_atomic("/parts.ready", std.bytes.of_str(raw))?; true } catch { _ => false }
+        assert wrote
+        let state = State { theme: dark_palette(), path: "/mail", mail: Mailbox {},
+            attachments: AttachmentState { job: "/parts", operation: "inspect" } }
+        poll_attachments(mut state)
+        assert state.attachments.job.is_empty()
+        assert state.attachments.items.len() == 1
+        assert state.attachments.items[0].name == "agenda.txt"
+        assert state.attachments.events.len() == 1
+        assert state.attachments.events[0].summary == "Project review"
+    }
+}
+
+fn invitation_time(raw: str) -> str {
+    if raw.len()!=8 && raw.len()!=15 && raw.len()!=16 { return raw.clone() }
+    for i in 0..raw.len() {
+        if i==8 && raw.byte(i)==84 { continue }
+        if i==15 && raw.byte(i)==90 { continue }
+        if raw.byte(i)<48 || raw.byte(i)>57 { return raw.clone() }
+    }
+    let day="${raw[0..4]}-${raw[4..6]}-${raw[6..8]}"
+    if raw.len()==8 {return day}
+    let suffix = if raw.ends_with("Z") {" UTC"} else {""}
+    "${day}  ${raw[9..11]}:${raw[11..13]}${suffix}"
+}
+
+test "calendar preview preserves event zone and malformed fallback" {
+    assert invitation_time("20261228T140000Z")=="2026-12-28  14:00 UTC"
+    assert invitation_time("20261228")=="2026-12-28"
+    assert invitation_time("unknown")=="unknown"
+}

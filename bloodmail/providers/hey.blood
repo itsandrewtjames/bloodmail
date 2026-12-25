@@ -1,0 +1,167 @@
+namespace bloodmail_provider
+
+fn hey_environment() -> Vec<str> needs { std.sys.Env } {
+    let environment = Vec.new<str>()
+    for key in ["PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if std.sys.Env.var(key) is .Some(value) { environment.push(std.text.join([key.clone(), "=", value], "")) }
+    }
+    environment
+}
+
+fn hey_read(args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("hey")
+    cmd.env = .Some(hey_environment())
+    std.sys.timeout(mut cmd, 60000000000)
+    for arg in args { std.sys.arg(mut cmd, arg.clone()) }
+    let output = try { std.sys.run_bytes(cmd, 16777216)? } catch { _ => return .None }
+    if output.truncated || output.timed_out || !(output.status is .Code { code: 0 }) { return .None }
+    let raw = try { std.bytes.to_str(output.stdout)? } catch { _ => return .None }
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes)
+    let ok = try { cursor.opt_bool("ok")? } catch { _ => return .None }
+    if (ok ?? false) { .Some(raw) } else { .None }
+}
+
+fn hey_field(cursor: std.json.Cursor, key: str) -> str {
+    try {
+        let field = cursor.field(key)?
+        let text = try { field.as_str()? } catch { _ => "" }
+        if !text.is_empty() { return text }
+        let number = try { field.as_u64()? } catch { _ => return "" }
+        std.text.show(number)
+    } catch { _ => "" }
+}
+
+fn hey_topic(url: str) -> Option<str> {
+    let start = try { url.find("/topics/")? } catch { _ => return .None }
+    let tail = url[start+8..url.len()].clone()
+    let end = 0u64
+    for i in 0..tail.len() {
+        let c = tail.byte(i)
+        if c < 48 || c > 57 { break }
+        end += 1
+    }
+    if end == 0 { .None } else { .Some(tail[0..end].clone()) }
+}
+
+fn hey_number(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() { if value.byte(i) < 48 || value.byte(i) > 57 { return false } }
+    true
+}
+
+fn hey_thread(topic: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let .Some(raw) = hey_read(["threads", topic.clone(), "--json"]) else { return .None }
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes)
+    let data = try { root.field("data")? } catch { _ => return .None }
+    let kind = try { data.kind()? } catch { _ => return .None }
+    if kind != .Array { return .None }
+    let body = ""
+    for i in 0..10000 {
+        let row = try { data.index(i)? } catch { _ => return .Some(body) }
+        let value = hey_field(row, "body")
+        if !value.is_empty() {
+            if !body.is_empty() { body.push("\n\n---\n\n") }
+            body.push(value)
+        }
+    }
+    .None
+}
+
+fn hey_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    let messages = Vec.new<Message>()
+    let seen = Vec.new<str>()
+    for box in ["imbox", "feedbox", "asidebox", "laterbox", "trailbox", "bubblebox"] {
+        let cursor = ""
+        let completed = false
+        for _ in 0..1000 {
+            let args = Vec.new<str>()
+            args.push("box")
+            args.push(box.clone())
+            args.push("--json")
+            if !cursor.is_empty() { args.push("--page"); args.push(cursor.clone()) }
+            let .Some(raw) = hey_read(args) else { return .None }
+            let bytes = std.bytes.of_str(raw)
+            let root = std.json.Cursor.new(bytes)
+            let data = try { root.field("data")? } catch { _ => return .None }
+            let postings = try { data.field("postings")? } catch { _ => return .None }
+            let kind = try { postings.kind()? } catch { _ => return .None }
+            if kind != .Array { return .None }
+            let finished_page = false
+            for i in 0..10000 {
+                let row = try { postings.index(i)? } catch { _ => { finished_page = true; break } }
+                let posting = hey_field(row, "id")
+                let .Some(topic) = hey_topic(hey_field(row, "app_url")) else { return .None }
+                if !hey_number(posting) || !hey_number(topic) { return .None }
+                let id = std.text.join([posting, ":", topic.clone()], "")
+                if seen.contains(id) { continue }
+                seen.push(id.clone())
+                let sender = ""
+                let creator = try { row.field("creator")? } catch { _ => row }
+                let address = hey_field(creator, "email_address")
+                if address.is_empty() {
+                    let contacts = try { row.field("contacts")? } catch { _ => row }
+                    let contact = try { contacts.index(0)? } catch { _ => row }
+                    sender = hey_field(contact, "email_address")
+                }
+                let name = hey_field(row, "alternative_sender_name")
+                let display = if name.is_empty() { hey_field(creator, "name") } else { name }
+                if !address.is_empty() {
+                    sender = if display.is_empty() { address } else { std.text.join([display, " <", address, ">"], "") }
+                }
+                let date = hey_field(row, "active_at")
+                if date.is_empty() { date = hey_field(row, "updated_at") }
+                if date.is_empty() { date = hey_field(row, "created_at") }
+                let subject = hey_field(row, "subject")
+                if subject.is_empty() { subject = hey_field(row, "name") }
+                let read = try { row.opt_bool("seen")? } catch { _ => .None }
+                let .Some(body) = hey_thread(topic) else { return .None }
+                messages.push(Message {
+                    id: id, sender: sender, subject: subject, body: body, date: date,
+                    unread: !(read ?? false), starred: false, folder: box.clone(), thread: topic
+                })
+            }
+            if !finished_page { return .None }
+            let next = hey_field(data, "next_page")
+            if next.is_empty() { completed = true; break }
+            if next == cursor || next.starts_with("-") || next.len() > 1024 { return .None }
+            cursor = next
+        }
+        if !completed { return .None }
+    }
+    .Some(Messages { messages: messages })
+}
+
+fn hey_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut bytes)? } catch { _ => return 2 }
+        if bytes.len() > 4194304 { return 2 }
+        if n == 0 { break }
+    }
+    let input = try { std.json.decode<SendInput>(bytes.to_str()?)? } catch { _ => return 2 }
+    if !input.attachments.is_empty() { std.sys.Stdio.eprintln("HEY attachments are unsupported."); return 2 }
+    if input.recipient.is_empty() || input.subject.starts_with("-") || input.subject.contains("\r") || input.subject.contains("\n") { return 2 }
+    if graph_recipients(input.recipient).is_none() || graph_recipients(input.cc).is_none() || graph_recipients(input.bcc).is_none() { return 2 }
+    let cmd = std.sys.command("hey")
+    cmd.env = .Some(hey_environment())
+    std.sys.timeout(mut cmd, 60000000000)
+    for arg in ["compose", "--to", input.recipient.clone(), "--subject", input.subject.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    if !input.cc.is_empty() { std.sys.arg(mut cmd, "--cc"); std.sys.arg(mut cmd, input.cc.clone()) }
+    if !input.bcc.is_empty() { std.sys.arg(mut cmd, "--bcc"); std.sys.arg(mut cmd, input.bcc.clone()) }
+    std.sys.arg(mut cmd, "--json")
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => return failed() }
+    let wrote = try { child.write_all(std.bytes.of_str(input.body))?; true } catch { _ => false }
+    child.close_stdin()
+    let output = try { child.close()? } catch { _ => return 6 }
+    if wrote && !output.timed_out && output.status is .Code { code: 0 } {
+        let raw = output.stdout
+        let data = std.bytes.of_str(raw)
+        let cursor = std.json.Cursor.new(data)
+        let ok = try { cursor.opt_bool("ok")? } catch { _ => .None }
+        if ok ?? false { return emit("{\"accepted\":true}") }
+    }
+    std.sys.Stdio.eprintln("Send unconfirmed. Check Sent before retrying.")
+    6
+}

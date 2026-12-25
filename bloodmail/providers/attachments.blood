@@ -1,0 +1,97 @@
+namespace bloodmail_provider
+
+struct Attachment { name: str, mime: str, bytes: Vec<u8> }
+
+fn attachment_file(path: str, limit: u64) -> Option<Attachment> needs { std.sys.Fs, std.os.Libc } {
+    if !path.starts_with("/") || path.len() > 8192 || path.len() < 2 { return .None }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { return .None }
+    }
+    let parts = path[1..path.len()].clone().split("/")
+    if parts.is_empty() { return .None }
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." { return .None }
+    }
+    let name = parts[parts.len()-1].clone()
+    if name.len() > 255 { return .None }
+    let dir = try { std.os.DirFd.open_dir_nofollow("/")? } catch { _ => return .None }
+    for i in 0..parts.len()-1 {
+        let next = try { dir.open_dir_at_nofollow(parts[i])? } catch {
+            _ => { std.os.DirFd.close_quiet(move dir); return .None }
+        }
+        std.os.DirFd.close_quiet(move dir)
+        dir = next
+    }
+    let fd = try {
+        dir.borrow_dir().open_at_bytes(std.bytes.of_str(name),
+            std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
+    } catch { _ => { std.os.DirFd.close_quiet(move dir); return .None } }
+    std.os.DirFd.close_quiet(move dir)
+    let stat = try { std.sys.stat_meta(fd.fstat()?) } catch {
+        _ => { std.os.close_quiet(move fd); return .None }
+    }
+    if stat.kind != .File || stat.len > limit {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    let bytes = try { std.sys.Fs.read_exact_at(fd, 0, stat.len)? } catch {
+        _ => { std.os.close_quiet(move fd); return .None }
+    }
+    std.os.close_quiet(move fd)
+    .Some(Attachment { name: name, mime: std.mime.from_path(path) ?? "application/octet-stream", bytes: bytes })
+}
+
+fn load_attachments(paths: Vec<str>) -> Option<Vec<Attachment>> needs { std.sys.Fs, std.os.Libc } {
+    if paths.len() > 10 { return .None }
+    let out = Vec.new<Attachment>()
+    let remaining = 2097152u64
+    for path in paths {
+        let .Some(file) = attachment_file(path, remaining) else { return .None }
+        remaining -= file.bytes.len()
+        out.push(file)
+    }
+    .Some(out)
+}
+
+fn graph_attachments(files: Vec<Attachment>) -> str {
+    let items = Vec.new<str>()
+    for file in files {
+        items.push(std.text.join([
+            "{\"@odata.type\":\"#microsoft.graph.fileAttachment\",\"name\":", std.json.encode(file.name),
+            ",\"contentType\":", std.json.encode(file.mime),
+            ",\"contentBytes\":", std.json.encode(std.enc.base64_str(file.bytes, .Standard)), "}"
+        ], ""))
+    }
+    std.text.join(["[", std.text.join(items, ","), "]"], "")
+}
+
+@derive(std.Json)
+struct UploadedBlob { accountId: str, blobId: str, size: u64 }
+
+@derive(std.Json)
+struct JmapAttachment { blobId: str, r#type: str, name: str, disposition: str }
+
+fn upload_attachment(url: str, token: str, file: Attachment) -> Option<UploadedBlob> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let temp = try { std.fs_ops.TempFile.create("bloodmail-attachment")? } catch { _ => return .None }
+    let wrote = try { temp.write_all(file.bytes)?; true } catch { _ => false }
+    let result: Option<HttpResult> = if wrote { transport("POST", url, token, "", "", false, temp.path(), file.mime) } else { .None }
+    temp.remove()
+    let .Some(response) = result else { return .None }
+    if response.status < 200 || response.status >= 300 { return .None }
+    let uploaded = try { std.json.decode<UploadedBlob>(response.body)? } catch { _ => return .None }
+    .Some(uploaded)
+}
+
+fn jmap_attachments(session: Session, account: str, token: str, files: Vec<Attachment>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if files.is_empty() { return .Some("[]") }
+    let .Some(template) = session.uploadUrl else { return .None }
+    let url = template.replace("{accountId}", graph_escape(account))
+    if url.contains("{") || url.contains("}") || (origin(url) ?? "") != (origin(session.apiUrl) ?? "") { return .None }
+    let parts = Vec.new<JmapAttachment>()
+    for file in files {
+        let .Some(uploaded) = upload_attachment(url, token, file) else { return .None }
+        if uploaded.accountId != account || uploaded.size != file.bytes.len() || !valid_message_id(uploaded.blobId) { return .None }
+        parts.push(JmapAttachment { blobId: uploaded.blobId, r#type: file.mime.clone(), name: file.name.clone(), disposition: "attachment" })
+    }
+    .Some(std.json.encode(parts))
+}

@@ -1,0 +1,50 @@
+# Gmail provider
+
+Build the Linux provider with Blood 0.0.19 and `curl`.
+
+```sh
+./build-linux
+./test-provider
+```
+
+Create a Google OAuth desktop client with Gmail API access. Save its downloaded JSON file with mode 0600. Configure and connect the account with these commands.
+
+```sh
+./bloodmail-gmail setup /path/to/client.json
+./bloodmail-gmail login
+./bloodmail-gmail sync
+```
+
+The provider stores the account in `$XDG_DATA_HOME/bloodmail-gmail`, or `~/.local/share/bloodmail-gmail` when the variable is unset. Set `BLOODMAIL_GMAIL_DIR` to use a different absolute directory. The directory must be private. Login uses a loopback callback and PKCE.
+
+## Commands
+
+- `sync [inbox|sent|drafts|trash|spam|starred|archive|all]` prints a JSON object containing `messages`. The default folder is Inbox.
+- `get ID` prints one message as JSON without marking it read.
+- `send` reads JSON from standard input. The object contains `recipient`, `subject`, `body`, and optional `cc` and `bcc` strings.
+- `archive ID`, `trash ID`, `restore ID`, `read ID`, `unread ID`, `star ID`, and `unstar ID` update a message.
+- `labels` lists labels. `label ID add|remove LABEL` changes label membership.
+
+Message dates use Gmail's Unix millisecond timestamp when available. Message bodies contain the first inline plain-text part or the Gmail snippet. The provider does not download attachments or render HTML. Sending supports plain text only. A failed send may have reached Gmail. Check Sent before retrying.
+
+Tests use a local fake `curl` and a loopback OAuth callback. They do not contact Google.
+
+## Accounts and replies
+
+Run `login` again to connect another Google account. The most recently connected account is the default. Use `accounts` to list connected addresses. Prefix any mail command with `--account EMAIL` to select an account.
+
+`search QUERY` uses Gmail search syntax and prints the same JSON shape as `sync`. `reply-info ID` prints the thread ID, original subject, reply recipient, and headers for a reply. Pass `threadId`, `inReplyTo`, and `references` in the JSON for `send` or `draft` to preserve the thread. Gmail also requires a matching subject for a threaded reply.
+
+`draft` creates an unsent draft from the same JSON as `send`. Both commands accept plain-text bodies.
+
+## Attachments
+
+Run `attachments ID` to list attachment IDs, names, types, and sizes. Run `download ID ATTACHMENT_ID DEST` to save an attachment to a new file. The command refuses an existing destination and creates the file with mode 0600. Choose the destination yourself. Do not use an untrusted attachment name as a path.
+
+## Secret Service
+
+When `secret-tool` and a D-Bus session are available, the provider stores OAuth secrets in Secret Service. The private account files retain only nonsecret metadata. Existing private-file accounts move to Secret Service on the next save.
+
+If Secret Service is unavailable, new accounts use private files with mode 0600. Accounts already stored in Secret Service require it to unlock. A failed keyring operation does not fall back to writing secrets to disk. Check the session bus and unlock the keyring if the provider reports a Secret Service error.
+
+For `send` and `draft`, add an optional `attachments` array of absolute file paths to the JSON. Each file must be a regular file and cannot be a symlink. The provider accepts at most 10 files, 8 MiB per file, and 16 MiB of combined body and attachment data. Attachments use the file's basename and are sent as binary data.

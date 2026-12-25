@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export XDG_DATA_HOME=$tmp/data
+dir=$XDG_DATA_HOME/bloodmail
+mkdir -p "$dir"
+cp worker "$tmp/worker"
+cat >"$tmp/run-linux" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$XDG_DATA_HOME/args"
+if [[ $1 == graph && $3 == trash ]]; then exit 6; fi
+MOCK
+chmod +x "$tmp/run-linux"
+printf 'msg-id' >"$dir/job-1.request"
+"$tmp/worker" 1 apply-star gmail:reader@example.test
+diff -u <(printf '%s\n' gmail --account reader@example.test star msg-id) "$XDG_DATA_HOME/args"
+[[ -e $dir/job-1.ready && ! -e $dir/job-1.request ]]
+printf 'msg-two' >"$dir/job-2.request"
+if "$tmp/worker" 2 apply-trash graph; then exit 1; fi
+diff -u <(printf '%s\n' graph action trash msg-two) "$XDG_DATA_HOME/args"
+[[ -e $dir/job-2.failed && ! -e $dir/job-2.ready && ! -e $dir/job-2.request ]]
+if "$tmp/worker" 3 send Demo; then exit 1; fi
+[[ -e $dir/job-3.failed ]]
+echo "Provider routing, unconfirmed changes and offline protection passed."

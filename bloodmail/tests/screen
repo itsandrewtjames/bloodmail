@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'kill ${pid:-} ${sw:-} 2>/dev/null || true; wait || true; rm -rf "$tmp"' EXIT
+export BLOODMAIL_NOTIFICATIONS=0
+export HOME=$tmp XDG_RUNTIME_DIR=$tmp XDG_DATA_HOME=$tmp/data XDG_CONFIG_HOME=$tmp/config XDG_STATE_HOME=$tmp/state
+unset DISPLAY SWAYSOCK WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS HYPRLAND_INSTANCE_SIGNATURE
+export WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_LIBINPUT_NO_DEVICES=1
+if [[ -r /dev/dri/renderD128 ]]; then export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128; fi
+printf 'output * mode %s scale %s\ndefault_border none\n' "${MODE:-1280x800}" "${SCALE:-1}" > "$tmp/sway.conf"
+sway -c "$tmp/sway.conf" >"$tmp/sway.log" 2>&1 &
+sw=$!
+for _ in {1..60}; do [[ -S $tmp/wayland-1 ]] && break; sleep .1; done
+export WAYLAND_DISPLAY=wayland-1
+mkdir -p "$tmp/bin"
+printf '#!/bin/sh\necho "[]"\n' > "$tmp/bin/bloodcal"
+chmod +x "$tmp/bin/bloodcal"
+if [[ -n ${LOCAL_CALENDAR:-} ]]; then
+    [[ $LOCAL_CALENDAR = /* ]] || exit 2
+    printf '#!/bin/bash\nexec env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_DATA_HOME="$XDG_DATA_HOME" "$LOCAL_CALENDAR" "$@"\n' > "$tmp/bin/bloodcal"
+    "$tmp/bin/bloodcal" events create --title "Studio check-in" --date "$(date +%F)" --start 10:30 --end 11:00 --location "Office" >/dev/null
+fi
+export PATH="$tmp/bin:$PATH"
+case ${DATA:-demo} in
+    demo) cp tests/demo.json "$tmp/mail.json" ;;
+    empty) echo '{"messages":[]}' >"$tmp/mail.json" ;;
+    extreme) jq '.messages[0] |= (.sender="Aleksandra Wiśniewska-Kowalczyk <alexandra@northwind-industries-holdings.example.com>" | .subject=("日曜日 • "+("W"*128)) | .body=("https://example.test/"+("a"*320)+"\nMixed text — Καλημέρα 🌅") | .date="2026-12-23T22:57:24Z") | .messages[1].subject="" | .messages[2].sender=""' tests/demo.json >"$tmp/mail.json" ;;
+    mailto)
+        export BLOODMAIL_DIR="$tmp/data/bloodmail"
+        export PREFIX="$tmp/Blood Mail"
+        ./install-linux --with-mailto ;;
+    invite)
+        export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        ./run-linux import "$PWD/imap/fixtures/invitation.eml"
+        cp "$BLOODMAIL_DIR/mail.json" "$tmp/mail.json" ;;
+    mock)
+        export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
+        cp worker "$BLOODMAIL_ROOT/"
+        cat >"$BLOODMAIL_ROOT/run-linux" <<'MOCK'
+#!/bin/bash
+set -eu
+case "$*" in
+  'imap sync') jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
+  'imap send') jq -e '.recipient=="mail@example.test" and .subject=="News" and .body=="Hello"' > "$HOME/submitted" ;;
+  *) exit 2 ;;
+esac
+MOCK
+        chmod +x "$BLOODMAIL_ROOT/run-linux"
+        jq '.messages |= map(.account="imap")' tests/demo.json >"$tmp/mail.json" ;;
+    *) exit 2 ;;
+esac
+if [[ ${DATA:-} == mailto ]]; then
+    "$PREFIX/bin/bloodmail" 'mailto:reader@example.test?subject=Review&body=First%0ASecond' &
+else
+    ./bloodmail "$tmp/mail.json" &
+fi
+pid=$!
+sleep 1
+kill -0 "$pid"
+export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
+for k in "${@:2}"; do
+    case "$k" in
+        month) wtype -s 180 -M alt -k m -m alt -s 400 ;;
+        attach)
+            echo "Synthetic sample" > "$tmp/test.txt"
+            wtype -s 180 -k c -s 350 -M ctrl -k o -m ctrl -s 400 -M ctrl -k a -m ctrl -s 150 -d 40 "$tmp/test.txt" -s 250 -k Return -s 250 -k Escape -s 300 -M ctrl -k s -m ctrl -s 400 ;;
+        picker) wtype -s 180 -k c -s 350 -M ctrl -k o -m ctrl -s 400 ;;
+        parts) wtype -s 150 -k i -s 2400 ;;
+        sync) wtype -s 180 -k F5 -s 2700 ;;
+        deliver|cancel)
+            [[ ${DATA:-} == mock ]] || exit 2
+            wtype -s 180 -k c -s 300 -d 70 "mail@example.test" -k Tab -s 160 "News" -k Tab -s 160 "Hello" -s 300 -M ctrl -k Return -m ctrl -s 450 -M ctrl -k Return -m ctrl -s 450
+            if [[ $k == cancel ]]; then wtype -s 180 -M alt -k z -m alt -s 350; else sleep 12; test -s "$tmp/submitted"; fi ;;
+        draft) wtype -s 180 -k c -s 300 -d 70 "mail@example.test" -k Tab -s 160 "News" -k Tab -s 160 "Hello" -s 300 -k Escape -s 400 -k Return -s 400 ;;
+        save-link)
+            wtype -s 180 -M ctrl -k s -m ctrl -s 500
+            jq -e '.messages[0].recipient=="reader@example.test" and .messages[0].subject=="Review" and .messages[0].body=="First\nSecond" and .messages[0].folder=="Drafts"' "$BLOODMAIL_DIR/mail.json" ;;
+        rename) wtype -s 180 -M ctrl -k a -m ctrl -d 65 "Updated meeting" ;;
+        type:*) wtype -d 55 -- "${k#type:}" ;;
+        click:*) "$POINTER" ${k#click:} ;;
+        *) wtype -s 150 -k "$k" ;;
+    esac
+    sleep .22
+done
+grim "$1"
+if [[ -n ${VERIFY:-} ]]; then jq -e "$VERIFY" "$tmp/mail.json"; fi

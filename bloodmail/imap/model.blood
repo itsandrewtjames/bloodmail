@@ -1,0 +1,305 @@
+namespace bloodmail_imap
+
+@derive(std.Json)
+struct Mail {
+    id: str
+    recipient: str = ""
+    cc: str = ""
+    replyTo: str = ""
+    messageId: str = ""
+    references: str = ""
+    attachments: Vec<str> = []
+    sender: str
+    subject: str
+    body: str
+    date: str
+    unread: bool
+    starred: bool
+    folder: str
+    thread: str
+}
+
+@derive(std.Json)
+struct MailList { messages: Vec<Mail> }
+
+@derive(std.Json)
+struct Outgoing {
+    recipient: str
+    subject: str
+    body: str
+    cc: str = ""
+    bcc: str = ""
+    inReplyTo: str = ""
+    references: str = ""
+    attachments: Vec<str> = []
+}
+
+fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+fn position(s: str, needle: str) -> u64 {
+    try { s.find(needle)? } catch { _ => s.len() }
+}
+
+fn from_position(s: str, needle: str, at: u64) -> u64 {
+    if at > s.len() { return s.len() }
+    try { s.find_from(needle, at)? } catch { _ => s.len() }
+}
+
+fn header_block(raw: str) -> str {
+    let end = position(raw, "\n\n")
+    raw[0..end].clone()
+}
+
+fn header_value(headers: str, wanted: str) -> str {
+    let name = ""
+    let value = ""
+    for line in headers.lines() {
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if !name.is_empty() { value.push(" "); value.push(line.trim()) }
+        } else {
+            if name == wanted { return value.trim() }
+            let colon = position(line, ":")
+            if colon == line.len() { name = ""; value = ""; continue }
+            name = lower(line[0..colon].trim())
+            value = line[(colon + 1)..].trim()
+        }
+    }
+    if name == wanted { value.trim() } else { "" }
+}
+
+fn parameter(value: str, wanted: str) -> str {
+    let at = position(value, ";")
+    while at < value.len() {
+        at += 1
+        let key_start = at
+        while at < value.len() && value.byte(at) != 61 && value.byte(at) != 59 { at += 1 }
+        if at == value.len() { break }
+        if value.byte(at) == 59 { continue }
+        let key = lower(value[key_start..at].clone().trim())
+        at += 1
+        while at < value.len() && (value.byte(at) == 32 || value.byte(at) == 9) { at += 1 }
+        let result = std.bytes.Bytes.new()
+        if at < value.len() && value.byte(at) == 34 {
+            at += 1
+            while at < value.len() && value.byte(at) != 34 {
+                if value.byte(at) == 92 && at + 1 < value.len() { at += 1 }
+                result.push_byte(value.byte(at))
+                at += 1
+            }
+            if at < value.len() { at += 1 }
+            while at < value.len() && value.byte(at) != 59 { at += 1 }
+        } else {
+            let start = at
+            while at < value.len() && value.byte(at) != 59 { at += 1 }
+            result.push_str(value[start..at].trim())
+        }
+        if key == wanted { return std.text.from_utf8_lossy(result.view_of()) }
+    }
+    ""
+}
+
+fn hex_byte(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_u64() }
+    if c >= 65 && c <= 70 { return (c - 55).to_u64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_u64() }
+    256
+}
+
+fn quoted_bytes(s: str, word: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 61 && i + 1 < s.len() {
+            if s.byte(i + 1) == 10 { i += 2; continue }
+            if s.byte(i + 1) == 13 && i + 2 < s.len() && s.byte(i + 2) == 10 { i += 3; continue }
+            if i + 2 < s.len() {
+                let a = hex_byte(s.byte(i + 1))
+                let b = hex_byte(s.byte(i + 2))
+                if a < 16 && b < 16 { out.push_byte((a * 16 + b).to_u8()); i += 3; continue }
+            }
+        }
+        out.push_byte(if word && c == 95 { 32 } else { c })
+        i += 1
+    }
+    out.into_vec()
+}
+
+fn decoded_text(bytes: [u8], charset: str) -> str {
+    if lower(charset) == "iso-8859-1" || lower(charset) == "latin1" || lower(charset) == "windows-1252" {
+        let out = std.bytes.Bytes.new()
+        for b in bytes {
+            if b < 128 { out.push_byte(b) }
+            else { out.push_byte(192 + b / 64); out.push_byte(128 + b % 64) }
+        }
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+fn base64_bytes(s: str) -> Option<Vec<u8>> {
+    let clean = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != 10 && c != 13 && c != 32 && c != 9 { clean.push_byte(c) }
+    }
+    try { .Some(std.enc.base64_decode_vec(clean.view_of(), .Standard)?) } catch { _ => .None }
+}
+
+fn decode_words(s: str) -> str {
+    let out = ""
+    let at = 0u64
+    let previous_word = false
+    while at < s.len() {
+        let start = from_position(s, "=?", at)
+        if start == s.len() { out.push(s[at..]); break }
+        let q1 = from_position(s, "?", start + 2)
+        if q1 == s.len() { out.push(s[at..]); break }
+        let q2 = from_position(s, "?", q1 + 1)
+        if q2 == s.len() { out.push(s[at..]); break }
+        let end = from_position(s, "?=", q2 + 1)
+        if end == s.len() { out.push(s[at..]); break }
+        let encoding = lower(s[(q1 + 1)..q2].clone())
+        let encoded = s[(q2 + 1)..end]
+        let decoded: Option<Vec<u8>> = if encoding == "b" { base64_bytes(encoded) }
+            else if encoding == "q" { .Some(quoted_bytes(encoded, true)) } else { .None }
+        if decoded is .Some(bytes) {
+            let prefix = s[at..start]
+            if !previous_word || !prefix.trim().is_empty() { out.push(prefix) }
+            out.push(decoded_text(bytes, s[(start + 2)..q1]))
+            at = end + 2
+            previous_word = true
+        } else {
+            out.push(s[at..(start + 2)])
+            at = start + 2
+            previous_word = false
+        }
+    }
+    out
+}
+
+fn html_text(html: str) -> str {
+    let out = ""
+    let i = 0u64
+    let hidden = ""
+    while i < html.len() {
+        if html.byte(i) == 60 {
+            let end = from_position(html, ">", i + 1)
+            if end == html.len() { break }
+            let tag = lower(html[(i + 1)..end].trim())
+            if tag.starts_with("script") { hidden = "script" }
+            else if tag.starts_with("style") { hidden = "style" }
+            else if tag == "/${hidden}" && !hidden.is_empty() { hidden = "" }
+            else if hidden.is_empty() && (tag.starts_with("br") || tag == "/p" || tag == "/div" || tag == "/li") { out.push("\n") }
+            i = end + 1
+        } else {
+            let end = i + 1
+            while end < html.len() && !html.is_char_boundary(end) { end += 1 }
+            if hidden.is_empty() { out.push(html[i..end]) }
+            i = end
+        }
+    }
+    out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
+       .replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&").trim()
+}
+
+struct BodyParts { plain: str, html: str }
+
+fn multipart_ranges(body: [u8], boundary: str) -> Vec<(u64, u64)> {
+    let ranges = Vec.new<(u64, u64)>()
+    if boundary.is_empty() || boundary.len() > 200 || !no_controls(boundary) { return ranges }
+    let marker = "--${boundary}"
+    let start = 0u64
+    let reading = false
+    let line_start = 0u64
+    while line_start < body.len() {
+        let end = line_start
+        while end < body.len() && body[end] != 10 { end += 1 }
+        let line_end = end
+        if line_end > line_start && body[line_end - 1] == 13 { line_end -= 1 }
+        if line_end - line_start >= marker.len() && body[line_start] == 45 && body[line_start + 1] == 45 {
+            let line = std.text.from_utf8_lossy(body[line_start..line_end]).trim_end()
+            if line == marker || line == "${marker}--" {
+                if reading {
+                    let part_end = line_start
+                    if part_end > start && body[part_end - 1] == 10 { part_end -= 1 }
+                    if part_end > start && body[part_end - 1] == 13 { part_end -= 1 }
+                    if part_end >= start { ranges.push((start, part_end)) }
+                    if ranges.len() >= 4096 { return ranges }
+                }
+                if line == "${marker}--" { return ranges }
+                start = if end < body.len() { end + 1 } else { end }
+                reading = true
+            }
+        }
+        line_start = if end < body.len() { end + 1 } else { end }
+    }
+    ranges
+}
+
+fn mime_body(raw: [u8], depth: u64) -> BodyParts {
+    let result = BodyParts { plain: "", html: "" }
+    if depth > 16 { return result }
+    let .Some(sep) = mime_separator(raw) else { return result }
+    let headers = std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n", "\n")
+    let content = header_value(headers, "content-type")
+    let disposition = lower(header_value(headers, "content-disposition"))
+    if disposition.starts_with("attachment") || !parameter(disposition, "filename").is_empty() ||
+       !parameter(disposition, "filename*").is_empty() || !parameter(content, "name").is_empty() { return result }
+    let type_name = lower(content.split(";")[0].trim())
+    let body = raw[sep.1..]
+    if type_name.starts_with("multipart/") {
+        for range in multipart_ranges(body, parameter(content, "boundary")) {
+            let sub = mime_body(body[range.0..range.1], depth + 1)
+            if result.plain.is_empty() { result.plain = sub.plain }
+            if result.html.is_empty() { result.html = sub.html }
+        }
+        return result
+    }
+    if !type_name.is_empty() && type_name != "text/plain" && type_name != "text/html" { return result }
+    let encoding = lower(header_value(headers, "content-transfer-encoding"))
+    let .Some(bytes) = decode_part(body, encoding) else { return result }
+    let text = decoded_text(bytes, parameter(content, "charset")).trim()
+    if type_name == "text/html" { result.html = html_text(text) }
+    else { result.plain = text }
+    result
+}
+
+fn first_message_id(s: str) -> str {
+    let start = position(s, "<")
+    if start == s.len() { return "" }
+    let end = from_position(s, ">", start + 1)
+    if end == s.len() { return "" }
+    s[start..(end + 1)].clone()
+}
+
+fn parse_mail(raw: str, id: str, folder: str, unread: bool, starred: bool) -> Mail {
+    parse_mail_bytes(std.bytes.of_str(raw), id, folder, unread, starred)
+}
+
+fn parse_mail_bytes(raw: [u8], id: str, folder: str, unread: bool, starred: bool) -> Mail {
+    let headers = if mime_separator(raw) is .Some(sep) {
+        std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n", "\n")
+    } else { "" }
+    let parts = mime_body(raw, 0)
+    let message_id = first_message_id(header_value(headers, "message-id"))
+    let reference = first_message_id(header_value(headers, "references"))
+    let reply = first_message_id(header_value(headers, "in-reply-to"))
+    let thread = if !reference.is_empty() { reference } else if !reply.is_empty() { reply }
+        else if !message_id.is_empty() { message_id.clone() } else { id.clone() }
+    Mail {
+        id: id.clone(),
+        recipient:decode_words(header_value(headers,"to")),
+        cc:decode_words(header_value(headers,"cc")),
+        replyTo:decode_words(header_value(headers,"reply-to")),
+        messageId:message_id.clone(), references:header_value(headers,"references"),
+        sender: decode_words(header_value(headers, "from")),
+        subject: decode_words(header_value(headers, "subject")),
+        body: if parts.plain.is_empty() { parts.html } else { parts.plain },
+        date: header_value(headers, "date"),
+        unread,
+        starred,
+        folder: folder.clone(),
+        thread
+    }
+}

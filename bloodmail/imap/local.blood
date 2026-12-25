@@ -1,0 +1,51 @@
+namespace bloodmail_imap
+
+fn read_mail(path: str, folder: str, unread: bool, starred: bool) -> Option<Mail> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)? } catch { _ => return .None }
+    if mime_separator(bytes.view_of()).is_none() { return .None }
+    .Some(parse_mail_bytes(bytes.view_of(), "local:${path}", folder, unread, starred))
+}
+
+fn import_maildir_part(path: str, folder: str, is_new: bool, mut messages: Vec<Mail>) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(path)? } catch { _ => return false }
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let name = entry.name.clone()
+        let flags = if name.contains(":2,") { name[(position(name, ":2,") + 3)..].clone() } else { "" }
+        let unread = is_new || !flags.contains("S")
+        let starred = flags.contains("F")
+        if read_mail("${path}/${name}", folder, unread, starred) is .Some(mail) { messages.push(mail) }
+    }
+    true
+}
+
+fn import_command(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let messages = Vec.new<Mail>()
+    if read_mail(path, "Inbox", true, false) is .Some(mail) {
+        messages.push(mail)
+    } else if (try { std.sys.Fs.exists("${path}/cur")? && std.sys.Fs.exists("${path}/new")? } catch { _ => false }) {
+        if !import_maildir_part("${path}/cur", "Inbox", false, mut messages) ||
+           !import_maildir_part("${path}/new", "Inbox", true, mut messages) {
+            return failure("Cannot read Maildir.")
+        }
+    } else { return failure("Expected an RFC 822 file or a Maildir containing cur and new.") }
+    output("${std.json.encode(MailList { messages })}\n")
+    0
+}
+
+fn save_command(destination: str) -> u8 needs { Transport, std.sys.Stdio } {
+    let data = try { std.sys.Stdio.read_all_bytes(16777216)? } catch { _ => return failure("Input is too large or unreadable.") }
+    if Transport.save(std.bytes.of_str(destination), data.view_of()) != 1 {
+        return failure("Cannot create destination. Use a new absolute path without links.")
+    }
+    output("{\"ok\":true}\n")
+    0
+}
+
+fn ics_command(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let data = try { std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)? } catch { _ => return failure("Cannot read calendar file.") }
+    let events = Vec.new<Invitation>()
+    parse_invitations(data.view_of(), mut events)
+    output("${std.json.encode(Invitations { events })}\n")
+    0
+}

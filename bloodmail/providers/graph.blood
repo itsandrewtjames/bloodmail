@@ -1,0 +1,178 @@
+namespace bloodmail_provider
+
+@derive(std.Json)
+struct GraphFolder { id: str, displayName: str, childFolderCount: u64 = 0 }
+
+@derive(std.Json)
+struct FolderPage { value: Vec<GraphFolder> }
+
+@derive(std.Json)
+struct GraphAddress { name: Option<str> = .None, address: str }
+
+@derive(std.Json)
+struct GraphSender { emailAddress: GraphAddress }
+
+@derive(std.Json)
+struct GraphBody { content: str, contentType: str = "text" }
+
+@derive(std.Json)
+struct GraphFlag { flagStatus: str }
+
+@derive(std.Json)
+struct GraphMessage {
+    id: str, conversationId: str = "", subject: Option<str> = .None,
+    r#from: Option<GraphSender> = .None, body: Option<GraphBody> = .None,
+    receivedDateTime: str = "", isRead: bool = false, flag: Option<GraphFlag> = .None
+}
+
+@derive(std.Json)
+struct GraphPage { value: Vec<GraphMessage> }
+
+fn graph_escape(value: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    let bytes = std.bytes.of_str(value)
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126 {
+            out.push(std.bytes.to_str(bytes[i..i+1]) ?? "")
+        } else {
+            out.push("%")
+            let hb = std.bytes.of_str(hex)
+            let hi = c.to_u64() / 16
+            let lo = c.to_u64() % 16
+            out.push(std.bytes.to_str(hb[hi..hi+1]) ?? "")
+            out.push(std.bytes.to_str(hb[lo..lo+1]) ?? "")
+        }
+    }
+    out
+}
+
+fn graph_next(raw: str, base: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes)
+    let next = try { cursor.opt_str("@odata.nextLink")? } catch { _ => return .Some("invalid") }
+    if next is .Some(link) {
+        if !link.starts_with(std.text.join([base.clone(), "?"], "")) || origin(link).is_none() { return .Some("invalid") }
+        return .Some(link.clone())
+    }
+    .None
+}
+
+fn graph_message(row: GraphMessage, folder: str) -> Message {
+    let sender = ""
+    if row.r#from is .Some(from) {
+        let name = (from.emailAddress.name ?? "").clone()
+        let address = from.emailAddress.address.clone()
+        sender = if name.is_empty() { address } else { std.text.join([name, " <", address, ">"], "") }
+    }
+    let body = ""
+    if row.body is .Some(value) { body = value.content.clone() }
+    let starred = false
+    if row.flag is .Some(flag) { starred = flag.flagStatus == "flagged" }
+    Message {
+        id: row.id.clone(), thread: row.conversationId.clone(), sender: sender,
+        subject: (row.subject ?? "").clone(), body: body, date: row.receivedDateTime.clone(),
+        unread: !row.isRead, starred: starred, folder: folder.clone()
+    }
+}
+
+fn graph_folders(base: str, token: str, folders: Vec<GraphFolder>) -> Option<Vec<GraphFolder>> needs { std.sys.Env, std.sys.Process } {
+    let result = folders.clone()
+    let path = base.clone()
+    let url = std.text.join([path.clone(), "?$$top=100"], "")
+    for _ in 0..100 {
+        let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\"") else { return .None }
+        let page = try { std.json.decode<FolderPage>(raw)? } catch { _ => return .None }
+        for folder in page.value {
+            for existing in result { if existing.id == folder.id { return .None } }
+            result.push(folder.clone())
+        }
+        let .Some(next) = graph_next(raw, path) else { return .Some(result) }
+        if next == "invalid" { return .None }
+        url = next
+    }
+    .None
+}
+
+fn graph_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    let .Some(token) = graph_token() else { return .None }
+    let root = "https://graph.microsoft.com/v1.0/me/mailFolders"
+    let .Some(folders) = graph_folders(root, token, []) else { return .None }
+    let messages = Vec.new<Message>()
+    for i in 0..2048 {
+        if i == folders.len() { return .Some(Messages { messages: messages }) }
+        if i > folders.len() { return .None }
+        let folder = folders[i].clone()
+        let path = std.text.join([root.clone(), "/", graph_escape(folder.id)], "")
+        if folder.childFolderCount > 0 {
+            let children = std.text.join([path.clone(), "/childFolders"], "")
+            let .Some(updated) = graph_folders(children, token, folders) else { return .None }
+            folders = updated
+        }
+        let base = std.text.join([path.clone(), "/messages"], "")
+        let url = std.text.join([base.clone(), "?$$top=50&$$select=id,conversationId,subject,from,body,receivedDateTime,isRead,flag"], "")
+        let completed = false
+        for _ in 0..1000 {
+            let .Some(raw) = request("GET", url, token, "", "IdType=\"ImmutableId\", outlook.body-content-type=\"text\"") else { return .None }
+            let page = try { std.json.decode<GraphPage>(raw)? } catch { _ => return .None }
+            for row in page.value { messages.push(graph_message(row, folder.displayName)) }
+            let .Some(next) = graph_next(raw, base) else { completed = true; break }
+            if next == "invalid" { return .None }
+            url = next
+        }
+        if !completed { return .None }
+    }
+    .None
+}
+
+@derive(std.Json)
+struct SendInput {
+    recipient: str, subject: str, body: str, cc: str = "", bcc: str = "", attachments: Vec<str> = []
+}
+
+fn valid_address(address: str) -> bool {
+    if address.is_empty() || address.starts_with("-") || address.len() > 320 || !address.contains("@") { return false }
+    for i in 0..address.len() {
+        let c = address.byte(i)
+        if c <= 32 || c >= 127 || c == 44 || c == 59 || c == 60 || c == 62 || c == 34 { return false }
+    }
+    true
+}
+
+fn graph_recipients(raw: str) -> Option<str> {
+    let out = Vec.new<str>()
+    if raw.is_empty() { return .Some("[]") }
+    for entry in raw.replace(";", ",").split(",") {
+        let address = entry.trim()
+        if !valid_address(address) || out.len() >= 100 { return .None }
+        out.push(std.text.join(["{\"emailAddress\":{\"address\":", std.json.encode(address), "}}"], ""))
+    }
+    .Some(std.text.join(["[", std.text.join(out, ","), "]"], ""))
+}
+
+fn graph_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut bytes)? } catch { _ => return 2 }
+        if bytes.len() > 4194304 { return 2 }
+        if n == 0 { break }
+    }
+    let input = try { std.json.decode<SendInput>(bytes.to_str()?)? } catch { _ => return 2 }
+    if input.recipient.is_empty() || input.subject.contains("\r") || input.subject.contains("\n") { return 2 }
+    let .Some(to) = graph_recipients(input.recipient) else { return 2 }
+    let .Some(cc) = graph_recipients(input.cc) else { return 2 }
+    let .Some(bcc) = graph_recipients(input.bcc) else { return 2 }
+    let .Some(files) = load_attachments(input.attachments) else { std.sys.Stdio.eprintln("Invalid or oversized attachment."); return 2 }
+    let .Some(token) = graph_token() else { std.sys.Stdio.eprintln("Graph sign-in is unavailable."); return 4 }
+    let body = std.text.join([
+        "{\"message\":{\"subject\":", std.json.encode(input.subject),
+        ",\"body\":{\"contentType\":\"Text\",\"content\":", std.json.encode(input.body),
+        "},\"toRecipients\":", to, ",\"ccRecipients\":", cc, ",\"bccRecipients\":", bcc,
+        ",\"attachments\":", graph_attachments(files), "},\"saveToSentItems\":true}"
+    ], "")
+    let result = request("POST", "https://graph.microsoft.com/v1.0/me/sendMail", token, body, "")
+    if result is .Some(_) { return emit("{\"accepted\":true}") }
+    std.sys.Stdio.eprintln("Send unconfirmed. Check Sent Items before retrying.")
+    6
+}

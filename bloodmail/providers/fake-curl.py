@@ -1,0 +1,75 @@
+#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+from urllib.parse import parse_qs
+root = Path(__file__).resolve().parent
+config = sys.stdin.read()
+values = {}
+for line in config.splitlines():
+    if " = " in line:
+        key, value = line.split(" = ", 1)
+        if value.startswith('"'):
+            values.setdefault(key, []).append(json.loads(value))
+url = values["url"][0]
+method = values["request"][0]
+headers = values.get("header", [])
+body = values.get("data-binary", [""])[0]
+with open(os.environ["TEST_UNUSED"] if "TEST_UNUSED" in os.environ else os.path.join(os.path.dirname(__file__), "calls.jsonl"), "a") as f:
+    f.write(json.dumps({"url":url,"method":method,"headers":headers,"body":body,
+                        "leaked":any(k.startswith("BLOODMAIL_") for k in os.environ)})+"\n")
+if url.endswith("/oauth2/v2.0/devicecode"):
+    result = {"device_code":"device-secret","user_code":"ABCD-1234",
+              "verification_uri":"https://microsoft.com/devicelogin","expires_in":60,"interval":1}
+elif url.endswith("/oauth2/v2.0/token"):
+    form = parse_qs(body)
+    if form["grant_type"][0].endswith("device_code"):
+        pending = root / "pending"
+        if not pending.exists():
+            pending.touch()
+            sys.stdout.write('{"error":"authorization_pending"}\n400')
+            sys.exit()
+        result = {"access_token":"access-login","refresh_token":"refresh-login"}
+    else:
+        if form["refresh_token"][0] not in ("refresh-login", "refresh-rotated"):
+            sys.exit(1)
+        result = {"access_token":"access-rotated","refresh_token":"refresh-rotated"}
+elif "/me?$select=mail,userPrincipalName" in url:
+    result = {"mail":"wrong@example.org" if (root / "wrong-account").exists() else "me@example.org",
+              "userPrincipalName":"wrong@example.org" if (root / "wrong-account").exists() else "me@example.org"}
+elif "/me/mailFolders/" in url and "?$select=id" in url:
+    folder = url.split("/mailFolders/")[1].split("?")[0]
+    result = {"id":{"archive":"ar","inbox":"in","deleteditems":"tr"}[folder]}
+elif "/me/messages/m1" in url:
+    state_path = root / "graph-state.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {
+        "id":"m1","isRead":False,"parentFolderId":"in","flag":{"flagStatus":"notFlagged"}}
+    if method == "PATCH":
+        state.update(json.loads(body))
+        state_path.write_text(json.dumps(state))
+    elif method == "POST" and "/move" in url:
+        state["parentFolderId"] = json.loads(body)["destinationId"]
+        state_path.write_text(json.dumps(state))
+    result = state
+elif url.endswith("/mailFolders?$top=100"):
+    result = {"value":[{"id":"in","displayName":"Inbox","childFolderCount":1}]}
+elif url.endswith("/in/childFolders?$top=100"):
+    result = {"value":[{"id":"child","displayName":"Projects","childFolderCount":0}]}
+elif "/in/messages?" in url:
+    result = {"value":[{"id":"m1","conversationId":"t1","subject":"Hello",
+        "from":{"emailAddress":{"name":"Ada","address":"ada@example.org"}},
+        "body":{"contentType":"text","content":"Hi 雪"},"receivedDateTime":"2026-01-01T12:00:00Z",
+        "isRead":False,"flag":{"flagStatus":"flagged"}}]}
+    if os.path.exists(os.path.join(os.path.dirname(__file__), "evil")):
+        result["@odata.nextLink"] = "https://evil.example/steal"
+elif "/child/messages?" in url:
+    result = {"value":[]}
+elif url.endswith("/me/sendMail") and method == "POST":
+    if os.path.exists(os.path.join(os.path.dirname(__file__), "reject")):
+        sys.stdout.write("{}\n500")
+    else:
+        sys.stdout.write("\n202")
+    sys.exit()
+else:
+    sys.stdout.write("{}\n404")
+    sys.exit()
+sys.stdout.write(json.dumps(result)+"\n200")

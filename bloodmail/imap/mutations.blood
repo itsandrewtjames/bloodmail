@@ -1,0 +1,88 @@
+namespace bloodmail_imap
+
+struct RemoteId { validity: u64, uid: u64, folder: str }
+
+fn remote_id(id: str) -> Option<RemoteId> {
+    let colon = position(id, ":")
+    if colon == id.len() || colon + 1 == id.len() { return .None }
+    let prefix = ""
+    prefix.push(id[0..colon])
+    let generation = prefix.split(".")
+    if generation.len() != 2 { return .None }
+    let .Some(validity) = decimal(generation[0]) else { return .None }
+    let .Some(uid) = decimal(generation[1]) else { return .None }
+    if validity == 0 || validity > 4294967295 || uid == 0 || uid > 4294967295 { return .None }
+    let folder = id[(colon + 1)..].clone()
+    if !no_controls(folder) { return .None }
+    .Some(RemoteId { validity, uid, folder })
+}
+
+fn select_remote(handle: i64, id: RemoteId) -> bool needs { Transport } {
+    let .Some(folder) = quoted_imap(id.folder) else { return false }
+    let .Some(selection) = imap_request(handle, "SELECT ${folder}") else { return false }
+    if (uid_validity(selection) ?? 0) != id.validity { return false }
+    for line in selection { if lower(line).contains("[read-only]") { return false } }
+    let .Some(rows) = imap_request(handle, "UID FETCH ${id.uid} (UID FLAGS)") else { return false }
+    for row in rows {
+        if lower(row).contains(" fetch ") && (fetch_uid(row) ?? 0) == id.uid { return true }
+    }
+    false
+}
+
+fn move_remote(handle: i64, id: RemoteId, target: str, capabilities: Vec<str>) -> bool needs { Transport } {
+    if target.is_empty() || target == id.folder || (lower(target) == "inbox" && lower(id.folder) == "inbox") {
+        return false
+    }
+    let .Some(folder) = quoted_imap(target) else { return false }
+    if has_capability(capabilities, "move") || has_capability(capabilities, "imap4rev2") {
+        return imap_request(handle, "UID MOVE ${id.uid} ${folder}").is_some()
+    }
+    if !has_capability(capabilities, "uidplus") { return false }
+    if imap_request(handle, "UID COPY ${id.uid} ${folder}").is_none() { return false }
+    if imap_request(handle, "UID STORE ${id.uid} +FLAGS.SILENT (\\Deleted)").is_none() { return false }
+    imap_request(handle, "UID EXPUNGE ${id.uid}").is_some()
+}
+
+fn mutation_command(action: str, raw_id: str, destination: str) -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
+    let .Some(id) = remote_id(raw_id) else { return failure("Invalid IMAP message ID.") }
+    let handle = imap_from_settings()
+    if handle == 0 { return failure("IMAP connection or authentication failed.") }
+    defer Transport.close(handle)
+    if !select_remote(handle, id) { return failure("IMAP message is stale or the folder is not writable.") }
+    let flag = if action == "read" { "+FLAGS.SILENT (\\Seen)" }
+        else if action == "unread" { "-FLAGS.SILENT (\\Seen)" }
+        else if action == "star" { "+FLAGS.SILENT (\\Flagged)" }
+        else if action == "unstar" { "-FLAGS.SILENT (\\Flagged)" } else { "" }
+    let ok = false
+    if !flag.is_empty() {
+        ok = imap_request(handle, "UID STORE ${id.uid} ${flag}").is_some()
+    } else {
+        let .Some(capabilities) = imap_capabilities(handle) else { return failure("IMAP capabilities unavailable.") }
+        let target = destination.clone()
+        if action == "archive" || action == "trash" {
+            let configured = if action == "archive" { setting("BLOODMAIL_IMAP_ARCHIVE", "") }
+                else { setting("BLOODMAIL_IMAP_TRASH", "") }
+            if !configured.is_empty() { target = configured }
+            else {
+                let .Some(boxes) = mailbox_list(handle, capabilities) else { return failure("IMAP mailbox listing failed.") }
+                for box in boxes {
+                    if box.role == action {
+                        if !target.is_empty() { return failure("Multiple matching IMAP mailboxes.") }
+                        target = box.name.clone()
+                    }
+                }
+            }
+        } else if action == "restore" && target.is_empty() {
+            target = setting("BLOODMAIL_IMAP_RESTORE", "INBOX")
+        }
+        if target.is_empty() { return failure("No destination mailbox is configured or advertised.") }
+        if !has_capability(capabilities, "move") && !has_capability(capabilities, "imap4rev2") &&
+           !has_capability(capabilities, "uidplus") {
+            return failure("The server cannot safely move this message.")
+        }
+        ok = move_remote(handle, id, target, capabilities)
+    }
+    if !ok { return failure("IMAP change unconfirmed. Sync before retrying.") }
+    output("{\"ok\":true}\n")
+    0
+}

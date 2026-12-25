@@ -1,0 +1,28 @@
+#!/usr/bin/python3
+import json
+import os
+import pathlib
+import sys
+
+root = pathlib.Path(__file__).resolve().parent
+args = sys.argv[1:]
+body = sys.stdin.read() if args[0] == "compose" else ""
+with (root / "hey-calls.jsonl").open("a") as log:
+    log.write(json.dumps({"args": args, "body": body,
+                          "leaked": any(k.startswith("BLOODMAIL_") for k in os.environ)}) + "\n")
+if args[0] == "box":
+    postings = []
+    if args[1] == "imbox" and "--page" not in args:
+        data = {"postings": [{"id":12, "app_url":"https://app.hey.com/topics/34",
+                              "creator":{"name":"Ada","email_address":"ada@example.org"},
+                              "name":"Hello","created_at":"2026-01-01"}], "next_page":2}
+    else:
+        data = {"postings":postings, "next_page":None}
+elif args[:2] == ["threads", "34"]:
+    data = [{"body":"First"}, {"body":"Second"}]
+elif args[0] == "compose":
+    data = {}
+else:
+    print(json.dumps({"ok":False}))
+    sys.exit()
+print(json.dumps({"ok":not (root / "hey-reject").exists(), "data":data}))

@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+root=$(dirname "$(readlink -f "$0")")
+export BLOODMAIL_ROOT="$root"
+dir="${XDG_DATA_HOME:-$HOME/.local/share}/bloodmail"
+mkdir -p "$dir"
+export BLOODMAIL_DIR="$dir"
+file="$dir/mail.json"
+case ${1:-} in
+  --demo) [[ $# == 1 ]] || exit 2; file="$dir/demo.json"; [[ -e $file ]] || install -m600 "$root/tests/demo.json" "$file"; shift ;;
+  --compose|mailto:*)
+      [[ $# == 1 ]] || exit 2
+      url=$1
+      [[ $url != --compose ]] || url=mailto:
+      temp=$(mktemp "$dir/.compose.XXXXXX")
+      trap 'rm -f "$temp"' EXIT
+      "$root/mailto-draft" "$url" >"$temp"
+      ln "$temp" "$dir/compose.json" || { echo 'A compose request is waiting.' >&2; exit 1; }
+      rm "$temp"; trap - EXIT; shift ;;
+  gmail) shift; exec "$root/gmail/bloodmail-gmail" "$@" ;;
+  imap) shift; exec "$root/imap/bloodmail-imap" "$@" ;;
+  jmap|graph|hey) exec "$root/providers/bloodmail-provider" "$@" ;;
+  --help) echo "bloodmail [--demo | --compose | mailto:URL | import PATH | sync gmail|imap|graph|jmap|hey | gmail setup CLIENT.json | gmail login]"; exit ;;
+esac
+exec 9>"$file.lock"
+if ! flock -n 9; then
+    if [[ $# == 0 && -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
+        exec hyprctl dispatch 'hl.dsp.focus({ window = "class:^(bloodmail)$" })'
+    fi
+    echo 'Mailbox is open. Close the window before updating the cache.' >&2
+    exit 1
+fi
+if [[ ! -e $file ]]; then printf '{"messages":[]}\n' >"$file"; fi
+if [[ $# == 0 ]]; then exec "$root/bloodmail" "$file"; fi
+[[ $# == 2 ]] || { echo 'Run bloodmail --help for usage.' >&2; exit 2; }
+stage=$(mktemp -d "$dir/.sync.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+case "$1:$2" in
+    import:*) account=Local; "$root/imap/bloodmail-imap" import "$2" >"$stage/new" ;;
+    sync:gmail|sync:gmail:*@*)
+        email=${2#gmail:}
+        if [[ $2 == gmail ]]; then
+            email=$("$root/run-linux" gmail accounts | jq -er '.accounts | if length==1 then .[0] else error("Use sync gmail:EMAIL to choose one account") end')
+        fi
+        account=gmail:$email
+        "$root/run-linux" gmail --account "$email" sync >"$stage/new" ;;
+    sync:imap|sync:jmap|sync:graph|sync:hey)
+        account=$2
+        "$root/run-linux" "$account" sync >"$stage/new" ;;
+    *) echo 'Unknown provider or command.' >&2; exit 2 ;;
+esac
+# Never replace the mailbox after an incomplete or malformed sync.
+jq -e --arg account "$account" --slurpfile fresh "$stage/new" '
+  if ($fresh|length)!=1 or ($fresh[0].messages|type)!="array" or
+     any($fresh[0].messages[]; (.id|type)!="string" or .id=="" or
+         ([.sender,.subject,.body,.date,.thread,.folder]|all(type=="string")|not) or
+         (.unread|type)!="boolean" or (.starred|type)!="boolean")
+  then error("Invalid mailbox response") else . end |
+  .messages as $prior |
+  INDEX($prior[] | select(.account==$account); .id) as $existing |
+  [$fresh[0].messages[] | del(.localFiles) | .account=$account |
+    if (.date|test("^[0-9]{13}$")) then .date=(.date|tonumber / 1000|strflocaltime("%Y-%m-%d %H:%M")) else . end |
+    . as $m | $existing[.id] as $old |
+    if $old then . + ($old|{folder,starred,unread,due:(.due//0)}) else . end] as $incoming |
+  INDEX($incoming[];.id) as $updated |
+  .messages=($incoming + [$prior[] | select(.account!=$account or $updated[.id]==null)])' "$file" >"$stage/mail"
+[[ $(stat -c %s "$stage/mail") -lt 67108864 ]] || { echo 'Mailbox cache exceeds 64 MiB.' >&2; exit 1; }
+mv "$stage/mail" "$file"
+jq -r '"Processed \(.messages|length) messages."' "$stage/new"

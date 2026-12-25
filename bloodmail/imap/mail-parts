@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+IMAP = str(HERE / "bloodmail-imap")
+GMAIL = str(HERE.parent / "gmail" / "bloodmail-gmail")
+
+
+def run(command, *, stdin=None):
+    result = subprocess.run(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise ValueError("Mail operation failed.")
+    return result.stdout
+
+
+def gmail(*args):
+    account = os.environ.get("BLOODMAIL_GMAIL_ACCOUNT", "")
+    return run([GMAIL, *(["--account", account] if account else []), *args])
+
+
+def gmail_parts(message):
+    data = json.loads(gmail("attachments", message))
+    return [{"part": item["id"], "name": item["filename"], "contentType": item["mimeType"], "size": item["size"]}
+            for item in data["attachments"]]
+
+
+def main(args):
+    if len(args) not in (2, 4) or args[0] not in ("parts", "attachment", "invitation"):
+        raise ValueError("Usage: mail-parts parts|invitation ID | attachment ID PART DEST")
+    action, identity = args[:2]
+    if (action == "attachment") != (len(args) == 4):
+        raise ValueError("Usage: mail-parts parts|invitation ID | attachment ID PART DEST")
+    if not identity.startswith("gmail:"):
+        sys.stdout.buffer.write(run([IMAP, *args]))
+        return
+    message = identity[6:]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", message):
+        raise ValueError("Invalid Gmail message ID.")
+    parts = gmail_parts(message)
+    if action == "parts":
+        print(json.dumps({"attachments": parts}, ensure_ascii=False))
+        return
+    if action == "attachment":
+        selected = next((part for part in parts if part["part"] == args[2]), None)
+        if selected is None:
+            raise ValueError("No attachment has that ID.")
+        with tempfile.TemporaryDirectory(prefix="bloodmail-part-") as directory:
+            path = Path(directory) / "data"
+            gmail("download", message, selected["part"], str(path))
+            with path.open("rb") as data:
+                sys.stdout.buffer.write(run([IMAP, "save", args[3]], stdin=data))
+        return
+    events = []
+    with tempfile.TemporaryDirectory(prefix="bloodmail-calendar-") as directory:
+        for part in parts:
+            if part["contentType"].lower() not in ("text/calendar", "application/ics", "application/icalendar"):
+                continue
+            path = Path(directory) / "calendar.ics"
+            gmail("download", message, part["part"], str(path))
+            events.extend(json.loads(run([IMAP, "ics", str(path)]))["events"])
+            path.unlink()
+    print(json.dumps({"events": events}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)

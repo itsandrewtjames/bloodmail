@@ -1,0 +1,53 @@
+namespace bloodmail
+
+fn new_message_count(old: Mailbox, fresh: Mailbox) -> u64 {
+    let accounts = Set.new<str>()
+    let existing = Set.new<str>()
+    for m in old.messages {
+        if !m.id.starts_with("local-") { accounts.insert(m.account.clone()) }
+        existing.insert("${m.account.len()}:${m.account}${m.id}")
+    }
+    let count = 0u64
+    let seen = Set.new<str>()
+    for m in fresh.messages {
+        if m.folder != "Inbox" || !m.unread || !accounts.contains(m.account) { continue }
+        let key = "${m.account.len()}:${m.account}${m.id}"
+        if !existing.contains(key) && seen.insert(key) { count += 1 }
+    }
+    count
+}
+
+fn notify_new(old: Mailbox, fresh: Mailbox) needs { std.sys.Process, std.sys.Env } {
+    let setting = std.sys.Env.var("BLOODMAIL_NOTIFICATIONS") ?? ""
+    if setting == "0" || setting == "false" || setting == "off" { return }
+    let count = new_message_count(old, fresh)
+    if count == 0 { return }
+    let cmd = std.sys.command("notify-send")
+    let environment = Vec.new<str>()
+    for key in ["PATH", "HOME", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if std.sys.Env.var(key) is .Some(value) { environment.push(std.text.join([key.clone(), "=", value], "")) }
+    }
+    cmd.env = .Some(environment)
+    let summary = if count == 1 { "1 new message" } else { "${count} new messages" }
+    for arg in ["--app-name=BloodMail", "BloodMail", summary] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 3000000000)
+    let _ = try { std.sys.Process.run(cmd)?; true } catch { _ => false }
+}
+
+test "Notifications count new unread inbox messages within previously synced accounts" {
+    let original = Letter { id:"1", account:"Work", sender:"A", subject:"Hi", body:"" }
+    let other = Letter { id:"2", account:"Personal", ..original.clone() }
+    let old = Mailbox { messages:[original.clone(), other] }
+    let incoming = Letter { id:"2", ..original.clone() }
+    let fresh = Mailbox { messages:[
+        original.clone(), incoming.clone(), incoming,
+        Letter { id:"3", folder:"Archive", ..original.clone() },
+        Letter { id:"4", unread:false, ..original.clone() },
+        Letter { id:"5", account:"New account", ..original.clone() },
+        Letter { id:"1", account:"Personal", ..original.clone() }
+    ] }
+    assert new_message_count(old, fresh) == 2
+    assert new_message_count(Mailbox {}, fresh) == 0
+    let draft = Letter { id:"local-1", folder:"Drafts", ..original.clone() }
+    assert new_message_count(Mailbox { messages:[draft] }, fresh) == 0
+}

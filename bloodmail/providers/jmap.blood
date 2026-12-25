@@ -1,0 +1,273 @@
+namespace bloodmail_provider
+
+@derive(std.Json)
+struct Session {
+    apiUrl: str, primaryAccounts: std.Map<str, str>, uploadUrl: Option<str> = .None
+}
+
+@derive(std.Json)
+struct Mailbox { id: str, name: str, role: Option<str> = .None }
+
+@derive(std.Json)
+struct Mailboxes { list: Vec<Mailbox> }
+
+
+@derive(std.Json)
+struct Query { ids: Vec<str>, queryState: str }
+
+
+@derive(std.Json)
+struct Address { name: Option<str> = .None, email: str }
+
+@derive(std.Json)
+struct Part { partId: Option<str> = .None }
+
+@derive(std.Json)
+struct BodyValue { value: str, isTruncated: bool = false }
+
+@derive(std.Json)
+struct Email {
+    id: str, threadId: str, mailboxIds: std.Map<str, bool>,
+    keywords: std.Map<str, bool>, r#from: Option<Vec<Address>> = .None,
+    subject: Option<str> = .None, receivedAt: str = "",
+    textBody: Vec<Part> = [], bodyValues: Option<std.Map<str, BodyValue>> = .None
+}
+
+@derive(std.Json)
+struct Emails { list: Vec<Email>, notFound: Vec<str> = [] }
+
+
+@derive(std.Json)
+struct AccountArgs { accountId: str }
+
+@derive(std.Json)
+struct QueryArgs {
+    accountId: str, position: u64, limit: u64, calculateTotal: bool = false
+}
+
+@derive(std.Json)
+struct GetArgs {
+    accountId: str, ids: Vec<str>, properties: Vec<str>,
+    fetchTextBodyValues: bool = true, maxBodyValueBytes: u64 = 4194304
+}
+
+fn jmap_response<T: std.Json>(raw: str, expected: str) -> Option<T> {
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes)
+    try {
+        let response = cursor.field("methodResponses")?.index(0)?
+        if response.index(0)?.as_str()? != expected || response.index(2)?.as_str()? != "0" { return .None }
+        .Some(response.index(1)?.decode<T>()?)
+    } catch { _ => .None }
+}
+
+fn jmap_call(url: str, token: str, method: str, args: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let using = if method == "Identity/get" || method == "EmailSubmission/set" {
+        "{\"using\":[\"urn:ietf:params:jmap:core\",\"urn:ietf:params:jmap:mail\",\"urn:ietf:params:jmap:submission\"],\"methodCalls\":[["
+    } else {
+        "{\"using\":[\"urn:ietf:params:jmap:core\",\"urn:ietf:params:jmap:mail\"],\"methodCalls\":[["
+    }
+    let body = std.text.join([
+        using,
+        std.json.encode(method), ",", args.clone(), ",\"0\"]]}"], "")
+    request("POST", url, token, body, "")
+}
+
+fn folder_for(email: Email, boxes: Vec<Mailbox>) -> str {
+    for box in boxes {
+        if (box.role ?? "") == "inbox" && (email.mailboxIds.lookup(box.id) ?? false) { return box.name.clone() }
+    }
+    for box in boxes {
+        if email.mailboxIds.lookup(box.id) ?? false { return box.name.clone() }
+    }
+    ""
+}
+
+fn jmap_message(email: Email, boxes: Vec<Mailbox>) -> Option<Message> {
+    let sender = ""
+    if email.r#from is .Some(addresses) {
+        if addresses.len() > 0 {
+            let a = addresses[0]
+            let name = (a.name ?? "").clone()
+            sender = if name.is_empty() { a.email.clone() } else { std.text.join([name, " <", a.email.clone(), ">"], "") }
+        }
+    }
+    let body = ""
+    if email.bodyValues is .Some(values) {
+        for part in email.textBody {
+            if part.partId is .Some(id) {
+                if values.lookup(id) is .Some(value) {
+                    if value.isTruncated { return .None }
+                    if !body.is_empty() { body.push("\n") }
+                    body.push(value.value)
+                }
+            }
+        }
+    } else if !email.textBody.is_empty() { return .None }
+    .Some(Message {
+        id: email.id.clone(), thread: email.threadId.clone(), sender: sender,
+        subject: (email.subject ?? "").clone(), body: body, date: email.receivedAt.clone(),
+        unread: !(email.keywords.lookup("$$seen") ?? false),
+        starred: email.keywords.lookup("$$flagged") ?? false,
+        folder: folder_for(email, boxes)
+    })
+}
+
+fn jmap_sync() -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
+    let url = std.sys.Env.var("BLOODMAIL_JMAP_URL") ?? ""
+    let token = std.sys.Env.var("BLOODMAIL_JMAP_TOKEN") ?? ""
+    let .Some(base) = origin(url) else { return .None }
+    let .Some(session_raw) = request("GET", url, token, "", "") else { return .None }
+    let session = try { std.json.decode<Session>(session_raw)? } catch { _ => return .None }
+    if (origin(session.apiUrl) ?? "") != base { return .None }
+    let .Some(account) = session.primaryAccounts.lookup("urn:ietf:params:jmap:mail") else { return .None }
+    let .Some(raw_boxes) = jmap_call(session.apiUrl, token, "Mailbox/get", std.json.encode(AccountArgs { accountId: account.clone() })) else { return .None }
+    let .Some(boxes_response) = jmap_response<Mailboxes>(raw_boxes, "Mailbox/get") else { return .None }
+    let boxes = boxes_response.list
+    let messages = Vec.new<Message>()
+    let position = 0u64
+    let state = ""
+    for page in 0..1000 {
+        let args = QueryArgs { accountId: account.clone(), position: position, limit: 50 }
+        let .Some(raw_query) = jmap_call(session.apiUrl, token, "Email/query", std.json.encode(args)) else { return .None }
+        let .Some(query) = jmap_response<Query>(raw_query, "Email/query") else { return .None }
+        if page > 0 && state != query.queryState { return .None }
+        state = query.queryState.clone()
+        if query.ids.is_empty() { return .Some(Messages { messages: messages }) }
+        if query.ids.len() > 50 { return .None }
+        position += query.ids.len()
+        let args = GetArgs {
+            accountId: account.clone(), ids: query.ids.clone(),
+            properties: ["id", "threadId", "mailboxIds", "keywords", "from", "subject", "receivedAt", "textBody", "bodyValues"]
+        }
+        let .Some(raw_emails) = jmap_call(session.apiUrl, token, "Email/get", std.json.encode(args)) else { return .None }
+        let .Some(emails) = jmap_response<Emails>(raw_emails, "Email/get") else { return .None }
+        if !emails.notFound.is_empty() || emails.list.len() != query.ids.len() { return .None }
+        for email in emails.list {
+            if !query.ids.contains(email.id) { return .None }
+            let .Some(message) = jmap_message(email, boxes) else { return .None }
+            messages.push(message)
+        }
+    }
+    .None
+}
+
+@derive(std.Json)
+struct Identity { id: str, email: str, name: Option<str> = .None }
+
+@derive(std.Json)
+struct Identities { list: Vec<Identity> }
+
+@derive(std.Json)
+struct Created { id: str }
+
+@derive(std.Json)
+struct CreatedItems { created: Option<std.Map<str, Created>> = .None }
+
+fn jmap_addresses(raw: str) -> Option<Vec<Address>> {
+    let addresses = Vec.new<Address>()
+    if raw.is_empty() { return .Some(addresses) }
+    for entry in raw.replace(";", ",").split(",") {
+        let address = entry.trim()
+        if !valid_address(address) || addresses.len() >= 100 { return .None }
+        addresses.push(Address { email: address.clone() })
+    }
+    .Some(addresses)
+}
+
+fn pointer_segment(value: str) -> str { value.replace("~", "~0").replace("/", "~1") }
+
+fn created_id(result: CreatedItems, key: str) -> Option<str> {
+    let .Some(items) = result.created else { return .None }
+    let .Some(item) = items.lookup(key) else { return .None }
+    if item.id.is_empty() { .None } else { .Some(item.id.clone()) }
+}
+
+fn jmap_send() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut bytes)? } catch { _ => return 2 }
+        if bytes.len() > 4194304 { return 2 }
+        if n == 0 { break }
+    }
+    let input = try { std.json.decode<SendInput>(bytes.to_str()?)? } catch { _ => return 2 }
+    if input.recipient.is_empty() || input.subject.contains("\r") || input.subject.contains("\n") { return 2 }
+    let .Some(to) = jmap_addresses(input.recipient) else { return 2 }
+    let .Some(cc) = jmap_addresses(input.cc) else { return 2 }
+    let .Some(bcc) = jmap_addresses(input.bcc) else { return 2 }
+    let .Some(files) = load_attachments(input.attachments) else { std.sys.Stdio.eprintln("Invalid or oversized attachment."); return 2 }
+    let url = std.sys.Env.var("BLOODMAIL_JMAP_URL") ?? ""
+    let token = std.sys.Env.var("BLOODMAIL_JMAP_TOKEN") ?? ""
+    let .Some(base) = origin(url) else { return failed() }
+    let .Some(raw) = request("GET", url, token, "", "") else { return failed() }
+    let session = try { std.json.decode<Session>(raw)? } catch { _ => return failed() }
+    if (origin(session.apiUrl) ?? "") != base { return failed() }
+    let mail_account = session.primaryAccounts.lookup("urn:ietf:params:jmap:mail") ?? ""
+    let submission_account = session.primaryAccounts.lookup("urn:ietf:params:jmap:submission") ?? ""
+    if mail_account.is_empty() || mail_account != submission_account { return failed() }
+    let args = std.json.encode(AccountArgs { accountId: mail_account.clone() })
+    let .Some(raw_boxes) = jmap_call(session.apiUrl, token, "Mailbox/get", args) else { return failed() }
+    let .Some(boxes) = jmap_response<Mailboxes>(raw_boxes, "Mailbox/get") else { return failed() }
+    let drafts = ""
+    let sent = ""
+    for box in boxes.list {
+        if (box.role ?? "") == "drafts" { drafts = box.id.clone() }
+        if (box.role ?? "") == "sent" { sent = box.id.clone() }
+    }
+    if drafts.is_empty() || sent.is_empty() { return failed() }
+    let .Some(raw_identities) = jmap_call(session.apiUrl, token, "Identity/get", args) else { return failed() }
+    let .Some(identities) = jmap_response<Identities>(raw_identities, "Identity/get") else { return failed() }
+    let requested = std.sys.Env.var("BLOODMAIL_JMAP_IDENTITY") ?? ""
+    let identity = Option.None<Identity>
+    for candidate in identities.list {
+        if (requested.is_empty() && identities.list.len() == 1) || candidate.id == requested {
+            identity = .Some(candidate.clone())
+        }
+    }
+    let .Some(selected) = identity else {
+        std.sys.Stdio.eprintln("Select one JMAP identity with BLOODMAIL_JMAP_IDENTITY.")
+        return 2
+    }
+    let .Some(attachments) = jmap_attachments(session, mail_account, token, files) else {
+        std.sys.Stdio.eprintln("Could not upload attachments. No message was submitted.")
+        return 4
+    }
+    let from = Vec.new<Address>()
+    from.push(Address { name: selected.name, email: selected.email })
+    let create = std.text.join([
+        "{\"accountId\":", std.json.encode(mail_account), ",\"create\":{\"c\":{",
+        "\"mailboxIds\":{", std.json.encode(drafts), ":true},",
+        "\"keywords\":{\"$$draft\":true},\"from\":", std.json.encode(from),
+        ",\"to\":", std.json.encode(to), ",\"cc\":", std.json.encode(cc), ",\"bcc\":", std.json.encode(bcc),
+        ",\"subject\":", std.json.encode(input.subject),
+        ",\"attachments\":", attachments,
+        ",\"textBody\":[{\"partId\":\"body\",\"type\":\"text/plain\"}],",
+        "\"bodyValues\":{\"body\":{\"value\":", std.json.encode(input.body), "}}}}}"
+    ], "")
+    let raw_created = jmap_call(session.apiUrl, token, "Email/set", create)
+    let email_id: Option<str> = if raw_created is .Some(raw) {
+        if jmap_response<CreatedItems>(raw, "Email/set") is .Some(items) { created_id(items, "c") } else { .None }
+    } else { .None }
+    let .Some(email_id) = email_id else {
+        std.sys.Stdio.eprintln("Draft creation unconfirmed. Check Drafts before retrying.")
+        return 6
+    }
+    let draft_key = std.text.join(["mailboxIds/", pointer_segment(drafts)], "")
+    let sent_key = std.text.join(["mailboxIds/", pointer_segment(sent)], "")
+    let submit = std.text.join([
+        "{\"accountId\":", std.json.encode(mail_account),
+        ",\"create\":{\"s\":{\"emailId\":", std.json.encode(email_id),
+        ",\"identityId\":", std.json.encode(selected.id), "}},",
+        "\"onSuccessUpdateEmail\":{\"#s\":{\"keywords/$$draft\":null,",
+        std.json.encode(draft_key), ":null,", std.json.encode(sent_key), ":true}}}"
+    ], "")
+    let raw_sent = jmap_call(session.apiUrl, token, "EmailSubmission/set", submit)
+    let accepted = if raw_sent is .Some(raw) {
+        if jmap_response<CreatedItems>(raw, "EmailSubmission/set") is .Some(items) {
+            created_id(items, "s").is_some()
+        } else { false }
+    } else { false }
+    if accepted { return emit("{\"accepted\":true}") }
+    std.sys.Stdio.eprintln("Submission unconfirmed. Check Sent and Drafts before retrying.")
+    6
+}

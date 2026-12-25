@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=${1:-$(mktemp -d)}
+mkdir -p "$out"
+export BLOODMAIL_NOTIFICATIONS=0
+./build-all
+./gmail/test-provider
+./assistant/test-assistant
+./providers/test
+python3 tests/mailto-test.py
+./desktop/test-install
+./tests/worker
+VERIFY='.messages[1].folder=="Archive"' ./tests/screen "$out/archive.png" j e
+VERIFY='.messages[1].folder=="Inbox"' ./tests/screen "$out/undo.png" j e z
+VERIFY='.messages[0].recipient=="mail@example.test" and .messages[0].subject=="News" and .messages[0].body=="Hello"' ./tests/screen "$out/draft.png" draft
+DATA=mock VERIFY='.messages[0].id=="fresh"' ./tests/screen "$out/sync.png" sync
+DATA=mock VERIFY='.messages[0].folder=="Drafts"' ./tests/screen "$out/cancel.png" cancel
+DATA=mock VERIFY='.messages[0].folder=="Sent"' ./tests/screen "$out/delivered.png" deliver
+VERIFY='.messages[0].localFiles[0]|endswith("/test.txt")' ./tests/screen "$out/attachment-draft.png" attach
+./tests/screen "$out/picker.png" picker
+./tests/screen "$out/month.png" month
+DATA=mailto ./tests/screen "$out/mailto.png" save-link
+DATA=invite ./tests/screen "$out/invitation.png" parts
+DATA=extreme MODE=375x650 ./tests/screen "$out/narrow.png" Return
+DATA=empty MODE=1000x650 ./tests/screen "$out/setup.png"
+MODE=3408x2122 SCALE=2 ./tests/screen "$out/desktop.png"
+MODE=480x640 ./tests/screen "$out/compose.png" c
+echo "Screenshots in $out"

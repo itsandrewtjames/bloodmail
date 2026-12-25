@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+prefix=${PREFIX:-"$HOME/.local"}
+destdir=${DESTDIR:-}
+mailto=false
+theme=false
+for arg in "$@"; do
+    case "$arg" in
+        --with-mailto) mailto=true ;;
+        --omarchy-theme) theme=true ;;
+        *) echo "Usage: $0 [--with-mailto] [--omarchy-theme]" >&2; exit 2 ;;
+    esac
+done
+valid_absolute() {
+    [[ $1 == /* && $1 != *'/../'* && $1 != */.. && $1 != *'/./'* && $1 != */. && $1 != *$'\n'* ]]
+}
+valid_absolute "$prefix" && [[ $prefix != / ]] || { echo 'PREFIX must be an absolute directory other than /.' >&2; exit 2; }
+if [[ -n $destdir ]]; then valid_absolute "$destdir" || { echo 'DESTDIR must be absolute.' >&2; exit 2; }; fi
+prefix=${prefix%/}
+destdir=${destdir%/}
+target="$destdir$prefix"
+config=${XDG_CONFIG_HOME:-"$HOME/.config"}
+if $theme; then valid_absolute "$config" || { echo 'XDG_CONFIG_HOME must be absolute.' >&2; exit 2; }; fi
+
+files=(bloodmail run-linux worker mailto-draft gmail/bloodmail-gmail imap/bloodmail-imap imap/mail-parts
+       providers/bloodmail-provider providers/bloodmail-provider.bin assistant/bloodmail-assistant assistant/worker)
+if [[ -e imap/parts-worker ]]; then files+=(imap/parts-worker); fi
+for file in "${files[@]}"; do
+    [[ -f $file && -x $file ]] || { echo "Missing executable $file. Run ./build-all first." >&2; exit 1; }
+done
+if [[ -e $target/bin/bloodmail || -L $target/bin/bloodmail ]]; then
+    [[ -L $target/bin/bloodmail && $(readlink "$target/bin/bloodmail") == ../lib/bloodmail/run-linux ]] ||
+        { echo "Refusing to overwrite $target/bin/bloodmail." >&2; exit 1; }
+fi
+install -d "$target/bin" "$target/lib/bloodmail" "$target/share/applications" "$target/share/pixmaps" "$target/share/bloodmail/icons/papercraft"
+for file in "${files[@]}"; do
+    install -Dm755 "$file" "$target/lib/bloodmail/$file"
+done
+install -Dm644 tests/demo.json "$target/lib/bloodmail/tests/demo.json"
+install -Dm644 ../LICENSE "$target/lib/bloodmail/LICENSE"
+install -Dm644 LICENSE-BloodCal "$target/lib/bloodmail/LICENSE-BloodCal"
+install -Dm644 graphics/LICENSE "$target/lib/bloodmail/LICENSE-ui"
+install -Dm644 desktop/bloodmail.svg "$target/share/pixmaps/bloodmail.svg"
+install -Dm644 desktop/bloodmail.svg.tpl "$target/share/bloodmail/icons/papercraft/bloodmail.svg.tpl"
+python3 - "$prefix/bin/bloodmail" "$mailto" desktop/bloodmail.desktop.in "$target/share/applications/bloodmail.desktop" <<'PY'
+from pathlib import Path
+import sys
+executable, mailto, source, destination = sys.argv[1:]
+# Desktop Entry strings are unescaped before Exec argument parsing.
+escaped = executable.replace("%", "%%")
+for char in ('\\', '"', '`', '$'):
+    escaped = escaped.replace(char, '\\' + char)
+escaped = '"' + escaped.replace('\\', '\\\\') + '"'
+text = Path(source).read_text().replace("@EXEC@", escaped)
+text = text.replace("@URI@", " %u" if mailto == "true" else "")
+text = text.replace("@MIME@", "MimeType=x-scheme-handler/mailto;\n" if mailto == "true" else "")
+Path(destination).write_text(text)
+Path(destination).chmod(0o644)
+PY
+ln -sfn ../lib/bloodmail/run-linux "$target/bin/bloodmail"
+if $theme; then
+    install -Dm644 desktop/bloodmail.svg.tpl "$destdir${config%/}/omarchy/icons/papercraft/bloodmail.svg.tpl"
+fi
+echo "Installed BloodMail under $target."

@@ -1,0 +1,99 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct Appointment {
+    title: str, date: str, time: str, allDay: bool, calendar: str,
+    sourceId: str = "", eventId: u64 = 0, endTime: str = "", location: str = "", recurring: bool = false, inProgress: bool = false, finished: bool = false, meeting: str = ""
+}
+
+@derive(std.Json)
+struct Agenda { events: Vec<Appointment> = [], tasks: Vec<Appointment> = [] }
+
+fn load_agenda() -> Option<Agenda> needs { std.sys.Process } {
+    let cmd = std.sys.command("bloodcal")
+    std.sys.arg(mut cmd,"widget")
+    std.sys.arg(mut cmd,"upcoming")
+    std.sys.timeout(mut cmd,3000000000u64)
+    try {
+        let result = std.sys.Process.run(cmd)?
+        if result.timed_out || !(result.status is .Code {code:0}) {return .None}
+        .Some(std.json.decode<Agenda>(result.stdout)?)
+    } catch { _ => .None }
+}
+
+fn draw_agenda(s: State, mut v: ui.View<Msg>, label: ui.StyleId, btn: ui.StyleId) {
+    if s.agenda is .Some(feed) {
+        v.scroll("week",ui.Box {w:.Fill,h:.Fill,gap:10.0}) { mut v =>
+            if feed.events.is_empty() && feed.tasks.is_empty() { v.text("empty","No events or tasks due this week",label) }
+            for kind in ["Events","Tasks"] {
+                let items = if kind=="Events" {feed.events.clone()} else {feed.tasks.clone()}
+                if !items.is_empty() {
+                    v.text(kind,kind,label)
+                    for i in 0..items.len() {
+                        let item = items[i]
+                        let when = if item.allDay {"All day"} else if item.inProgress {"Now"} else {item.time.clone()}
+                        v.row("${kind}-${i}",ui.Box {w:.Fill,gap:8.0,align:.Center}) { mut v =>
+                            v.text_box("date","${item.date}  ${when}",.Fixed {pt:168.0},.Hug,label)
+                            v.text_box("title",item.title,.Fill,.Hug,ink(mut v,s.theme.text,14.0,false))
+                            if !item.finished && item.meeting.starts_with("https://") {
+                                v.button_box("join","Join",.Hug,.Hug,btn,.Join(item.meeting.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else { v.text_box("error","BloodCal agenda unavailable. Install BloodCal to connect your calendars.",.Fill,.Hug,label) }
+    v.button_box("month","Month view",.Fill,.Hug,btn,.Month(0))
+    v.button_box("full","Open BloodCal",.Fill,.Hug,btn,.OpenCalendar)
+}
+
+fn open_suite(target: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("setsid")
+    std.sys.arg(mut cmd,"-f")
+    if target=="BloodCal" {
+        std.sys.arg(mut cmd,"bloodcal")
+        std.sys.arg(mut cmd,"--tray-open")
+    } else if target.starts_with("https://") {
+        std.sys.arg(mut cmd,"xdg-open")
+        std.sys.arg(mut cmd,target.clone())
+    } else { return false }
+    std.sys.timeout(mut cmd,2000000000u64)
+    try {let result=std.sys.Process.run(cmd)?; !result.timed_out && (result.status is .Code {code:0})} catch { _ => false }
+}
+
+@derive(std.Json)
+struct Addresses { accounts: Vec<str> }
+
+fn known_mailboxes() -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else {return []}
+    let cmd = std.sys.command("${root}/gmail/bloodmail-gmail")
+    std.sys.arg(mut cmd,"accounts")
+    std.sys.timeout(mut cmd,2000000000u64)
+    let result = try {std.sys.Process.run(cmd)?} catch { _ => return [] }
+    let parsed = try {std.json.decode<Addresses>(result.stdout)?} catch { _ => return [] }
+    let out = Vec.new<str>()
+    for id in parsed.accounts {out.push("gmail:${id}")}
+    out
+}
+
+fn check_compose(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    if !s.panel.is_empty() || s.pending.is_some() || s.accounts.contains("Demo") { return }
+    let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return }
+    let path = "${dir}/compose.json"
+    let draft = try {
+        if !std.sys.Fs.exists(path)? { return }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,1048576)?
+        let data = std.json.decode<Envelope>(bytes.to_str()?)?
+        std.sys.Fs.remove(path)?
+        data
+    } catch { _ => { s.notice="Cannot open compose request."; return } }
+    compose(mut s,"Compose")
+    s.fields[0].set(draft.recipient)
+    s.fields[1].set(draft.subject)
+    body_set(mut s,draft.body)
+    s.dirty=true
+    s.fields[3].set(draft.cc)
+    s.fields[4].set(draft.bcc)
+    s.notice="Review the recipients and content before sending."
+}

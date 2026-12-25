@@ -1,0 +1,136 @@
+namespace bloodmail_imap
+
+@derive(std.Json)
+struct AttachmentInfo { part: str, name: str, contentType: str, size: u64 }
+
+@derive(std.Json)
+struct AttachmentList { attachments: Vec<AttachmentInfo> }
+
+struct Attachment { info: AttachmentInfo, data: Vec<u8> }
+
+fn mime_separator(raw: [u8]) -> Option<(u64, u64)> {
+    let i = 0u64
+    while i < raw.len() {
+        if i + 3 < raw.len() && raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            return .Some((i, i + 4))
+        }
+        if i + 1 < raw.len() && raw[i] == 10 && raw[i + 1] == 10 { return .Some((i, i + 2)) }
+        i += 1
+    }
+    .None
+}
+
+fn decode_part(raw: [u8], encoding: str) -> Option<Vec<u8>> {
+    if encoding == "base64" { return base64_bytes(std.text.from_utf8_lossy(raw)) }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < raw.len() {
+        if encoding == "quoted-printable" && raw[i] == 61 && i + 1 < raw.len() {
+            if raw[i + 1] == 10 { i += 2; continue }
+            if raw[i + 1] == 13 && i + 2 < raw.len() && raw[i + 2] == 10 { i += 3; continue }
+            if i + 2 < raw.len() {
+                let a = hex_byte(raw[i + 1])
+                let b = hex_byte(raw[i + 2])
+                if a < 16 && b < 16 { out.push_byte((a * 16 + b).to_u8()); i += 3; continue }
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    .Some(out.into_vec())
+}
+
+fn attachment_name(disposition: str, content: str) -> str {
+    let name = parameter(disposition, "filename")
+    if name.is_empty() { name = parameter(content, "name") }
+    let extended = parameter(disposition, "filename*")
+    if !extended.is_empty() {
+        let pieces = extended.split("'")
+        if pieces.len() >= 3 {
+            let encoded = ""
+            for i in 2..pieces.len() { if i > 2 { encoded.push("'") }; encoded.push(pieces[i]) }
+            let decoded = try { Option.Some(std.enc.percent_decode_bytes(std.bytes.of_str(encoded))?) } catch { _ => .None }
+            if decoded is .Some(bytes) { name = decoded_text(bytes, pieces[0]) }
+        }
+    }
+    name = decode_words(name).replace("\\", "/")
+    let segments = name.split("/")
+    let basename = segments[segments.len() - 1]
+    let result = ""
+    result.push(if basename.is_empty() || !no_controls(basename) { "attachment" } else { basename })
+    result
+}
+
+fn collect_attachments(raw: [u8], prefix: str, depth: u64, mut out: Vec<Attachment>) {
+    if depth > 16 { return }
+    let .Some(sep) = mime_separator(raw) else { return }
+    let headers = std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n", "\n")
+    let content = header_value(headers, "content-type")
+    let kind = lower(content.split(";")[0].trim())
+    let body = raw[sep.1..]
+    if kind.starts_with("multipart/") {
+        let boundary = parameter(content, "boundary")
+        let index = 0u64
+        for range in multipart_ranges(body, boundary) {
+            index += 1
+            let section = if prefix.is_empty() { "${index}" } else { "${prefix}.${index}" }
+            collect_attachments(body[range.0..range.1], section, depth + 1, mut out)
+        }
+        return
+    }
+    let disposition = header_value(headers, "content-disposition")
+    let filename = parameter(disposition, "filename")
+    let extended = parameter(disposition, "filename*")
+    let name = parameter(content, "name")
+    let is_attachment = lower(disposition).starts_with("attachment") || !filename.is_empty() ||
+        !extended.is_empty() || !name.is_empty() ||
+        kind == "text/calendar" || (!kind.is_empty() && !kind.starts_with("text/") && !kind.starts_with("multipart/"))
+    if !is_attachment { return }
+    let encoding = lower(header_value(headers, "content-transfer-encoding"))
+    let .Some(data) = decode_part(body, encoding) else { return }
+    let section = if prefix.is_empty() { "1" } else { prefix.clone() }
+    let info = AttachmentInfo { part: section, name: attachment_name(disposition, content),
+        contentType: if kind.is_empty() { "application/octet-stream" } else { kind }, size: data.len() }
+    out.push(Attachment { info, data })
+}
+
+fn source_message(id: str) -> Option<Vec<u8>> needs { Transport, std.sys.Env, std.sys.Fs } {
+    if id.starts_with("local:") {
+        let path = ""
+        path.push(id[6..])
+        let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)? } catch { _ => return .None }
+        return .Some(bytes.into_vec())
+    }
+    let .Some(remote) = remote_id(id) else { return .None }
+    let .Some(folder) = quoted_imap(remote.folder) else { return .None }
+    let handle = imap_from_settings()
+    if handle == 0 { return .None }
+    defer Transport.close(handle)
+    let .Some(selection) = imap_request(handle, "EXAMINE ${folder}") else { return .None }
+    if (uid_validity(selection) ?? 0) != remote.validity { return .None }
+    let .Some(fetched) = imap_fetch_raw(handle, remote.uid) else { return .None }
+    .Some(fetched.raw)
+}
+
+fn attachments_command(id: str, requested: str, destination: str) -> u8
+    needs { Transport, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(raw) = source_message(id) else { return failure("Cannot retrieve message or ID is stale.") }
+    let attachments = Vec.new<Attachment>()
+    collect_attachments(raw, "", 0, mut attachments)
+    if requested.is_empty() {
+        let info = Vec.new<AttachmentInfo>()
+        for item in attachments { info.push(item.info.clone()) }
+        output("${std.json.encode(AttachmentList { attachments: info })}\n")
+        return 0
+    }
+    for item in attachments {
+        if item.info.part == requested {
+            if Transport.save(std.bytes.of_str(destination), item.data) != 1 {
+                return failure("Cannot create destination. Use a new absolute path without links.")
+            }
+            output("{\"ok\":true}\n")
+            return 0
+        }
+    }
+    failure("No attachment has that part number.")
+}

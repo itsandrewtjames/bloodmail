@@ -1,0 +1,111 @@
+namespace bloodmail_imap
+
+fn decimal(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { return .None } }
+    try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+}
+
+fn uid_validity(lines: Vec<str>) -> Option<u64> {
+    let validity = 0u64
+    for line in lines {
+        let p = position(lower(line), "[uidvalidity ")
+        if p == line.len() { continue }
+        let end = from_position(line, "]", p + 13)
+        if end == line.len() { return .None }
+        let .Some(n) = decimal(line[(p + 13)..end]) else { return .None }
+        if n == 0 || n > 4294967295 || (validity != 0 && validity != n) { return .None }
+        validity = n
+    }
+    if validity == 0 { .None } else { .Some(validity) }
+}
+
+fn search_uids(lines: Vec<str>) -> Option<Vec<u64>> {
+    let ids = Vec.new<u64>()
+    let seen = Set.new<u64>()
+    let found = false
+    for line in lines {
+        if !lower(line).starts_with("* search") { continue }
+        let tokens = line.split(" ")
+        if tokens.len() < 2 || lower(tokens[1]) != "search" { return .None }
+        found = true
+        for i in 2..tokens.len() {
+            if tokens[i].is_empty() { continue }
+            let .Some(uid) = decimal(tokens[i]) else { return .None }
+            if uid == 0 || uid > 4294967295 || !seen.insert(uid) { return .None }
+            ids.push(uid)
+        }
+    }
+    if found { .Some(ids) } else { .None }
+}
+
+fn fetch_uid(metadata: str) -> Option<u64> {
+    let upper = metadata.replace("(", " ").replace(")", " ")
+    let words = upper.split(" ")
+    for i in 0..words.len() {
+        if lower(words[i]) == "uid" && i + 1 < words.len() { return decimal(words[i + 1]) }
+    }
+    .None
+}
+
+struct Fetched { raw: Vec<u8>, unread: bool, starred: bool }
+
+fn imap_fetch_raw(handle: i64, uid: u64) -> Option<Fetched> needs { Transport } {
+    if !write_wire(handle, "B001 UID FETCH ${uid} (UID FLAGS BODY.PEEK[])\r\n") { return .None }
+    let raw: Option<Vec<u8>> = .None
+    let metadata = ""
+    for _ in 0..10000 {
+        let .Some(line) = read_line(handle) else { return .None }
+        if line.starts_with("B001 ") {
+            if !line.starts_with("B001 OK") { return .None }
+            let .Some(message) = raw else { return .None }
+            let .Some(actual_uid) = fetch_uid(metadata) else { return .None }
+            if actual_uid != uid { return .None }
+            let flags = lower(metadata)
+            return .Some(Fetched { raw: message, unread: !flags.contains("\\seen"), starred: flags.contains("\\flagged") })
+        }
+        if literal_size(line) is .Some(n) {
+            if raw.is_some() { return .None }
+            let .Some(message) = read_literal_bytes(handle, n) else { return .None }
+            raw = .Some(message)
+            metadata.push(line)
+            metadata.push(" ")
+        } else if raw.is_some() {
+            metadata.push(line)
+            metadata.push(" ")
+        } else if lower(line).contains(" fetch ") {
+            metadata.push(line)
+            metadata.push(" ")
+        }
+    }
+    .None
+}
+
+fn imap_fetch(handle: i64, uid: u64, validity: u64, folder: str) -> Option<Mail> needs { Transport } {
+    let .Some(fetched) = imap_fetch_raw(handle, uid) else { return .None }
+    .Some(parse_mail_bytes(fetched.raw, "${validity}.${uid}:${folder}", folder,
+        fetched.unread, fetched.starred))
+}
+
+fn sync_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio } {
+    let host = setting("BLOODMAIL_IMAP_HOST", "")
+    let port = port_setting("BLOODMAIL_IMAP_PORT", 993)
+    let user = setting("BLOODMAIL_IMAP_USER", "")
+    let password = setting("BLOODMAIL_IMAP_PASSWORD", "")
+    let folder = setting("BLOODMAIL_IMAP_FOLDER", "Inbox")
+    let .Some(mailbox) = quoted_imap(folder) else { return failure("Invalid IMAP folder.") }
+    let handle = imap_connect(host, port, user, password)
+    if handle == 0 { return failure("IMAP connection or authentication failed.") }
+    defer Transport.close(handle)
+    let .Some(selection) = imap_request(handle, "EXAMINE ${mailbox}") else { return failure("IMAP folder selection failed.") }
+    let .Some(validity) = uid_validity(selection) else { return failure("IMAP folder has no unambiguous UIDVALIDITY.") }
+    let .Some(search) = imap_request(handle, "UID SEARCH ALL") else { return failure("IMAP search failed.") }
+    let .Some(uids) = search_uids(search) else { return failure("IMAP returned invalid UIDs.") }
+    let messages = Vec.new<Mail>()
+    for uid in uids {
+        let .Some(message) = imap_fetch(handle, uid, validity, folder) else { return failure("IMAP message retrieval failed.") }
+        messages.push(message)
+    }
+    output("${std.json.encode(MailList { messages })}\n")
+    0
+}

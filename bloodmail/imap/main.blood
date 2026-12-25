@@ -1,0 +1,46 @@
+namespace bloodmail_imap
+
+extern service Transport {
+    fn open(host: [u8], port: u64) -> i64 = "mb_open"
+    fn tls(handle: i64, host: [u8]) -> i64 = "mb_tls"
+    fn line(handle: i64, mut buf: [u8]) -> i64 = "mb_line"
+    fn read(handle: i64, mut buf: [u8]) -> i64 = "mb_read"
+    fn write(handle: i64, data: [u8]) -> i64 = "mb_write"
+    fn close(handle: i64) = "mb_close"
+    fn save(path: [u8], data: [u8]) -> i64 = "mb_save"
+    fn load(path: [u8], mut data: [u8]) -> i64 = "mb_load"
+}
+
+fn output(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))?; true } catch { _ => false }
+}
+
+fn failure(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+fn run() -> u8 needs { Transport, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "import" { return import_command(args[1]) }
+    if args.len() == 1 && args[0] == "sync" { return sync_command() }
+    if args.len() == 1 && args[0] == "send" { return send_command() }
+    if args.len() == 1 && args[0] == "mailboxes" { return mailboxes_command() }
+    if args.len() == 2 && (args[0] == "read" || args[0] == "unread" || args[0] == "star" ||
+        args[0] == "unstar" || args[0] == "archive" || args[0] == "trash" || args[0] == "restore") {
+        return mutation_command(args[0], args[1], "")
+    }
+    if args.len() == 3 && args[0] == "restore" { return mutation_command("restore", args[1], args[2]) }
+    if args.len() == 2 && args[0] == "save" { return save_command(args[1]) }
+    if args.len() == 2 && args[0] == "ics" { return ics_command(args[1]) }
+    if args.len() == 2 && args[0] == "invitation" { return invitation_command(args[1]) }
+    if args.len() == 2 && args[0] == "parts" { return attachments_command(args[1], "", "") }
+    if args.len() == 4 && args[0] == "attachment" && !args[2].is_empty() {
+        return attachments_command(args[1], args[2], args[3])
+    }
+    failure("Usage: bloodmail-imap sync | import PATH | send | mailboxes | ACTION ID [FOLDER] | parts ID | attachment ID PART DEST")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Transport } { run() }
+}
