@@ -1878,6 +1878,9 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
     if !(((action == "setup" || action=="replace-client") && args.len() == 2) || ((action == "search-page" || action=="resource" || action=="watch-inbox") && args.len()==1) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
          ((action == "thread-drafts" || action == "attachments" || action == "reply-info" || action == "draft-get" || action == "draft-send") && args.len() == 2 && safe_id(args[1])) ||
          (action == "create-label" && args.len() == 2 && label_path_safe(args[1])) ||
+         (action == "rename-label" && args.len() == 4 && custom_label_id(args[1]) && label_path_safe(args[2]) && label_path_safe(args[3])) ||
+         (action == "delete-label" && args.len() == 3 && custom_label_id(args[1]) && label_path_safe(args[2])) ||
+         (action == "label-counts" && args.len() == 2 && safe_id(args[1])) ||
          (action == "download" && args.len() == 4 && safe_id(args[1]) && gmail_download_id(args[2])) || (action == "sync" && args.len() == 2 && folder_label(args[1]).is_some()) ||
          ((action == "login" || action == "sync" || action == "send" || action == "draft" || action == "labels" || action == "accounts" || action == "send-as") && args.len() == 1) ||
          (action == "disconnect" && args.len() == 2 && args[1] == "CONFIRM" && safe_email(email)) ||
@@ -2008,6 +2011,20 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
             return 1
         }
         if print_json(std.json.encode(created)) { return 0 }
+        return 1
+    }
+    if action=="rename-label" || action=="delete-label" {
+        let remove=action=="delete-label"
+        let name=if remove {""} else {args[3].clone()}
+        if manage_label(store,args[1],args[2],name,remove) {
+            if print_json("{\"ok\":true}") {return 0}
+        }
+        std.sys.Stdio.eprintln("Label change was not confirmed. Refresh labels before retrying.")
+        return 1
+    }
+    if action=="label-counts" {
+        let .Some(count)=label_counts(store,args[1]) else {return 1}
+        if print_json(std.json.encode(count)) {return 0}
         return 1
     }
     if action == "send-as" {

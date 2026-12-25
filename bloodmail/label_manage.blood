@@ -1,0 +1,379 @@
+namespace bloodmail
+
+struct LabelManage {
+    account:str=""
+    id:str=""
+    folder:str=""
+    name:str=""
+    delimiter:str="/"
+    previous:str=""
+    mode:str="menu"
+    parent:str=""
+    field:ui.TextField=ui.TextField {}
+    status:str=""
+    refresh:bool=false
+    resync:bool=false
+    changed:bool=false
+    new_id:str=""
+    affected:Vec<str>=[]
+}
+
+@derive(std.Json)
+struct LabelMutation {id:str,old:str,name:str,parent:str,leaf:str,remove:bool}
+
+@derive(std.Json)
+struct LabelReceipt {ok:bool=false,id:str="",oldId:str="",uncertain:bool=false}
+
+enum LabelManageAction {Current, Open(str,str), Rename, Move, Delete, Child, Parent(str), Edit(ui.FieldChange), Apply, Cancel}
+
+fn managed_eligible(account:str,box:ProviderMailbox) -> bool {
+    (account.starts_with("gmail:") && box.kind=="label" && gmail_label_id(box.id)) ||
+        ((is_imap(account) || is_outlook(account)) && box.kind=="folder" && lower(box.id)!="inbox")
+}
+
+fn managed_box(s:State,account:str,id:str) -> Option<ProviderMailbox> {
+    if !(account.starts_with("gmail:") || is_imap(account) || is_outlook(account)) || id.is_empty() {return .None}
+    for index in s.mail.indexes {
+        if index.account!=account {continue}
+        for box in index.boxes {
+            if box.id==id && managed_eligible(account,box) {return .Some(box.clone())}
+        }
+    }
+    .None
+}
+
+fn managed_leaf(name:str,delimiter:str) -> str {
+    if delimiter.is_empty() {return name.clone()}
+    let parts=name.split(delimiter)
+    parts[parts.len()-1].clone()
+}
+
+fn managed_parent(name:str,delimiter:str) -> str {
+    if delimiter.is_empty() {return ""}
+    let parts=name.split(delimiter)
+    let out=Vec.new<str>()
+    for i in 0..parts.len()-1 {out.push(parts[i].clone())}
+    std.text.join(out,delimiter)
+}
+
+fn managed_join(parent:str,leaf:str,delimiter:str) -> str {
+    if parent.is_empty() || delimiter.is_empty() {leaf.clone()} else {"${parent}${delimiter}${leaf}"}
+}
+
+fn managed_targets(s:State) -> Vec<ProviderMailbox> {
+    let form=s.label_manage
+    let out=Vec.new<ProviderMailbox>()
+    if form.delimiter.is_empty() {return out}
+    for index in s.mail.indexes {
+        if index.account!=form.account {continue}
+        for box in index.boxes {
+            if !managed_eligible(form.account,box) || box.id==form.id || box.name==managed_parent(form.name,form.delimiter) ||
+                box.name.starts_with("${form.name}${form.delimiter}") {continue}
+            out.push(box.clone())
+        }
+    }
+    out
+}
+
+fn managed_mutation(s:State) -> Option<LabelMutation> {
+    let form=s.label_manage
+    let .Some(box)=managed_box(s,form.account,form.id) else {return .None}
+    if box.name!=form.name || box.folder!=form.folder {return .None}
+    if form.mode=="delete" {return .Some(LabelMutation {id:form.id.clone(),old:form.name.clone(),name:"",parent:"",leaf:"",remove:true})}
+    let leaf=if form.mode=="rename" {form.field.value.trim().clone()} else {managed_leaf(form.name,form.delimiter)}
+    if !valid_leaf(leaf) || (!form.delimiter.is_empty() && leaf.contains(form.delimiter)) {return .None}
+    let parent_name=managed_parent(form.name,form.delimiter)
+    let parent=if form.mode=="move" {form.parent.clone()} else {""}
+    let parent_box:Option<ProviderMailbox>=if form.mode=="move" && !parent.is_empty() {managed_box(s,form.account,parent)} else {.None}
+    if form.mode=="move" && !parent.is_empty() && parent_box.is_none() {return .None}
+    let destination=if form.mode=="move" {
+        if parent_box is .Some(p) {p.name.clone()} else {""}
+    } else {parent_name.clone()}
+    if destination==form.name || (!form.delimiter.is_empty() && destination.starts_with("${form.name}${form.delimiter}")) {return .None}
+    let name=managed_join(destination,leaf,form.delimiter)
+    if name==form.name || name.len()>4096 {return .None}
+    if form.account.starts_with("gmail:") && (name.len()>225 || name.split("/").len()>32) {return .None}
+    let parent_id=if form.mode=="move" {parent.clone()} else {""}
+    let parent_id=if form.mode=="rename" && !parent_name.is_empty() {
+        let id=""
+        for index in s.mail.indexes {
+            if index.account!=form.account {continue}
+            for candidate in index.boxes {if candidate.name==parent_name {id=candidate.id.clone();break}}
+        }
+        if id.is_empty() {return .None}
+        id
+    } else {parent_id}
+    for index in s.mail.indexes {
+        if index.account!=form.account {continue}
+        for candidate in index.boxes {if candidate.id!=form.id && lower(candidate.name)==lower(name) {return .None}}
+    }
+    .Some(LabelMutation {id:form.id.clone(),old:form.name.clone(),name,parent:parent_id,leaf,remove:false})
+}
+
+fn open_managed_label(mut s:State,account:str,id:str) {
+    if s.offline.contains(account) {s.notice="Reconnect this mailbox first.";return}
+    let .Some(box)=managed_box(s,account,id) else {s.notice="Open a custom label or folder first.";return}
+    let delimiter=if account.starts_with("gmail:") {"/"} else {box.delimiter ?? ""}
+    s.label_manage=LabelManage {account:account.clone(),id:id.clone(),folder:box.folder.clone(),name:box.name.clone(),delimiter,previous:s.panel.clone()}
+    s.panel="Manage label"
+    s.notice=""
+}
+
+fn manage_label_action(mut s:State,move action:LabelManageAction) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    if !s.job.is_empty() || s.pending.is_some() {return}
+    if action is .Current {
+        let account=search_source(s)
+        let id=provider_folder(s,account,s.folder)
+        open_managed_label(mut s,account,id)
+        return
+    }
+    if action is .Open(account,id) {open_managed_label(mut s,account,id);return}
+    if !s.panel.starts_with("Manage label") {return}
+    match move action {
+        .Child => {if s.label_manage.mode=="menu" {begin_managed_sublabel(mut s)}}
+        .Rename => {
+            s.label_manage.mode="rename"
+            s.label_manage.field=ui.TextField {value:managed_leaf(s.label_manage.name,s.label_manage.delimiter)}
+            s.panel="Manage label rename"
+        }
+        .Move => {
+            if s.label_manage.delimiter.is_empty() {s.label_manage.status="This server has a flat folder list.";return}
+            s.label_manage.mode="move";s.label_manage.parent="";s.panel="Manage label move"
+        }
+        .Delete => {s.label_manage.mode="delete";s.panel="Manage label delete"}
+        .Parent(id) => {if s.label_manage.mode=="move" {s.label_manage.parent=id.clone()}}
+        .Edit(c) => {if s.label_manage.mode=="rename" {let _=s.label_manage.field.apply_change(c)}}
+        .Cancel => {
+            if s.label_manage.mode=="menu" {s.panel=s.label_manage.previous.clone();s.label_manage=LabelManage {}}
+            else {s.label_manage.mode="menu";s.panel="Manage label";s.label_manage.status=""}
+        }
+        .Apply => {
+            if s.label_manage.mode=="menu" {return}
+            if managed_mutation(s).is_none() {s.label_manage.status="Choose a valid, available name or destination.";return}
+            let account=s.label_manage.account.clone()
+            if !launch(mut s,"manage-label",account) {s.label_manage.status="Could not start the label operation."}
+        }
+        _ => {}
+    }
+}
+
+fn managed_folder_member(folder:str,root:str,delimiter:str) -> bool {
+    !root.is_empty() && (folder==root || (!delimiter.is_empty() && folder.starts_with("${root}${delimiter}")))
+}
+
+fn managed_evict(s:State,m:Letter) -> bool {
+    let form=s.label_manage
+    m.account==form.account && !m.id.starts_with("local-") && !m.localEdits && m.sendToken.is_empty() &&
+        managed_folder_member(m.folder,form.folder,form.delimiter)
+}
+
+fn finish_manage_label(mut s:State,ok:bool,path:str) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} {
+    let account=s.job_account.clone()
+    let receipt=if ok {
+        try {std.json.decode<LabelReceipt>(std.sys.Fs.read_regular_bounded_nofollow(path,16384)?.to_str()?)?}
+            catch {_=>LabelReceipt {}}
+    } else {LabelReceipt {}}
+    let form=s.label_manage.clone()
+    let confirmed=receipt.ok && !receipt.uncertain && form.account==account && (account.starts_with("gmail:") ||
+        (form.mode=="delete" && receipt.id==form.id) || (form.mode!="delete" && receipt.oldId==form.id && !receipt.id.is_empty()))
+    s.label_manage.status=if confirmed {"Label change confirmed."} else {"Change unconfirmed. Review refreshed labels before retrying."}
+    if form.account!=account {return}
+    if confirmed && account.starts_with("gmail:") {
+        for index in s.mail.indexes {
+            if index.account!=account {continue}
+            for box in index.boxes {
+                if managed_folder_member(box.name,form.name,"/") {s.label_manage.affected.push(box.id.clone())}
+            }
+        }
+    }
+    if account.starts_with("gmail:") {s.label_manage.refresh=true;s.label_manage.changed=confirmed}
+    if !account.starts_with("gmail:") {
+        let before=s.mail.clone()
+        let kept=Vec.new<Letter>()
+        for message in before.messages {if !managed_evict(s,message) {kept.push(message.clone())}}
+        if kept.len()!=before.messages.len() {
+            s.mail.messages=move kept
+            s.mail.reverse=Changes {}
+            s.undo=.None
+            let _=persist(mut s,before)
+        }
+        if search_source(s)==account && managed_folder_member(s.folder,form.folder,form.delimiter) {
+            if confirmed && form.mode!="delete" {
+                let suffix=s.folder[form.folder.len()..s.folder.len()].clone()
+                s.folder="IMAP folder ${receipt.id}${suffix}"
+                s.label_manage.resync=true
+            } else if confirmed && form.mode=="delete" {s.folder="Inbox"}
+            else {s.label_manage.resync=true}
+        }
+        s.label_manage.refresh=true
+        s.label_manage.changed=confirmed
+        s.label_manage.new_id=receipt.id.clone()
+    }
+    if confirmed {s.panel=s.label_manage.previous.clone();s.notice="Label change confirmed."}
+    let op=if account.starts_with("gmail:") {"labels"} else {"folders"}
+    let _=launch(mut s,op,account)
+}
+
+fn finish_managed_labels(mut s:State,ok:bool) needs {std.sys.Env,std.sys.Fs} {
+    let form=s.label_manage.clone()
+    if !form.refresh || !form.account.starts_with("gmail:") || form.account!=s.job_account {return}
+    s.label_manage.refresh=false
+    if !ok || s.notice=="Could not retrieve Gmail labels." {return}
+    if !form.changed {s.notice="Change unconfirmed. Labels refreshed; review before retrying.";return}
+    for id in form.affected {
+        let found=false
+        for label in s.labels {
+            if label.id!=id {continue}
+            found=true
+            if form.mode!="delete" {label_monitor_rename(mut s,form.account,id,id,label.name)}
+            break
+        }
+        if !found && form.mode=="delete" {label_monitor_delete(mut s,form.account,id)}
+    }
+}
+
+fn finish_managed_folders(mut s:State,ok:bool) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} {
+    if !s.label_manage.refresh || s.label_manage.account!=s.job_account {return}
+    let resync=s.label_manage.resync
+    let account=s.label_manage.account.clone()
+    let form=s.label_manage.clone()
+    s.label_manage.refresh=false
+    s.label_manage.resync=false
+    if ok && s.notice=="Updated folders." && !form.changed {s.notice="Change unconfirmed. Folders refreshed; review before retrying."}
+    if ok && form.changed {
+        let watched=s.label_monitor.labels.clone()
+        for item in watched {
+            if item.account!=account || !managed_folder_member(item.id,form.id,form.delimiter) {continue}
+            if form.mode=="delete" {
+                if managed_box(s,account,item.id).is_none() {label_monitor_delete(mut s,account,item.id)}
+                continue
+            }
+            let next="${form.new_id}${item.id[form.id.len()..item.id.len()]}"
+            if managed_box(s,account,next) is .Some(box) {label_monitor_rename(mut s,account,item.id,next,box.name)}
+        }
+    }
+    if ok && resync && search_source(s)==account && !provider_folder(s,account,s.folder).is_empty() {
+        let _=launch(mut s,"sync-box",account)
+    }
+}
+
+fn managed_dialog_height(s:State) -> f32 {
+    let form=s.label_manage
+    let size=match form.mode {
+        "delete" => 272.0f32
+        "rename" => 296.0f32
+        "move" => 424.0f32
+        _ => if form.account.starts_with("gmail:") {394.0f32} else {342.0f32}
+    }
+    size+(if form.status.is_empty() {0.0f32} else {44.0f32})+(if form.name.len()>35 {40.0f32} else {0.0f32})
+}
+
+fn managed_option(mut v:ui.View<Msg>,key:str,label:str,shortcut:str,style:ui.StyleId,hint:ui.StyleId,move action:Msg) {
+    v.row(key,ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v =>
+        v.button_box("action",label,.Fill,.Fixed {pt:40.0},style,action.clone())
+        v.text_box("shortcut",shortcut,.Fixed {pt:18.0},.Hug,hint)
+        v.on_click(action.clone())
+    }
+}
+
+fn manage_label_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    let form=s.label_manage
+    let gmail=form.account.starts_with("gmail:")
+    let p=s.theme
+    let warning=if sender_contrast(ui.Color.srgb(255,142,155,1.0),p.bg) {ui.Color.srgb(255,142,155,1.0)} else {ui.Color.srgb(165,25,49,1.0)}
+    let destructive=v.style(ui.Style {bg:.Some(p.bg),color:.Some(if sender_contrast(warning,p.bg) {warning} else {p.text}),hover_bg:.Some(blend(p.bg,warning,0.10)),radius:7.0,pad:ui.Insets.xy(10.0,8.0),font:ui.Font {size_pt:14.0}})
+    let name=ink(mut v,p.text,15.0,true)
+    v.text_box("name",form.name,.Fill,.Hug,name)
+    v.text_box("account",account_title(s,form.account),.Fill,.Hug,hint)
+    if form.mode=="menu" {
+        managed_option(mut v,"rename","Rename…","R",field,hint,.ManageLabel(.Rename))
+        if gmail {managed_option(mut v,"child","New sublabel…","S",field,hint,.ManageLabel(.Child))}
+        managed_option(mut v,"move","Move to…","M",field,hint,.ManageLabel(.Move))
+        if label_monitor_supported(form.account) {
+            managed_option(mut v,"monitor",if label_monitored(s,form.account,form.id) {"Stop monitoring"} else {"Monitor for new mail"},"T",field,hint,
+                .LabelMonitor(form.account.clone(),form.id.clone(),form.name.clone()))
+        }
+        managed_option(mut v,"delete","Delete…","D",destructive,hint,.ManageLabel(.Delete))
+    } else if form.mode=="rename" {
+        v.text_field("managed-name","New name",form.field,ui.FieldSpec {style:field},{move c => Msg.ManageLabel(.Edit(move c))})
+        v.text_box("hint",if form.account.starts_with("gmail:") {"Labels beneath this label follow the new name."} else {"The server may also rename child folders."},.Fill,.Hug,hint)
+    } else if form.mode=="move" {
+        v.text_box("destination","Move under",.Fill,.Hug,hint)
+        v.scroll("targets",ui.Box {w:.Fill,h:.Fill,gap:4.0}) {mut v =>
+            v.button_box("root","Top level",.Fill,.Hug,if form.parent.is_empty() {primary} else {field},.ManageLabel(.Parent("")))
+            let targets=managed_targets(s)
+            for i in 0..targets.len() {
+                let target=targets[i]
+                v.button_box("target-${i}",target.name,.Fill,.Hug,if form.parent==target.id {primary} else {field},.ManageLabel(.Parent(target.id.clone())))
+            }
+        }
+    } else if form.mode=="delete" {
+        v.text_box("warning",if gmail {
+            "This permanently removes the label and its sublabels. Messages keep their other labels."
+        } else {"This can permanently delete mail in this folder. The server decides what happens to subfolders."},.Fill,.Hug,hint)
+    }
+    if !form.status.is_empty() {v.text_box("status",form.status,.Fill,.Hug,hint)}
+    if s.job.is_empty() && form.mode!="menu" {
+        let cancel=control(mut v,p,false)
+        v.row("actions",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v =>
+            v.button_box("cancel","Cancel",.Fill,.Fixed {pt:40.0},cancel,.ManageLabel(.Cancel))
+            let label=if form.mode=="delete" {if gmail {"Delete label"} else {"Delete folder"}} else if form.mode=="move" {"Move"} else {"Rename"}
+            v.button_box("apply",label,.Hug,.Fixed {pt:40.0},if form.mode=="delete" {destructive} else {primary},.ManageLabel(.Apply))
+        }
+    }
+}
+
+fn manage_label_keys(s:State,mut v:ui.View<Msg>) {
+    let plain=ui.Mods {}
+    if !s.job.is_empty() {return}
+    if s.panel=="Manage label" {
+        v.key(.Char {ch:114},plain,.ManageLabel(.Rename))
+        v.key(.Char {ch:109},plain,.ManageLabel(.Move))
+        v.key(.Char {ch:100},plain,.ManageLabel(.Delete))
+        if s.label_manage.account.starts_with("gmail:") {v.key(.Char {ch:115},plain,.ManageLabel(.Child))}
+        if label_monitor_supported(s.label_manage.account) {
+            let form=s.label_manage
+            v.key(.Char {ch:116},plain,.LabelMonitor(form.account.clone(),form.id.clone(),form.name.clone()))
+        }
+    } else if s.panel=="Manage label rename" {v.key(.Enter,plain,.ManageLabel(.Apply))}
+    else if s.panel=="Manage label move" || s.panel=="Manage label delete" {v.key(.Enter,ui.Mods {cmd:true},.ManageLabel(.Apply))}
+}
+
+test "Label management validates account, subtree, destinations and protected folders" {
+    let account="gmail:one@example.test"
+    let boxes:Vec<ProviderMailbox>=[
+        ProviderMailbox {id:"Label_1",name:"Work",folder:gmail_box(account,"Label_1"),kind:"label"},
+        ProviderMailbox {id:"Label_2",name:"Work/Team",folder:gmail_box(account,"Label_2"),kind:"label"},
+        ProviderMailbox {id:"Label_3",name:"Personal",folder:gmail_box(account,"Label_3"),kind:"label"},
+        ProviderMailbox {id:"INBOX",name:"Inbox",folder:"Inbox",kind:"role"}]
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {indexes:[FolderIndex {account:account.clone(),boxes}]},
+        label_manage:LabelManage {account:account.clone(),id:"Label_1",folder:gmail_box(account,"Label_1"),name:"Work",mode:"move",parent:"Label_2"}}
+    assert managed_box(s,account,"INBOX").is_none()
+    assert managed_box(s,"gmail:other@example.test","Label_1").is_none()
+    assert managed_mutation(s).is_none()
+    let targets=managed_targets(s)
+    assert targets.len()==1 && targets[0].id=="Label_3"
+    s.label_manage.parent="Label_3"
+    assert managed_mutation(s) is .Some(move_plan) && move_plan.name=="Personal/Work"
+    s.label_manage.mode="rename"
+    s.label_manage.field=ui.TextField {value:"旅行"}
+    assert managed_mutation(s) is .Some(rename) && rename.name=="旅行"
+    s.label_manage.field=ui.TextField {value:"Personal"}
+    assert managed_mutation(s).is_none()
+    s.label_manage.mode="delete"
+    assert managed_mutation(s) is .Some(deletion) && deletion.remove
+    assert managed_folder_member("IMAP folder A.B","IMAP folder A",".")
+    assert !managed_folder_member("IMAP folder AB","IMAP folder A",".")
+}
+
+test "Folder mutation invalidates only remote cached subtree without discarding local edits" {
+    let account="imap:0123456789abcdef"
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},label_manage:LabelManage {
+        account:account.clone(),id:"A",folder:"IMAP folder A",delimiter:"."}}
+    let letter=Letter {id:"1.2:A",account:account.clone(),folder:"IMAP folder A.B",sender:"",subject:"",body:""}
+    assert managed_evict(s,letter)
+    assert !managed_evict(s,Letter {account:"imap:other",..letter.clone()})
+    assert !managed_evict(s,Letter {folder:"IMAP folder AB",..letter.clone()})
+    assert !managed_evict(s,Letter {localEdits:true,..letter.clone()})
+    assert !managed_evict(s,Letter {sendToken:"pending",..letter.clone()})
+}

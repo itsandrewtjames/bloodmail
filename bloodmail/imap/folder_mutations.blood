@@ -1,0 +1,108 @@
+namespace bloodmail_imap
+
+@derive(std.Json)
+struct FolderMutationReceipt {ok:bool,id:str,oldId:str=""}
+
+fn listed_mutable_folder(id:str,boxes:Vec<Mailbox>) -> Option<Mailbox> {
+    if id.is_empty() || id.len()>4096 || !no_controls(id) || lower(id)=="inbox" {return .None}
+    for box in boxes {
+        if box.name==id {return .Some(box.clone())}
+    }
+    .None
+}
+
+fn folder_rename_target(id:str,parent:str,leaf:str,boxes:Vec<Mailbox>) -> Option<str> {
+    let .Some(source)=listed_mutable_folder(id,boxes) else {return .None}
+    if !parent.is_empty() {
+        if parent==id || !no_controls(parent) {return .None}
+        let found=false
+        for box in boxes {
+            if box.name!=parent {continue}
+            found=true
+            if (!source.delimiter.is_empty() && parent.starts_with("${id}${source.delimiter}")) ||
+                (!box.delimiter.is_empty() && parent.starts_with("${id}${box.delimiter}")) {return .None}
+        }
+        if !found {return .None}
+    }
+    folder_destination(parent,leaf,boxes)
+}
+
+fn folder_mutation_unknown() -> u8 needs {std.sys.Stdio} {
+    output("{\"ok\":false,\"uncertain\":true}\n")
+    failure("Folder change unconfirmed. Refresh folders before retrying.")
+}
+
+fn rename_folder_command(id:str,parent:str,leaf:str) -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
+    if id.is_empty() || id.len()>4096 || !no_controls(id) || !no_controls(parent) || encoded_leaf(leaf).is_none() {
+        return failure("Invalid IMAP folder name.")
+    }
+    let handle=imap_from_settings()
+    if handle==0 {return failure("IMAP connection or authentication failed.")}
+    defer Transport.close(handle)
+    let .Some(capabilities)=imap_capabilities(handle) else {return failure("IMAP capabilities unavailable.")}
+    let special=has_capability(capabilities,"special-use")
+    let .Some(boxes)=list_mailboxes_mode(handle,special,true) else {return failure("IMAP mailbox listing failed.")}
+    let .Some(target)=folder_rename_target(id,parent,leaf,boxes) else {
+        return failure("Folder unavailable, destination exists, or name is invalid.")
+    }
+    let .Some(from)=quoted_imap(id) else {return failure("Invalid IMAP folder name.")}
+    let .Some(to)=quoted_imap(target) else {return failure("Invalid IMAP folder name.")}
+    let response=copy_request(handle,"RENAME ${from} ${to}")
+    if response.status=="rejected" {return failure("Folder rename refused.")}
+    if response.status!="accepted" {return folder_mutation_unknown()}
+    let .Some(updated)=list_mailboxes_mode(handle,special,true) else {return folder_mutation_unknown()}
+    let found=false
+    for box in updated {
+        if box.name==id {return folder_mutation_unknown()}
+        if box.name==target {found=true}
+    }
+    if !found {return folder_mutation_unknown()}
+    output("${std.json.encode(FolderMutationReceipt {ok:true,id:target,oldId:id.clone()})}\n")
+    0
+}
+
+fn delete_folder_command(id:str) -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
+    if id.is_empty() || id.len()>4096 || !no_controls(id) || lower(id)=="inbox" {
+        return failure("Invalid IMAP folder name.")
+    }
+    let handle=imap_from_settings()
+    if handle==0 {return failure("IMAP connection or authentication failed.")}
+    defer Transport.close(handle)
+    let .Some(capabilities)=imap_capabilities(handle) else {return failure("IMAP capabilities unavailable.")}
+    let special=has_capability(capabilities,"special-use")
+    let .Some(boxes)=list_mailboxes_mode(handle,special,true) else {return failure("IMAP mailbox listing failed.")}
+    if listed_mutable_folder(id,boxes).is_none() {return failure("Folder unavailable.")}
+    let .Some(quoted)=quoted_imap(id) else {return failure("Invalid IMAP folder name.")}
+    let response=copy_request(handle,"DELETE ${quoted}")
+    if response.status=="rejected" {return failure("Folder deletion refused.")}
+    if response.status!="accepted" {return folder_mutation_unknown()}
+    let .Some(updated)=list_mailboxes_mode(handle,special,true) else {return folder_mutation_unknown()}
+    for box in updated {if box.name==id {return folder_mutation_unknown()}}
+    output("${std.json.encode(FolderMutationReceipt {ok:true,id:id.clone()})}\n")
+    0
+}
+
+test "Folder changes validate actual parents, subtree cycles, collisions and protected Inbox" {
+    let boxes:Vec<Mailbox>=[
+        Mailbox {name:"Inbox",role:"inbox",delimiter:"."},
+        Mailbox {name:"A",role:"",delimiter:"."},
+        Mailbox {name:"A.B",role:"",delimiter:"."},
+        Mailbox {name:"A.B.C",role:"",delimiter:"."},
+        Mailbox {name:"Other",role:"",delimiter:"."},
+        Mailbox {name:"Flat",role:"",delimiter:""}
+    ]
+    assert folder_rename_target("A","Other","日本語",boxes)==.Some("Other.&ZeVnLIqe-")
+    assert folder_rename_target("A.B","A","New",boxes)==.Some("A.New")
+    assert folder_rename_target("A.B","","B",boxes)==.Some("B")
+    assert folder_rename_target("A","A.B","New",boxes).is_none()
+    assert folder_rename_target("A.B","A.B.C","New",boxes).is_none()
+    assert folder_rename_target("A","A","New",boxes).is_none()
+    assert folder_rename_target("Inbox","","New",boxes).is_none()
+    assert folder_rename_target("A","Missing","New",boxes).is_none()
+    assert folder_rename_target("A","Flat","New",boxes).is_none()
+    assert folder_rename_target("A","","Other",boxes).is_none()
+    assert folder_rename_target("A.B","A","B",boxes).is_none()
+    assert folder_rename_target("A","Other","a.b",boxes).is_none()
+    assert listed_mutable_folder("missing",boxes).is_none()
+    assert listed_mutable_folder("INBOX",boxes).is_none()
+}

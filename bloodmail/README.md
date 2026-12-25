@@ -73,6 +73,10 @@ When every connected Wayland output measures under 600 logical pixels on its sho
 
 Select a Gmail account and press Shift+F5 to refresh its labels. Use the plus or minus button beside a parent label to hide or reveal its children. Selecting the name opens cached mail. F5 refreshes that label from Gmail. V opens Gmail labels. Add keeps the current labels, while Move removes Inbox and the current custom label after confirmation. Alt+1 through Alt+9 review the first nine destinations.
 
+Press Ctrl+Shift+L on a custom Gmail label or supported IMAP or Outlook folder to see its options. In the Gmail picker, highlight a label and press O. Review the account and name before confirming deletion. Removing a Gmail label also removes its sublabels and leaves the messages in place.
+
+Use Settings → Monitor labels to watch unread counts per account. The first poll sets a baseline. Later increases appear in the app when notifications are enabled.
+
 Cached search accepts quoted phrases, exclusions and OR. Try `from:alex has:attachment -subject:"old copy"` or `on:2026-12-23`. Attachment matches depend on cached provider metadata. Refresh older mail before relying on that filter.
 
 Press / and type to filter cached mail. Enter searches the selected account on its server. In All accounts, Enter sends the query to each connected provider. When offline, Enter opens the selected cached result. Use Ctrl+Enter again to load the next page or retry a failed mailbox. Successful results stay visible while another account retries. The default page size is 50. Choose 10–500 in Preferences. Large pages use several smaller requests. Server search operators vary by provider.

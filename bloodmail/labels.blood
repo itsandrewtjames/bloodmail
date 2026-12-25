@@ -19,6 +19,7 @@ fn start_labels(mut s: State) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.
     s.remote=.Some(m.clone())
     s.panel="Gmail labels"
     s.labels=[]
+    s.label_cursor=0
     if !launch(mut s,"labels",m.account) {s.notice="Could not load labels."}
 }
 
@@ -43,12 +44,23 @@ fn label_problem(s:State) -> str {
             if lower(leaf)==reserved {return "This name is reserved by Gmail."}
         }
     }
-    if !s.label_parent.is_empty() {
-        let found=false
-        for label in s.labels {if label.name==s.label_parent {found=true;break}}
-        if !found {return "The parent label is no longer available."}
+    let found=s.label_parent.is_empty()
+    if s.label_create_account.is_empty() {
+        for label in s.labels {
+            if label.name==s.label_parent {found=true}
+            if lower(label.name)==lower(path) {return "A label with this name already exists."}
+        }
+    } else {
+        for index in s.mail.indexes {
+            if index.account!=s.label_create_account {continue}
+            for box in index.boxes {
+                if box.kind!="label" {continue}
+                if box.name==s.label_parent {found=true}
+                if lower(box.name)==lower(path) {return "A label with this name already exists."}
+            }
+        }
     }
-    for label in s.labels {if lower(label.name)==lower(path) {return "A label with this name already exists."}}
+    if !found {return "The parent label is no longer available."}
     ""
 }
 
@@ -73,24 +85,46 @@ fn label_indent(name:str) -> str {
 }
 
 fn begin_label(mut s:State,parent:str) {
-    if !s.job.is_empty() || s.remote is .None {return}
+    if !s.job.is_empty() {return}
+    let .Some(m)=s.remote else {return}
+    if !m.account.starts_with("gmail:") {return}
     if !parent.is_empty() {
         let found=false
         for label in s.labels {if label.name==parent {found=true;break}}
         if !found {s.notice="The parent label is no longer available.";return}
     }
     s.label_parent=parent.clone()
+    s.label_create_account=m.account.clone()
+    s.label_create_return="Gmail labels"
     s.label_name=ui.TextField {}
     s.notice=""
     s.panel="New Gmail label"
 }
 
+fn begin_managed_sublabel(mut s:State) {
+    let form=s.label_manage.clone()
+    if !form.account.starts_with("gmail:") || managed_box(s,form.account,form.id) is .None {return}
+    s.label_parent=form.name.clone()
+    s.label_create_account=form.account.clone()
+    s.label_create_return=form.previous.clone()
+    s.label_name=ui.TextField {}
+    s.notice=""
+    s.panel="New Gmail label"
+}
+
+fn cancel_label(mut s:State) {
+    if !s.job.is_empty() {return}
+    s.panel=s.label_create_return.clone()
+    s.notice=""
+}
+
 fn save_label(mut s:State) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
     if !s.job.is_empty() {return}
-    let .Some(m)=s.remote else {return}
+    if !s.label_create_account.starts_with("gmail:") {return}
     let problem=label_problem(s)
     if !problem.is_empty() {s.notice=problem;return}
-    if !launch(mut s,"create-label",m.account) {s.notice="Could not start label creation."}
+    let account=s.label_create_account.clone()
+    if !launch(mut s,"create-label",account) {s.notice="Could not start label creation."}
 }
 
 fn new_label_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
@@ -108,6 +142,35 @@ fn new_label_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId
     } else {v.text_box("busy","Creating label…",.Fill,.Hug,hint)}
 }
 
+fn label_cursor_move(mut s:State,delta:i64) {
+    if s.panel!="Gmail labels" || s.labels.is_empty() {return}
+    let next=s.label_cursor.to_i64()+delta
+    s.label_cursor=std.num.max(0i64,std.num.min(next,(s.labels.len()-1).to_i64())).to_u64()
+}
+
+test "Label picker keyboard and sublabel prompts stay within the selected account" {
+    let account="gmail:one@example.test"
+    let boxes:Vec<ProviderMailbox>=[ProviderMailbox {id:"Label_1",name:"Work",folder:gmail_box(account,"Label_1"),kind:"label"},
+        ProviderMailbox {id:"Label_2",name:"Work/Team",folder:gmail_box(account,"Label_2"),kind:"label"}]
+    let s=State {theme:dark_palette(),path:"",panel:"Gmail labels",mail:Mailbox {indexes:[FolderIndex {account:account.clone(),boxes}]},
+        labels:[GmailLabel {id:"Label_1",name:"Work"},GmailLabel {id:"Label_2",name:"Work/Team"}],
+        label_manage:LabelManage {account:account.clone(),id:"Label_1",folder:gmail_box(account,"Label_1"),name:"Work",previous:"Gmail labels"}}
+    label_cursor_move(mut s,1)
+    assert s.label_cursor==1
+    label_cursor_move(mut s,100)
+    assert s.label_cursor==1
+    label_cursor_move(mut s,-100)
+    assert s.label_cursor==0
+    begin_managed_sublabel(mut s)
+    assert s.panel=="New Gmail label" && s.label_create_account==account && s.label_parent=="Work"
+    s.label_name.set("Team")
+    assert !label_problem(s).is_empty()
+    s.label_name.set("旅行")
+    assert label_problem(s).is_empty() && label_path(s)=="Work/旅行"
+    cancel_label(mut s)
+    assert s.panel=="Gmail labels"
+}
+
 fn labels_view(s: State,mut v: ui.View<Msg>,hint:ui.StyleId,btn:ui.StyleId) {
     let .Some(m)=s.remote else {return}
     if !s.row_folder_pick.members.is_empty() {
@@ -123,16 +186,20 @@ fn labels_view(s: State,mut v: ui.View<Msg>,hint:ui.StyleId,btn:ui.StyleId) {
         return
     }
     v.text_box("message",clipped(m.subject,64),.Fill,.Hug,hint)
-    v.text_box("info","Apply a label or create one in Gmail.",.Fill,.Hug,hint)
+    v.text_box("info","↑/↓ select    Enter add/remove    M move    O options",.Fill,.Hug,hint)
     v.button_box("new","New label…",.Fill,.Hug,btn,.LabelNew(""))
     let order=label_order(s)
     v.scroll("labels",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
-        for i in order {
+        for pos in 0..order.len() {
+            let i=order[pos]
             let label=s.labels[i]
             let verb=if m.labelIds.contains(label.id) {"Remove"} else {"Add"}
-            v.button_box("label-${i}","${label_indent(label.name)}${verb}    ${label.name}",.Fill,.Hug,btn,.Label(i))
-            v.button_box("move-${i}","Move to ${label.name}…",.Fill,.Hug,btn,.GmailMove(i))
-            v.button_box("child-${i}","New sublabel under ${label.name}…",.Fill,.Hug,btn,.LabelNew(label.name.clone()))
+            v.row("label-${i}",ui.Box {w:.Fill,gap:4.0,align:.Center}) {mut v =>
+                v.text_box("name",clipped("${if pos==s.label_cursor {"› "} else {""}}${label.name}",42),.Fill,.Hug,hint)
+                v.button_box("toggle",verb,.Fixed {pt:if verb=="Add" {52.0} else {74.0}},.Hug,btn,.Label(i))
+                v.button_box("move","Move",.Fixed {pt:56.0},.Hug,btn,.GmailMove(i))
+                v.button_box("manage","⋯",.Fixed {pt:34.0},.Hug,btn,.ManageLabel(.Open(m.account.clone(),label.id.clone())))
+            }
         }
     }
     v.text_box("status",s.notice,.Fill,.Hug,hint)
@@ -206,7 +273,7 @@ fn finish_gmail_move(mut s:State,ok:bool,path:str) -> bool needs {std.sys.Fs} {
     false
 }
 
-fn finish_create_label(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
+fn finish_create_label(mut s:State,ok:bool,path:str) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} {
     s.notice="Label creation was not confirmed. Refresh labels before retrying."
     if !ok {return}
     let label=try {
@@ -214,12 +281,18 @@ fn finish_create_label(mut s:State,ok:bool,path:str) needs {std.sys.Fs} {
         std.json.decode<GmailLabel>(data.to_str()?)?
     } catch { _ => return }
     if !label.id.starts_with("Label_") || label.name!=label_path(s) {return}
-    if s.remote is .Some(m) && m.account==s.job_account {
+    if s.label_create_account!=s.job_account {return}
+    if s.label_create_return=="Gmail labels" && s.remote is .Some(m) && m.account==s.job_account {
         let found=false
         for current in s.labels {if current.id==label.id {found=true;break}}
         if !found {s.labels.push(label.clone());index_labels(mut s)}
         if s.panel=="New Gmail label" {s.panel="Gmail labels"}
         s.notice="Created ${label.name}"
+    } else {
+        if s.panel=="New Gmail label" {s.panel=s.label_create_return.clone()}
+        let account=s.job_account.clone()
+        s.notice="Created ${label.name}."
+        let _=launch(mut s,"labels",account)
     }
 }
 

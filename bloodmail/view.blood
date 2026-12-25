@@ -117,8 +117,17 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="Gmail labels" {
         v.key(.Char {ch:110},plain,.LabelNew(""))
         let order=label_order(s)
+        v.key(.Up,plain,.LabelCursor(-1))
+        v.key(.Down,plain,.LabelCursor(1))
+        if s.label_cursor<order.len() && s.remote is .Some(m) {
+            let i=order[s.label_cursor]
+            v.key(.Enter,plain,.Label(i))
+            v.key(.Char {ch:109},plain,.GmailMove(i))
+            v.key(.Char {ch:111},plain,.ManageLabel(.Open(m.account.clone(),s.labels[i].id.clone())))
+        }
         for i in 0..std.num.min(9u64,order.len()) {v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.GmailMove(order[i]))}
     }
+    if s.panel.starts_with("Manage label") {manage_label_keys(s,mut v)}
     if s.panel=="New Gmail label" {v.key(.Enter,plain,.LabelSave)}
     if s.panel=="Sender" {
         v.key(.Enter,ui.Mods {cmd:true},.SenderAction(.Done))
@@ -279,6 +288,9 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:44},ui.Mods {cmd:true},.Act("Preferences"))
         v.key(.Enter,plain,.SubmitSearch)
         return
+    }
+    if managed_box(s,search_source(s),provider_folder(s,search_source(s),s.folder)).is_some() {
+        for ch in [108u32,76u32] {v.key(.Char {ch},ui.Mods {cmd:true,shift:true},.ManageLabel(.Current))}
     }
     let viewport=mail_viewport(s,v.height())
     let page=(viewport/86.0).to_i64()
@@ -639,8 +651,8 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
     let inset=if compact && editing {14.0f32} else {22.0f32}
     let bg = v.style(ui.Style {bg:.Some(p.surface),border:.Some(p.border),border_w:1.0,radius:14.0,pad:ui.Insets.all(inset),blocks_input:true})
     let calendar=s.panel=="Month"
-    let width=if s.panel=="Help" {900.0f32} else if date_picker_active(s) {380.0f32} else if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {if gallery_has_image(s) {820.0f32} else {550.0f32}} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
-    let height=if s.panel=="Calendar" && !date_picker_active(s) && agenda_empty(s) {if s.phone {420.0f32} else {378.0f32}} else if s.panel=="Mail menu" {338.0f32} else if s.panel=="Help" {730.0f32} else if date_picker_active(s) {426.0f32} else if s.panel=="Switch account" {
+    let width=if s.panel.starts_with("Manage label") {442.0f32} else if s.panel=="Help" {900.0f32} else if date_picker_active(s) {380.0f32} else if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {if gallery_has_image(s) {820.0f32} else {550.0f32}} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
+    let height=if s.panel.starts_with("Manage label") {managed_dialog_height(s)} else if s.panel=="Calendar" && !date_picker_active(s) && agenda_empty(s) {if s.phone {420.0f32} else {378.0f32}} else if s.panel=="Mail menu" {338.0f32} else if s.panel=="Help" {730.0f32} else if date_picker_active(s) {426.0f32} else if s.panel=="Switch account" {
         200.0f32+std.num.min(8u64,s.accounts.len()+1).to_f32()*39.0
     } else if s.panel=="Unsubscribe" || s.panel=="Review unsubscribe" {380.0f32} else if s.panel=="Connect Outlook" {if s.ms_work {610.0f32} else {550.0f32}} else if s.panel=="Restore attachments" {180.0f32} else if s.panel=="Connect Microsoft" {400.0f32} else if s.panel=="Connect HEY" {if compact {280.0f32} else {230.0f32}} else if s.panel=="Preferences" {627.0f32} else if s.panel=="Connect Gmail" {375.0f32} else if s.panel=="Open link?" {
         if s.url.len()>250 {440.0f32} else if s.url.starts_with("mailto:") {338.0f32} else if v.width()<520.0 {320.0f32} else {248.0f32}
@@ -761,6 +773,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                 } else if s.panel=="Formatting" {format_view(s,mut v,field,btn,primary,hint)
                 } else if s.panel=="Attach files" || s.panel=="Import signature" {
                     picker_view(s,mut v,btn,field,hint)
+                } else if s.panel.starts_with("Manage label") {manage_label_view(s,mut v,field,primary,hint)
                 } else if s.panel=="New Gmail label" {new_label_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Gmail labels" {labels_view(s,mut v,hint,field)
                 } else if s.panel=="New folder" {new_folder_view(s,mut v,field,primary,hint)
@@ -809,6 +822,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                 } else if s.panel=="Review draft copy" {draft_plain_review_view(s,mut v,btn,primary,hint)
                 } else if calendar_access_panel(s.panel) {calendar_access_view(s,mut v,field,primary,hint)
                 } else if s.panel.starts_with("Connect ") {connect_view(s,mut v,field,primary,hint)
+                } else if s.panel=="Label monitoring" {label_monitor_view(s,mut v,field,hint)
                 } else if s.panel=="Notification settings" {notification_settings_view(s,mut v,btn,primary,field,hint)
                 } else if s.panel=="About BloodMail" {about_view(s,mut v,btn,primary,hint)
                 } else if s.panel=="Mail defaults" {
@@ -1011,6 +1025,10 @@ fn dialog_title(s:State) -> str {
         "Confirm" => "Review message"
         "Sender" => "Sending address"
         "Connect Microsoft" => "Connect Microsoft 365"
+        "Manage label" => if s.label_manage.account.starts_with("gmail:") {"Label options"} else {"Folder options"}
+        "Manage label rename" => if s.label_manage.account.starts_with("gmail:") {"Rename label"} else {"Rename folder"}
+        "Manage label move" => if s.label_manage.account.starts_with("gmail:") {"Move label"} else {"Move folder"}
+        "Manage label delete" => if s.label_manage.account.starts_with("gmail:") {"Delete label?"} else {"Delete folder?"}
         "Formatting" => "Format and signature"
         _ => s.panel.clone()
     }

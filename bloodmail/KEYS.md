@@ -6,6 +6,9 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 
 | Key | Action |
 | --- | --- |
+| `V` then `O` | Open options for the highlighted Gmail label |
+| `Ctrl+Shift+L` | Manage the current custom Gmail label or supported IMAP or Outlook folder |
+| `R`, `S`, `M`, `T`, `D` in options | Rename, add a Gmail sublabel, review a move, toggle monitoring or review deletion where supported |
 | `J` / `K`, `Down` / `Up` | Move between conversations |
 | `Alt+Up` / `Alt+Down` | Open the first or last loaded message |
 | `Home` / `End` | Select the first or last loaded row |

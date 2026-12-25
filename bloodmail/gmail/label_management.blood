@@ -1,0 +1,109 @@
+namespace gmail
+
+@derive(std.Json)
+struct LabelCountsResponse {id:str, messagesUnread:u64=0, messagesTotal:u64=0}
+
+@derive(std.Json)
+struct LabelCounts {id:str, unread:u64, total:u64}
+
+fn label_change_valid(list:LabelList,id:str,old:str,name:str,remove:bool) -> bool {
+    if !custom_label_id(id) || !label_path_safe(old) || (!remove && !label_path_safe(name)) {return false}
+    if !remove && (name==old || lower(name).starts_with("${lower(old)}/")) {return false}
+    let found=false
+    let parent=if remove {""} else {label_parent_name(name)}
+    let parent_found=parent.is_empty()
+    for label in list.labels {
+        if label.id==id && label.name==old {found=true}
+        if !remove && label.id!=id && lower(label.name)==lower(name) {return false}
+        if !parent.is_empty() && label.id!=id && custom_label_id(label.id) && label.name==parent {parent_found=true}
+    }
+    found && parent_found
+}
+
+fn label_current(store:Store) -> Option<LabelList> needs {std.sys.Process} {
+    let .Some(raw)=http("GET","https://gmail.googleapis.com/gmail/v1/users/me/labels",store.access_token,"",false) else {return .None}
+    try {.Some(std.json.decode<LabelList>(raw)?)} catch {_=>.None}
+}
+
+struct LabelChangeStep {id:str,old:str,name:str}
+
+fn label_change_plan(list:LabelList,id:str,old:str,name:str,remove:bool) -> Option<Vec<LabelChangeStep>> {
+    if !label_change_valid(list,id,old,name,remove) {return .None}
+    let steps=Vec.new<LabelChangeStep>()
+    for depth in 1..33 {
+        for label in list.labels {
+            if label.name.split("/").len()!=depth || !(label.name==old || label.name.starts_with("${old}/")) {continue}
+            if !custom_label_id(label.id) || !label_path_safe(label.name) || steps.len()>=100 {return .None}
+            let target=if remove {""} else {"${name}${label.name[old.len()..]}"}
+            if !remove && !label_path_safe(target) {return .None}
+            if !remove {
+                for other in list.labels {
+                    if lower(other.name)==lower(target) && !(other.name==old || other.name.starts_with("${old}/")) {return .None}
+                }
+            }
+            steps.push(LabelChangeStep {id:label.id.clone(),old:label.name.clone(),name:target})
+        }
+    }
+    if steps.is_empty() {return .None}
+    .Some(steps)
+}
+
+fn manage_label(store:Store,id:str,old:str,name:str,remove:bool) -> bool needs {std.sys.Process,std.sys.Clock} {
+    let deadline=std.time.wall_ns()/1000000000+150
+    let .Some(list)=label_current(store) else {return false}
+    let .Some(steps)=label_change_plan(list,id,old,name,remove) else {return false}
+    for n in 0..steps.len() {
+        if std.time.wall_ns()/1000000000>=deadline {return false}
+        let step=steps[if remove {steps.len()-1-n} else {n}]
+        let .Some(current)=label_current(store) else {return false}
+        let found=false
+        let already=false
+        for label in current.labels {
+            if label.id==step.id {
+                found=label.name==step.old
+                already=!remove && label.name==step.name
+            }
+            if !remove && label.id!=step.id && lower(label.name)==lower(step.name) {return false}
+        }
+        if already {continue}
+        if !found {return false}
+        if std.time.wall_ns()/1000000000>=deadline {return false}
+        let url="https://gmail.googleapis.com/gmail/v1/users/me/labels/${step.id}"
+        if remove {
+            if http("DELETE",url,store.access_token,"",false).is_none() {return false}
+        } else {
+            let body="{\"name\":${std.json.encode(step.name)}}"
+            let .Some(reply)=http("PATCH",url,store.access_token,body,false) else {return false}
+            let result=try {std.json.decode<LabelInfo>(reply)?} catch {_=>return false}
+            if result.id!=step.id || result.name!=step.name {return false}
+        }
+    }
+    if std.time.wall_ns()/1000000000>=deadline {return false}
+    let .Some(final)=label_current(store) else {return false}
+    for step in steps {
+        let found=false
+        for label in final.labels {if label.id==step.id && (remove || label.name==step.name) {found=true;break}}
+        if found==remove {return false}
+    }
+    true
+}
+
+fn label_counts(store:Store,id:str) -> Option<LabelCounts> needs {std.sys.Process} {
+    if !safe_id(id) {return .None}
+    let .Some(raw)=http("GET","https://gmail.googleapis.com/gmail/v1/users/me/labels/${id}",store.access_token,"",false) else {return .None}
+    let data=try {std.json.decode<LabelCountsResponse>(raw)?} catch {_=>return .None}
+    if data.id!=id || data.messagesUnread>data.messagesTotal {return .None}
+    .Some(LabelCounts {id:id.clone(),unread:data.messagesUnread,total:data.messagesTotal})
+}
+
+test "Gmail label mutations require current custom labels and valid noncyclic destinations" {
+    let list=LabelList {labels:[LabelInfo {id:"Label_1",name:"Work"},LabelInfo {id:"Label_2",name:"Work/Team"},
+        LabelInfo {id:"Label_3",name:"Personal"},LabelInfo {id:"INBOX",name:"INBOX"}]}
+    assert label_change_valid(list,"Label_2","Work/Team","Personal/Team",false)
+    assert !label_change_valid(list,"Label_1","Work","Work/Child",false)
+    assert !label_change_valid(list,"Label_1","Work","Personal",false)
+    assert !label_change_valid(list,"Label_2","Old","Personal/Team",false)
+    assert !label_change_valid(list,"Label_2","Work/Team","Missing/Team",false)
+    assert !label_change_valid(list,"INBOX","INBOX","",true)
+    assert label_change_valid(list,"Label_1","Work","",true)
+}

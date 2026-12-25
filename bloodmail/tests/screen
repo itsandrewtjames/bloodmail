@@ -217,6 +217,7 @@ FIXTURE
     setup)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
+        chmod 700 "$BLOODMAIL_DIR"
         cp worker "$BLOODMAIL_ROOT/"
         echo '{"messages":[]}' >"$tmp/mail.json"
         echo '{"url":"https://example.test/session","identity":"reader@example.test"}' >"$BLOODMAIL_DIR/jmap.profile"
@@ -230,6 +231,7 @@ MOCK
     mock|cloud|profiles|hydrate|forward|plain-copy)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
+        chmod 700 "$BLOODMAIL_DIR"
         if [[ ${CONTACT_FIXTURE:-0} == 1 ]]; then
             echo '{"entries":[{"account":"imap","name":"Ada","email":"ada@example.test"},{"account":"imap","name":"Lee","email":"lee@example.test"},{"account":"imap","name":"Zoe","email":"zoe@example.test"},{"account":"graph","email":"hidden@example.test"}]}' >"$BLOODMAIL_DIR/contacts.json"
         fi
@@ -296,7 +298,16 @@ case "$*" in
       touch "$HOME/last-page"
     else exit 2; fi ;;
   'gmail --account reader@example.test move a1 Label_7 ') [[ $# == 7 && -z $7 ]] || exit 2; touch "$HOME/moved"; echo '{"ok":true,"id":"a1"}' ;;
-  'gmail --account reader@example.test labels') echo '{"labels":[{"id":"Label_7","name":"Receipts"},{"id":"Label_9","name":"Receipts/Hotel"}]}' ;;
+  'gmail --account reader@example.test labels')
+      if [[ -e $HOME/removed-label ]]; then echo '{"labels":[]}'
+      elif [[ -e $HOME/renamed-label ]]; then echo '{"labels":[{"id":"Label_7","name":"Travel"},{"id":"Label_9","name":"Travel/Hotel"}]}'
+      else echo '{"labels":[{"id":"Label_7","name":"Receipts"},{"id":"Label_9","name":"Receipts/Hotel"}]}'; fi ;;
+  'gmail --account reader@example.test label-counts Label_7')
+      touch "$HOME/label-count-requested"; echo '{"id":"Label_7","unread":3,"total":8}' ;;
+  'gmail --account reader@example.test rename-label Label_7 Receipts Travel')
+      touch "$HOME/renamed-label"; echo '{"ok":true}' ;;
+  'gmail --account reader@example.test delete-label Label_7 Travel')
+      touch "$HOME/removed-label"; echo '{"ok":true}' ;;
   'gmail --account reader@example.test create-label Work plans') [[ $# == 5 ]] && touch "$HOME/created"; echo '{"id":"Label_8","name":"Work plans"}' ;;
   'gmail --account reader@example.test disconnect CONFIRM') touch "$HOME/signed-out"; echo '{"disconnected":true}' ;;
   'gmail --account reader@example.test send-as'|'jmap send-as')
@@ -344,6 +355,7 @@ MOCK
         chmod +x "$BLOODMAIL_ROOT/run-linux"
         if [[ $DATA == cloud && ${CLOUD_ACCOUNT:-gmail} == gmail ]]; then
             mkdir -p "$BLOODMAIL_ROOT"/{gmail,contacts}
+            cp label_monitor_worker.py "$BLOODMAIL_ROOT/"
             cat > "$BLOODMAIL_ROOT/gmail/bloodmail-gmail" <<'MOCK'
 #!/bin/bash
 [[ $1 == accounts ]] || exit 2
@@ -1000,6 +1012,28 @@ SIGNATURE
         folders) wtype -s 200 -M shift -k F5 -m shift -s 2300 ;;
         planning) wtype -s 200 -M ctrl -k 7 -m ctrl -s 400 ;;
         feed) wtype -s 200 -M ctrl -k 5 -m ctrl -s 400 ;;
+        manage-label)
+            [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 350 -k v -s 1700 -k o -s 500 ;;
+        label-rename)
+            [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            settings="$BLOODMAIL_DIR/label-monitor-settings.json"
+            wtype -s 350 -k t -s 600
+            jq -e '.labels[0] | .account=="gmail:reader@example.test" and .id=="Label_7"' "$settings"
+            for i in {1..60}; do [[ ! -e "$HOME/label-count-requested" ]] || break; sleep .1; done
+            test -e "$HOME/label-count-requested"
+            wtype -s 300 -k r -s 550 -M ctrl -k a -m ctrl -s 240 -d 70 Travel -s 450 -k Return -s 2000
+            test -e "$HOME/renamed-label"
+            jq -e '.labels[0].name=="Travel"' "$settings" ;;
+        label-delete-review)
+            [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 450 -k o -s 400 -k d -s 350 -k Escape -s 350 -k d -s 350
+            test ! -e "$HOME/removed-label" ;;
+        label-delete-confirm)
+            [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 450 -M ctrl -k Return -m ctrl -s 1900
+            test -e "$HOME/removed-label"
+            jq -e '.labels | length == 0' "$BLOODMAIL_DIR/label-monitor-settings.json" ;;
         new-label)
             wtype -s 200 -k v -s 1500 -k n -s 250 -d 60 "Work plans" -k Return -s 1400
             test -e "$HOME/created" || { grim "$1"; exit 1; } ;;

@@ -1,0 +1,349 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct MonitoredLabel {account:str,id:str,name:str}
+
+@derive(std.Json)
+struct LabelMonitorSettings {labels:Vec<MonitoredLabel>=[]}
+
+@derive(std.Json)
+struct LabelCountSample {account:str,id:str,unread:u64}
+
+struct LabelMonitor {
+    labels:Vec<MonitoredLabel>=[]
+    samples:Vec<LabelCountSample>=[]
+    batch:Vec<MonitoredLabel>=[]
+    pending:str=""
+    generation:u64=0
+    pending_generation:u64=0
+    started:i64=0
+    next:i64=0
+    cursor:u64=0
+}
+
+fn label_monitor_supported(account:str) -> bool {
+    account.starts_with("gmail:") || is_imap(account) || is_outlook(account) || is_jmap(account)
+}
+
+fn label_monitor_valid(label:MonitoredLabel) -> bool {
+    label_monitor_supported(label.account) && notification_valid_id(label.account,1024) &&
+        notification_valid_id(label.id,4096) && notification_valid_id(label.name,1024)
+}
+
+fn label_monitored(s:State,account:str,id:str) -> bool {
+    for label in s.label_monitor.labels {
+        if label.account==account && label.id==id {return true}
+    }
+    false
+}
+
+fn label_monitor_path_valid(path:str) -> bool {
+    if !path.starts_with("/") || path=="/" || path.contains("/../") || path.ends_with("/..") {return false}
+    for i in 0..path.len() {if path.byte(i)<32 || path.byte(i)==127 {return false}}
+    true
+}
+
+fn label_monitor_path() -> Option<str> needs {std.sys.Env} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !label_monitor_path_valid(dir) {return .None}
+    .Some(std.path.join(dir,"label-monitor-settings.json"))
+}
+
+fn label_monitor_write_private(path:str,raw:str) -> bool needs {std.sys.Fs} {
+    let file=try {std.sys.AtomicFile.create(path,384)?} catch {_=>return false}
+    try {file.write_all(std.bytes.of_str(raw))?} catch {_=>{file.abort();return false}}
+    try {file.commit()?;true} catch {_=>false}
+}
+
+fn label_monitor_save(labels:Vec<MonitoredLabel>) -> bool needs {std.sys.Env,std.sys.Fs} {
+    let .Some(path)=label_monitor_path() else {return false}
+    let raw=std.json.encode(LabelMonitorSettings {labels:labels.clone()})
+    label_monitor_write_private(path,raw)
+}
+
+fn label_monitor_load(mut s:State) needs {std.sys.Env,std.sys.Fs} {
+    let .Some(path)=label_monitor_path() else {return}
+    let settings=try {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,1048576)?
+        std.json.decode<LabelMonitorSettings>(raw.to_str()?)?
+    } catch {_=>return}
+    if settings.labels.len()>128 {return}
+    let seen=Set.new<str>()
+    for label in settings.labels {
+        let key="${label.account.len()}:${label.account}${label.id}"
+        if !label_monitor_valid(label) || !seen.insert(key) {return}
+    }
+    s.label_monitor.labels=settings.labels.clone()
+}
+
+fn toggle_label_monitor(mut s:State,account:str,id:str,name:str) needs {std.sys.Env,std.sys.Fs} {
+    let label=MonitoredLabel {account:account.clone(),id:id.clone(),name:name.clone()}
+    let was=label_monitored(s,account,id)
+    if !label_monitor_valid(label) || (!was && (!s.accounts.contains(account) || s.offline.contains(account))) {return}
+    let labels=Vec.new<MonitoredLabel>()
+    for item in s.label_monitor.labels {
+        if item.account!=account || item.id!=id {labels.push(item.clone())}
+    }
+    if !was {
+        if labels.len()>=128 {s.notice="Too many monitored labels.";return}
+        labels.push(label.clone())
+    }
+    if !label_monitor_save(labels.clone()) {s.notice="Could not save label monitoring.";return}
+    s.label_monitor.labels=move labels
+    s.label_monitor.generation+=1
+    s.label_monitor.cursor=0
+    s.label_monitor.next=0
+    let samples=Vec.new<LabelCountSample>()
+    for sample in s.label_monitor.samples {
+        if sample.account!=account || sample.id!=id {samples.push(sample.clone())}
+    }
+    s.label_monitor.samples=move samples
+    s.notice=if was {"Stopped monitoring ${name}."} else {"Watching ${name} for new mail."}
+}
+
+// Call only after the provider confirms the corresponding label mutation.
+fn label_monitor_rename(mut s:State,account:str,old_id:str,new_id:str,name:str) needs {std.sys.Env,std.sys.Fs} {
+    let updated=MonitoredLabel {account:account.clone(),id:new_id.clone(),name:name.clone()}
+    if !label_monitor_valid(updated) || !label_monitored(s,account,old_id) {return}
+    let labels=Vec.new<MonitoredLabel>()
+    let exists=old_id!=new_id && label_monitored(s,account,new_id)
+    for label in s.label_monitor.labels {
+        if label.account==account && label.id==old_id {
+            if !exists {labels.push(updated.clone())}
+        } else {labels.push(label.clone())}
+    }
+    if !label_monitor_save(labels.clone()) {s.notice="Could not save label monitoring.";return}
+    s.label_monitor.labels=move labels
+    s.label_monitor.generation+=1
+    s.label_monitor.cursor=0
+    s.label_monitor.next=0
+    let samples=Vec.new<LabelCountSample>()
+    for sample in s.label_monitor.samples {
+        if sample.account==account && sample.id==old_id {
+            if !exists {samples.push(LabelCountSample {account:account.clone(),id:new_id.clone(),unread:sample.unread})}
+        } else {samples.push(sample.clone())}
+    }
+    s.label_monitor.samples=move samples
+}
+
+fn label_monitor_delete(mut s:State,account:str,id:str) needs {std.sys.Env,std.sys.Fs} {
+    if !label_monitored(s,account,id) {return}
+    let labels=Vec.new<MonitoredLabel>()
+    for label in s.label_monitor.labels {
+        if label.account!=account || label.id!=id {labels.push(label.clone())}
+    }
+    if !label_monitor_save(labels.clone()) {s.notice="Could not save label monitoring.";return}
+    s.label_monitor.labels=move labels
+    s.label_monitor.generation+=1
+    s.label_monitor.cursor=0
+    s.label_monitor.next=0
+    let samples=Vec.new<LabelCountSample>()
+    for sample in s.label_monitor.samples {
+        if sample.account!=account || sample.id!=id {samples.push(sample.clone())}
+    }
+    s.label_monitor.samples=move samples
+}
+
+struct LabelGrowth {name:str,delta:u64}
+
+fn label_monitor_apply(mut monitor:LabelMonitor,rows:Vec<LabelCountSample>) -> Vec<LabelGrowth> {
+    let grown=Vec.new<LabelGrowth>()
+    let seen=Set.new<str>()
+    for row in rows {
+        let key="${row.account.len()}:${row.account}${row.id}"
+        if !seen.insert(key) || row.unread>9007199254740991 {continue}
+        let name=""
+        for label in monitor.batch {
+            if label.account==row.account && label.id==row.id {name=label.name.clone();break}
+        }
+        if name.is_empty() {continue}
+        let index:Option<u64>=.None
+        for i in 0..monitor.samples.len() {
+            if monitor.samples[i].account==row.account && monitor.samples[i].id==row.id {index=.Some(i);break}
+        }
+        if index is .Some(i) {
+            let before=monitor.samples[i].unread
+            if row.unread>before {grown.push(LabelGrowth {name,delta:row.unread-before})}
+            monitor.samples[i].unread=row.unread
+        } else {monitor.samples.push(row.clone())}
+    }
+    grown
+}
+
+fn label_monitor_note(move grown:Vec<LabelGrowth>) -> str {
+    let items=move grown
+    if items.is_empty() {return ""}
+    items.sort_by(|a,b| if a.delta>b.delta {.Less} else if a.delta<b.delta {.Greater} else {.Equal})
+    let parts=Vec.new<str>()
+    for i in 0..items.len() {
+        if i>=2 {break}
+        parts.push("${items[i].delta} new in ${notification_excerpt(items[i].name,120)}")
+    }
+    let more=items.len()-parts.len()
+    let note=std.text.join(parts,", ")
+    if more>0 {note.push(" and ${more} more")}
+    note
+}
+
+fn label_monitor_job_path(dir:str,token:str,suffix:str) -> str {
+    "${dir}/label-monitor-${token}.${suffix}"
+}
+
+fn label_monitor_tick(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} {
+    if s.detached || s.accounts.contains("Demo") {return}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
+    if !label_monitor_path_valid(dir) {return}
+    if !s.label_monitor.pending.is_empty() {
+        let token=s.label_monitor.pending.clone()
+        let result=label_monitor_job_path(dir,token,"result")
+        let ready=try {std.sys.Fs.exists(result)?} catch {_=>false}
+        if !ready && now<s.label_monitor.started+190 {return}
+        if ready && s.label_monitor.pending_generation==s.label_monitor.generation {
+            let decoded=try {
+                let raw=std.sys.Fs.read_regular_bounded_nofollow(result,1048576)?
+                std.json.decode<Vec<LabelCountSample>>(raw.to_str()?)?
+            } catch {_=>Vec.new<LabelCountSample>()}
+            if decoded.len()<=24 {
+                let active=Vec.new<LabelCountSample>()
+                for row in decoded {
+                    if s.accounts.contains(row.account) && !s.offline.contains(row.account) {active.push(row.clone())}
+                }
+                let grown=label_monitor_apply(mut s.label_monitor,active)
+                if s.notifications_enabled {
+                    let setting=std.sys.Env.var("BLOODMAIL_NOTIFICATIONS") ?? ""
+                    let note=label_monitor_note(grown)
+                    if !note.is_empty() && setting!="0" && setting!="off" && setting!="false" {s.notice=note}
+                }
+            }
+        }
+        for suffix in ["result","request","tmp"] {
+            let _=try {std.sys.Fs.remove(label_monitor_job_path(dir,token,suffix))?;true} catch {_=>false}
+        }
+        s.label_monitor.pending=""
+        s.label_monitor.batch=[]
+        if s.label_monitor.pending_generation!=s.label_monitor.generation {
+            s.label_monitor.cursor=0
+            s.label_monitor.next=0
+        }
+    }
+    if s.label_monitor.labels.is_empty() {return}
+    if now<s.label_monitor.next && s.label_monitor.next-now<=s.interval {return}
+    if !s.job.is_empty() {return}
+    let batch=Vec.new<MonitoredLabel>()
+    while s.label_monitor.cursor<s.label_monitor.labels.len() && batch.len()<24 {
+        let label=s.label_monitor.labels[s.label_monitor.cursor].clone()
+        s.label_monitor.cursor+=1
+        if s.accounts.contains(label.account) && !s.offline.contains(label.account) {batch.push(label)}
+    }
+    if s.label_monitor.cursor>=s.label_monitor.labels.len() {
+        s.label_monitor.cursor=0
+        s.label_monitor.next=now+s.interval
+    } else {s.label_monitor.next=now+1}
+    if batch.is_empty() {return}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return}
+    if !label_monitor_path_valid(root) {return}
+    let token="${std.time.wall_ns()}"
+    if !outbox_token(token) {return}
+    let request=label_monitor_job_path(dir,token,"request")
+    let wrote=label_monitor_write_private(request,std.json.encode(batch))
+    if !wrote {return}
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","/usr/bin/python3","-I","${root}/label_monitor_worker.py",token.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000u64)
+    let launched=try {
+        let reply=std.sys.Process.run(cmd)?
+        !reply.timed_out && reply.status is .Code {code:0}
+    } catch {_=>false}
+    if !launched {
+        let _=try {std.sys.Fs.remove(request)?;true} catch {_=>false}
+        return
+    }
+    s.label_monitor.pending=token
+    s.label_monitor.batch=move batch
+    s.label_monitor.started=now
+    s.label_monitor.pending_generation=s.label_monitor.generation
+}
+
+fn label_monitor_available(s:State,account:str) -> Vec<MonitoredLabel> {
+    let labels=Vec.new<MonitoredLabel>()
+    let seen=Set.new<str>()
+    if !label_monitor_supported(account) {return labels}
+    if account.starts_with("gmail:") {
+        for pair in [("INBOX","Inbox"),("SENT","Sent"),("DRAFT","Drafts"),("STARRED","Starred"),
+            ("IMPORTANT","Important"),("SPAM","Spam"),("TRASH","Trash"),
+            ("CATEGORY_PERSONAL","Personal"),("CATEGORY_SOCIAL","Social"),("CATEGORY_PROMOTIONS","Promotions"),
+            ("CATEGORY_UPDATES","Updates"),("CATEGORY_FORUMS","Forums")] {
+            seen.insert(pair.0.clone())
+            labels.push(MonitoredLabel {account:account.clone(),id:pair.0.clone(),name:pair.1.clone()})
+        }
+    }
+    for index in s.mail.indexes {
+        if index.account!=account {continue}
+        for box in index.boxes {
+            if !seen.insert(box.id.clone()) {continue}
+            let label=MonitoredLabel {account:account.clone(),id:box.id.clone(),name:box.name.clone()}
+            if label_monitor_valid(label) {labels.push(label)}
+        }
+    }
+    // Keep a saved watch manageable while its account's folders are offline.
+    for label in s.label_monitor.labels {
+        if label.account==account && seen.insert(label.id.clone()) {labels.push(label.clone())}
+    }
+    labels
+}
+
+fn label_monitor_refresh(mut s:State,account:str) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} {
+    if !s.accounts.contains(account) || s.offline.contains(account) || !label_monitor_supported(account) {return}
+    let op=if account.starts_with("gmail:") {"labels"} else {"folders"}
+    if !launch(mut s,op,account) {s.notice="Could not refresh labels."}
+}
+
+fn label_monitor_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,hint:ui.StyleId) {
+    v.text_box("description","Watch unread counts for individual labels and folders.",.Fill,.Hug,hint)
+    v.text_box("interval","Watched labels are checked every ${refresh_label(s.interval)}, even when automatic mailbox refresh is off.",.Fill,.Hug,hint)
+    v.scroll("label-monitor-list",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+        for account in s.accounts {
+            if !label_monitor_supported(account) {continue}
+            v.text_box("account-${account}",account_title(s,account),.Fill,.Hug,hint)
+            v.button_box("refresh-${account}","Refresh labels",.Fill,.Hug,field,.LabelMonitorRefresh(account.clone()))
+            let labels=label_monitor_available(s,account)
+            for i in 0..labels.len() {
+                let label=labels[i]
+                let watched=label_monitored(s,account,label.id)
+                let title=if watched {"Stop monitoring    ${label.name}"} else {"Monitor for new mail    ${label.name}"}
+                v.button_box("watch-${account}-${i}",title,.Fill,.Hug,field,
+                    .LabelMonitor(account.clone(),label.id.clone(),label.name.clone()))
+            }
+        }
+    }
+    if !s.notice.is_empty() {v.text_box("notice",s.notice,.Fill,.Hug,hint)}
+}
+
+test "label monitoring primes and reports growth only for the requested account and label" {
+    let a=MonitoredLabel {account:"gmail:a@example.org",id:"Label_1",name:"Work"}
+    let b=MonitoredLabel {account:"imap",id:"Projects",name:"Projects"}
+    let monitor=LabelMonitor {batch:[a.clone(),b.clone()]}
+    let first=LabelCountSample {account:a.account.clone(),id:a.id.clone(),unread:2}
+    let second=LabelCountSample {account:b.account.clone(),id:b.id.clone(),unread:4}
+    assert label_monitor_apply(mut monitor,[first.clone(),second.clone()]).is_empty()
+    let grown=label_monitor_apply(mut monitor,[
+        LabelCountSample {unread:5,..first.clone()},
+        LabelCountSample {unread:8,..second.clone()},
+        LabelCountSample {account:"gmail:other@example.org",unread:90,..first.clone()},
+        LabelCountSample {unread:70,..first.clone()}])
+    assert label_monitor_note(grown)=="4 new in Projects, 3 new in Work"
+    assert label_monitor_apply(mut monitor,[first,second]).is_empty()
+}
+
+test "label monitor names and counts stay isolated across accounts" {
+    assert label_monitor_supported("gmail:a@example.org")
+    assert label_monitor_supported("imap:0123456789abcdef")
+    assert label_monitor_supported("jmap")
+    assert !label_monitor_supported("graph") && !label_monitor_supported("hey")
+    assert !label_monitor_valid(MonitoredLabel {account:"imap",id:"bad\nname",name:"Name"})
+    let labels=Vec.new<MonitoredLabel>()
+    labels.push(MonitoredLabel {account:"imap",id:"same",name:"One"})
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},label_monitor:LabelMonitor {labels}}
+    assert label_monitored(s,"imap","same")
+    assert !label_monitored(s,"imap:0123456789abcdef","same")
+}

@@ -1,6 +1,8 @@
 namespace bloodmail
 
 enum Msg {
+    LabelMonitor(str,str,str), LabelMonitorRefresh(str),
+    ManageLabel(LabelManageAction), LabelCursor(i64),
     EdgeBack(ui.DragEvent,f32),
     ComposeFocus(u64), FocusHeader(u64), ComposeBody, ComposeTraverse(u64,bool), ComposeControl(str),
     ReaderInline(str,u64,u64,ui.FieldChange),
@@ -11,6 +13,7 @@ enum Msg {
 }
 
 struct State {
+    label_monitor:LabelMonitor=LabelMonitor {}
     compose_focus:u64=5
     compose_control:str="people"
     draft_copy:Option<DraftPlainReview>=.None
@@ -54,6 +57,7 @@ struct State {
     profile_names:Vec<ProfileName> = []
     known_senders:std.Map<str,Vec<SenderAlias>> = std.Map.new<str,Vec<SenderAlias>>()
     new_folder:NewFolder=NewFolder {}
+    label_manage:LabelManage=LabelManage {}
     notification_preview:bool=false
     notifications_enabled:bool=true
     info:AppInfo = AppInfo {}
@@ -108,6 +112,9 @@ struct State {
     labels: Vec<GmailLabel> = []
     label_name:ui.TextField = ui.TextField {}
     label_parent:str = ""
+    label_create_account:str = ""
+    label_create_return:str = "Gmail labels"
+    label_cursor:u64 = 0
     folded: Vec<str> = []
     label_id: str = ""
     pages:ServerPages=ServerPages {}
@@ -412,6 +419,7 @@ fn act(mut s: State, op: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock
     if op=="Mark these read" {mark_loaded_read(mut s);return}
     if op=="Preferences" {s.settings_advanced=false;s.settings_child="";s.settings_section="Reading";s.panel="Preferences";s.notice="";oauth_settings_open(mut s);let _=load_assistant_preferences(mut s);return}
     if op=="Notification settings" {s.panel=op.clone();s.notice="";return}
+    if op=="Label monitoring" {s.panel=op.clone();s.notice="";return}
     if op=="Toggle notification preview" {if s.panel=="Notification settings" || (s.panel=="Preferences" && s.settings_section=="Mail") {notification_toggle_preview(mut s)};return}
     if op=="Toggle notifications" {if s.panel=="Notification settings" || (s.panel=="Preferences" && s.settings_section=="Mail") {notification_toggle(mut s)};return}
     if op=="Connect IMAP" || op=="Connect JMAP" {open_setup(mut s,if op=="Connect IMAP" {"imap"} else {"jmap"});s.notice=setup_tools(op);return}
@@ -571,6 +579,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             new_folder_action(mut s,move action)
             if opening && s.panel=="New folder" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("folder-name"))}
         }
+        .LabelMonitor(account,id,name) => toggle_label_monitor(mut s,account,id,name)
+        .LabelMonitorRefresh(account) => label_monitor_refresh(mut s,account)
         .Folder(action) => folder_action(mut s,action)
         .SettingsSection(name) => {
             if s.panel=="Preferences" && name=="Advanced" {
@@ -646,7 +656,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                     else if s.fields[1].value.is_empty() {cmds.focus(compose_input_id(dialog,1))}
                     else {cmds.focus(dialog.child("body").child("line-0"))}
                 }
-                if !s.accounts.contains("Demo") {poll_notifications(mut s)}
+                if !s.accounts.contains("Demo") {poll_notifications(mut s);label_monitor_tick(mut s,now)}
                 background_sync(mut s,now)
             }
             for i in 0..s.mail.messages.len() {
@@ -761,13 +771,25 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         }
         .FoldBranch(key) => {toggle_branch(mut s,key);save_preferences(mut s)}
+        .ManageLabel(action) => {
+            manage_label_action(mut s,move action)
+            if s.panel=="Manage label rename" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("managed-name"))}
+            if s.panel=="New Gmail label" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("label-name"))}
+        }
+        .LabelCursor(delta) => {
+            label_cursor_move(mut s,delta)
+            let order=label_order(s)
+            if s.panel=="Gmail labels" && s.label_cursor<order.len() {
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("labels").child("label-${order[s.label_cursor]}").child("toggle"))
+            }
+        }
         .LabelNew(parent) => {
             begin_label(mut s,parent)
             if s.panel=="New Gmail label" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("label-name"))}
         }
         .LabelEdit(c) => {if s.job.is_empty() {let _=s.label_name.apply_change(c)}}
         .LabelSave => {if s.panel=="New Gmail label" {save_label(mut s)}}
-        .LabelCancel => {if s.job.is_empty() {s.panel="Gmail labels";s.notice=""}}
+        .LabelCancel => {cancel_label(mut s)}
         .RefreshFolders => request_folders(mut s)
         .Labels => start_labels(mut s)
         .GmailMove(i) => review_gmail_move(mut s,i)
@@ -1176,6 +1198,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         }
         .Close => {
+            if s.panel.starts_with("Manage label") {manage_label_action(mut s,.Cancel);return move cmds}
             if s.panel=="Folders" || s.panel=="Labels" {s.panel="Mailboxes";return move cmds}
             if s.panel=="Review draft copy" {s.draft_copy=.None;s.panel="";return move cmds}
             if s.panel=="Confirm folder moves" {s.row_folder_batch=RowFolderBatch {};s.row_folder_pick=RowMenuTarget {}}
@@ -1219,9 +1242,10 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             else if s.panel=="Disconnect mailbox?" {s.panel="Mailbox settings"}
             else if s.panel=="Confirm move" {s.panel=if s.moving.account.starts_with("gmail:") {"Gmail labels"} else {"Move message"}}
             else if s.panel=="Move message" {s.panel="Server actions"}
+            else if s.panel=="Label monitoring" {s.panel="Notification settings";s.notice=""}
             else if s.panel=="About BloodMail" || s.panel=="Notification settings" {s.panel="Accounts";s.notice=""}
             else if s.panel=="Mailbox settings" {s.panel="Accounts"}
-            else if s.panel=="New Gmail label" {if s.job.is_empty() {s.panel="Gmail labels";s.notice=""}}
+            else if s.panel=="New Gmail label" {cancel_label(mut s)}
             else if s.panel=="Remote images" {remote_images_close(mut s)}
             else if s.panel=="Calendar settings" || s.panel=="Calendar reminders" {month_option(mut s,"settings-back")}
             else if s.panel=="Image preview" {preview_close(mut s)}
@@ -1386,6 +1410,7 @@ pub fn main() -> u8 {
         restore_account(mut state)
         refresh_appearance(mut state)
         notification_load(mut state)
+        label_monitor_load(mut state)
         if state.info.check_on_launch {check_release(mut state,true)}
         if std.sys.Env.var("BLOODMAIL_AUTO_SYNC") is .Some(auto) {state.auto_sync=auto=="1"}
         refresh(mut state)

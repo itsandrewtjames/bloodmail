@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Run label-management routing against a disposable fake provider."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class LabelManagementWorkerTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="bloodmail-label-worker-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.data = self.root / "data" / "bloodmail"
+        self.data.mkdir(parents=True)
+        shutil.copy2(ROOT / "worker", self.root / "worker")
+        provider = self.root / "run-linux"
+        provider.write_text('''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["TEST_CALLS"], "a") as out:
+    out.write(json.dumps(sys.argv[1:]) + "\\n")
+if os.environ.get("TEST_UNCERTAIN"):
+    print('{"ok":false,"uncertain":true}')
+    sys.exit(1)
+print('{"ok":true,"id":"New","oldId":"Old"}')
+''')
+        provider.chmod(0o755)
+        self.calls = self.root / "calls"
+        self.env = dict(os.environ, HOME=str(self.root), XDG_DATA_HOME=str(self.root / "data"),
+                        TEST_CALLS=str(self.calls))
+
+    def invoke(self, account, request, uncertain=False):
+        (self.data / "job-1.request").write_text(json.dumps(request))
+        env = dict(self.env)
+        if uncertain:
+            env["TEST_UNCERTAIN"] = "1"
+        result = subprocess.run([str(self.root / "worker"), "1", "manage-label", account],
+                                env=env, timeout=10)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()] if self.calls.exists() else []
+        ready = self.data / "job-1.ready"
+        return result.returncode, calls, json.loads(ready.read_text()) if ready.exists() else None
+
+    def test_gmail_rename_and_delete_are_scoped(self):
+        rc, calls, receipt = self.invoke("gmail:one@example.test", dict(
+            id="Label_1", old="Work", name="Home/Work", parent="Label_2", leaf="Work", remove=False))
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [["gmail", "--account", "one@example.test", "rename-label", "Label_1", "Work", "Home/Work"]])
+        self.assertTrue(receipt["ok"])
+        (self.data / "job-1.ready").unlink()
+        rc, calls, receipt = self.invoke("gmail:one@example.test", dict(id="Label_1", old="Work", remove=True))
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[-1], ["gmail", "--account", "one@example.test", "delete-label", "Label_1", "Work"])
+        self.assertTrue(receipt["ok"])
+
+    def test_imap_uncertainty_is_preserved_without_retry(self):
+        rc, calls, receipt = self.invoke("imap:0123456789abcdef", dict(
+            id="Old", old="Old", name="Parent/Old", parent="Parent", leaf="Old", remove=False), uncertain=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [["imap:0123456789abcdef", "rename-folder", "Old", "Parent", "Old"]])
+        self.assertEqual(receipt, {"ok": False, "uncertain": True})
+
+    def test_other_provider_is_rejected(self):
+        rc, calls, receipt = self.invoke("jmap:0123456789abcdef", dict(id="Old", old="Old", remove=True))
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(calls, [])
+        self.assertIsNone(receipt)
+
+
+if __name__ == "__main__":
+    unittest.main()

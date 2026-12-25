@@ -241,6 +241,29 @@ case "$2" in
         [[ $account == gmail:* && -s $path.request ]] || exit 2
         "${provider[@]}" create-label "$(<"$path.request")" >"$path.tmp"
         rm -f "$path.request" ;;
+    manage-label)
+        [[ $account == gmail:* || $kind == imap || $kind == outlook ]] || exit 2
+        id=$(jq -er '.id|select(type=="string" and length>0)' "$path.request")
+        old=$(jq -er '.old|select(type=="string" and length>0)' "$path.request")
+        remove=$(jq -er '.remove|select(type=="boolean")|tostring' "$path.request")
+        if [[ $remove == true ]]; then
+            if [[ $account == gmail:* ]]; then "${provider[@]}" delete-label "$id" "$old" >"$path.tmp"
+            else
+                result=$("${provider[@]}" delete-folder "$id") || { jq -e '.uncertain==true' <<<"$result" >/dev/null || exit 1; }
+                jq -ce 'select((.ok==true and (.id|type)=="string") or .uncertain==true)' <<<"$result" >"$path.tmp"
+            fi
+        else
+            if [[ $account == gmail:* ]]; then
+                name=$(jq -er '.name|select(type=="string" and length>0)' "$path.request")
+                "${provider[@]}" rename-label "$id" "$old" "$name" >"$path.tmp"
+            else
+                parent=$(jq -er '.parent|select(type=="string")' "$path.request")
+                leaf=$(jq -er '.leaf|select(type=="string" and length>0)' "$path.request")
+                result=$("${provider[@]}" rename-folder "$id" "$parent" "$leaf") || { jq -e '.uncertain==true' <<<"$result" >/dev/null || exit 1; }
+                jq -ce 'select((.ok==true and (.id|type)=="string") or .uncertain==true)' <<<"$result" >"$path.tmp"
+            fi
+        fi
+        rm -f "$path.request" ;;
     labels)
         [[ $account == gmail:* ]] || exit 2
         "${provider[@]}" labels >"$path.tmp" ;;

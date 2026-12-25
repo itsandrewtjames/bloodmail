@@ -23,9 +23,17 @@ fn outlook_mail(auth:GraphAuth,access:str,args:Vec<str>,input:str) -> Option<str
     for arg in args {std.sys.arg(mut cmd,arg.clone())}
     std.sys.timeout(mut cmd,180000000000)
     if input.is_empty() {
-        let result=try {std.sys.run_bytes(cmd,67108864)?} catch { _ => return .None }
-        if result.truncated || result.timed_out {return .None}
+        let folder_mutation=(args.len()==4 && args[0]=="rename-folder") || (args.len()==2 && args[0]=="delete-folder")
+        let uncertain="{\"ok\":false,\"uncertain\":true}\n"
+        let result=try {std.sys.run_bytes(cmd,67108864)?} catch {
+            _ => {if folder_mutation {return .Some(uncertain)};return .None}
+        }
+        if result.truncated || result.timed_out {
+            if folder_mutation {return .Some(uncertain)}
+            return .None
+        }
         if !(result.status is .Code {code:0}) {
+            if folder_mutation && !(result.status is .Code {code:1}) {return .Some(uncertain)}
             if args.len()==1 && (args[0]=="rpc-wire" || args[0]=="rpc-smtp") {
                 let raw=try {std.bytes.to_str(result.stdout)?.trim()} catch {_=>return .None}
                 if raw=="{\"error\":\"imap_message_expired\"}" || raw=="{\"error\":\"imap_command_failed\"}" ||
@@ -40,7 +48,8 @@ fn outlook_mail(auth:GraphAuth,access:str,args:Vec<str>,input:str) -> Option<str
                 if raw=="{\"error\":\"outlook-imap-disabled\"}" {return .Some(raw.clone())}
             }
             if (args.len()==2 && (args[0]=="archive" || args[0]=="trash" || args[0]=="restore" || args[0]=="spam" || args[0]=="unspam")) ||
-               (args.len()==3 && args[0]=="move") {
+               (args.len()==3 && args[0]=="move") || (args.len()==4 && args[0]=="rename-folder") ||
+               (args.len()==2 && args[0]=="delete-folder") {
                 let raw=try {std.bytes.to_str(result.stdout)?.trim()} catch { _ => return .None }
                 if raw=="{\"ok\":false,\"uncertain\":true}" {
                     return .Some("{\"ok\":false,\"uncertain\":true}\n")
@@ -90,8 +99,8 @@ fn outlook_cli(args:Vec<str>) -> u8 needs {MsSocket,std.sys.Env,std.sys.Process,
         return emit(if microsoft_refresh(graph).is_some() {"{\"granted\":true}"} else {"{\"granted\":false}"})
     }
     if !((args.len()==2 && (op=="sync" || op=="send" || op=="draft" || op=="mailboxes" || op=="search-page" || op=="watch-inbox")) ||
-         (args.len()==3 && (valid_action(op) || op=="idle-inbox" || op=="parts" || op=="invitation" || op=="search" || op=="sync-box" || op=="cleanup-draft" || op=="get-message")) ||
-         (args.len()==4 && (op=="move" || op=="create-folder")) || (args.len()==5 && op=="attachment")) {return 2}
+         (args.len()==3 && (valid_action(op) || op=="idle-inbox" || op=="parts" || op=="invitation" || op=="search" || op=="sync-box" || op=="cleanup-draft" || op=="get-message" || op=="delete-folder")) ||
+         (args.len()==4 && (op=="move" || op=="create-folder")) || (args.len()==5 && (op=="attachment" || op=="rename-folder"))) {return 2}
     let graph_mode=std.sys.Env.var("BLOODMAIL_OUTLOOK_GRAPH") ?? "0"
     if op=="send" && graph_mode!="0" && graph_mode!="1" {return 2}
     if op=="send" && graph_mode=="1" {

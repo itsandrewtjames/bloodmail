@@ -117,6 +117,28 @@ def fake_curl():
             {"sendAsEmail": "invalid", "verificationStatus": "accepted"},
             {"sendAsEmail": "SUPPORT@example.org", "verificationStatus": "pending" if os.environ.get("MOCK_ALIAS_REVOKED") else "accepted"},
         ]}
+    elif "/labels/" in url:
+        labels_path = Path(os.environ["MOCK_LABELS"])
+        labels = json.loads(labels_path.read_text()) if labels_path.exists() else [
+            {"id": "Label_1", "name": "Work"}, {"id": "INBOX", "name": "INBOX"}]
+        identity = url.rsplit("/", 1)[-1]
+        label = next((item for item in labels if item["id"] == identity), None)
+        if not label:
+            sys.stdout.write("{}\n404")
+            return
+        if method == "PATCH":
+            label["name"] = json.loads(body)["name"]
+            labels_path.write_text(json.dumps(labels))
+            result = label
+        elif method == "DELETE":
+            labels.remove(label)
+            labels_path.write_text(json.dumps(labels))
+            result = {}
+        else:
+            result = dict(label, messagesUnread=2, messagesTotal=5)
+        if method in ("PATCH", "DELETE") and os.environ.get("MOCK_LABEL_LOST_ACK"):
+            sys.stdout.write("{}\n503")
+            return
     elif url.endswith("/labels"):
         labels_path = Path(os.environ["MOCK_LABELS"])
         labels = json.loads(labels_path.read_text()) if labels_path.exists() else [
@@ -642,6 +664,36 @@ class ProviderTest(unittest.TestCase):
         self.assertFalse(any(r["method"] == "POST" for r in self.requests()[before:]))
         names = [row["name"] for row in json.loads(self.cli("labels").stdout)["labels"]]
         self.assertEqual(names.count("Work/Unconfirmed"), 1)
+
+    def test_label_management_checks_tree_and_refreshes_after_lost_ack(self):
+        self.connect()
+        labels = Path(self.env["MOCK_LABELS"])
+        labels.write_text(json.dumps([
+            {"id": "Label_1", "name": "Work"}, {"id": "Label_2", "name": "Work/Team"},
+            {"id": "Label_3", "name": "Work/Team/Notes"}, {"id": "Label_4", "name": "Personal"},
+            {"id": "INBOX", "name": "INBOX"}]))
+        counts = json.loads(self.cli("label-counts", "INBOX").stdout)
+        self.assertEqual(counts, {"id": "INBOX", "unread": 2, "total": 5})
+        before = len(self.requests())
+        for args in (("rename-label", "INBOX", "INBOX", "Other"),
+                     ("rename-label", "Label_1", "Work", "Work/Team/New"),
+                     ("rename-label", "Label_2", "Old", "Personal/Team"),
+                     ("delete-label", "INBOX", "INBOX")):
+            self.cli(*args, ok=False)
+        self.assertFalse(any(r["method"] in ("PATCH", "DELETE") for r in self.requests()[before:]))
+        self.cli("rename-label", "Label_2", "Work/Team", "Personal/Team")
+        names = {item["id"]: item["name"] for item in json.loads(labels.read_text())}
+        self.assertEqual(names["Label_2"], "Personal/Team")
+        self.assertEqual(names["Label_3"], "Personal/Team/Notes")
+        self.cli("delete-label", "Label_2", "Personal/Team")
+        remaining = {item["id"] for item in json.loads(labels.read_text())}
+        self.assertEqual(remaining, {"Label_1", "Label_4", "INBOX"})
+        self.env["MOCK_LABEL_LOST_ACK"] = "1"
+        self.cli("rename-label", "Label_1", "Work", "Projects", ok=False)
+        self.env.pop("MOCK_LABEL_LOST_ACK")
+        before = len(self.requests())
+        self.cli("rename-label", "Label_1", "Work", "Projects", ok=False)
+        self.assertFalse(any(r["method"] == "PATCH" for r in self.requests()[before:]))
 
     def test_calendar_reply_rechecks_all_verified_invited_addresses(self):
         self.connect()

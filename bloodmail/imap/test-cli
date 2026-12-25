@@ -99,6 +99,9 @@ class TLSFixture:
         self.oauth_challenge = False
         self.folders = [("\\HasNoChildren", "/", "Inbox"), ("\\Archive", "/", "Archive"), ("\\Trash", "/", "Trash")]
         self.hide_created = False
+        self.hide_folder_change = False
+        self.reject_folder_change = False
+        self.drop_folder_change = False
         self.commands = []
         self.errors = []
         self.cert = str(Path(directory) / "cert.pem")
@@ -185,6 +188,24 @@ class TLSFixture:
                 if not self.hide_created:
                     self.folders.append(("\\HasNoChildren", self.folders[0][1], name))
                 connection.sendall(b"B001 OK created\r\n")
+            elif command.startswith(("B001 RENAME ", "B001 DELETE ")):
+                if self.drop_folder_change:
+                    return
+                if self.reject_folder_change:
+                    connection.sendall(b"B001 NO refused\r\n")
+                    continue
+                names = json.loads("[" + command.split(" ", 2)[2].replace('" "', '","') + "]")
+                old = names[0]
+                if not self.hide_folder_change:
+                    if len(names) == 2:
+                        new = names[1]
+                        delimiter = next(d for _, d, name in self.folders if name == old)
+                        self.folders = [(flags, d, new + name[len(old):] if
+                                         name == old or (delimiter and name.startswith(old + delimiter)) else name)
+                                        for flags, d, name in self.folders]
+                    else:
+                        self.folders = [(flags, d, name) for flags, d, name in self.folders if name != old]
+                connection.sendall(b"B001 OK changed\r\n")
             elif command == "B001 UID FETCH 7 (UID FLAGS)":
                 connection.sendall(b"* 1 FETCH (UID 7 FLAGS ())\r\nB001 OK fetch\r\n")
             elif command.startswith(("B001 UID STORE 7 ", "B001 UID MOVE 7 ",
@@ -522,6 +543,73 @@ class NetworkTests(unittest.TestCase):
             server.finish()
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(any("UID MOVE" in command or "UID COPY" in command for command in server.commands))
+
+    def test_rename_move_and_delete_folders_validate_and_verify(self):
+        folders = [("", ".", "Inbox"), ("", ".", "A"), ("", ".", "A.B"),
+                   ("", ".", "A.B.Child"), ("", ".", "Other")]
+        cases = [
+            (["rename-folder", "A.B", "A", "日本語"], "A.&ZeVnLIqe-", 'B001 RENAME "A.B" "A.&ZeVnLIqe-"'),
+            (["rename-folder", "A.B", "Other", "B"], "Other.B", 'B001 RENAME "A.B" "Other.B"'),
+            (["rename-folder", "A.B", "", "R&D"], "R&-D", 'B001 RENAME "A.B" "R&-D"'),
+            (["delete-folder", "A.B"], "A.B", 'B001 DELETE "A.B"'),
+        ]
+        for args, target, command in cases:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap")
+                server.folders = folders.copy()
+                result = subprocess.run([BINARY, *args], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                receipt = json.loads(result.stdout)
+                self.assertTrue(receipt["ok"])
+                self.assertEqual(receipt["id"], target)
+                if args[0] == "rename-folder":
+                    self.assertEqual(receipt["oldId"], args[1])
+                self.assertIn(command, server.commands)
+                self.assertEqual(sum(" LIST " in c for c in server.commands), 2)
+                if args[0] == "delete-folder":
+                    self.assertIn("A.B.Child", [name for _, _, name in server.folders])
+        for args in [
+            ["rename-folder", "A", "A.B", "New"],
+            ["rename-folder", "A.B", "A.B.Child", "New"],
+            ["rename-folder", "A", "", "Other"],
+            ["rename-folder", "A.B", "A", "B"],
+            ["rename-folder", "Missing", "", "New"],
+            ["rename-folder", "A", "Missing", "New"],
+            ["rename-folder", "A", "Other", "bad.name"],
+            ["delete-folder", "Missing"],
+        ]:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "imap")
+                server.folders = folders.copy()
+                result = subprocess.run([BINARY, *args], env=self.imap_env(server),
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(any(" RENAME " in c or " DELETE " in c for c in server.commands))
+        for args in [["delete-folder", "INBOX"], ["rename-folder", "Inbox", "", "New"],
+                     ["rename-folder", "A", "", "bad\r\nDELETE Inbox"]]:
+            result = subprocess.run([BINARY, *args], env={}, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
+    def test_folder_change_distinguishes_refusal_from_uncertainty(self):
+        for args in [["rename-folder", "A", "", "New"], ["delete-folder", "A"]]:
+            for failure in ["reject_folder_change", "drop_folder_change", "hide_folder_change"]:
+                with self.subTest(args=args, failure=failure), tempfile.TemporaryDirectory() as directory:
+                    server = TLSFixture(directory, "imap")
+                    server.folders = [("", "/", "Inbox"), ("", "/", "A")]
+                    setattr(server, failure, True)
+                    result = subprocess.run([BINARY, *args], env=self.imap_env(server),
+                                            capture_output=True, text=True, timeout=15)
+                    server.finish()
+                    self.assertNotEqual(result.returncode, 0)
+                    if failure == "reject_folder_change":
+                        self.assertEqual(result.stdout, "")
+                    else:
+                        self.assertEqual(json.loads(result.stdout), {"ok": False, "uncertain": True})
 
     def test_create_folder_uses_listed_parent_and_verifies_result(self):
         cases = [
