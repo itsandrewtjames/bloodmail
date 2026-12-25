@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+stage=$(mktemp -d "${TMPDIR:-/tmp}/bloodmail-bidi.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+hash=$(awk -F'"' '/hash:/ { hash=substr($2,8) } /path:/ && $2=="pkg/ui" { print hash }' package.lock)
+[[ $hash =~ ^[0-9a-f]{64}$ ]]
+mkdir -p "$stage/ui"
+cp -R ".blood/pkgs/$hash/." "$stage/ui/"
+chmod -R u+w "$stage/ui"
+cp graphics/bidi.h "$stage/ui/linux/bloodmail-bidi.h"
+patch --batch --forward -s -d "$stage/ui" -p0 < graphics/bidi-render.patch
+cc -std=c11 -I"$stage/ui/linux" $(pkg-config --cflags freetype2 fontconfig harfbuzz fribidi) \
+    graphics/bidi-native-test.c $(pkg-config --libs freetype2 fontconfig harfbuzz fribidi) -lm -o "$stage/test"
+"$stage/test"

@@ -934,6 +934,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include FT_FREETYPE_H
 #include <hb.h>
 #include <hb-ft.h>
+#include "bloodmail-bidi.h"
 
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u
@@ -970,7 +971,7 @@ typedef struct {
     FT_Library        ft;
     hb_buffer_t      *buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
-    MeasureFaceFile   fallback;
+    MeasureFaceFile   fallback, hebrew, arabic;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
@@ -1047,6 +1048,12 @@ static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len,
     return false;
 }
 
+static void ui_measure_bidi_face(hb_script_t script, MeasureFaceFile *face) {
+    if (!blood_bidi_font(script,face->path,sizeof(face->path),&face->face_ix)) return;
+    face->path_hash=ui_measure_fnv1a((const uint8_t *)face->path,strlen(face->path));
+    face->set=true;
+}
+
 static bool ui_measure_ensure_init_locked(void) {
     if (g_measure.inited) return !g_measure.failed;
     g_measure.inited = true;
@@ -1063,10 +1070,13 @@ static bool ui_measure_ensure_init_locked(void) {
     ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_MONO]);
     ui_measure_fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[UI_FACE_LIGHT]);
     ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_TABULAR_MONO]);
-    if (!ui_measure_fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
+    if (!ui_measure_fc_find(FC_FAMILY, "Noto Sans CJK JP", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
+        !ui_measure_fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
         !ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
         g_measure.fallback = g_measure.sys_faces[0];
     }
+    ui_measure_bidi_face(HB_SCRIPT_HEBREW,&g_measure.hebrew);
+    ui_measure_bidi_face(HB_SCRIPT_ARABIC,&g_measure.arabic);
     if (!g_measure.sys_faces[0].set) {
         g_measure.failed = true;
         return false;
@@ -1277,24 +1287,46 @@ float ui_text_measure(
     }
     if (fb == f) fb = NULL;
 
-    hb_buffer_clear_contents(g_measure.buf);
-    hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);
-    hb_buffer_guess_segment_properties(g_measure.buf);
-    hb_shape(f->hb, g_measure.buf, NULL, 0);
-    unsigned int count = 0;
-    const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
-    const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
-    double w_px = 0.0;
-    for (unsigned int i = 0; i < count; i++) {
-        if (info[i].codepoint == 0u && fb && fb->used) {
-            FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster));
-            if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-                w_px += (double)fb->ft->glyph->advance.x / 64.0;
-                continue;
+    BloodBidiPlan plan;
+    bool planned=blood_bidi_plan(text,(uint32_t)text_len,FRIBIDI_PAR_ON,&plan);
+    double w_px=0.0;
+    uint32_t nr=planned ? plan.count : 1u;
+    for (uint32_t r=0;r<nr;r++) {
+        MeasureSizedFont *font=f;
+        FriBidiLevel level=0;
+        if (planned) {
+            BloodBidiRun run=plan.runs[r];
+            level=run.level;
+            uint32_t ch=blood_bidi_script_char(text,run);
+            const MeasureFaceFile *special=run.script==HB_SCRIPT_HEBREW ? &g_measure.hebrew :
+                                          run.script==HB_SCRIPT_ARABIC ? &g_measure.arabic : NULL;
+            if (ch && special && special->set && !FT_Get_Char_Index(f->ft,ch)) {
+                MeasureSizedFont *candidate=ui_measure_get_sized_locked(special,px_q4);
+                if (candidate && FT_Get_Char_Index(candidate->ft,ch)) font=candidate;
             }
+            if (ch && !FT_Get_Char_Index(font->ft,ch) && fb && fb->used && FT_Get_Char_Index(fb->ft,ch)) font=fb;
+            blood_bidi_buffer(g_measure.buf,text,(uint32_t)text_len,run);
+        } else {
+            hb_buffer_reset(g_measure.buf);
+            hb_buffer_add_utf8(g_measure.buf,(const char *)text,(int)text_len,0,(int)text_len);
+            hb_buffer_guess_segment_properties(g_measure.buf);
         }
-        w_px += (double)pos[i].x_advance / 64.0;
+        hb_shape(font->hb,g_measure.buf,NULL,0);
+        unsigned int count=0;
+        const hb_glyph_info_t *info=hb_buffer_get_glyph_infos(g_measure.buf,&count);
+        const hb_glyph_position_t *pos=hb_buffer_get_glyph_positions(g_measure.buf,&count);
+        for (unsigned int i=0;i<count;i++) {
+            if (!info[i].codepoint && fb && fb->used) {
+                FT_UInt fg=FT_Get_Char_Index(fb->ft,blood_bidi_mirror(ui_utf8_scalar_at(text,(uint32_t)text_len,info[i].cluster),level));
+                if (fg && FT_Load_Glyph(fb->ft,fg,FT_LOAD_DEFAULT|FT_LOAD_TARGET_LIGHT)==0) {
+                    w_px+=(double)fb->ft->glyph->advance.x/64.0;
+                    continue;
+                }
+            }
+            w_px+=(double)pos[i].x_advance/64.0;
+        }
     }
+    if (planned) blood_bidi_free(&plan);
     float out_pt = w_px > 0.0 ? (float)(w_px / (double)sc) : 0.0f;
     if (cacheable) {
         MeasureWidthEntry *we = &g_measure.widths[wslot];

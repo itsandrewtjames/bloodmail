@@ -4,7 +4,7 @@ BloodMail is a native Wayland mail reader and composer built with Blood 0.0.19. 
 
 ## Try the demo
 
-From this directory, use a Blood toolchain and a Linux environment with Wayland, `pkg-config`, `wayland-scanner`, `wayland-protocols` (including text-input-v3), EGL/GLES, Fontconfig, HarfBuzz, FreeType, OpenSSL and their development headers. The launcher and helpers use Bash, curl, jq, Python 3, iconv and util-linux. Noto Sans CJK helps display East Asian mail. The build scripts also check the toolchain location used by BloodCal.
+From this directory, use a Blood toolchain and a Linux environment with Wayland, `pkg-config`, `wayland-scanner`, `wayland-protocols` (including text-input-v3), EGL/GLES, Fontconfig, HarfBuzz, FreeType, FriBidi, OpenSSL and their development headers. The launcher and helpers use Bash, curl, jq, Python 3, iconv and util-linux. Noto Sans CJK helps display East Asian mail. The build scripts also check the toolchain location used by BloodCal.
 
 ```sh
 blood pkg fetch

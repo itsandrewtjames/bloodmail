@@ -205,3 +205,27 @@ test "Body direction ignores leading image markers and respects explicit modes" 
     assert direction_mode("Left to right")=="Left to right"
     assert direction_mode("unknown")=="Auto" && direction_mode("")=="Auto"
 }
+
+// Flattening two independent paragraphs into one can reorder their words
+// under the bidi algorithm. Keep the first preview when a paragraph is RTL.
+fn mail_snippet(body:str) -> str {
+    let sample=clipped(body,40)
+    if !sample.contains("\n") && !sample.contains("\r") {return sample}
+    let preview=""
+    for line in sample.replace("\r","\n").split("\n") {
+        let part=line.trim()
+        if part.is_empty() {continue}
+        if !preview.is_empty() {
+            if direction_strong(preview)=="rtl" || direction_strong(part)=="rtl" {break}
+            preview.push(" ")
+        }
+        preview.push(part)
+    }
+    preview
+}
+
+test "mail snippets preserve RTL paragraph boundaries and collapse CRLF" {
+    assert mail_snippet("مرحبا Alex 123\nשלום Dana")=="مرحبا Alex 123"
+    assert mail_snippet("Hello\nמחר")=="Hello"
+    assert mail_snippet("\r\n\nHello,\r\n\r\nteam")=="Hello, team"
+}

@@ -18,7 +18,7 @@ while read -r hash path; do
     chmod -R u+w "$stage/$path"
 done < <(awk -F'"' '/hash:/ { hash=substr($2,8) } /path:/ { print hash,$2 }' package.lock)
 sed -n '/^    ffi:/,/^    } }/p' "$stage/pkg/ui/package.blood" > "$stage/ffi"
-sed -i 's|"linux/|"pkg/ui/linux/|g; s|"linux"|"pkg/ui/linux"|g; s|"mac"|"pkg/ui/mac"|g; s|include_dirs: \["\."|include_dirs: ["pkg/ui"|; s|"pkg/ui/linux/wgpu_linux.c"|"pkg/ui/linux/native_linux.c"|; s|"optional=wgpu_native"|"EGL", "GLESv2", "wayland-egl"|; s|"-std=c23", "-I/usr/include/freetype2"|"-std=c23", "-DUI_LINUX_HAS_WGPU=1", "-I/usr/include/freetype2"|' "$stage/ffi"
+sed -i 's|"linux/|"pkg/ui/linux/|g; s|"linux"|"pkg/ui/linux"|g; s|"mac"|"pkg/ui/mac"|g; s|include_dirs: \["\."|include_dirs: ["pkg/ui"|; s|"pkg/ui/linux/wgpu_linux.c"|"pkg/ui/linux/native_linux.c"|; s|"optional=wgpu_native"|"EGL", "GLESv2", "wayland-egl", "fribidi"|; s|"-std=c23", "-I/usr/include/freetype2"|"-std=c23", "-DUI_LINUX_HAS_WGPU=1", "-I/usr/include/fribidi", "-I/usr/include/freetype2"|' "$stage/ffi"
 # The published UI dependency omits text-input-v3. Without these files the
 # Wayland backend compiles out all compositor IME support.
 proto=$(pkg-config --variable=pkgdatadir wayland-protocols)/unstable/text-input/text-input-unstable-v3.xml
@@ -27,6 +27,7 @@ wayland-scanner client-header "$proto" "$target-client-protocol.h"
 wayland-scanner private-code "$proto" "$target-protocol.c"
 cp graphics/native.c "$stage/pkg/ui/linux/native_linux.c"
 cp graphics/mail-files.c "$stage/pkg/ui/linux/mail-files.c"
+cp graphics/bidi.h "$stage/pkg/ui/linux/bloodmail-bidi.h"
 patch --batch --forward -s "$stage/pkg/ui/linux/wayland_linux.c" < graphics/wayland-pointer.patch
 patch --batch --forward -s "$stage/pkg/ui/slab/field.blood" < graphics/paragraph-paste.patch
 patch --batch --forward -s "$stage/pkg/ui/step.blood" < graphics/reader-scroll.patch
@@ -37,6 +38,7 @@ patch --batch --forward -s -d "$stage/pkg/ui" -p0 < graphics/shell-scale.patch
 patch --batch --forward -s -d "$stage" -p0 < graphics/wayland-touch.patch
 patch --batch --forward -s -d "$stage/pkg/ui" -p0 < graphics/phone-outputs.patch
 patch --batch --forward -s -d "$stage/pkg/ui" -p0 < graphics/mail-transfer.patch
+patch --batch --forward -s -d "$stage/pkg/ui" -p0 < graphics/bidi-render.patch
 patch --batch --forward -s -d "$stage/pkg/ui" -p0 < graphics/mailbox-hints.patch
 sed -i 's|false // staged phone outputs|ui.WindowHost.phone_outputs(host)==1|' "$stage/app/mobile.blood"
 # Keep layout measurement and glyph rendering on the same fallback family.

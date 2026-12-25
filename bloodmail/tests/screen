@@ -213,6 +213,8 @@ MOCK
     empty) echo '{"messages":[]}' >"$tmp/mail.json" ;;
     headers)
         jq '.messages[0] |= (.recipient="Alex <alex@example.test>, Lee <lee@example.test>" | .cc="team@example.test" | .replyTo="studio@example.test")' tests/demo.json > "$tmp/mail.json" ;;
+    mixed-direction)
+        jq '.messages[0] |= (.subject="Re: اجتماع Team 24" | .body="مرحبا Alex 123، موعدنا 14:30\nשלום Dana 456 מחר\nFlight BA 347 אל תל אביב at 12:45\nالسعر (USD 42.50)")' tests/demo.json > "$tmp/mail.json" ;;
     rtl)
         jq '.messages[0] |= (.subject="Re: موعد اللقاء" | .body="مرحبا بكم\nوقت الاجتماع غدا") | .messages[1] |= (.subject="פגישה" | .html="<h2>שלום לכולם</h2><p>מחר בבוקר</p>")' tests/demo.json > "$tmp/mail.json" ;;
     heavy) jq '.messages[0].html=(("<br>"*2501)+"<strong>Formatted message</strong>")' tests/demo.json >"$tmp/mail.json" ;;
@@ -932,6 +934,13 @@ CHECK_CENTER
             [[ ! -e $HOME/attempts && ! -e $HOME/opened-url ]]
             jq -e '.messages[0] | .folder=="Drafts" and .recipient=="leave@example.test" and .body=="Remove me"' "$HOME/mail.json" ;;
         list-browser) grep -Fxq "https://example.org/unsubscribe" "$tmp/opened-url" ;;
+        mixed-copy)
+            [[ $DATA == mixed-direction ]]
+            jq -j '.messages[0].body' "$tmp/mail.json" > "$tmp/expected"
+            grim "${1%.png}-reader.png"
+            wtype -s 300 -k Return -s 400 -M ctrl -k a -m ctrl -s 600 -M ctrl -k c -m ctrl -s 600
+            timeout 3 wl-paste -n > "$tmp/copied"
+            cmp "$tmp/copied" "$tmp/expected" ;;
         reader-copy)
             [[ $READER_COPY == 1 && $DATA == mock ]]
             wtype -s 220 -k Return -s 400 -M ctrl -k a -m ctrl -s 600 -M ctrl -k c -m ctrl -s 600
