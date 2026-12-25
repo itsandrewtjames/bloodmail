@@ -1,0 +1,131 @@
+namespace bloodmail
+
+// Queued prompts belong to one chat in this session. A prompt isn't part of
+// private history until the corresponding request has a confirmed reply.
+struct AssistantQueue {
+    account:str=""
+    message:str=""
+    revision:i64=0
+    chat_count:u64=0
+    items:Vec<str>=[]
+    paused:bool=false
+}
+
+enum QueueAction {Edit(u64),Remove(u64),Resume}
+
+fn queue_units(value:str) -> u64 {
+    let units=0u64
+    for i in 0..value.len() {
+        let c=value.byte(i)
+        if c<128 || c>=192 {units+=1}
+        if c>=240 {units+=1}
+    }
+    units
+}
+
+fn queue_current(q:AssistantQueue,r:AssistantRecord,revision:i64) -> bool {
+    q.account==r.account && q.message==r.message_id && q.revision==revision && q.chat_count==r.chats.len()
+}
+
+fn queue_add(mut a:AssistantState,question:str) -> str {
+    let .Some(r)=a.record else {return "Open a conversation first."}
+    if a.canceling {return "Wait for the assistant to stop."}
+    if question.is_empty() {return "Enter a follow-up first."}
+    if question.starts_with("/") {return "Finish the current request before running a command."}
+    if a.queue.items.len()>=20 {return "Queue full. Remove a question or wait for a reply."}
+    let total=queue_units(question)
+    if total>65536 {return "Shorten the follow-up before adding it."}
+    for item in a.queue.items {total+=queue_units(item)}
+    if total>262144 {return "Shorten the follow-up or remove a queued question."}
+    if a.queue.items.is_empty() {
+        a.queue=AssistantQueue {account:r.account.clone(),message:r.message_id.clone(),revision:a.revision,chat_count:r.chats.len()}
+    }
+    if !queue_current(a.queue,r,a.revision) {return "Finish the queue in the previous conversation."}
+    a.queue.items.push(question.clone())
+    a.question.set("")
+    "Follow-up queued."
+}
+
+fn queue_visible(a:AssistantState) -> bool {
+    if a.queue.items.is_empty() {return false}
+    if a.record is .Some(r) {return queue_current(a.queue,r,a.revision)}
+    false
+}
+
+fn queue_remove(mut a:AssistantState,index:u64,edit:bool) -> bool {
+    if index>=a.queue.items.len() || (edit && !a.question.value.is_empty()) {return false}
+    if edit {assistant_question_set(mut a.question,a.queue.items[index])}
+    let next=Vec.new<str>()
+    for i in 0..a.queue.items.len() {if i!=index {next.push(a.queue.items[i].clone())}}
+    a.queue.items=next
+    if a.queue.items.is_empty() {a.queue=AssistantQueue {}}
+    true
+}
+
+fn queue_dispatch(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    if s.assistant.queue.items.is_empty() || !s.assistant.job.is_empty() {return}
+    s.assistant.queue.paused=true
+    if s.panel!="Assistant" {return}
+    let .Some(r)=s.assistant.record else {return}
+    let .Some(m)=assistant_target(s) else {return}
+    if !assistant_matches(r,m) || !queue_current(s.assistant.queue,r,s.assistant.revision) {return}
+    let .Some(chat)=current_chat(r) else {return}
+    let .Some(provider)=assistant_provider(s.assistant.agent) else {return}
+    if !matching_chat(chat,s,provider) {s.notice="Queue paused. The assistant changed.";return}
+    let input=s.assistant.question.clone()
+    assistant_question_set(mut s.assistant.question,s.assistant.queue.items[0])
+    start_mail_question(mut s)
+    s.assistant.question=input
+    if !s.assistant.job.is_empty() {
+        let _=queue_remove(mut s.assistant,0,false)
+        s.assistant.queue.paused=false
+    }
+}
+
+fn queue_action(mut s:State,action:QueueAction) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    if s.panel!="Assistant" || !queue_visible(s.assistant) {return}
+    match action {
+        .Resume => queue_dispatch(mut s)
+        .Edit(index) => {
+            s.notice=if queue_remove(mut s.assistant,index,true) {"Editing follow-up."} else {"Clear the input before editing a queued question."}
+        }
+        .Remove(index) => {if queue_remove(mut s.assistant,index,false) {s.notice="Removed follow-up."}}
+    }
+}
+
+fn queue_view(a:AssistantState,mut v:ui.View<Msg>,btn:ui.StyleId,hint:ui.StyleId) {
+    if !queue_visible(a) {return}
+    let count=a.queue.items.len()
+    let label=if a.queue.paused {"Paused"} else {"Queued"}
+    v.row("queue-header",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+        v.text_box("title","${label} · ${count}",.Fill,.Hug,hint)
+        if a.job.is_empty() {v.button_box("resume","Resume",.Hug,.Hug,btn,.Queue(.Resume))}
+    }
+    v.scroll("pending",ui.Box {w:.Fill,h:.Fixed {pt:std.num.min(2u64,count).to_f32()*42.0},gap:4.0}) {mut v =>
+        for i in 0..count {
+            v.row("prompt-${i}",ui.Box {w:.Fill,align:.Center,gap:5.0}) {mut v =>
+                let line=a.queue.items[i].replace("\n"," ")
+                v.text_box("prompt",clipped(line,if v.width()<500.0 {16} else {44}),.Fill,.Hug,hint)
+                v.button_box("edit","Edit",.Hug,.Hug,btn,.Queue(.Edit(i)))
+                v.button_box("remove","Remove",.Hug,.Hug,btn,.Queue(.Remove(i)))
+            }
+        }
+    }
+}
+
+test "queued follow-ups are bound, editable and bounded in UTF-16 units" {
+    let r=AssistantRecord {account:"one",message_id:"m",chats:[AssistantChat {agent:"codex"}]}
+    let a=AssistantState {record:.Some(r.clone()),job:"job"}
+    assert queue_units("A世界🌏")==5
+    for i in 0..20u64 {assert queue_add(mut a,"Q${i}")=="Follow-up queued."}
+    assert queue_add(mut a,"overflow").starts_with("Queue full")
+    assert queue_visible(a)
+    a.revision=1
+    assert !queue_visible(a)
+    a.revision=0
+    assert !queue_current(a.queue,r,1)
+    assert !queue_current(a.queue,AssistantRecord {account:"two",..r.clone()},0)
+    assert queue_remove(mut a,2,true) && a.question.value=="Q2"
+    assert !queue_remove(mut a,0,true) && a.queue.items.len()==19
+    assert queue_remove(mut a,0,false) && a.queue.items[0]=="Q1"
+}

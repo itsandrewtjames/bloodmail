@@ -4,6 +4,8 @@ Build the Linux CLI with `./build-linux`. Run `./test-assistant` to build and te
 
 ## Chat in the mail window
 
+Press Enter during a request to queue a follow-up. Up to 20 follow-ups can wait in one chat. Each runs after the previous reply. Edit moves a waiting question back to an empty input. Remove drops it. Stopping a request or getting an error pauses the queue. Review the pending questions before choosing Resume. Pending questions are session-only.
+
 The Ask panel keeps separate chats for each account and message. Completed exchanges are saved under `BLOODMAIL_DIR/assistant` in private files. The file name is a hash of the account and message identifiers. The message body is supplied again when the owner sends a question.
 
 Enter `/history` to read saved chats for the selected message. Enter `/clear` to start a fresh chat while keeping earlier chats in History. Changing the agent or model also starts a fresh chat. Enter `/diagnose` to see the selected agent and whether private storage is available. These commands run locally and do not contact an agent.

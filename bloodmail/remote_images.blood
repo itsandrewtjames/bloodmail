@@ -24,7 +24,7 @@ struct RemoteImageState {
     job: str = ""
     started: i64 = 0
     requested: bool = false
-    zoom: u64 = 100
+    zoom: u64 = 0
     notice: str = ""
 }
 
@@ -34,7 +34,7 @@ struct RemoteImageRequest { urls: Vec<str> }
 @derive(std.Json)
 struct RemoteImageDimensions { width: u64 = 0, height: u64 = 0, naturalWidth: u64 = 0, naturalHeight: u64 = 0 }
 
-enum RemoteImageMsg { LoadAll, Export(bool), Attachment(bool), Inline(u64), Select(u64), Load, Zoom(i64), Close }
+enum RemoteImageMsg { LoadAll, Export(bool), Attachment(bool), Inline(u64), Select(u64), Load, Zoom(u64), Close }
 
 fn remote_image_attr(tag: str, wanted: str) -> Option<str> {
     let i = 0u64
@@ -291,12 +291,12 @@ fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.
             if !s.panel.is_empty() || !remote_images_current(s) || i>=s.remote_images.entries.len() {return}
             s.panel="Remote images"
             s.remote_images.selected=i
-            s.remote_images.zoom=100
+            s.remote_images.zoom=0
         }
         .Select(i) => {
             if i >= s.remote_images.entries.len() { return }
             s.remote_images.selected = i
-            s.remote_images.zoom = 100
+            s.remote_images.zoom = 0
             remote_images_show(mut s)
         }
         .Load => {
@@ -305,11 +305,7 @@ fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.
         .LoadAll => {
             if !remote_images_load(mut s,true) {s.remote_images.notice="Could not load the remaining pictures."}
         }
-        .Zoom(delta) => {
-            if delta==0 {s.remote_images.zoom=100;return}
-            let n = if delta > 0 { s.remote_images.zoom * 5 / 4 } else { s.remote_images.zoom * 4 / 5 }
-            s.remote_images.zoom = std.num.clamp(n.to_i64(), 10i64, 800i64).to_u64()
-        }
+        .Zoom(percent) => s.remote_images.zoom=percent
         .Close => remote_images_close(mut s)
     }
 }
@@ -418,14 +414,15 @@ fn remote_images_view(s: State, mut v: ui.View<Msg>) {
     }
     let image=if entry.inline.is_none() {state.image} else {entry.inline}
     if !image.is_none() && entry.width > 0 && entry.height > 0 {
+        let percent=gallery_percent(s,true,v.width(),v.height())
         gallery_canvas(mut v,entry.width,entry.height,state.zoom,image,256.0)
         if state.export_index is .Some(index) && index==state.selected && !s.attachments.notice.is_empty() {
             v.text_box("receipt",s.attachments.notice,.Fill,.Hug,hint)
         }
         v.row("zoom", ui.Box {w:.Fill,gap:6.0}) { mut v =>
-            v.button_box("out", "−", .Hug, .Hug, btn, .RemoteImages(.Zoom(-1)))
-            v.button_box("fit", "Fit", .Hug, .Hug, btn, .RemoteImages(.Zoom(0)))
-            v.button_box("in", "+", .Hug, .Hug, btn, .RemoteImages(.Zoom(1)))
+            v.button_box("out", "−", .Hug, .Hug, btn, .RemoteImages(.Zoom(gallery_step(percent,false))))
+            v.button_box("fit", "${percent}% · Fit", .Hug, .Hug, btn, .RemoteImages(.Zoom(0)))
+            v.button_box("in", "+", .Hug, .Hug, btn, .RemoteImages(.Zoom(gallery_step(percent,true))))
             if s.attachments.job.is_empty() {
                 v.button_box("save","Save PNG",.Fill,.Hug,btn,.RemoteImages(.Export(false)))
                 v.button_box("open","Open…",.Fill,.Hug,btn,.RemoteImages(.Export(true)))

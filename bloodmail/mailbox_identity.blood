@@ -1,0 +1,181 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct MailboxIdentity {account:str,title:str="",sender:str=""}
+
+@derive(std.Json)
+struct MailboxIdentities {entries:Vec<MailboxIdentity>=[]}
+
+struct MailboxIdentityForm {
+    account:str=""
+    title:ui.TextField=ui.TextField {}
+    sender:ui.TextField=ui.TextField {}
+}
+
+enum MailboxIdentityAction { Open, Title(ui.FieldChange), Sender(ui.FieldChange), Save, Cancel }
+
+fn mailbox_identity_names_sender(account:str) -> bool {is_imap(account) || is_outlook(account)}
+
+fn mailbox_identity_text_valid(value:str) -> bool {
+    if value.len()>256 {return false}
+    for i in 0..value.len() {
+        let b=value.byte(i)
+        if b<32 || b==127 || (b==194 && i+1<value.len() && value.byte(i+1)>=128 && value.byte(i+1)<=159) {return false}
+    }
+    true
+}
+
+fn mailbox_identity_account_valid(account:str) -> bool {
+    can_send(account) && !account.is_empty() && account.len()<=320 && mailbox_identity_text_valid(account)
+}
+
+fn mailbox_identity_entry(entries:Vec<MailboxIdentity>,account:str) -> MailboxIdentity {
+    for entry in entries {if entry.account==account {return entry.clone()}}
+    MailboxIdentity {account:account.clone()}
+}
+
+fn sender_name_for(s:State,account:str) -> str {
+    if !mailbox_identity_names_sender(account) {return ""}
+    let entry=mailbox_identity_entry(s.mailbox_identities,account)
+    if !mailbox_identity_text_valid(entry.sender) {return ""}
+    entry.sender
+}
+
+fn mailbox_custom_title(s:State,account:str) -> str {
+    let entry=mailbox_identity_entry(s.mailbox_identities,account)
+    if !mailbox_identity_text_valid(entry.title) {return ""}
+    entry.title
+}
+
+fn mailbox_identity_path() -> Option<str> needs {std.sys.Env} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    .Some(std.path.join(dir,"mailbox-identities.json"))
+}
+
+fn mailbox_identity_read() -> Option<Vec<MailboxIdentity>> needs {std.sys.Env,std.sys.Fs} {
+    let .Some(path)=mailbox_identity_path() else {return .None}
+    try {
+        if !std.sys.Fs.exists(path)? {return .Some([])}
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,262144)?.to_str()?
+        let data=std.json.decode<MailboxIdentities>(raw)?
+        if data.entries.len()>512 {return .None}
+        let seen=Set.new<str>()
+        for entry in data.entries {
+            if !mailbox_identity_account_valid(entry.account) || !mailbox_identity_text_valid(entry.title) || !mailbox_identity_text_valid(entry.sender) || seen.contains(entry.account) {return .None}
+            if !mailbox_identity_names_sender(entry.account) && !entry.sender.is_empty() {return .None}
+            let _=seen.insert(entry.account.clone())
+        }
+        .Some(data.entries)
+    } catch {_=>.None}
+}
+
+fn load_mailbox_identities(mut s:State) needs {std.sys.Env,std.sys.Fs} {
+    if mailbox_identity_read() is .Some(entries) {s.mailbox_identities=entries}
+}
+
+fn mailbox_identity_replace(entries:Vec<MailboxIdentity>,entry:MailboxIdentity) -> Vec<MailboxIdentity> {
+    let next=Vec.new<MailboxIdentity>()
+    for old in entries {if old.account!=entry.account {next.push(old.clone())}}
+    if !entry.title.is_empty() || !entry.sender.is_empty() {next.push(entry.clone())}
+    next
+}
+
+fn mailbox_identity_write(mut s:State,entry:MailboxIdentity) -> bool needs {std.sys.Env,std.sys.Fs} {
+    if !mailbox_identity_account_valid(entry.account) || !mailbox_identity_text_valid(entry.title) || !mailbox_identity_text_valid(entry.sender) || (!mailbox_identity_names_sender(entry.account) && !entry.sender.is_empty()) {return false}
+    let .Some(path)=mailbox_identity_path() else {return false}
+    let .Some(current)=mailbox_identity_read() else {return false}
+    let next=mailbox_identity_replace(current,entry)
+    if next.len()>512 {return false}
+    let ok=try {std.sys.Fs.write_atomic(path,std.bytes.of_str(std.json.encode(MailboxIdentities {entries:next.clone()})))?;true} catch {_=>false}
+    if ok {s.mailbox_identities=next}
+    ok
+}
+
+fn mailbox_identity_forget(mut s:State,account:str) -> bool needs {std.sys.Env,std.sys.Fs} {
+    mailbox_identity_write(mut s,MailboxIdentity {account:account.clone()})
+}
+
+fn mailbox_identity_action(mut s:State,action:MailboxIdentityAction) needs {std.sys.Env,std.sys.Fs} {
+    if action is .Open {
+        if s.panel!="Mailbox settings" || !s.accounts.contains(s.managed) || !mailbox_identity_account_valid(s.managed) {return}
+        let entry=mailbox_identity_entry(s.mailbox_identities,s.managed)
+        s.mailbox_identity=MailboxIdentityForm {account:s.managed.clone()}
+        s.mailbox_identity.title.set(entry.title)
+        s.mailbox_identity.sender.set(entry.sender)
+        s.notice=""
+        s.panel="Mailbox identity"
+        return
+    }
+    if s.panel!="Mailbox identity" {return}
+    if action is .Cancel {s.panel="Mailbox settings";s.notice="";return}
+    if s.mailbox_identity.account!=s.managed || !s.accounts.contains(s.managed) {s.notice="This mailbox is no longer selected.";return}
+    match action {
+        .Title(change) => {let _=s.mailbox_identity.title.apply_change(change)}
+        .Sender(change) => {if mailbox_identity_names_sender(s.managed) {let _=s.mailbox_identity.sender.apply_change(change)}}
+        .Save => {
+            let title=s.mailbox_identity.title.value.trim().clone()
+            let sender=if mailbox_identity_names_sender(s.managed) {s.mailbox_identity.sender.value.trim().clone()} else {""}
+            if !mailbox_identity_text_valid(title) || !mailbox_identity_text_valid(sender) {s.notice="Names must be one line and at most 256 bytes.";return}
+            if !mailbox_identity_write(mut s,MailboxIdentity {account:s.managed.clone(),title,sender}) {s.notice="Mailbox names could not be saved.";return}
+            s.notice="Mailbox names saved."
+            s.panel="Mailbox settings"
+        }
+        _ => {}
+    }
+}
+
+fn mailbox_identity_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
+    v.text_box("title-label","Mailbox name",.Fill,.Hug,hint)
+    v.text_field("mailbox-title",mailbox_name(s.managed),s.mailbox_identity.title,ui.FieldSpec {style:field},{move c => Msg.MailboxIdentity(.Title(move c))})
+    v.text_box("title-help","Shown in the account switcher and combined mail. Leave blank to use the default. This name stays in BloodMail.",.Fill,.Hug,hint)
+    if mailbox_identity_names_sender(s.managed) {
+        v.text_box("sender-label","Your name",.Fill,.Hug,hint)
+        v.text_field("sender-name","Your name",s.mailbox_identity.sender,ui.FieldSpec {style:field},{move c => Msg.MailboxIdentity(.Sender(move c))})
+        v.text_box("sender-help","Shown beside your email address to recipients. Leave blank to send the address alone.",.Fill,.Hug,hint)
+    }
+    v.button_box("save","Save names",.Fill,.Hug,primary,.MailboxIdentity(.Save))
+    v.button_box("cancel","Cancel",.Fill,.Hug,field,.MailboxIdentity(.Cancel))
+    v.text_box("status",s.notice,.Fill,.Hug,hint)
+}
+
+test "mailbox names persist separately by account and clear to defaults" {
+    provide {std.sys.Host} {
+        let dir=std.r#test.TempDir.with_prefix("bloodmail_identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {std.sys.Env.Test} {
+            std.sys.Env.Test.set("BLOODMAIL_DIR",dir.path())
+            let first="imap:0123456789abcdef"
+            let second="outlook:abcdef0123456789"
+            let s=State {theme:dark_palette(),path:"unused",mail:Mailbox {},accounts:[first.clone(),second.clone()],managed:first.clone(),panel:"Mailbox settings"}
+            mailbox_identity_action(mut s,.Open)
+            s.mailbox_identity.title.set("Work")
+            s.mailbox_identity.sender.set("Ada Lovelace")
+            mailbox_identity_action(mut s,.Save)
+            assert s.panel=="Mailbox settings" && account_title(s,first)=="Work"
+            assert sender_name_for(s,first)=="Ada Lovelace" && sender_name_for(s,second).is_empty()
+            assert mailbox_identity_write(mut s,MailboxIdentity {account:second.clone(),title:"Other",sender:"Élodie"})
+            s.mailbox_identities=[]
+            load_mailbox_identities(mut s)
+            assert account_title(s,first)=="Work" && sender_name_for(s,second)=="Élodie"
+            assert mailbox_identity_forget(mut s,first)
+            assert account_title(s,first)!="Work" && account_title(s,second)=="Other"
+            assert !mailbox_identity_write(mut s,MailboxIdentity {account:"gmail:ada@example.test",sender:"Not permitted"})
+            assert !mailbox_identity_write(mut s,MailboxIdentity {account:first,sender:"Ada\r\nBcc: x"})
+        }
+    }
+}
+
+test "mailbox identity edits remain bound to the selected account" {
+    provide {std.sys.Host} {
+    let s=State {theme:dark_palette(),path:"unused",mail:Mailbox {},accounts:["imap","outlook"],managed:"imap",panel:"Mailbox settings"}
+    mailbox_identity_action(mut s,.Open)
+    s.mailbox_identity.title.set("Work")
+    s.managed="outlook"
+    mailbox_identity_action(mut s,.Save)
+    assert s.panel=="Mailbox identity" && s.mailbox_identities.is_empty()
+    mailbox_identity_action(mut s,.Cancel)
+    assert s.panel=="Mailbox settings"
+    assert mailbox_identity_names_sender("imap") && mailbox_identity_names_sender("outlook")
+    assert !mailbox_identity_names_sender("graph") && !mailbox_identity_names_sender("gmail:a@example.test")
+    }
+}

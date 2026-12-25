@@ -95,6 +95,8 @@ In Drafts, click a message to preview it. Press Enter, O or C to edit it. Escape
 
 Open Details to inspect message headers. Use the copy controls to copy individual values.
 
+BloodMail inserts your signature as written. Include a separator in the signature itself if you want one.
+
 The composer wraps long paragraphs without inserting line breaks. Paste multiple paragraphs with Ctrl+V and undo the paste with Ctrl+Z. The reader draws supported emphasis, lists, quotes and tables natively. Complex layouts may fall back to plain text.
 
 Automatic calendar suggestions are off by default. In Preferences, Allow sharing authorizes sending the sender, subject and body of eligible mail to the named agent when you open it. This can spend tokens. The app skips messages over 60 days old, known mailing lists and likely automated mail. Filtering is heuristic. Switch sharing off before changing the selected agent or model and enable it again to authorize the new selection.
@@ -108,6 +110,8 @@ See the [command-line guide](cli/README.md) for previews and confirmation requir
 In the attachment panel, Preview inline images lists matching image attachments in message order. Choose Load image for each preview. J and K open adjacent messages. Shift+J and Shift+K scroll the reader. N and P move through a conversation. S stars the open member. E and D act on the row in the original folder. Use L to review links before opening them and B to view a supported Gmail or HEY message on the web. Alt+I shows message pictures. Embedded raster data is decoded locally. Ctrl+Enter approves just the selected remote picture. Load all listed pictures approves the remaining destinations. Ctrl+S saves the displayed pixels as a PNG and Ctrl+O opens a private PNG copy with the desktop viewer. Both work without another download. Previews are limited to 1024 pixels per edge. Escape returns to the reader with approved pictures in place. Changing messages clears those images. Loading can reveal your IP address and that you opened the email. Shift+B opens the current Gmail search in a browser. Alt+U shows unsubscribe options from the message headers. Email requests open a draft for review. A confirmed one-click request contacts the list directly.
 
 In Compose, Alt+S opens the sender and Reply-To fields. Ctrl+R there fetches Gmail aliases or JMAP sending identities. Replies use known identities for this mailbox to choose the receiving address and exclude your own addresses from Reply all. Review removes repeated recipients from To, Cc and Bcc in that order. Alt+Q toggles quoted history. Alt+G opens the draft assistant. Sharing sends the subject, typed body and chat to the chosen CLI. Review suggested edits before replacing the subject and body.
+
+In Accounts, choose a mailbox and press N to customize its name. The mailbox name is private. On IMAP and Outlook, the separate sender name appears beside your address in outgoing mail. Clearing either field restores its default.
 
 In Accounts, choose the mailbox name for settings. Disconnect keeps the local cache. Google grant revocation may affect apps using the same OAuth project. HEY signs out the shared CLI. Google contacts require separate consent.
 
@@ -134,6 +138,8 @@ A connected Google primary calendar can be selected as the private copy destinat
 Press Alt+C for the agenda. Select the date range to jump to a date. Day, Week and Month open the calendar grid. New event opens the editor directly. Enter starts a new line in Description and Ctrl+Enter saves the event.
 
 Open Settings in the agenda to choose visible calendars, colors and a default destination. Connect a CalDAV calendar accepts an HTTPS calendar collection address. Enter a username and use the password prompt to save credentials in Secret Service. For a supported IMAP or iCloud mailbox, Discover calendars asks before reusing that mailbox login. Removing a source disconnects it locally and leaves the server calendar intact.
+
+Open an event to see its full date range, organizer and guest responses when provided. Join meeting opens the meeting link. You can also copy the link, copy a location, open an address in Google Maps or follow a validated link back to the provider. Maps receives the address only when you choose that action.
 
 Reminders opens the reminder inbox. Snooze and dismissal survive a restart. BloodMail must be running for its Google reminders. BloodCal has separate notification settings.
 

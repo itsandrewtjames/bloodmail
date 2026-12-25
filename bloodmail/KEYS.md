@@ -64,7 +64,9 @@ Some shortcuts depend on the provider, the current field, or the presence of a q
 
 In Contacts Books, `Alt+L` discovers or refreshes local address books and `Alt+Shift+L` stops using them. `Ctrl+Enter` confirms local discovery. Google and CardDAV discovery use the visible consent controls.
 
-In the assistant question field, `Enter` sends or chooses a command. `Shift+Enter` inserts a newline. Arrow keys move between lines when the command picker is closed.
+In Accounts, choose a mailbox and press `N` to open its mailbox and sender names. `Ctrl+Enter` saves and `Esc` cancels.
+
+In the assistant question field, `Enter` sends, queues a follow-up during an active request or chooses a command. `Shift+Enter` inserts a newline. Arrow keys move between lines when the command picker is closed.
 
 ## Calendar
 

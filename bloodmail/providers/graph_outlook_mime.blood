@@ -24,6 +24,20 @@ fn outlook_subject(subject: str) -> str {
     out
 }
 
+fn outlook_from_header(sender:str,name:str) -> Option<str> {
+    if !valid_address(sender) || !outlook_header_text(name,256) {return .None}
+    for i in 0..name.len() {
+        if name.byte(i)==194 && i+1<name.len() && name.byte(i+1)>=128 && name.byte(i+1)<=159 {return .None}
+    }
+    let value=name.trim()
+    if value.is_empty() {return .Some("<${sender}>")}
+    let ascii=true
+    for i in 0..value.len() {if value.byte(i)>=128 {ascii=false;break}}
+    let escaped=value.replace("\\","\\\\").replace("\"","\\\"")
+    let phrase=if !ascii || value.contains("=?") {outlook_subject(value)} else {"\"${escaped}\""}
+    .Some("${phrase} <${sender}>")
+}
+
 fn outlook_binary(data: [u8]) -> str {
     let encoded = std.enc.base64_str(data, .Standard)
     let out = ""
@@ -100,7 +114,8 @@ fn graph_message_mime(input:SendInput, sender:str, files:Vec<Attachment>, draft:
     let random = try { std.rand.below(1000000000)? } catch { _ => return .None }
     let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
     let date = std.time.format_civil(std.time.utc(stamp), "%a, %d %b %Y %H:%M:%S +0000")
-    let message = "From: <${sender}>\r\n"
+    let .Some(from)=outlook_from_header(sender,input.fromName) else {return .None}
+    let message = "From: ${from}\r\n"
     message = outlook_address_header(message, "To", input.recipient)
     message = outlook_address_header(message, "Cc", input.cc)
     message = outlook_address_header(message, "Bcc", input.bcc)

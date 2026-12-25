@@ -20,7 +20,7 @@ struct PreviewState {
     job: str = ""
     job_index: u64 = 0
     started: i64 = 0
-    zoom: u64 = 100
+    zoom: u64 = 0
     notice: str = ""
 }
 
@@ -30,7 +30,7 @@ struct PreviewRequest { attachment: AttachmentPart }
 @derive(std.Json)
 struct PreviewDimensions { width: u64 = 0, height: u64 = 0, naturalWidth: u64 = 0, naturalHeight: u64 = 0 }
 
-enum PreviewMsg { Open(u64), ReaderInspect(u64), ReaderOpen(u64), ReaderRetry, Load, Step(i64), Zoom(i64), Download, OpenDesktop, Close }
+enum PreviewMsg { Open(u64), ReaderInspect(u64), ReaderOpen(u64), ReaderRetry, Load, Step(i64), Zoom(u64), Download, OpenDesktop, Close }
 
 fn preview_kind(part: AttachmentPart) -> str {
     let mime=lower(part.contentType.split(";")[0].trim())
@@ -228,7 +228,7 @@ fn handle_preview(mut s: State, move msg: PreviewMsg) needs { std.sys.Env, std.s
             }
             let next=(s.preview.selected.to_i64()+delta%count.to_i64()+count.to_i64())%count.to_i64()
             s.preview.selected=next.to_u64()
-            s.preview.zoom=100
+            s.preview.zoom=0
             // A pending read belongs to its original attachment. A cached
             // sibling can be displayed immediately, even if that read fails.
             s.preview.notice=""
@@ -238,11 +238,7 @@ fn handle_preview(mut s: State, move msg: PreviewMsg) needs { std.sys.Env, std.s
             preview_show(mut s)
             if s.preview.entries[s.preview.selected].cache.is_empty() {let _=preview_load(mut s)}
         }
-        .Zoom(delta) => {
-            if delta==0 {s.preview.zoom=100;return}
-            let n=if delta>0 {s.preview.zoom*5/4} else {s.preview.zoom*4/5}
-            s.preview.zoom=std.num.clamp(n.to_i64(),10i64,800i64).to_u64()
-        }
+        .Zoom(percent) => s.preview.zoom=percent
         .Download => preview_desktop_start(mut s,"download")
         .OpenDesktop => preview_desktop_start(mut s,"open-desktop")
     }
@@ -310,7 +306,8 @@ fn preview_view(s: State, mut v: ui.View<Msg>) {
     let entry=s.preview.entries[s.preview.selected]
     v.text_box("name",clipped(preview_label(entry.part.name),if v.width()<540.0 {32} else {60}),.Fill,.Hug,label)
     let offset=gallery_remote_count(s)
-    v.text_box("position","${offset+s.preview.selected+1} / ${offset+s.preview.entries.len()}    ·    ${s.preview.zoom}%",.Fill,.Hug,hint)
+    let percent=gallery_percent(s,false,v.width(),v.height())
+    v.text_box("position","${offset+s.preview.selected+1} / ${offset+s.preview.entries.len()}    ·    ${percent}%",.Fill,.Hug,hint)
     let narrow=v.width()<540.0
     v.row("nav",ui.Box {w:.Fill,gap:6.0}) {mut v =>
         if offset+s.preview.entries.len()>1 {
@@ -318,8 +315,8 @@ fn preview_view(s: State, mut v: ui.View<Msg>) {
             v.button_box("next","Next",.Hug,.Hug,btn,.Preview(.Step(1)))
         }
         if !s.preview.image.is_none() {
-            v.button_box("out","−",.Hug,.Hug,btn,.Preview(.Zoom(-1)))
-            v.button_box("in","+",.Hug,.Hug,btn,.Preview(.Zoom(1)))
+            v.button_box("out","−",.Hug,.Hug,btn,.Preview(.Zoom(gallery_step(percent,false))))
+            v.button_box("in","+",.Hug,.Hug,btn,.Preview(.Zoom(gallery_step(percent,true))))
             v.button_box("fit","Fit",.Hug,.Hug,btn,.Preview(.Zoom(0)))
         }
     }

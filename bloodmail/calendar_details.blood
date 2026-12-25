@@ -1,0 +1,116 @@
+namespace bloodmail
+
+fn calendar_detail_summary(e:MonthEvent) -> str {
+    let last=if e.endDate.is_empty() {e.date.clone()} else {e.endDate.clone()}
+    if e.allDay {
+        return if last==e.date {"${e.date} · All day"} else {"${e.date} – ${last} · All day"}
+    }
+    if last!=e.date {"${e.date} · ${e.time} – ${last} · ${e.endTime}"}
+    else {"${e.date} · ${e.time} – ${e.endTime}"}
+}
+
+fn calendar_detail_web(url:str) -> bool {
+    !link_host(url).is_empty()
+}
+
+fn calendar_detail_meeting(e:MonthEvent) -> bool {
+    (google_calendar_id(e.sourceId) is .Some(_) || ms_calendar_event_id(e.sourceId) is .Some(_)) &&
+        calendar_detail_web(e.conferenceUrl)
+}
+
+fn calendar_detail_scoped(s:State,e:MonthEvent) -> bool {
+    let source=calendar_source_id(e)
+    !source.is_empty() && calendar_source_in_scope(s.month.prefs,s.account,source)
+}
+
+fn calendar_detail_provider(e:MonthEvent) -> str {
+    let url=e.providerUrl.clone()
+    if !calendar_detail_web(url) || !url.starts_with("https://") {return ""}
+    let host=link_host(url)
+    if google_calendar_id(e.sourceId) is .Some(_) &&
+        (host=="calendar.google.com" || (host=="www.google.com" && url.starts_with("https://www.google.com/calendar/"))) {return url}
+    if ms_calendar_event_id(e.sourceId) is .Some(_) &&
+        (host=="outlook.office.com" || host=="outlook.office365.com" || host=="outlook.live.com") {return url}
+    ""
+}
+
+fn calendar_detail_microsoft_guests(s:State,mut v:ui.View<Msg>,text:ui.StyleId,hint:ui.StyleId) {
+    if s.panel!="Event" || s.month.selected>=s.month.rows.len() {return}
+    let e=s.month.rows[s.month.selected]
+    if ms_calendar_event_id(e.sourceId) is .None || !calendar_detail_scoped(s,e.clone()) {return}
+    if !e.organizer.is_empty() {v.text_box("organizer","Organizer · ${e.organizer}",.Fill,.Hug,hint)}
+    if e.guestRows.is_empty() {return}
+    v.text_box("guest-count","Guests · ${e.guestRows.len()}",.Fill,.Hug,hint)
+    for i in 0..e.guestRows.len() {
+        let guest=e.guestRows[i]
+        let name=if guest.name.is_empty() {"Guest"} else {guest.name.clone()}
+        let optional=if guest.optional {" · Optional"} else {""}
+        let host=if guest.isOrganizer {" · Organizer"} else {""}
+        let address=if !guest.email.is_empty() && guest.email!=name {" · ${guest.email}"} else {""}
+        v.text_box("guest-${i}","${name}\n${guest.status}${optional}${host}${address}",.Fill,.Hug,text)
+    }
+}
+
+fn calendar_detail_actions(s:State,mut v:ui.View<Msg>,button:ui.StyleId) {
+    if s.panel!="Event" || s.month.selected>=s.month.rows.len() {return}
+    let e=s.month.rows[s.month.selected]
+    if !calendar_detail_scoped(s,e.clone()) {return}
+    let meeting=calendar_detail_meeting(e.clone())
+    if meeting {
+        v.button_box("join-meeting","Join meeting",.Hug,.Hug,button,.CalendarOption("detail|join"))
+        v.button_box("copy-meeting","Copy meeting link",.Hug,.Hug,button,.CalendarOption("detail|copy-meeting"))
+    }
+    if !e.location.trim().is_empty() {
+        if calendar_detail_web(e.location.trim()) {
+            v.button_box("open-location","Open location",.Hug,.Hug,button,.CalendarOption("detail|location"))
+        } else {
+            v.button_box("open-map","Open in Google Maps",.Hug,.Hug,button,.CalendarOption("detail|map"))
+        }
+        v.button_box("copy-location","Copy location",.Hug,.Hug,button,.CalendarOption("detail|copy-location"))
+    }
+    if !calendar_detail_provider(e).is_empty() {
+        v.button_box("open-provider","Open in provider",.Hug,.Hug,button,.CalendarOption("detail|provider"))
+    }
+}
+
+fn calendar_detail_option(mut s:State,option:str) -> bool needs {std.sys.Process,ui.WindowHost} {
+    if !option.starts_with("detail|") {return false}
+    if s.panel!="Event" || s.month.selected>=s.month.rows.len() || s.month.deleting {return true}
+    let e=s.month.rows[s.month.selected]
+    if !calendar_detail_scoped(s,e.clone()) {return true}
+    let action=option[7..option.len()]
+    if action=="copy-meeting" || action=="copy-location" {
+        let value=if action=="copy-meeting" && calendar_detail_meeting(e.clone()) {e.conferenceUrl.clone()}
+            else if action=="copy-location" {e.location.trim().clone()} else {""}
+        if !value.is_empty() {
+            s.month.error=if ui.engine.host_clipboard_write(s.image_host,value) {""} else {"Clipboard unavailable."}
+        }
+        return true
+    }
+    let url=if action=="join" && calendar_detail_meeting(e.clone()) {e.conferenceUrl.clone()}
+        else if action=="location" && calendar_detail_web(e.location.trim()) {e.location.trim().clone()}
+        else if action=="map" && !e.location.trim().is_empty() && !calendar_detail_web(e.location.trim()) {
+            "https://www.google.com/maps/search/?api=1&query=${url_segment(e.location.trim())}"
+        } else if action=="provider" {calendar_detail_provider(e)} else {""}
+    if !url.is_empty() && !open_suite(url) {s.month.error="Could not open the link."}
+    true
+}
+
+test "Calendar detail summarizes inclusive multi-day ranges" {
+    let e=MonthEvent {eventId:0,sourceId:"",title:"Trip",date:"2026-12-24",time:"",endTime:"",
+        endDate:"2026-12-26",allDay:true,location:"",description:"",calendar:"",recurring:false,startMs:.None}
+    assert calendar_detail_summary(e.clone())=="2026-12-24 – 2026-12-26 · All day"
+    let timed=MonthEvent {allDay:false,time:"23:00",endTime:"01:00",endDate:"2026-12-25",..e}
+    assert calendar_detail_summary(timed)=="2026-12-24 · 23:00 – 2026-12-25 · 01:00"
+}
+
+test "Calendar detail validates links and restricts provider destinations" {
+    assert calendar_detail_web("https://teams.microsoft.com/meeting/abc")
+    assert !calendar_detail_web("javascript:alert(1)")
+    assert !calendar_detail_web("https://google.com@evil.example/path")
+    assert !calendar_detail_web("http://127.0.0.1/private")
+    let e=MonthEvent {eventId:0,sourceId:"",title:"Trip",date:"2026-12-24",time:"",endTime:"",
+        endDate:"",allDay:true,location:"",description:"",calendar:"",recurring:false,startMs:.None,
+        providerUrl:"https://calendar.google.com/calendar/event?eid=123"}
+    assert calendar_detail_provider(e).is_empty()
+}

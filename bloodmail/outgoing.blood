@@ -46,7 +46,7 @@ fn escape_mail(text:str) -> str {
 
 fn message_text(s:State) -> str {
     let body=body_text(s)
-    if !s.signature.is_empty() {body.push("\n\n-- \n${s.signature}")}
+    if !s.signature.is_empty() {body.push("\n\n${s.signature}")}
     if s.include_quote && !s.body_quote.is_empty() {body.push("\n\n${s.body_quote}")}
     body
 }
@@ -67,10 +67,10 @@ fn message_html(s:State) -> str {
         else {html.push("<div>${text}</div>")}
     }
     if !s.signature_rich.html.is_empty() {
-        html.push("<br><div>-- <br>${s.signature_rich.html}</div>")
+        html.push("<br><div data-bloodmail-signature=\"1\">${s.signature_rich.html}</div>")
     } else if !s.signature.is_empty() {
         let sign=escape_mail(s.signature).replace("\n","<br>")
-        html.push("<br><div>-- <br>${sign}</div>")
+        html.push("<br><div data-bloodmail-signature=\"1\">${sign}</div>")
     }
     if s.include_quote && !s.body_quote.is_empty() {
         let quote=escape_mail(s.body_quote).replace("\n","<br>")
@@ -128,10 +128,25 @@ fn format_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,primar
 test "outgoing formatting never evaluates user markup and keeps a text alternative" {
     let s=State {theme:dark_palette(),mail:Mailbox {},path:"",source:"imap",signature:"A & B"}
     body_set(mut s,"<img src=x>\nnext")
-    assert message_html(s)=="<div><div>&lt;img src=x&gt;</div><div>next</div><br><div>-- <br>A &amp; B</div></div>"
+    assert message_html(s)=="<div><div>&lt;img src=x&gt;</div><div>next</div><br><div data-bloodmail-signature=\"1\">A &amp; B</div></div>"
     s.styles[0]="Heading"
-    assert message_html(s)=="<div><h2>&lt;img src=x&gt;</h2><div>next</div><br><div>-- <br>A &amp; B</div></div>"
-    assert message_text(s)=="<img src=x>\nnext\n\n-- \nA & B"
+    assert message_html(s)=="<div><h2>&lt;img src=x&gt;</h2><div>next</div><br><div data-bloodmail-signature=\"1\">A &amp; B</div></div>"
+    assert message_text(s)=="<img src=x>\nnext\n\nA & B"
+}
+
+test "signatures retain their own separators and legacy drafts reopen" {
+    let s=State {theme:dark_palette(),mail:Mailbox {},path:"",source:"imap",signature:"-- \nÉlodie & Team"}
+    body_set(mut s,"Hello")
+    assert message_text(s)=="Hello\n\n-- \nÉlodie & Team"
+    let html=message_html(s)
+    assert html.contains("<div data-bloodmail-signature=\"1\">-- <br>Élodie &amp; Team</div>")
+    let .Some(parsed)=rich_draft(html,message_text(s),false) else {assert false;return}
+    assert parsed.body=="Hello" && parsed.signature=="-- \nÉlodie & Team"
+    let legacy=Letter {id:"old",sender:"Me",subject:"Test",body:"Hello\n\n-- \nÉlodie",signature:"Élodie"}
+    assert editable_body(legacy)=="Hello"
+    let .Some(old)=rich_draft("<div><div>Hello</div><br><div>-- <br>Élodie</div></div>",legacy.body,false)
+        else {assert false;return}
+    assert old.body=="Hello" && old.signature=="Élodie"
 }
 
 fn quoted_history(m:Letter) -> str {
@@ -156,8 +171,10 @@ fn editable_body(m:Letter) -> str {
         if text.ends_with(suffix) {text=text[0..text.len()-suffix.len()].clone()}
     }
     if !m.signature.is_empty() {
-        let suffix="\n\n-- \n${m.signature}"
-        if text.ends_with(suffix) {text=text[0..text.len()-suffix.len()].clone()}
+        let suffix="\n\n${m.signature}"
+        let legacy="\n\n-- \n${m.signature}"
+        if text.ends_with(legacy) {text=text[0..text.len()-legacy.len()].clone()}
+        else if text.ends_with(suffix) {text=text[0..text.len()-suffix.len()].clone()}
     }
     text
 }
@@ -169,12 +186,12 @@ test "reply history toggles independently of a signature and survives re-edit" {
     s.signature="My name"
     body_set(mut s,"Reply")
     s.styles=["Bold"]
-    assert message_text(s)=="Reply\n\n-- \nMy name\n\nOn Today, A wrote:\n> <old>\n> line two"
+    assert message_text(s)=="Reply\n\nMy name\n\nOn Today, A wrote:\n> <old>\n> line two"
     assert message_html(s).contains("&lt;old&gt;")
     let draft=Letter {body:message_text(s),bodyQuote:s.body_quote.clone(),includeQuote:true,signature:s.signature.clone(),..item.clone()}
     assert editable_body(draft)=="Reply"
     s.include_quote=false
-    assert message_text(s)=="Reply\n\n-- \nMy name"
+    assert message_text(s)=="Reply\n\nMy name"
 }
 
 fn omit_signature(mut s:State) {
@@ -206,7 +223,7 @@ test "two mailboxes keep their signatures while reopened drafts retain a one-tim
         let first=draft_message(s)
         compose_from(mut s,"Edit",.Some(move first))
         assert body_text(s)=="Hello"
-        assert message_text(s)=="Hello\n\n-- \nOne\nOffice"
+        assert message_text(s)=="Hello\n\nOne\nOffice"
         assert message_html(s).contains("<strong>One</strong>")
         omit_signature(mut s)
         let second=draft_message(s)

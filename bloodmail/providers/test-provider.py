@@ -1423,7 +1423,7 @@ print("302" if (root / "redirect").exists() else "204", end="")
                        BLOODMAIL_OUTLOOK_GRAPH="1", BLOODMAIL_MS_PROFILE="outlook:" + "a" * 16)
             attachment = root / "synthetic.txt"
             attachment.write_text("attachment content")
-            payload = json.dumps({"fromAddress":"me@example.org", "recipient":"to@example.org",
+            payload = json.dumps({"fromAddress":"me@example.org", "fromName":'世界, "Studio"', "recipient":"to@example.org",
                                   "cc":"cc@example.org", "bcc":"blind@example.org", "replyTo":"reply@example.org",
                                   "inReplyTo":"<original@example.org>", "references":"<older@example.org> <original@example.org>",
                                   "subject":"Résumé", "body":"Synthetic", "htmlBody":"<p>Synthetic</p>",
@@ -1451,7 +1451,9 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertEqual(len(sends), 1)
             self.assertIn("Content-Type: text/plain", sends[0]["headers"])
             message = email.message_from_bytes(base64.b64decode(sends[0]["body"]), policy=email.policy.default)
-            for header, value in {"From":"me@example.org", "To":"to@example.org", "Cc":"cc@example.org",
+            self.assertEqual(message["From"].addresses[0].display_name, '世界, "Studio"')
+            self.assertEqual(message["From"].addresses[0].addr_spec, "me@example.org")
+            for header, value in {"To":"to@example.org", "Cc":"cc@example.org",
                                   "Bcc":"blind@example.org", "Reply-To":"reply@example.org", "Subject":"Résumé",
                                   "In-Reply-To":"<original@example.org>",
                                   "References":"<older@example.org> <original@example.org>"}.items():
@@ -1461,7 +1463,8 @@ print("302" if (root / "redirect").exists() else "204", end="")
             files = list(message.iter_attachments())
             self.assertEqual([(f.get_filename(), f.get_payload(decode=True)) for f in files],
                              [("synthetic.txt", b"attachment content")])
-            for invalid in [{"fromAddress":"other@example.org"}, {"references":"bad\r\nBcc: x@example.org"}]:
+            for invalid in [{"fromAddress":"other@example.org"}, {"references":"bad\r\nBcc: x@example.org"},
+                            {"fromName":"Ada\r\nBcc: hidden@example.org"}, {"fromName":"Ada\u0085"}, {"fromName":"x" * 257}]:
                 self.assertNotEqual(call("send", json.dumps(dict(json.loads(payload), **invalid))).returncode, 0)
             (root / "wrong-account").touch()
             self.assertNotEqual(call("send", payload).returncode, 0)

@@ -101,6 +101,20 @@ fn encoded_subject(subject: str) -> str {
     out
 }
 
+fn sender_header(sender:str,name:str) -> Option<str> {
+    if !address_valid(sender) || name.len()>256 || !no_controls(name) {return .None}
+    for i in 0..name.len() {
+        if name.byte(i)==194 && i+1<name.len() && name.byte(i+1)>=128 && name.byte(i+1)<=159 {return .None}
+    }
+    let value=name.trim()
+    if value.is_empty() {return .Some("<${sender}>")}
+    let ascii=true
+    for i in 0..value.len() {if value.byte(i)>=128 {ascii=false;break}}
+    let escaped=value.replace("\\","\\\\").replace("\"","\\\"")
+    let phrase=if !ascii || value.contains("=?") {encoded_subject(value)} else {"\"${escaped}\""}
+    .Some("${phrase} <${sender}>")
+}
+
 fn encoded_binary(data: [u8]) -> str {
     let encoded = std.enc.base64_str(data, .Standard)
     let out = ""
@@ -226,7 +240,8 @@ fn compose(outgoing: Outgoing, sender: str, to: Vec<str>, cc: Vec<str>, files: V
     let random = try { std.rand.below(1000000000)? } catch { _ => return .None }
     let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
     let date = std.time.format_civil(std.time.utc(stamp), "%a, %d %b %Y %H:%M:%S +0000")
-    let message = "From: <${sender}>\r\nTo: ${std.text.join(to, ", ")}\r\n"
+    let .Some(from)=sender_header(sender,outgoing.fromName) else {return .None}
+    let message = "From: ${from}\r\nTo: ${std.text.join(to, ", ")}\r\n"
     if !cc.is_empty() { message.push("Cc: ${std.text.join(cc, ", ")}\r\n") }
     for field in [outgoing.inReplyTo.clone(),outgoing.references.clone()] {
         if field.len()>960 || field.contains("\n") || field.contains("\r") { return .None }

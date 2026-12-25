@@ -12,7 +12,7 @@ struct MonthEvent {
     recurring: bool, startMs: Option<i64>, uid: str = "", guests:str="", organizer:str="", canEdit:bool=false, canReply:bool=false,
     canManageGuests:bool=false,canTransfer:bool=false,canDrag:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,reminderMode:str="default",reminderMinutes:str="",simpleRepeat:Option<GoogleCalendarRepeat>=.None,
     transparency:str="",visibility:str="",canCreateMeet:bool=false,hasConference:bool=false,conferenceUrl:str="",timeZone:str="",authAccount:str="",
-    originalStartMs:Option<i64>=.None,originalStartDate:str="",endMs:Option<i64>=.None,replyAddress:str=""
+    originalStartMs:Option<i64>=.None,originalStartDate:str="",endMs:Option<i64>=.None,replyAddress:str="",providerUrl:str=""
 }
 
 struct MonthState {
@@ -195,7 +195,8 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
     google_calendar_zone_reset(mut s)
 }
 
-fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, ui.WindowHost } {
+    if calendar_detail_option(mut s,option) {return}
     if option=="native-dav-review-back" {s.month.nativeDavReview=false;return}
     if google_guest_option(mut s,option) {return}
     if google_calendar_series_edit_option(mut s,option) {return}
@@ -600,10 +601,10 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 v.button_box("save-google-event","Save event",.Hug,.Hug,active,.CalendarSave)
             } else {
                 v.text_box("title-detail",e.title,.Fill,.Hug,hint)
-                v.text_box("details","${e.date}    ${e.time} - ${e.endTime}\n${e.location}\n${e.description}",.Fill,.Hug,text)
+                v.text_box("details","${calendar_detail_summary(e)}\n${e.location}\n${e.description}",.Fill,.Hug,text)
             }
-            if google_calendar_meet_url(e.conferenceUrl) && !s.month.deleting && !s.month.googleDragReview {
-                v.button_box("join-meet","Join Google Meet",.Hug,.Hug,btn,.CalendarOption("google-join-meet"))
+            if !s.month.deleting && !s.month.googleDragReview && s.month.googleMoveDestination.is_empty() {
+                calendar_detail_actions(s,mut v,btn)
             }
             if !e.organizer.is_empty() {v.text_box("organizer","Organizer · ${e.organizer}",.Fill,.Hug,hint)}
             if !e.guestRows.is_empty() {
@@ -665,9 +666,10 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 if e.canDelete {v.button_box("delete-native-dav","Delete event...",.Hug,.Hug,btn,.CalendarOption("delete"))}
             } else {
                 v.text_box("title-detail",e.title,.Fill,.Hug,hint)
-                v.text_box("details","${e.date}    ${e.time} - ${e.endTime}\n${e.location}\n${e.description}",.Fill,.Hug,text)
+                v.text_box("details","${calendar_detail_summary(e)}\n${e.location}\n${e.description}",.Fill,.Hug,text)
                 v.text_box("read-only","This event is read-only in BloodMail.",.Fill,.Hug,hint)
             }
+            if !s.month.deleting {calendar_detail_actions(s,mut v,btn)}
             if !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}
         }
     } else if s.panel=="Event" && s.month.selected<s.month.rows.len() &&
@@ -693,7 +695,11 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 if e.canDelete {v.button_box("delete-ms-event","Delete event...",.Hug,.Hug,btn,.CalendarOption("delete"))}
             } else {
                 v.text_box("title-detail",e.title,.Fill,.Hug,hint)
-                v.text_box("details","${e.date}    ${e.time} - ${e.endTime}\n${e.location}\n${e.description}",.Fill,.Hug,text)
+                v.text_box("details","${calendar_detail_summary(e)}\n${e.location}\n${e.description}",.Fill,.Hug,text)
+            }
+            if !s.month.deleting {
+                calendar_detail_microsoft_guests(s,mut v,text,hint)
+                calendar_detail_actions(s,mut v,btn)
             }
             if !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}
         }
@@ -813,7 +819,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
     } else if s.month.selected<s.month.rows.len() {
         let e=s.month.rows[s.month.selected]
         v.text_box("title-detail",e.title,.Fill,.Hug,hint)
-        v.text_box("details","${e.date}    ${e.time}    ${e.calendar}\n${e.location}",.Fill,.Hug,text)
+        v.text_box("details","${calendar_detail_summary(e)} · ${e.calendar}\n${e.location}",.Fill,.Hug,text)
         v.button_box("open","Open BloodCal",.Hug,.Hug,btn,.OpenCalendar)
     }
     if s.panel!="Month" && !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ " $* " == *" placed-"* || " $* " == *" picture-open "* ]]; then
+if [[ ${QUEUE_EDIT:-0} == 1 || " $* " == *" placed-"* || " $* " == *" picture-open "* ]]; then
     tmp=$(mktemp -d /tmp/bm-placed-screen-XXXXXXXX)
 elif [[ " $* " == *" ime-search "* || " $* " == *" ime-compose "* ]]; then
     tmp=$(mktemp -d /tmp/bm-ime-XXXXXXXX)
@@ -889,7 +889,7 @@ CHECK_CENTER
             wtype -s 250 -M ctrl -k s -m ctrl -s 650
             jq -e '.messages[] | select(.folder=="Drafts") |
                 .signature=="Personal signature" and .bodyQuote=="Edited On Monday, Ada <ada@example.test> wrote:\n> Revised original\n> Second original line" and
-                .body=="My reply\n\n-- \nPersonal signature\n\nEdited On Monday, Ada <ada@example.test> wrote:\n> Revised original\n> Second original line"' "$tmp/mail.json"
+                .body=="My reply\n\nPersonal signature\n\nEdited On Monday, Ada <ada@example.test> wrote:\n> Revised original\n> Second original line"' "$tmp/mail.json"
             jq -e '.signatures[0].text=="Global signature"' "$tmp/mail.json.settings" ;;
         placed-reopen)
             "$POINTER" 55 340
@@ -924,7 +924,7 @@ CHECK_CENTER
             wtype -s 200 -d 55 "Forwarded history" -s 350 -M ctrl -k s -m ctrl -s 650
             jq -e '.messages[] | select(.folder=="Drafts") |
                 .recipient=="reader@example.test" and .signature=="Forward signature" and
-                .body=="Forward note\n\n-- \nForward signature\n\nForwarded history\n> First original line\n> Second original line"' "$tmp/mail.json"
+                .body=="Forward note\n\nForward signature\n\nForwarded history\n> First original line\n> Second original line"' "$tmp/mail.json"
             jq -e '.signatures[0].text=="Global signature"' "$tmp/mail.json.settings" ;;
         quote-off) wtype -s 150 -M alt -k q -m alt -s 200 ;;
         embedded-gallery)
@@ -1146,6 +1146,34 @@ SIGNATURE
         new-label)
             wtype -s 200 -k v -s 1500 -k n -s 250 -d 60 "Work plans" -k Return -s 1400
             test -e "$HOME/created" || { grim "$1"; exit 1; } ;;
+        identity-form)
+            [[ $DATA == cloud && $CLOUD_ACCOUNT == imap && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 350 -M alt -k 1 -m alt -s 400 -k n -s 500 ;;
+        identity-save)
+            [[ $DATA == cloud && $CLOUD_ACCOUNT == imap && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 250 -k Tab -s 120 -k Tab -s 220 -d 70 "Work mailbox" -s 250 -k Tab -s 220 -d 70 "Ada Example" -s 250 -M ctrl -k Return -m ctrl -s 500
+            jq -e '.entries==[{account:"imap",title:"Work mailbox",sender:"Ada Example"}]' "$BLOODMAIL_DIR/mailbox-identities.json" ;;
+        identity-reopen)
+            [[ $DATA == cloud && $CLOUD_ACCOUNT == imap && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            kill -TERM "$pid"
+            wait "$pid" || true
+            ./bloodmail "$tmp/mail.json" &
+            pid=$!
+            sleep 1
+            kill -0 "$pid"
+            wtype -s 250 -M ctrl -M shift -k comma -m shift -m ctrl -s 250 -M alt -k 1 -m alt -s 400 -k n -s 500 ;;
+        identity-reset)
+            [[ $DATA == cloud && $CLOUD_ACCOUNT == imap && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 250 -k Tab -s 120 -k Tab -s 220 -M ctrl -k a -k c -m ctrl -s 400
+            [[ $(timeout 3 wl-paste -n) == "Work mailbox" ]]
+            wtype -s 150 -k BackSpace -s 200 -k Tab -s 220 -M ctrl -k a -k c -m ctrl -s 400
+            [[ $(timeout 3 wl-paste -n) == "Ada Example" ]]
+            wtype -s 150 -k BackSpace -s 250 -M ctrl -k Return -m ctrl -s 500
+            jq -e '.entries==[]' "$BLOODMAIL_DIR/mailbox-identities.json" ;;
+        identity-default)
+            [[ $DATA == cloud && $CLOUD_ACCOUNT == imap && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 250 -M ctrl -k Return -m ctrl -s 500
+            jq -e '.entries==[]' "$BLOODMAIL_DIR/mailbox-identities.json" ;;
         disconnect)
             cp "$tmp/mail.json" "$tmp/before-disconnect.json"
             wtype -s 250 -M alt -k 1 -m alt -s 240 -k d -s 240 -M ctrl -k Return -m ctrl -s 1500
@@ -1169,6 +1197,39 @@ SIGNATURE
                 fi
                 test "$(find "$BLOODMAIL_DIR/assistant" -name event.json | wc -l)" == 1
             else test ! -e "$HOME/scans"; fi ;;
+        assistant-queue)
+            [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            mkdir -p "$BLOODMAIL_ROOT/assistant"
+            cat > "$BLOODMAIL_ROOT/assistant/worker" <<'MOCK'
+#!/bin/bash
+set -eu
+jq -ec 'select(.consent) | [.question, (.history | length)]' "$1.request" >>"$HOME/questions"
+if [[ $(jq -r .question "$1.request") == First ]]; then
+    for i in {1..200};do [[ ! -e "$HOME/release" ]] || break; sleep .1;done
+fi
+echo '{"answer":"Done"}' > "$1.tmp"
+mv "$1.tmp" "$1.ready"
+MOCK
+            chmod +x "$BLOODMAIL_ROOT/assistant/worker"
+            wtype -s 220 -M alt -k g -m alt -s 400 -d 60 First -s 250 -k Return -s 650
+            if [[ ${QUEUE_EDIT:-0} == 1 ]]; then
+                wtype -d 60 Revise -s 250 -k Return -s 440 -d 60 Remove -s 250 -k Return -s 550
+                "$POINTER" 912 516
+                sleep .6
+                "$POINTER" 847 521
+                wtype -s 350 -M ctrl -k a -k c -m ctrl -s 450
+                [[ $(timeout 3 wl-paste -n) == Revise ]] || { grim "$1";exit 1; }
+                wtype -s 200 -k BackSpace -s 200
+            fi
+            wtype -d 60 Second -s 250 -k Return -s 450 -d 60 Third -s 240 -k Return -s 480 -d 50 Unsent -s 300
+            [[ $(wc -l < "$HOME/questions") == 1 ]]
+            grim "${1%.png}-waiting.png"
+            touch "$HOME/release"
+            for i in {1..120};do [[ $(wc -l < "$HOME/questions") == 3 ]] && break; sleep .1; done
+            sleep .6
+            jq -es '.==[["First",0],["Second",2],["Third",4]]' "$HOME/questions" || { cat "$HOME/questions";grim "$1";exit 1; }
+            wtype -s 200 -M ctrl -k a -k c -m ctrl -s 300
+            [[ $(timeout 3 wl-paste -n) == Unsent ]] ;;
         ask-enter)
             [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             mkdir -p "$BLOODMAIL_ROOT/assistant"

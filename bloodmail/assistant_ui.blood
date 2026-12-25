@@ -42,6 +42,7 @@ struct AssistantRecord {
 struct AssistantIdentity { account: str, message_id: str }
 
 struct AssistantState {
+    queue:AssistantQueue=AssistantQueue {}
     commands_hidden:bool=false
     selection: Vec<AssistantSelectedMessage> = []
     selection_account: str = ""
@@ -243,6 +244,7 @@ fn update_assistant_preferences(mut s: State, agent: str, model: str) needs { st
     let revision=std.time.wall_ns()
     let prefs=AssistantPreferences {agent:agent.clone(),model:model.clone(),revision}
     if !write_assistant_preferences(dir,prefs) {s.notice="Cannot save assistant settings.";return}
+    s.assistant.queue=AssistantQueue {}
     s.assistant.agent=agent.clone()
     s.assistant.model=model.clone()
     s.assistant.model_field.set(model)
@@ -270,6 +272,10 @@ fn save_assistant_model(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.C
 
 fn assistant_command(mut s: State, question: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     if !question.starts_with("/") { return false }
+    if question=="/clear" && (!s.assistant.job.is_empty() || !s.assistant.queue.items.is_empty()) {
+        s.notice="Finish or remove follow-ups before starting a new chat."
+        return true
+    }
     if question == "/history" {
         s.assistant.page = "history"
         s.assistant.history_offset=0
@@ -312,7 +318,7 @@ fn assistant_history_compatible(chat: AssistantChat, s: State) -> bool {
 }
 
 fn assistant_resume_history(mut s: State) needs {std.sys.Env,std.sys.Fs} {
-    if !s.assistant.job.is_empty() || s.assistant.page!="history-chat" {return}
+    if !s.assistant.job.is_empty() || !s.assistant.queue.items.is_empty() || s.assistant.page!="history-chat" {return}
     let .Some(record)=s.assistant.record else {return}
     let .Some(m)=assistant_target(s) else {return}
     if !assistant_matches(record,m) || s.assistant.history_index>=record.chats.len() {return}
@@ -347,8 +353,21 @@ fn cancel_assistant(mut s: State) needs {std.sys.Fs} {
 }
 
 fn ask_mail(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !s.assistant.job.is_empty() {return}
+    if !s.assistant.queue.items.is_empty() && !queue_visible(s.assistant) {
+        s.notice="Resume or remove follow-ups in the previous chat first."
+        return
+    }
+    if !s.assistant.job.is_empty() || !s.assistant.queue.items.is_empty() {
+        let prompt=s.assistant.question.value.trim().clone()
+        if prompt.starts_with("/") {s.notice="Finish or remove queued questions before running a command.";return}
+        s.notice=queue_add(mut s.assistant,prompt)
+        return
+    }
     open_assistant(mut s)
+    start_mail_question(mut s)
+}
+
+fn start_mail_question(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
     let question = s.assistant.question.value.trim().clone()
     if question.is_empty() {
         if !s.assistant.page.is_empty() { s.assistant.page = ""; return }
@@ -385,7 +404,7 @@ fn ask_mail(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
     s.notice = "Waiting for the selected assistant."
 }
 
-fn poll_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn poll_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if s.assistant.job.is_empty() { return }
     let path = s.assistant.job.clone()
     let ready = "${path}.ready"
@@ -397,6 +416,7 @@ fn poll_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
     let stopped = try {std.sys.Fs.exists(cancelled)?} catch { _ => false }
     let uncertain = try {std.sys.Fs.exists(unconfirmed)?} catch { _ => false }
     if !ok && !bad && !stopped && !uncertain && std.time.wall_ns() / 1000000000 - s.assistant.started < 180 { return }
+    let replied=false
     if uncertain {
         s.notice="Could not confirm the assistant stopped. Check the CLI before retrying."
         if s.assistant.question.value.is_empty() {assistant_question_set(mut s.assistant.question,s.assistant.pending_question)}
@@ -412,6 +432,7 @@ fn poll_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
             if s.assistant.record is .Some(record) {
                 let next = record.clone()
                 let last = next.chats.len()-1
+                replied=true
                 next.chats[last].turns.push(AssistantTurn { role: "user", text: s.assistant.pending_question.clone() })
                 next.chats[last].turns.push(AssistantTurn { role: "assistant", text: answer.answer.clone() })
                 s.assistant.record = .Some(next.clone())
@@ -432,6 +453,10 @@ fn poll_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
     s.assistant.canceling=false
     s.assistant.pending_question = ""
     if s.panel == "Assistant" { open_assistant(mut s) }
+    if !s.assistant.queue.items.is_empty() {
+        if replied && !s.assistant.queue.paused {queue_dispatch(mut s)}
+        else {s.assistant.queue.paused=true}
+    }
 }
 
 fn apply_assistant_draft(mut s: State) {
@@ -473,7 +498,9 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
-    agent_settings(s,mut v,field,btn)
+    let busy= !s.assistant.job.is_empty() || queue_visible(s.assistant)
+    if !busy {agent_settings(s,mut v,field,btn)}
+    else {v.text_box("provider",agent_title(s.assistant.agent,false),.Fill,.Hug,hint)}
     let options=assistant_choices(s.assistant)
     if !options.is_empty() && s.assistant.job.is_empty() {
         v.row("commands",ui.Box {w:.Fill,gap:4.0}) {mut v =>
@@ -481,7 +508,8 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
                 v.button_box(options[i],options[i],.Fill,.Hug,if s.assistant.command_index==i {selected} else {btn},.LocalCommand(i))
             }
         }
-    } else {v.text_box("commands","Type / for commands    Enter to share    Shift+Enter for a new line",.Fill,.Hug,hint)}
+    } else if busy {v.text_box("queue-help","Enter to queue a follow-up    Shift+Enter for a new line",.Fill,.Hug,hint)}
+    else {v.text_box("commands","Type / for commands    Enter to share    Shift+Enter for a new line",.Fill,.Hug,hint)}
     v.scroll("transcript",ui.Box {w:.Fill,h:.Fill,gap:8.0}) { mut v =>
         if s.assistant.page == "diagnose" {
             v.text_box("diagnose",s.assistant.diagnostic,.Fill,.Hug,text)
@@ -535,9 +563,12 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
+    queue_view(s.assistant,mut v,btn,hint)
     let row_style=v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),text_align:.Some(.Left),pad:ui.Insets.xy(2.0,0.0),font:ui.Font {size_pt:14.0}})
     assistant_question_view(s.assistant,mut v,field,row_style,ui.Font {size_pt:14.0})
-    if s.assistant.job.is_empty() {
+    if s.assistant.job.is_empty() && queue_visible(s.assistant) {
+        v.button_box("add-follow-up","Add to queue",.Fill,.Hug,selected,.AssistantAsk)
+    } else if s.assistant.job.is_empty() {
         if s.assistant.page=="history-chat" {
             v.row("history-actions",ui.Box {w:.Fill,gap:7.0}) {mut v =>
                 if s.assistant.record is .Some(record) {
@@ -571,7 +602,12 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
         }
     } else {
         v.text_box("working",if s.assistant.canceling {"Stopping assistant…"} else {"Waiting for assistant…"},.Fill,.Hug,hint)
-        if !s.assistant.canceling {v.button_box("cancel","Stop assistant",.Fill,.Hug,btn,.AssistantCancel)}
+        if !s.assistant.canceling {
+            v.row("busy-actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                v.button_box("queue","Queue follow-up",.Fill,.Hug,selected,.AssistantAsk)
+                v.button_box("cancel","Stop assistant",.Hug,.Hug,btn,.AssistantCancel)
+            }
+        }
     }
 }
 

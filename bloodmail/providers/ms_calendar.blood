@@ -26,10 +26,12 @@ struct MsCalendarRequest {
     details:Option<MsCalendarDetails>=.None,allDay:bool=false,changeShape:bool=false,transactionId:str=""
 }
 @derive(std.Json)
+struct MsCalendarGuest {name:str="",email:str="",status:str="",optional:bool=false,isSelf:bool=false,isOrganizer:bool=false}
+@derive(std.Json)
 struct MsCalendarRow {
     eventId:u64=0,sourceId:str,title:str,date:str,time:str,endTime:str,endDate:str,allDay:bool,
     location:str,description:str,calendar:str,recurring:bool,startMs:Option<i64>,uid:str,organizer:str,
-    canEdit:bool,canDelete:bool
+    canEdit:bool,canDelete:bool,guestRows:Vec<MsCalendarGuest>=[],conferenceUrl:str="",providerUrl:str=""
 }
 @derive(std.Json)
 struct MsCalendarResult {
@@ -103,6 +105,29 @@ fn ms_calendar_local(epoch:i64) -> Option<(str,str)> needs {std.sys.Clock} {
 fn ms_calendar_field(row:std.json.Cursor,key:str) -> str {
     try {row.opt_str(key)? ?? ""} catch {_=>""}
 }
+fn ms_calendar_guests(cursor:std.json.Cursor,organizer:str) -> Vec<MsCalendarGuest> {
+    let out=Vec.new<MsCalendarGuest>()
+    let entries=try {cursor.field("attendees")?} catch {_=>return out}
+    if (try {entries.kind()?} catch {_=>.Null})!=.Array {return out}
+    for i in 0..500 {
+        let row=try {entries.index(i)?} catch {_=>break}
+        let email=try {ms_calendar_field(row.field("emailAddress")?,"address")} catch {_=>""}
+        let name=try {ms_calendar_field(row.field("emailAddress")?,"name")} catch {_=>""}
+        if email.is_empty() && name.is_empty() {continue}
+        let response=try {ms_calendar_field(row.field("status")?,"response")} catch {_=>""}
+        let status=match std.text.lower(response) {"accepted"=>"Accepted","declined"=>"Declined","tentativelyaccepted"=>"Maybe",_=>"Awaiting reply"}
+        let kind=std.text.lower(ms_calendar_field(row,"type"))
+        out.push(MsCalendarGuest {name:if name.is_empty() {email.clone()} else {name},email,status,
+            optional:kind=="optional",isOrganizer:!email.is_empty() && std.text.lower(email)==std.text.lower(organizer)})
+    }
+    out
+}
+fn ms_calendar_link(cursor:std.json.Cursor,key:str,child:str) -> str {
+    let value=if child.is_empty() {ms_calendar_field(cursor,key)} else {
+        try {ms_calendar_field(cursor.field(key)?,child)} catch {_=>""}
+    }
+    if value.len()<=4096 && (value.starts_with("https://") || value.starts_with("http://")) {value} else {""}
+}
 fn ms_calendar_row(cursor:std.json.Cursor,source:MsCalendarSource) -> Option<MsCalendarRow> needs {std.sys.Clock} {
     let id=ms_calendar_field(cursor,"id")
     let etag=ms_calendar_field(cursor,"@odata.etag")
@@ -140,7 +165,9 @@ fn ms_calendar_row(cursor:std.json.Cursor,source:MsCalendarSource) -> Option<MsC
     .Some(MsCalendarRow {sourceId,title:if subject.is_empty() {"Untitled event"} else {subject},date:date.clone(),time,endTime,
         endDate:if last==date {""} else {last},allDay:all,location:e.3,description:e.2,
         calendar:"${source.name} · ${source.account}",recurring:kind=="occurrence" || kind=="exception" || kind=="seriesMaster",
-        startMs,uid:ms_calendar_field(cursor,"iCalUId"),organizer:e.4,canEdit:editable,canDelete:editable})
+        startMs,uid:ms_calendar_field(cursor,"iCalUId"),organizer:e.4.clone(),canEdit:editable,canDelete:editable,
+        guestRows:ms_calendar_guests(cursor,e.4),conferenceUrl:ms_calendar_link(cursor,"onlineMeeting","joinUrl"),
+        providerUrl:ms_calendar_link(cursor,"webLink","")})
 }
 fn ms_calendar_sync(token:str,req:MsCalendarRequest,sources:Vec<MsCalendarSource>) -> MsCalendarResult needs {std.sys.Env,std.sys.Process,std.sys.Clock} {
     let .Some(first)=ms_calendar_day(req.from) else {return MsCalendarResult {error:"Invalid calendar range."}}
@@ -316,4 +343,17 @@ fn ms_calendar_cli(provider:str,action:str) -> u8 needs {MsSocket,std.sys.Env,st
     let .Some(access)=microsoft_refresh(config) else {return failed()}
     let account=if config.profile.is_empty() {provider} else {config.profile}
     emit(std.json.encode(ms_calendar_execute(access,account,req)))
+}
+
+test "Microsoft calendar details preserve meeting links and guest responses" {
+    let raw="{\"webLink\":\"https://outlook.office.com/calendar/item/abc\",\"onlineMeeting\":{\"joinUrl\":\"https://teams.microsoft.com/meet/abc\"},\"attendees\":[{\"emailAddress\":{\"name\":\"Alex\",\"address\":\"alex@example.test\"},\"type\":\"required\",\"status\":{\"response\":\"accepted\"}},{\"emailAddress\":{\"address\":\"pat@example.test\"},\"type\":\"optional\",\"status\":{\"response\":\"tentativelyAccepted\"}}]}"
+    let cursor=std.json.Cursor.new(std.bytes.of_str(raw))
+    let guests=ms_calendar_guests(cursor,"alex@example.test")
+    assert guests.len()==2
+    assert guests[0].name=="Alex" && guests[0].status=="Accepted" && guests[0].isOrganizer
+    assert guests[1].optional && guests[1].status=="Maybe"
+    assert ms_calendar_link(cursor,"onlineMeeting","joinUrl")=="https://teams.microsoft.com/meet/abc"
+    assert ms_calendar_link(cursor,"webLink","")=="https://outlook.office.com/calendar/item/abc"
+    let invalid=std.json.Cursor.new(std.bytes.of_str("{\"webLink\":\"javascript:alert(1)\"}"))
+    assert ms_calendar_link(invalid,"webLink","").is_empty()
 }

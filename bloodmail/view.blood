@@ -167,6 +167,8 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         }
     }
     if s.panel=="Open link?" {v.key(.Enter,ui.Mods {cmd:true},.OpenLink)}
+    if s.panel=="Mailbox settings" {v.key(.Char {ch:110},plain,.AccountAction(.Customize))}
+    if s.panel=="Mailbox identity" {v.key(.Enter,ui.Mods {cmd:true},.MailboxIdentity(.Save))}
     if s.panel=="Mailbox settings" && !s.offline.contains(s.managed) {v.key(.Char {ch:100},plain,.AccountAction(.Disconnect))}
     if s.panel=="Disconnect mailbox?" {v.key(.Enter,ui.Mods {cmd:true},.AccountAction(.Confirm))}
     if s.panel=="Server actions" {v.key(.Char {ch:109},plain,.Folder(.Browse))}
@@ -221,8 +223,9 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if (s.panel=="Connect IMAP" || s.panel=="Connect JMAP") && !s.setup.disconnect {v.key(.Enter,ui.Mods {cmd:true},.ProfileAction("setup"))}
     if s.panel=="Image preview" || s.panel=="Remote images" {
         let remote=s.panel=="Remote images"
-        let larger=if remote {Msg.RemoteImages(.Zoom(1))} else {Msg.Preview(.Zoom(1))}
-        let smaller=if remote {Msg.RemoteImages(.Zoom(-1))} else {Msg.Preview(.Zoom(-1))}
+        let percent=gallery_percent(s,remote,v.width(),v.height())
+        let larger=if remote {Msg.RemoteImages(.Zoom(gallery_step(percent,true)))} else {Msg.Preview(.Zoom(gallery_step(percent,true)))}
+        let smaller=if remote {Msg.RemoteImages(.Zoom(gallery_step(percent,false)))} else {Msg.Preview(.Zoom(gallery_step(percent,false)))}
         let fit=if remote {Msg.RemoteImages(.Zoom(0))} else {Msg.Preview(.Zoom(0))}
         for mods in [plain,ui.Mods {cmd:true}] {
             v.key(.Char {ch:61},mods,larger.clone())
@@ -658,7 +661,10 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
     let bg = v.style(ui.Style {bg:.Some(p.surface),border:.Some(p.border),border_w:1.0,radius:14.0,pad:ui.Insets.all(inset),blocks_input:true})
     let calendar=s.panel=="Month"
     let width=if s.panel.starts_with("Manage label") {442.0f32} else if s.panel=="Help" {900.0f32} else if date_picker_active(s) {380.0f32} else if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {if gallery_has_image(s) {820.0f32} else {550.0f32}} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
-    let height=if s.panel.starts_with("Manage label") {managed_dialog_height(s)} else if s.panel=="Calendar" && !date_picker_active(s) && agenda_empty(s) {if s.phone {420.0f32} else {378.0f32}} else if s.panel=="Mail menu" {338.0f32} else if s.panel=="Help" {730.0f32} else if date_picker_active(s) {426.0f32} else if s.panel=="Switch account" {
+    let height=if s.panel=="Mailbox identity" {
+        let extra=if compact {60.0f32} else {0.0f32}
+        (if mailbox_identity_names_sender(s.managed) {380.0f32} else {266.0f32})+extra
+    } else if s.panel.starts_with("Manage label") {managed_dialog_height(s)} else if s.panel=="Calendar" && !date_picker_active(s) && agenda_empty(s) {if s.phone {420.0f32} else {378.0f32}} else if s.panel=="Mail menu" {338.0f32} else if s.panel=="Help" {730.0f32} else if date_picker_active(s) {426.0f32} else if s.panel=="Switch account" {
         200.0f32+std.num.min(8u64,s.accounts.len()+1).to_f32()*39.0
     } else if s.panel=="Unsubscribe" || s.panel=="Review unsubscribe" {380.0f32} else if s.panel=="Connect Outlook" {if s.ms_work {610.0f32} else {550.0f32}} else if s.panel=="Restore attachments" {180.0f32} else if s.panel=="Connect Microsoft" {400.0f32} else if s.panel=="Connect HEY" {if compact {280.0f32} else {230.0f32}} else if s.panel=="Preferences" {627.0f32} else if s.panel=="Connect Gmail" {375.0f32} else if s.panel=="Open link?" {
         if s.url.len()>250 {440.0f32} else if s.url.starts_with("mailto:") {338.0f32} else if v.width()<520.0 {320.0f32} else {248.0f32}
@@ -839,6 +845,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     v.text_box("state",s.notice,.Fill,.Hug,hint)
                     v.button_box("enable","Set as default and enable hotkeys",.Fill,.Hug,primary,.DefaultMail("enable"))
                     v.button_box("undo","Undo BloodMail defaults",.Fill,.Hug,btn,.DefaultMail("undo"))
+                } else if s.panel=="Mailbox identity" {mailbox_identity_view(s,mut v,field,primary,hint)
                 } else if s.panel=="Mailbox settings" || s.panel=="Disconnect mailbox?" {account_settings(s,mut v,field,primary,hint)
                 } else if s.panel=="Preferences" {preferences_view(s,mut v,btn,primary,field,hint)
                 } else if s.panel=="Select message text" {reader_selection_view(s,mut v,field,btn,primary,hint)

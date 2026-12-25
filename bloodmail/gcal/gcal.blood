@@ -559,7 +559,7 @@ struct ConferenceData {createRequest:Option<ConferenceRequest>=.None,entryPoints
 
 @derive(std.Json)
 struct Event {
-    id:str,etag:str="",iCalUID:str="",summary:str="",description:str="",location:str="",
+    id:str,etag:str="",iCalUID:str="",summary:str="",description:str="",location:str="",htmlLink:str="",hangoutLink:str="",
     start:EventTime=EventTime {},end:EventTime=EventTime {},attendees:Vec<Guest>=[],
     organizer:Guest=Guest {},attendeesOmitted:bool=false,guestsCanModify:bool=false,
     status:str="",eventType:str="",visibility:str="",transparency:str="",recurringEventId:str="",recurrence:Vec<str>=[],locked:bool=false,
@@ -661,7 +661,7 @@ struct CalendarRow {
     canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,
     reminderLeads:Vec<i64>=[],endMs:Option<i64>=.None,reminderMode:str="default",reminderMinutes:str="",canTransfer:bool=false,canDrag:bool=false,
     reminderAllowed:bool=false,originalStartMs:Option<i64>=.None,originalStartDate:str="",replyAddress:str="",simpleRepeat:Option<Recurrence>=.None,
-    transparency:str="",visibility:str="",canCreateMeet:bool=false,hasConference:bool=false,conferenceUrl:str="",timeZone:str=""
+    transparency:str="",visibility:str="",canCreateMeet:bool=false,hasConference:bool=false,conferenceUrl:str="",timeZone:str="",providerUrl:str=""
 }
 
 fn stamp(raw: str) -> Option<i64> {
@@ -908,15 +908,8 @@ fn calendar_options_match(e:Event,transparency:str,visibility:str) -> bool {
 fn conference_url(data:Option<ConferenceData>) -> str {
     let .Some(conf)=data else {return ""}
     for entry in conf.entryPoints {
-        if entry.entryPointType!="video" || !entry.uri.starts_with("https://meet.google.com/") {continue}
-        let code=entry.uri[24..entry.uri.len()]
-        if code.len()!=12 {continue}
-        let valid=true
-        for i in 0..code.len() {
-            let c=code.byte(i)
-            if (i==3 || i==8) {if c!=45 {valid=false}} else if c<97 || c>122 {valid=false}
-        }
-        if valid {return entry.uri.clone()}
+        if entry.entryPointType=="video" && entry.uri.len()<=4096 &&
+            (entry.uri.starts_with("https://") || entry.uri.starts_with("http://")) {return entry.uri.clone()}
     }
     ""
 }
@@ -1006,7 +999,8 @@ fn event_row(e: Event, email: str) -> Option<CalendarRow> needs {std.sys.Clock} 
         endMs,originalStartMs:stamp(e.originalStartTime.dateTime),originalStartDate:e.originalStartTime.date.clone(),
         reminderMode,reminderMinutes,simpleRepeat:simple_recurrence(e.recurrence),
         transparency:e.transparency.clone(),visibility:e.visibility.clone(),timeZone:e.start.timeZone.clone(),hasConference:e.conferenceData is .Some(_),
-        conferenceUrl:conference_url(e.conferenceData)})
+        conferenceUrl:if conference_url(e.conferenceData).is_empty() {e.hangoutLink.clone()} else {conference_url(e.conferenceData)},
+        providerUrl:e.htmlLink.clone()})
 }
 
 fn calendar_row(e: Event, source: CalendarSourceInfo) -> Option<CalendarRow> needs {std.sys.Clock} {
@@ -2493,4 +2487,17 @@ test "Popup reminders honor explicit policy, limits and declined invitations" {
     assert !reminder_payload(custom).is_none()
     assert reminder_payload(ReminderSetting {mode:"custom",minutes:40321}).is_none()
     assert reminder_matches(ReminderPolicy {useDefault:false,overrides:[PopupReminder {method:"popup",minutes:40320}]},custom)
+}
+
+test "Google calendar details preserve meeting and provider links" {
+    let event=Event {id:"event_1",etag:"rev",iCalUID:"uid",htmlLink:"https://calendar.google.com/calendar/event?eid=abc",
+        hangoutLink:"https://meet.google.com/abc-defg-hij",
+        start:EventTime {date:"2026-12-24"},end:EventTime {date:"2026-12-25"}}
+    provide {std.sys.Host} {
+        let .Some(row)=event_row(event,"reader@example.test") else {assert false;return}
+        assert row.providerUrl=="https://calendar.google.com/calendar/event?eid=abc"
+        assert row.conferenceUrl=="https://meet.google.com/abc-defg-hij"
+    }
+    let conf=ConferenceData {entryPoints:[ConferenceEntry {entryPointType:"video",uri:"https://zoom.us/j/123"}]}
+    assert conference_url(.Some(conf))=="https://zoom.us/j/123"
 }

@@ -26,7 +26,7 @@ fn gallery_to_remote(mut s:State, last:bool) needs {std.sys.Fs,ui.WindowHost} {
     preview_close(mut s)
     remote_images_open(mut s,index)
     s.remote_images.selected=if last {count-1} else {0}
-    s.remote_images.zoom=100
+    s.remote_images.zoom=0
     remote_images_show(mut s)
 }
 
@@ -47,14 +47,45 @@ fn gallery_has_image(s:State) -> bool {
     !remote.image.is_none() || (remote.selected<remote.entries.len() && !remote.entries[remote.selected].inline.is_none())
 }
 
+// Zero keeps the viewer fitted across window resizes. A manual zoom is
+// always an absolute percentage of the prepared image, on both surfaces.
+fn gallery_height(window:f32,limit:f32) -> f32 {
+    std.num.max(100.0f32,std.num.min(limit,window-(720.0-limit)))
+}
+
+fn gallery_scale(w:u64,h:u64,zoom:u64,window_w:f32,window_h:f32,limit:f32) -> f32 {
+    if zoom>0 {return std.num.clamp(zoom,10u64,800u64).to_f32()/100.0}
+    if w==0 || h==0 {return 1.0}
+    let width=std.num.max(100.0f32,std.num.min(752.0f32,window_w-84.0))
+    let height=gallery_height(window_h,limit)
+    std.num.clamp(std.num.min(width/w.to_f32(),height/h.to_f32()),0.1f32,1.0f32)
+}
+
+fn gallery_percent(s:State,remote:bool,width:f32,height:f32) -> u64 {
+    if remote && s.remote_images.selected<s.remote_images.entries.len() {
+        let e=s.remote_images.entries[s.remote_images.selected]
+        return (gallery_scale(e.width,e.height,s.remote_images.zoom,width,height,256.0)*100.0+0.5).to_u64()
+    }
+    if !remote && s.preview.selected<s.preview.entries.len() {
+        let e=s.preview.entries[s.preview.selected]
+        return (gallery_scale(e.width,e.height,s.preview.zoom,width,height,380.0)*100.0+0.5).to_u64()
+    }
+    100
+}
+
+fn gallery_step(percent:u64,increase:bool) -> u64 {
+    std.num.clamp(if increase {(percent*5+2)/4} else {(percent*4+2)/5},10u64,800u64)
+}
+
 fn gallery_canvas(mut v:ui.View<Msg>,w:u64,h:u64,zoom:u64,image:ui.ImageId,limit:f32) {
-    let width=std.num.max(100.0f32,std.num.min(752.0f32,v.width()-84.0))
-    let height=std.num.max(100.0f32,std.num.min(limit,v.height()-(720.0-limit)))
-    let scale=std.num.min(width/w.to_f32(),height/h.to_f32())*zoom.to_f32()/100.0
+    let height=gallery_height(v.height(),limit)
+    let scale=gallery_scale(w,h,zoom,v.width(),v.height(),limit)
     let size=ui.Size {w:w.to_f32()*scale,h:h.to_f32()*scale}
     v.scroll("picture",ui.Box {w:.Fill,h:.Fixed {pt:height},align:.Center}) {mut v =>
         if size.h<height {v.rect("top",ui.Box {w:.Fill,h:.Fixed {pt:(height-size.h)/2.0}})}
-        v.image("image",size,image)
+        v.row("frame",ui.Box {w:.Fill,h:.Fixed {pt:size.h},justify:.Center}) {mut v =>
+            v.image("image",size,image)
+        }
     }
 }
 

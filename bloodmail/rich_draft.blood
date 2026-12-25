@@ -39,10 +39,12 @@ fn rich_draft_native(html:str, plain:str, derived:bool) -> Option<RichDraft> {
     let lines=Vec.new<str>()
     let styles=Vec.new<str>()
     let signature=""
+    let legacy_signature=false
     let quote=""
     while !rest.is_empty() {
         if lines.len()>=4096 {return .None}
-        if rest.starts_with("<br><div>-- <br>") || rich_draft_history(rest) || rich_draft_marked_history(rest) {break}
+        if rest.starts_with("<br><div>-- <br>") || rest.starts_with("<br><div data-bloodmail-signature=\"1\">") ||
+            rich_draft_history(rest) || rich_draft_marked_history(rest) {break}
         if rest.starts_with("<br>") {
             lines.push("");styles.push("Normal");rest=rest[4..].clone();continue
         }
@@ -63,6 +65,11 @@ fn rich_draft_native(html:str, plain:str, derived:bool) -> Option<RichDraft> {
         let .Some(segment)=rich_draft_segment(rest,"<br><div>-- <br>","</div>") else {return .None}
         let .Some(text)=rich_draft_text(segment.0,true) else {return .None}
         if text.is_empty() {return .None}
+        signature=text;rest=segment.1.clone();legacy_signature=true
+    } else if rest.starts_with("<br><div data-bloodmail-signature=\"1\">") {
+        let .Some(segment)=rich_draft_segment(rest,"<br><div data-bloodmail-signature=\"1\">","</div>") else {return .None}
+        let .Some(text)=rich_draft_text(segment.0,true) else {return .None}
+        if text.is_empty() {return .None}
         signature=text;rest=segment.1.clone()
     }
     if rich_draft_history(rest) {
@@ -78,7 +85,9 @@ fn rich_draft_native(html:str, plain:str, derived:bool) -> Option<RichDraft> {
     if !rest.is_empty() {return .None}
     let body=std.text.join(lines,"\n")
     let expected=body.clone()
-    if !signature.is_empty() {expected.push("\n\n-- \n${signature}")}
+    if !signature.is_empty() {
+        expected.push(if legacy_signature {"\n\n-- \n${signature}"} else {"\n\n${signature}"})
+    }
     if !quote.is_empty() {expected.push("\n\n${quote}")}
     if !derived && expected.trim()!=plain.replace("\r\n","\n").trim() {return .None}
     .Some(RichDraft {body,styles,signature,quote})

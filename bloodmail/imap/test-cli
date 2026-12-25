@@ -349,6 +349,36 @@ class NetworkTests(unittest.TestCase):
             self.assertIsNone(message["Bcc"])
             self.assertEqual(message.get_content(), "First line\r\nSecond line")
 
+    def test_smtp_display_name_is_encoded_only_in_from_header(self):
+        for name in ['Ada, "Studio" \\ Team', "世界 🌅 " * 12, "=?literal?="]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                server = TLSFixture(directory, "smtp")
+                env = dict(os.environ, SSL_CERT_FILE=server.cert, BLOODMAIL_SMTP_HOST="localhost",
+                           BLOODMAIL_SMTP_PORT=str(server.port), BLOODMAIL_SMTP_USER="ada",
+                           BLOODMAIL_SMTP_PASSWORD="synthetic", BLOODMAIL_SMTP_FROM="ada@example.test")
+                payload = dict(fromName=name, recipient="one@example.test", bcc="hidden@example.test",
+                               subject="Name", body="Hello")
+                result = subprocess.run([BINARY, "send"], input=json.dumps(payload), env=env,
+                                        capture_output=True, text=True, timeout=15)
+                server.finish()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                message = BytesParser(policy=policy.default).parsebytes(server.message)
+                self.assertEqual(message["From"].addresses[0].display_name, name.strip())
+                self.assertEqual(message["From"].addresses[0].addr_spec, "ada@example.test")
+                self.assertIn("MAIL FROM:<ada@example.test>", server.commands)
+                self.assertIsNone(message["Bcc"])
+
+    def test_smtp_display_name_rejects_header_injection_and_oversize(self):
+        for name in ["Ada\r\nBcc: hidden@example.test", "Ada\x00", "Ada\u0085", "x" * 257]:
+            with self.subTest(name=name):
+                env = dict(os.environ, BLOODMAIL_SMTP_HOST="localhost", BLOODMAIL_SMTP_PORT="1",
+                           BLOODMAIL_SMTP_FROM="ada@example.test")
+                result = subprocess.run([BINARY, "send"], input=json.dumps(
+                    dict(fromName=name, recipient="one@example.test", subject="Name", body="Hello")),
+                    env=env, capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Cannot compose", result.stderr)
+
     def test_smtp_sends_html_with_plain_fallback(self):
         with tempfile.TemporaryDirectory() as directory:
             server = TLSFixture(directory, "smtp")

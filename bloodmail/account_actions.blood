@@ -3,7 +3,7 @@ namespace bloodmail
 @derive(std.Json)
 struct DisconnectResult {disconnected:bool=false,revoked:bool=true,keyringCleared:bool=true,contactsCleared:bool=true}
 
-enum AccountAction { Select(str), Disconnect, Confirm, Edit, Cancel }
+enum AccountAction { Select(str), Disconnect, Confirm, Edit, Customize, Cancel }
 
 fn setup_route(name:str) -> str {
     if name.starts_with("gmail:") {return "Connect Gmail"}
@@ -29,6 +29,7 @@ fn account_action(mut s:State,action:AccountAction) needs {std.sys.Process,std.s
     if s.panel!="Mailbox settings" && s.panel!="Disconnect mailbox?" {return}
     let name=s.managed.clone()
     if !can_send(name) {return}
+    if action is .Customize {mailbox_identity_action(mut s,.Open);return}
     if action is .Edit {
         if microsoft_profile(name) {microsoft_form(mut s,name);s.panel=if is_graph(name) {"Connect Microsoft"} else {"Connect Outlook"}}
         else if named_profile(name) {open_setup(mut s,name)}
@@ -55,12 +56,14 @@ fn finish_disconnect(mut s:State,ok:bool,path:str) needs {std.sys.Fs,std.sys.Env
         std.json.decode<DisconnectResult>(file.to_str()?)?
     } catch { _ => return }
     if !receipt.disconnected {return}
+    let names_cleared=mailbox_identity_forget(mut s,s.job_account.clone())
     notification_forget(mut s.notification_watches,s.job_account)
     s.known_senders.insert(s.job_account.clone(),[])
     if s.panel=="Connect IMAP" || s.panel=="Connect JMAP" {s.panel="Accounts"}
     let _=s.offline.insert(s.job_account.clone())
     if receipt.keyringCleared {let _=s.cleanup.remove(s.job_account)} else {let _=s.cleanup.insert(s.job_account.clone())}
-    s.notice=if !receipt.contactsCleared {"Disconnected. Remove the saved address book in Contacts."}
+    s.notice=if !names_cleared {"Disconnected. Saved mailbox names could not be cleared."}
+        else if !receipt.contactsCleared {"Disconnected. Remove the saved address book in Contacts."}
         else if !receipt.revoked && receipt.keyringCleared {"Disconnected locally. Revoke the grant with the provider."}
         else if !receipt.keyringCleared {"Disconnected locally. Retry keyring cleanup in mailbox settings."}
         else {"Disconnected. Cached mail remains available."}
@@ -80,6 +83,7 @@ fn account_settings(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.Style
         v.button_box("cancel","Keep connected",.Fill,.Hug,primary,.AccountAction(.Cancel))
         v.button_box("disconnect","Disconnect mailbox",.Fill,.Hug,field,.AccountAction(.Confirm))
     } else {
+        v.button_box("names","Customize mailbox names…",.Fill,.Hug,primary,.AccountAction(.Customize))
         v.button_box("edit","Sign in or edit settings",.Fill,.Hug,primary,.AccountAction(.Edit))
         if !s.offline.contains(s.managed) {
             v.button_box("sync","Refresh this mailbox",.Fill,.Hug,field,.Sync(s.managed.clone()))
