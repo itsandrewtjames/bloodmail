@@ -6,7 +6,7 @@ struct PartInfo { part: str, name: str, contentType: str, size: u64, contentId: 
 @derive(std.Json)
 struct PartList { attachments: Vec<PartInfo> }
 
-struct ProviderPart { info: PartInfo, locator: str }
+struct ProviderPart { info: PartInfo, locator: str, item: bool = false }
 
 @derive(std.Json)
 struct GraphPart {
@@ -44,14 +44,14 @@ fn provider_content_id(raw: str, mime: str, inline: bool) -> str {
     value
 }
 
-fn add_part(mut parts: Vec<ProviderPart>, id: str, name: str, mime: str, size: u64, locator: str, cid: str) -> bool {
+fn add_part(mut parts: Vec<ProviderPart>, id: str, name: str, mime: str, size: u64, locator: str, cid: str, item: bool) -> bool {
     if !valid_message_id(id) || !valid_message_id(locator) || parts.len() >= 100 { return false }
     for part in parts { if part.info.part == id { return false } }
     let info = PartInfo {
         part: id.clone(), name: if name.is_empty() { "attachment" } else { name.clone() },
         contentType: if mime.is_empty() { "application/octet-stream" } else { mime.clone() }, size, contentId: cid.clone()
     }
-    parts.push(ProviderPart { info, locator: locator.clone() })
+    parts.push(ProviderPart { info, locator: locator.clone(), item })
     true
 }
 
@@ -67,13 +67,13 @@ fn graph_parts(id: str) -> Option<PartsSource> needs { std.sys.Env, std.sys.Proc
         for i in 0..page.value.len() {
             let row = page.value[i]
             let kind = try { cursor.field("value")?.index(i)?.opt_str("@odata.type")? } catch { _ => return .None }
-            if kind is .Some(t) {
-                if t != "#microsoft.graph.fileAttachment" { continue }
-            }
+            let type_name=kind ?? "#microsoft.graph.fileAttachment"
+            let item=type_name=="#microsoft.graph.itemAttachment"
+            if !item && type_name!="#microsoft.graph.fileAttachment" {continue}
             let mime = row.contentType ?? ""
             let cid = provider_content_id(row.contentId ?? "", mime, row.isInline ?? false)
             if !add_part(mut parts, row.id.clone(), (row.name ?? "").clone(),
-                mime, row.size, row.id.clone(), cid) { return .None }
+                mime, row.size, row.id.clone(), cid, item) { return .None }
         }
         let .Some(next) = graph_next(raw, base) else {
             return .Some(PartsSource { parts, endpoint: base, origin: "https://graph.microsoft.com", account: "", token, graph: true })
@@ -106,7 +106,7 @@ fn jmap_parts(id: str) -> Option<PartsSource> needs { std.sys.Env, std.sys.Proce
         let .Some(part) = row.partId else { return .None }
         let .Some(blob) = row.blobId else { return .None }
         let cid = provider_content_id(row.cid ?? "", row.r#type, std.text.ascii_lower_str(row.disposition ?? "") != "attachment")
-        if !add_part(mut parts, part, (row.name ?? "").clone(), row.r#type, row.size, blob, cid) { return .None }
+        if !add_part(mut parts, part, (row.name ?? "").clone(), row.r#type, row.size, blob, cid, false) { return .None }
     }
     .Some(PartsSource { parts, endpoint: template, origin: base, account, token, graph: false })
 }
@@ -140,7 +140,9 @@ fn download_part(source: PartsSource, part: ProviderPart) -> Option<Vec<u8>> nee
     let .Some(url) = part_url(source, part) else { return .None }
     let bytes = download_bytes(url, source.token, if source.graph { "IdType=\"ImmutableId\"" } else { "" }, limit)
     if bytes is .Some(data) {
-        if data.len() != part.info.size { return .None }
+        // Graph's item size describes the stored item, while $value returns its MIME representation.
+        if data.is_empty() && part.item {return .None}
+        if !part.item && data.len() != part.info.size { return .None }
         return .Some(data)
     }
     .None
@@ -174,8 +176,10 @@ fn save_part(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs, std.os.Libc }
 @derive(std.Json)
 struct ProviderInvitation {
     uid: str = "", method: str = "", summary: str = "", start: str = "", end: str = "",
-    timezone: str = "", location: str = "", description: str = "", organizer: str = "",
-    attendees: Vec<str> = [], recurrence: str = "", recurrenceId: str = "", status: str = ""
+    timezone: str = "", endTimezone: str = "", duration: str = "", timezones: Vec<str> = [],
+    location: str = "", description: str = "", organizer: str = "", organizerName: str = "",
+    attendees: Vec<str> = [], recurrence: str = "", recurrenceId: str = "", recurrenceIdZone: str = "",
+    sequence: str = "", status: str = ""
 }
 
 @derive(std.Json)
@@ -231,6 +235,7 @@ fn provider_parts(provider: str, action: str, id: str, requested: str, destinati
     }
     let events = Vec.new<ProviderInvitation>()
     for part in source.parts {
+        if part.item {continue}
         let mime = std.text.ascii_lower_str(part.info.contentType)
         if mime != "text/calendar" && mime != "application/ics" && mime != "application/icalendar" { continue }
         let .Some(data) = download_part(source, part) else { return failed() }

@@ -181,7 +181,8 @@ fn encoded_body(body: str) -> str {
 
 fn compose_body(outgoing: Outgoing, boundary: str) -> str {
     let body = ""
-    if !outgoing.htmlBody.is_empty() {
+    let calendar = outgoing.calendar
+    if !outgoing.htmlBody.is_empty() || calendar.is_some() {
         body.push("Content-Type: multipart/alternative; boundary=\"${boundary}\"\r\n\r\n")
         body.push("--${boundary}\r\n")
     }
@@ -191,8 +192,12 @@ fn compose_body(outgoing: Outgoing, boundary: str) -> str {
     if !outgoing.htmlBody.is_empty() {
         body.push("--${boundary}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
         body.push(encoded_body(outgoing.htmlBody))
-        body.push("--${boundary}--\r\n")
     }
+    if calendar is .Some(part) {
+        body.push("--${boundary}\r\nContent-Type: text/calendar; charset=UTF-8; method=REPLY\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+        body.push(encoded_body(part.text))
+    }
+    if !outgoing.htmlBody.is_empty() || calendar.is_some() { body.push("--${boundary}--\r\n") }
     body
 }
 
@@ -240,6 +245,9 @@ fn send_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio, std.sys.C
     let input = try { std.sys.Stdio.read_all_bytes(20971520)? } catch { _ => return failure("Cannot read outgoing message.") }
     let json = try { input.to_str()? } catch { _ => return failure("Outgoing message must be UTF-8 JSON.") }
     let outgoing = try { std.json.decode<Outgoing>(json)? } catch { _ => return failure("Invalid outgoing message JSON.") }
+    if outgoing.calendar is .Some(part) && (part.method != "REPLY" || part.text.len() > 131072 || !outgoing.htmlBody.is_empty()) {
+        return failure("Invalid calendar reply.")
+    }
     if !no_controls(outgoing.subject) || outgoing.subject.len() > 8192 || outgoing.body.len() + outgoing.htmlBody.len() > 16777216 {
         return failure("Invalid outgoing subject or body.")
     }
@@ -249,6 +257,7 @@ fn send_command() -> u8 needs { Transport, std.sys.Env, std.sys.Stdio, std.sys.C
     let password = setting("BLOODMAIL_SMTP_PASSWORD", "")
     let sender = setting("BLOODMAIL_SMTP_FROM", user)
     if !address_valid(sender) { return failure("Set a valid SMTP sender address.") }
+    if outgoing.calendar.is_some() && lower(outgoing.fromAddress) != lower(sender) { return failure("The requested sending address does not match this mailbox.") }
     let .Some(to) = addresses(outgoing.recipient, true) else { return failure("Invalid To address.") }
     let .Some(cc) = addresses(outgoing.cc, false) else { return failure("Invalid Cc address.") }
     let .Some(bcc) = addresses(outgoing.bcc, false) else { return failure("Invalid Bcc address.") }

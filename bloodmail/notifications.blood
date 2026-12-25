@@ -6,6 +6,19 @@ struct NotificationPreferences { newMail: bool = true, preview: bool = false }
 @derive(std.Json)
 struct NotificationTarget { account: str, id: str }
 
+struct NotificationWatch {
+    primed:bool=false
+    epoch:str=""
+    floor:Option<ChronoStamp>=.None
+    seen:Set<str>=Set.new<str>()
+    saturated:bool=false
+}
+
+struct NotificationWatches {
+    accounts:std.Map<str,NotificationWatch>=std.Map.new<str,NotificationWatch>()
+    next_poll:i64=0
+}
+
 fn notification_path(name: str) -> Option<str> needs { std.sys.Env } {
     let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
     .Some(std.path.join(dir,name))
@@ -30,6 +43,7 @@ fn notification_save(mut s: State, prefs: NotificationPreferences) needs { std.s
     let .Some(path)=notification_path("notification-settings.json") else {s.notice="Notification settings are unavailable.";return}
     let saved=try {std.sys.Fs.write_atomic(path,std.bytes.of_str(std.json.encode(prefs)))?;true} catch { _ => false }
     if !saved {s.notice="Notification settings could not be saved.";return}
+    if s.notifications_enabled!=prefs.newMail {s.notification_watches=NotificationWatches {}}
     s.notifications_enabled=prefs.newMail
     s.notification_preview=prefs.preview
     s.notice=""
@@ -53,26 +67,54 @@ fn notification_valid_target(target: NotificationTarget) -> bool {
     notification_valid_id(target.account,256) && notification_valid_id(target.id,1024)
 }
 
-fn notification_arrivals(old: Mailbox, fresh: Mailbox) -> Vec<Letter> {
-    let accounts=Set.new<str>()
-    let existing=Set.new<str>()
-    for m in old.messages {
-        if !m.id.starts_with("local-") {accounts.insert(m.account.clone())}
-        existing.insert("${m.account.len()}:${m.account}${m.id}")
-    }
+fn notification_stamp_before(stamp:ChronoStamp,floor:ChronoStamp) -> bool {
+    stamp.seconds<floor.seconds || (stamp.seconds==floor.seconds && stamp.nanos<floor.nanos)
+}
+
+fn notification_observe(mut watches:NotificationWatches,account:str,fresh:Mailbox) -> Vec<Letter> {
+    if (is_imap(account) || is_outlook(account)) && fresh.completeFolder!="Inbox" {return []}
+    notification_observe_inbox(mut watches,account,fresh)
+}
+
+fn notification_observe_inbox(mut watches:NotificationWatches,account:str,fresh:Mailbox) -> Vec<Letter> {
     let rows=Vec.new<Letter>()
-    let seen=Set.new<str>()
-    for m in fresh.messages {
-        if m.folder!="Inbox" || !m.unread || !accounts.contains(m.account) {continue}
-        if !notification_valid_target(NotificationTarget {account:m.account.clone(),id:m.id.clone()}) {continue}
-        let key="${m.account.len()}:${m.account}${m.id}"
-        if !existing.contains(key) && seen.insert(key) {rows.push(m.clone())}
+    if !notification_valid_id(account,256) || account=="Local" || account=="Demo" {return rows}
+    let watch=watches.accounts.get_cloned(account) ?? NotificationWatch {}
+    if !fresh.watchEpoch.is_empty() {
+        if !notification_valid_id(fresh.watchEpoch,128) {return rows}
+        if !watch.epoch.is_empty() && watch.epoch!=fresh.watchEpoch {watch=NotificationWatch {}}
+        watch.epoch=fresh.watchEpoch.clone()
     }
+    let batch=Set.new<str>()
+    for m in fresh.messages {
+        if m.account!=account || m.folder!="Inbox" || m.id.starts_with("local-") {continue}
+        if !notification_valid_target(NotificationTarget {account:m.account.clone(),id:m.id.clone()}) {continue}
+        if !batch.insert(m.id.clone()) {continue}
+        let known=watch.seen.contains(m.id)
+        if watch.primed && !watch.saturated && !known && m.unread {
+            let older=false
+            if watch.floor is .Some(floor) && chronological_letter_stamp(m) is .Some(stamp) {
+                older=notification_stamp_before(stamp,floor)
+            }
+            if !older {rows.push(m.clone())}
+        }
+        if watch.seen.len()<100000 {watch.seen.insert(m.id.clone())} else if !known {watch.saturated=true}
+        if !watch.primed && m.unread {
+            if chronological_letter_stamp(m) is .Some(stamp) {
+                if watch.floor is .Some(floor) {
+                    if notification_stamp_before(floor,stamp) {watch.floor=.Some(stamp)}
+                } else {watch.floor=.Some(stamp)}
+            }
+        }
+    }
+    watch.primed=true
+    if watch.saturated {rows=[]}
+    watches.accounts.insert(account.clone(),watch)
     rows
 }
 
-fn new_message_count(old: Mailbox, fresh: Mailbox) -> u64 {
-    notification_arrivals(old,fresh).len()
+fn notification_forget(mut watches:NotificationWatches,account:str) {
+    let _=watches.accounts.remove(account)
 }
 
 fn notification_excerpt(value: str, limit: u64) -> str {
@@ -139,12 +181,31 @@ fn notification_launch(rows: Vec<Letter>, preview: bool) needs { std.sys.Process
     let _=try {std.sys.Process.run(cmd)?;true} catch { _ => false }
 }
 
-fn notify_new(old: Mailbox, fresh: Mailbox) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+fn notification_dispatch_watch(mut watches:NotificationWatches,account:str,fresh:Mailbox) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let arrivals=notification_observe_watch(mut watches,account,fresh)
     let setting=std.sys.Env.var("BLOODMAIL_NOTIFICATIONS") ?? ""
     if setting=="0" || setting=="false" || setting=="off" {return}
     let prefs=notification_preferences()
-    if !prefs.newMail {return}
-    notification_launch(notification_arrivals(old,fresh),prefs.preview)
+    if prefs.newMail {notification_launch(arrivals,prefs.preview)}
+}
+
+fn notification_observe_watch(mut watches:NotificationWatches,account:str,fresh:Mailbox) -> Vec<Letter> {
+    if !notification_watch_valid(account,fresh) {return []}
+    notification_observe_inbox(mut watches,account,fresh)
+}
+
+fn notification_watch_valid(account:str,fresh:Mailbox) -> bool {
+    if !can_send(account) || !notification_valid_id(account,256) || fresh.messages.len()>50 {return false}
+    if (is_imap(account) || is_outlook(account)) && fresh.watchEpoch.is_empty() {return false}
+    if !is_imap(account) && !is_outlook(account) && !fresh.watchEpoch.is_empty() {return false}
+    if !fresh.watchEpoch.is_empty() && !notification_valid_id(fresh.watchEpoch,128) {return false}
+    let seen=Set.new<str>()
+    for m in fresh.messages {
+        if m.account!=account || m.folder!="Inbox" || !m.unread ||
+            !notification_valid_target(NotificationTarget {account:m.account.clone(),id:m.id.clone()}) ||
+            !seen.insert(m.id.clone()) {return false}
+    }
+    true
 }
 
 fn notification_resolve(mail: Mailbox, target: NotificationTarget) -> Option<u64> {
@@ -160,11 +221,35 @@ fn notification_resolve(mail: Mailbox, target: NotificationTarget) -> Option<u64
     found
 }
 
+fn notification_request_name(name:str) -> bool {
+    if name.len()!=49 || !name.starts_with("notice-") || name.byte(27)!=45 || !name.ends_with(".json") {return false}
+    for i in 7..27 {if name.byte(i)<48 || name.byte(i)>57 {return false}}
+    for i in 28..44 {
+        let c=name.byte(i)
+        if !(c>=48 && c<=57) && !(c>=97 && c<=102) {return false}
+    }
+    true
+}
+
+fn notification_next(dir:str) -> Option<str> needs { std.sys.Fs } {
+    let legacy=std.path.join(dir,"notification-open.json")
+    if (try {std.sys.Fs.exists(legacy)?} catch {_=>false}) {return .Some(legacy)}
+    let queue=std.path.join(dir,"notification-requests")
+    let entries=try {std.sys.Fs.list(queue)?} catch {_=>return .None}
+    let first=""
+    for entry in entries {
+        if notification_request_name(entry.name) && (first.is_empty() || entry.name<first) {first=entry.name.clone()}
+    }
+    if first.is_empty() {.None} else {.Some(std.path.join(queue,first))}
+}
+
 fn poll_notifications(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if s.detached || !s.panel.is_empty() || s.pending.is_some() || !s.job.is_empty() {return}
-    let .Some(path)=notification_path("notification-open.json") else {return}
-    let exists=try {std.sys.Fs.exists(path)?} catch { _ => false }
-    if !exists {return}
+    let now=std.time.wall_ns()/1000000000
+    if s.notification_watches.next_poll>now && s.notification_watches.next_poll-now<=1 {return}
+    s.notification_watches.next_poll=now+1
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return}
+    let .Some(path)=notification_next(dir) else {return}
     let target=try {
         let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,8192)?
         std.json.decode<NotificationTarget>(bytes.to_str()?)?
@@ -174,7 +259,17 @@ fn poll_notifications(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     } }
     let removed=try {std.sys.Fs.remove(path)?;true} catch { _ => false }
     if !removed || !s.accounts.contains(target.account) {return}
-    let .Some(index)=notification_resolve(s.mail,target) else {return}
+    let .Some(index)=notification_resolve(s.mail,target) else {
+        s.account=target.account.clone()
+        s.folder="Inbox"
+        s.query.set("")
+        s.online=false
+        s.searching=false
+        s.selected=0
+        refresh(mut s)
+        s.notice="This message is not cached. Refresh the Inbox to check for it."
+        return
+    }
     s.account=target.account.clone()
     s.folder="Inbox"
     s.query.set("")
@@ -215,21 +310,71 @@ test "Notifications route only an unambiguous inbox message in the correct accou
     assert !notification_valid_target(NotificationTarget {account:"work",id:"bad\nvalue"})
 }
 
-test "Notifications count new unread inbox messages within previously synced accounts" {
-    let original=Letter {id:"1",account:"Work",sender:"A",subject:"Hi",body:""}
-    let other=Letter {id:"2",account:"Personal",..original.clone()}
-    let old=Mailbox {messages:[original.clone(),other]}
-    let incoming=Letter {id:"2",..original.clone()}
-    let fresh=Mailbox {messages:[
-        original.clone(),incoming.clone(),incoming,
+test "Notification watches prime per account and retain seen ids after cache eviction" {
+    let watches=NotificationWatches {}
+    let original=Letter {id:"1",account:"graph",sender:"A",subject:"Hi",body:"",date:"2026-12-25T12:00:00Z"}
+    let incoming=Letter {id:"2",date:"2026-12-25T12:01:00Z",..original.clone()}
+    let other=Letter {id:"2",account:"jmap",..incoming.clone()}
+    assert notification_observe(mut watches,"graph",Mailbox {messages:[original.clone()]}).is_empty()
+    assert notification_observe(mut watches,"jmap",Mailbox {messages:[other.clone()]}).is_empty()
+    let fresh=Mailbox {messages:[incoming.clone(),incoming.clone(),other,
         Letter {id:"3",folder:"Archive",..original.clone()},
         Letter {id:"4",unread:false,..original.clone()},
-        Letter {id:"5",account:"New account",..original.clone()},
-        Letter {id:"1",account:"Personal",..original.clone()}]}
-    assert new_message_count(old,fresh)==2
-    assert new_message_count(Mailbox {},fresh)==0
-    let draft=Letter {id:"local-1",folder:"Drafts",..original.clone()}
-    assert new_message_count(Mailbox {messages:[draft]},fresh)==0
+        Letter {id:"local-5",..original.clone()}]}
+    let arrivals=notification_observe(mut watches,"graph",fresh)
+    assert arrivals.len()==1 && arrivals[0].id=="2"
+    assert notification_observe(mut watches,"graph",Mailbox {}).is_empty()
+    assert notification_observe(mut watches,"graph",fresh).is_empty()
+    notification_forget(mut watches,"graph")
+    assert notification_observe(mut watches,"graph",fresh).is_empty()
+}
+
+test "Notification floor rejects old arrivals and still records read and stale ids" {
+    let watches=NotificationWatches {}
+    let original=Letter {id:"1",account:"graph",sender:"",subject:"",body:"",date:"2026-12-25T12:00:00Z"}
+    assert notification_observe(mut watches,"graph",Mailbox {messages:[original.clone()]}).is_empty()
+    let older=Letter {id:"2",date:"2026-12-25T11:59:59Z",..original.clone()}
+    let read=Letter {id:"3",unread:false,..original.clone()}
+    let same=Letter {id:"4",..original.clone()}
+    let unknown=Letter {id:"5",date:"unknown",..original.clone()}
+    let rows=notification_observe(mut watches,"graph",Mailbox {messages:[older.clone(),read.clone(),same,unknown]})
+    assert rows.len()==2 && rows[0].id=="4" && rows[1].id=="5"
+    assert notification_observe(mut watches,"graph",Mailbox {messages:[
+        Letter {date:"2026-12-26T12:00:00Z",..older},Letter {unread:true,..read}]}).is_empty()
+}
+
+test "Notification floor uses received milliseconds across daylight saving changes" {
+    let watches=NotificationWatches {}
+    let old=Letter {id:"old",account:"gmail:reader@example.test",sender:"",subject:"",body:"",
+        date:"2026-11-01 01:50",receivedAt:"1793512200123"}
+    let later=Letter {id:"later",date:"2026-11-01 01:10",receivedAt:"1793513400987",..old.clone()}
+    let before=Letter {id:"before",date:"2026-11-01 01:49",receivedAt:"1793512140000",..old.clone()}
+    assert notification_observe(mut watches,old.account,Mailbox {messages:[old.clone()]}).is_empty()
+    let rows=notification_observe(mut watches,old.account,Mailbox {messages:[before,later.clone()]})
+    assert rows.len()==1 && rows[0].id=="later"
+    let reverse=NotificationWatches {}
+    assert notification_observe(mut reverse,old.account,Mailbox {messages:[later]}).is_empty()
+    assert notification_observe(mut reverse,"gmail:reader@example.test",Mailbox {messages:[old]}).is_empty()
+}
+
+test "Only complete inbox syncs prime IMAP and Outlook notification watches" {
+    let watches=NotificationWatches {}
+    let m=Letter {id:"1",account:"imap",sender:"",subject:"",body:""}
+    assert notification_observe(mut watches,"imap",Mailbox {completeFolder:"Sent"}).is_empty()
+    assert watches.accounts.get_cloned("imap").is_none()
+    assert notification_observe(mut watches,"imap",Mailbox {completeFolder:"Inbox"}).is_empty()
+    assert notification_observe(mut watches,"imap",Mailbox {completeFolder:"Inbox",messages:[m.clone()]}).len()==1
+    let outlook=Letter {account:"outlook",..m.clone()}
+    assert notification_observe(mut watches,"outlook",Mailbox {messages:[outlook.clone()]}).is_empty()
+    assert watches.accounts.get_cloned("outlook").is_none()
+    assert notification_observe(mut watches,"outlook",Mailbox {completeFolder:"Inbox",messages:[outlook]}).is_empty()
+}
+
+test "Notification request names accept only private queue entries" {
+    assert notification_request_name("notice-00000000000000000001-0123456789abcdef.json")
+    assert !notification_request_name("../notification-open.json")
+    assert !notification_request_name("notice-00000000000000000001-0123456789abcdeg.json")
+    assert !notification_request_name(".notification-abcd")
 }
 
 
@@ -239,4 +384,32 @@ test "Notification previews are opt in" {
     assert private.title=="BloodMail" && private.body=="1 new message"
     let preview=notification_text([message],true)
     assert preview.title=="Private Sender" && preview.body=="Private Subject\nPrivate Body"
+}
+
+test "Bounded inbox watches prime and detect arrivals independently across providers" {
+    let watches=NotificationWatches {}
+    for account in ["gmail:one@example.test","graph","jmap","hey","imap","outlook"] {
+        let epoch=if is_imap(account) || is_outlook(account) {"42"} else {""}
+        let initial=Vec.new<Letter>()
+        for i in 0..50 {
+            initial.push(Letter {id:"old-${i}",account:account.clone(),sender:"",subject:"",body:"",
+                date:"2026-12-25T12:00:00Z"})
+        }
+        let first=Mailbox {watchEpoch:epoch.clone(),messages:initial}
+        assert notification_observe_watch(mut watches,account,first).is_empty()
+        let new=Letter {id:"new",account:account.clone(),sender:"",subject:"",body:"",date:"2026-12-25T12:01:00Z"}
+        let batch=Mailbox {watchEpoch:epoch.clone(),messages:[new.clone(),first.messages[0].clone()]}
+        let rows=notification_observe_watch(mut watches,account,batch)
+        assert rows.len()==1 && rows[0].id=="new"
+        assert notification_observe_watch(mut watches,account,batch).is_empty()
+        assert !notification_watch_valid(account,Mailbox {watchEpoch:epoch.clone(),messages:[new.clone(),new.clone()]})
+        assert !notification_watch_valid(account,Mailbox {watchEpoch:epoch.clone(),messages:[Letter {account:"other",..new.clone()}]})
+        assert !notification_watch_valid(account,Mailbox {watchEpoch:epoch.clone(),messages:[Letter {folder:"Trash",..new.clone()}]})
+        assert !notification_watch_valid(account,Mailbox {watchEpoch:epoch,messages:[Letter {unread:false,..new.clone()}]})
+        if is_imap(account) || is_outlook(account) {
+            assert !notification_watch_valid(account,Mailbox {messages:[new.clone()]})
+            let reset=Mailbox {watchEpoch:"43",messages:[new]}
+            assert notification_observe_watch(mut watches,account,reset).is_empty()
+        }
+    }
 }

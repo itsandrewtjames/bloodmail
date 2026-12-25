@@ -1,0 +1,123 @@
+namespace bloodmail
+
+fn public_address(host:str) -> bool {
+    if host.len()>253 || !host.contains(".") || host=="home.arpa" {return false}
+    for suffix in [".home.arpa",".test",".local",".localhost",".lan",".corp",".localdomain",".internal",".intranet",".home"] {
+        if host.ends_with(suffix) {return false}
+    }
+    let labels=host.split(".")
+    for part in labels {
+        if part.is_empty() || part.len()>63 || part.starts_with("-") || part.ends_with("-") {return false}
+        for i in 0..part.len() {
+            let c=part.byte(i)
+            if !((c>=97 && c<=122) || (c>=48 && c<=57) || c==45) {return false}
+        }
+    }
+    let last=labels[labels.len()-1]
+    if last.starts_with("xn--") && last.len()>4 {return true}
+    let alpha=true
+    for i in 0..last.len() {if last.byte(i)<97 || last.byte(i)>122 {alpha=false}}
+    if alpha {return last.len()>=2}
+    if labels.len()!=4 {return false}
+    let bytes=Vec.new<u64>()
+    for part in labels {
+        if part.len()>3 || (part.starts_with("0") && part.len()>1) {return false}
+        let n=try {std.num.parse_u64(part)?} catch {_=>return false}
+        if n>255 {return false}
+        bytes.push(n)
+    }
+    let a=bytes[0]
+    let b=bytes[1]
+    !(a==0 || a==10 || a==127 || a>=224 || (a==169 && b==254) || (a==172 && b>=16 && b<=31) ||
+      (a==192 && (b==168 || b==0)) || (a==198 && (b==18 || b==19)) || (a==100 && b>=64 && b<=127))
+}
+
+fn link_clean(value:str,body:bool) -> bool {
+    for i in 0..value.len() {
+        let b=value.byte(i)
+        if b==127 || (b<32 && !(body && (b==10 || b==13 || b==9))) {return false}
+    }
+    true
+}
+
+fn link_draft(url:str) -> Option<Envelope> {
+    if url.len()>8192 || !url.starts_with("mailto:") || url.contains("#") || !link_clean(url,false) {return .None}
+    let cut=try {url.find_from("?",7)?} catch {_=>url.len()}
+    let .Some(initial)=unsubscribe_unescape(url[7..cut]) else {return .None}
+    let to=initial.clone()
+    let cc=""
+    let bcc=""
+    let subject=""
+    let body=""
+    let provided=Set.new<str>()
+    if cut<url.len() {
+        for field in url[cut+1..].clone().split("&") {
+            let sep=try {field.find_from("=",0)?} catch {_=>return .None}
+            let .Some(key)=unsubscribe_unescape(field[0..sep]) else {return .None}
+            let .Some(value)=unsubscribe_unescape(field[sep+1..]) else {return .None}
+            let name=lower(key)
+            if !link_clean(name,false) || !link_clean(value,name=="body") {return .None}
+            if name=="subject" || name=="body" {
+                if !provided.insert(name.clone()) {return .None}
+                if name=="subject" {subject=value.clone()} else {body=value.clone()}
+            } else if name=="to" || name=="cc" || name=="bcc" {
+                if value.is_empty() {continue}
+                if name=="to" {to=if to.is_empty() {value.clone()} else {"${to}, ${value}"}}
+                if name=="cc" {cc=if cc.is_empty() {value.clone()} else {"${cc}, ${value}"}}
+                if name=="bcc" {bcc=if bcc.is_empty() {value.clone()} else {"${bcc}, ${value}"}}
+            }
+        }
+    }
+    let seen=Set.new<str>()
+    let .Some(recipient)=compose_address_list(to,mut seen) else {return .None}
+    let .Some(copies)=compose_address_list(cc,mut seen) else {return .None}
+    let .Some(blind)=compose_address_list(bcc,mut seen) else {return .None}
+    .Some(Envelope {recipient,cc:copies,bcc:blind,subject,body})
+}
+
+fn reviewable_link(raw:str) -> str {
+    if raw.len()>8192 {return ""}
+    let url=raw.clone()
+    let prefix=try {raw.find_from(":",0)?} catch {_=>return ""}
+    let scheme=lower(raw[0..prefix])
+    if scheme!="https" && scheme!="http" && scheme!="mailto" {return ""}
+    url="${scheme}${raw[prefix..]}"
+    if scheme=="mailto" {if link_draft(url).is_some() {return url};return ""}
+    if link_host(url).is_empty() {""} else {url}
+}
+
+fn follow_link(mut s:State) needs {std.sys.Process} {
+    if s.panel!="Open link?" || !s.links.contains(s.url) {return}
+    if link_draft(s.url) is .Some(draft) {
+        if s.selected>=s.rows.len() {return}
+        for i in reader_sequence(s) {
+            let item=s.mail.messages[i]
+            if merge_key(item)!=s.link_from {continue}
+            let source=item.account.clone()
+            compose(mut s,"Compose")
+            s.source=source
+            s.signature=signature_for(s)
+            fill_envelope(mut s,draft)
+            return
+        }
+        s.notice="Reopen the message to review this link."
+    } else if !link_host(s.url).is_empty() && open_suite(s.url) {s.panel=""}
+    else {s.notice="Could not open this link."}
+}
+
+test "public web links exclude private suffixes, ambiguous IPs and userinfo" {
+    for url in ["http://127.0.0.1","http://10.1.1.1","https://printer.local","http://0177.0.0.1","http://localhost","http://example.com@private.org","https://example.test"] {
+        assert reviewable_link(url).is_empty()
+    }
+    assert reviewable_link("HTTP://example.org/path")=="http://example.org/path"
+    assert reviewable_link("https://8.8.8.8/path")=="https://8.8.8.8/path"
+}
+
+test "message mail links allow reviewed fields without header injection or file paths" {
+    let .Some(draft)=link_draft("mailto:a+tag@example.org?cc=b@example.org&bcc=c@example.org&subject=A%20%26%20B&body=First%0ASecond&attach=/private") else {assert false;return}
+    assert draft.recipient=="a+tag@example.org" && draft.cc=="b@example.org" && draft.bcc=="c@example.org"
+    assert draft.subject=="A & B" && draft.body=="First\nSecond" && draft.attachments.is_empty()
+    assert link_draft("mailto:a@example.org?subject=x%0D%0ABcc:bad@example.org").is_none()
+    assert link_draft("mailto:a@example.org?body=%00").is_none()
+    assert link_draft("mailto:a@example.org?subject=a&subject=b").is_none()
+}

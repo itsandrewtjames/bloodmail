@@ -135,6 +135,26 @@ fn chronological_stamp(value:str) -> Option<ChronoStamp> {
     chrono_rfc(raw)
 }
 
+fn chrono_epoch_millis(raw:str) -> Option<ChronoStamp> {
+    if raw.is_empty() || raw.len()>16 {return .None}
+    let digits=if raw.byte(0)==45 {raw[1..raw.len()].clone()} else {raw.clone()}
+    if digits.is_empty() || digits.len()>15 || !chrono_digits(digits) {return .None}
+    let ms=try {std.num.parse_i64(raw)?} catch {_=>return .None}
+    let seconds=ms/1000
+    let nanos=(ms%1000)*1000000
+    if nanos<0 {seconds-=1;nanos+=1000000000}
+    .Some(ChronoStamp {seconds,nanos})
+}
+
+fn chronological_letter_stamp(m:Letter) -> Option<ChronoStamp> {
+    if m.date=="Sent" {return .None}
+    if !m.receivedAt.is_empty() {
+        if m.account.starts_with("gmail:") && chrono_epoch_millis(m.receivedAt) is .Some(stamp) {return .Some(stamp)}
+        if chronological_stamp(m.receivedAt) is .Some(stamp) {return .Some(stamp)}
+    }
+    chronological_stamp(m.date)
+}
+
 fn chronological_rows(mail:Mailbox,rows:Vec<u64>) -> Vec<u64> {
     let ordered=Vec.new<ChronoRow>()
     for ordinal in 0..rows.len() {
@@ -142,7 +162,7 @@ fn chronological_rows(mail:Mailbox,rows:Vec<u64>) -> Vec<u64> {
         if index>=mail.messages.len() {continue}
         let m=mail.messages[index]
         let pending=m.folder=="Drafts" && (m.localEdits || m.id.starts_with("local-") || !m.sendToken.is_empty())
-        ordered.push(ChronoRow {index,ordinal,pending,stamp:if pending {.None} else {chronological_stamp(m.date)}})
+        ordered.push(ChronoRow {index,ordinal,pending,stamp:if pending {.None} else {chronological_letter_stamp(m)}})
     }
     ordered.sort_by(|a,b| {
         if a.pending!=b.pending {return if a.pending {.Less} else {.Greater}}
@@ -177,6 +197,21 @@ test "Chronology compares provider timestamps across formats and offsets" {
     assert chronological_stamp("2026-12-25T00:00:00+24:00").is_none()
     assert chronological_stamp("Thu, 24 Dec 2026 17:30:00 -0560").is_none()
     assert chronological_stamp("unknown").is_none()
+}
+
+test "Chronology preserves Gmail milliseconds through a repeated local hour" {
+    let base=Letter {id:"a",account:"gmail:reader@example.test",sender:"",subject:"",body:"",
+        date:"2026-11-01 01:50",receivedAt:"1793512200123"}
+    let second=Letter {id:"b",date:"2026-11-01 01:10",receivedAt:"1793513400123",..base.clone()}
+    let third=Letter {id:"c",date:"2026-11-01 01:10",receivedAt:"1793513400987",..base.clone()}
+    let rows=chronological_rows(Mailbox {messages:[base.clone(),second,third]},[0,1,2])
+    assert rows.len()==3 && rows[0]==2 && rows[1]==1 && rows[2]==0
+    let .Some(negative)=chrono_epoch_millis("-1") else {assert false;return}
+    assert negative.seconds == -1 && negative.nanos==999000000
+    assert chrono_epoch_millis("invalid").is_none()
+    assert chrono_epoch_millis("9999999999999999").is_none()
+    let old=Letter {receivedAt:"bad",date:"2026-12-25T12:00:00Z",..base.clone()}
+    assert chronological_letter_stamp(old).is_some()
 }
 
 test "Chronology keeps pending drafts first and preserves ties and unknown order" {

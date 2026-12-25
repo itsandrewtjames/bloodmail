@@ -17,7 +17,7 @@ struct GoogleCalendarRepeat {frequency:str,interval:str="",days:str="",count:str
 struct GoogleCalendarJob {
     operation:str,account:str="",eventId:str="",etag:str="",uid:str="",organizer:str="",
     guests:Vec<str>=[],notify:Option<bool>=.None,answer:str="",from:str="",to:str="",
-    details:Option<GoogleCalendarDetails>=.None,updateGuests:bool=true,recurrence:Option<GoogleCalendarRepeat>=.None
+    details:Option<GoogleCalendarDetails>=.None,updateGuests:bool=true,reminder:Option<GoogleCalendarReminderSetting>=.None,recurrence:Option<GoogleCalendarRepeat>=.None
 }
 
 @derive(std.Json)
@@ -414,6 +414,8 @@ fn google_calendar_save_new(mut s: State) needs {std.sys.Env,std.sys.Process,std
         job.recurrence=.Some(GoogleCalendarRepeat {frequency:s.month.repeat.clone(),interval:f[8].value.trim(),
             days:if s.month.repeat=="weekly" {f[9].value.trim()} else {""},count:f[10].value.trim(),until:f[11].value.trim()})
     }
+    if !calendar_google_reminder_validate(mut s) {return}
+    job.reminder=calendar_google_reminder_setting(s)
     if google_calendar_start(mut s,job,"create",0,id) {s.month.error="Waiting for Google Calendar confirmation."}
     else if s.month.error.is_empty() {s.month.error="Cannot start Google Calendar operation."}
 }
@@ -483,7 +485,9 @@ fn google_calendar_save(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
                 endTime:if s.month.allDay {""} else {f[3].value.trim()},
                 endDate:if last==date {""} else {last},location:f[4].value.trim(),description:f[5].value.clone()})
         }
-        if !changed && !job.updateGuests {s.month.error="No changes to save.";return}
+        if !calendar_google_reminder_validate(mut s) {return}
+        job.reminder=calendar_google_reminder_setting(s)
+        if !changed && !job.updateGuests && job.reminder is .None {s.month.error="No changes to save.";return}
         job.notify=.Some(s.month.notifyGuests)
     }
     if google_calendar_start(mut s,job,"calendar",0,e.sourceId.clone()) {

@@ -1,0 +1,76 @@
+namespace bloodmail
+
+fn register_message_fonts(mut win:ui.Window) needs {ui.WindowHost} {
+    // Fontconfig resolves PostScript names as well as family names. Register
+    // actual italic faces so measurement and paint use the same advances.
+    for name in ["LiberationSans-Italic","NotoSans-Italic","DejaVuSans-Oblique"] {
+        if win.font(ui.FACE_USER+2u8,name,0u8) {break}
+    }
+    for name in ["LiberationSans-BoldItalic","NotoSans-BoldItalic","DejaVuSans-BoldOblique","Liberation Sans"] {
+        if win.font(ui.FACE_USER+3u8,name,2u8) {break}
+    }
+    for name in ["Noto Sans Arabic","Noto Naskh Arabic","DejaVu Sans"] {
+        if win.font(ui.FACE_USER,name,0u8) {
+            let _=win.font(ui.FACE_USER+1u8,name,2u8)
+            return
+        }
+    }
+}
+
+fn arabic_script(text:str) -> bool {
+    let i=0u64
+    while i<text.len() {
+        let (c,end)=direction_code(text,i)
+        if (c>=0x0600 && c<=0x06FF) || (c>=0x0750 && c<=0x077F) ||
+           (c>=0x0870 && c<=0x08FF) || (c>=0xFB50 && c<=0xFDFF) || (c>=0xFE70 && c<=0xFEFF) {return true}
+        i=end
+    }
+    false
+}
+
+fn script_font(text:str,base:ui.Font) -> ui.Font {
+    if !arabic_script(text) {return base.clone()}
+    let heavy=base.face==ui.FACE_SEMIBOLD || base.face==ui.FACE_BOLD || base.face==ui.FACE_USER+3u8
+    ui.Font.sized(base.size_pt,if heavy {ui.FACE_USER+1u8} else {ui.FACE_USER})
+}
+
+fn message_ink(mut v:ui.View<Msg>,text:str,color:ui.Color,size:f32,bold:bool,rtl:bool,base:ui.StyleId) -> ui.StyleId {
+    if !rtl && !arabic_script(text) {return base}
+    let font=script_font(text,ui.Font.sized(size,if bold {ui.FACE_SEMIBOLD} else {ui.FACE_REGULAR}))
+    v.style(ui.Style {color:.Some(color),font,text_align:.Some(if rtl {.Right} else {.Left}),clip_children:true})
+}
+
+test "Arabic message type uses a shaping face and preserves Latin and Hebrew fonts" {
+    let base=ui.Font.sized(15.0,ui.FACE_SEMIBOLD)
+    assert script_font("Re: موعد اللقاء",base).face==ui.FACE_USER+1u8
+    assert script_font("שלום",base).face==ui.FACE_SEMIBOLD
+    assert !arabic_script("Next steps")
+}
+
+// Keep a Latin reply prefix in its own run so HarfBuzz can determine the
+// script and shaping direction of the actual subject independently.
+fn draw_subject(mut v:ui.View<Msg>,subject:str,mode:str,p:ui.Theme,base_style:ui.StyleId,bold:bool,compact:bool) {
+    let rtl=resolve_subject_rtl(subject,mode)
+    let size=if compact {14.0f32} else {22.0f32}
+    let height=if compact {ui.Sizing.Fixed {pt:18.0}} else {ui.Sizing.Hug}
+    let style=message_ink(mut v,subject,p.text,size,bold,rtl,base_style)
+    let body=direction_subject_text(subject)
+    if rtl && !body.is_empty() && body.len()<subject.len() {
+        let prefix=subject[0..subject.len()-body.len()].trim().clone()
+        let prefix_style=message_ink(mut v,prefix,p.text,size,bold,false,base_style)
+        v.row("subject",ui.Box {w:.Fill,h:height,align:.Center,gap:5.0}) {mut v =>
+            v.text_box("text",if compact {clipped(body,28)} else {body.clone()},.Fill,height,style)
+            v.text("prefix",clipped(prefix,12),prefix_style)
+        }
+    } else {
+        let caption=if subject.is_empty() {"(No subject)"} else if compact {clipped(subject,34)} else {subject.clone()}
+        v.text_box("subject",caption,.Fill,height,style)
+    }
+}
+
+test "HTML emphasis distinguishes italic and bold italic and retains code" {
+    assert mail_font(0,2,15.0).face==ui.FACE_USER+2u8
+    assert mail_font(0,3,15.0).face==ui.FACE_USER+3u8
+    assert mail_font(0,6,15.0).face==ui.FACE_MONO
+    assert script_font("موعد",mail_font(0,3,15.0)).face==ui.FACE_USER+1u8
+}

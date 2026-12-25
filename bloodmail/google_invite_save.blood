@@ -1,0 +1,152 @@
+namespace bloodmail
+
+struct GoogleInviteSaveState {
+    token:str="",mailbox:str="",identity:str="",target:str="",started:i64=0
+}
+
+@derive(std.Json)
+struct GoogleInviteImport {
+    mailbox:str,uid:str,organizer:str,sequence:i64,answer:str,
+    title:str="",description:str="",location:str="",start:str="",end:str=""
+}
+
+@derive(std.Json)
+struct GoogleInviteImportJob {operation:str,account:str,invitation:GoogleInviteImport}
+
+@derive(std.Json)
+struct GoogleInviteImportResult {ok:bool=false,status:str="",error:str=""}
+
+fn google_invite_utc_literal(raw: str) -> Option<str> {
+    if raw.len()!=16 || !raw.ends_with("Z") || invite_wall(raw) is .None {return .None}
+    .Some("${raw[0..4]}-${raw[4..6]}-${raw[6..8]}T${raw[9..11]}:${raw[11..13]}:00Z")
+}
+
+fn google_invite_utc(raw: str, zone: str) -> Option<str> needs {std.sys.Process} {
+    if raw.ends_with("Z") {
+        if !zone.is_empty() && lower(zone)!="utc" && lower(zone)!="etc/utc" {return .None}
+        return google_invite_utc_literal(raw)
+    }
+    let .Some(ms)=invite_instant(raw,zone) else {return .None}
+    if ms< -2208988800000 || ms>4102444800000 {return .None}
+    let dt=std.time.utc(std.time.Timestamp {ns:ms*1000000})
+    let h=dt.time.hour.to_i64()
+    let m=dt.time.minute.to_i64()
+    let hour=if h<10 {"0${h}"} else {"${h}"}
+    let minute=if m<10 {"0${m}"} else {"${m}"}
+    .Some("${std.time.format_date(dt.date)}T${hour}:${minute}:00Z")
+}
+
+fn google_invite_base(event: AttachmentEvent, mailbox: str, address: str, answer: str) -> Option<GoogleInviteImport> {
+    if !calendar_invitation_mailbox(mailbox) || !contact_email_valid(address) ||
+        event.uid.is_empty() || event.uid.len()>1024 || event.uid.trim()!=event.uid ||
+        !event.recurrence.is_empty() || !event.recurrenceId.is_empty() || !event.recurrenceIdZone.is_empty() {return .None}
+    for i in 0..event.uid.len() {if event.uid.byte(i)<32 || event.uid.byte(i)==127 {return .None}}
+    let organizer=invite_address(event.organizer)
+    if !contact_email_valid(organizer) || lower(organizer)==lower(address) {return .None}
+    let invited=false
+    for attendee in event.attendees {if invite_address(attendee)==lower(address) {invited=true}}
+    if !invited {
+        for guest in event.guests {if invite_address(guest.address)==lower(address) {invited=true}}
+    }
+    if !invited {return .None}
+    let cancelled=lower(event.method)=="cancel" || lower(event.status)=="cancelled"
+    if (cancelled && answer!="cancel") || (!cancelled && (lower(event.method)!="request" ||
+        (answer!="yes" && answer!="maybe" && answer!="no"))) {return .None}
+    let sequence=0i64
+    if !event.sequence.is_empty() {
+        if event.sequence.len()>10 {return .None}
+        for i in 0..event.sequence.len() {if event.sequence.byte(i)<48 || event.sequence.byte(i)>57 {return .None}}
+        sequence=try {std.num.parse_i64(event.sequence)?} catch { _ => return .None }
+        if sequence>2147483647 {return .None}
+    }
+    .Some(GoogleInviteImport {mailbox:"${mailbox}|${lower(address)}",uid:event.uid.clone(),organizer,sequence,answer:answer.clone(),
+        title:event.summary.clone(),description:event.description.clone(),location:event.location.clone()})
+}
+
+fn google_invite_import(event: AttachmentEvent, mailbox: str, address: str, answer: str) -> Option<GoogleInviteImport> needs {std.sys.Process} {
+    let .Some(payload)=google_invite_base(event,mailbox,address,answer) else {return .None}
+    if answer=="no" || answer=="cancel" {return .Some(payload)}
+    if event.summary.trim().is_empty() || event.summary.len()>1024 || event.description.len()>65536 || event.location.len()>2048 {return .None}
+    if event.start.len()==8 && event.end.len()==8 {
+        let .Some(start)=invite_wall(event.start) else {return .None}
+        let .Some(end)=invite_wall(event.end) else {return .None}
+        if end<=start {return .None}
+        payload.start="${event.start[0..4]}-${event.start[4..6]}-${event.start[6..8]}"
+        payload.end="${event.end[0..4]}-${event.end[4..6]}-${event.end[6..8]}"
+    } else {
+        let endzone=if event.endTimezone.is_empty() {event.timezone.clone()} else {event.endTimezone.clone()}
+        let .Some(start)=google_invite_utc(event.start,event.timezone) else {return .None}
+        let .Some(end)=google_invite_utc(event.end,endzone) else {return .None}
+        if end<=start {return .None}
+        payload.start=start
+        payload.end=end
+    }
+    .Some(payload)
+}
+
+fn google_invite_save_start(mut s: State, event: AttachmentEvent, mailbox: str, invitedAddress: str,
+    answer: str, identity: str, target: str) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !s.inviteSave.token.is_empty() || s.detached || s.accounts.contains("Demo") ||
+        s.attachments.account!=mailbox || s.attachments.identity!=identity ||
+        !s.accounts.contains(mailbox) || !target.starts_with("gcal:") ||
+        calendar_invitation_target_read(mailbox)!=.Some(target.clone()) {return false}
+    let account=lower(target[5..])
+    if !contact_email_valid(account) || !google_calendar_accounts().contains(account) {return false}
+    let .Some(invitation)=google_invite_import(event,mailbox,invitedAddress,answer) else {return false}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    if !root.starts_with("/") {return false}
+    let token="${std.time.wall_ns()}"
+    let .Some(path)=google_calendar_job_path(token,"request") else {return false}
+    let job=GoogleInviteImportJob {operation:"import-invite",account,invitation}
+    if !google_calendar_write(path,std.json.encode(job)) {return false}
+    let cmd=std.sys.command("setsid")
+    let script="exec \"$1\" job \"$2\" </dev/null >/dev/null 2>&1"
+    for a in ["-f","sh","-c",script,"sh","${root}/gcal/bloodmail-gcal",token.clone()] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let started=try {let r=std.sys.Process.run(cmd)?;!r.timed_out && (r.status is .Code {code:0})} catch { _ => false }
+    if !started {google_calendar_remove(path);return false}
+    s.inviteSave=GoogleInviteSaveState {token,mailbox:mailbox.clone(),identity:identity.clone(),target:target.clone(),started:std.time.wall_ns()/1000000000}
+    true
+}
+
+fn google_invite_save_tick(mut s: State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if s.inviteSave.token.is_empty() {return}
+    let state=s.inviteSave
+    let .Some(path)=google_calendar_job_path(state.token,"result") else {s.inviteSave=GoogleInviteSaveState {};return}
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(path,262144)?.to_str()?} catch { _ => "" }
+    if raw.is_empty() && std.time.wall_ns()/1000000000-state.started<300 {return}
+    let result=try {std.json.decode<GoogleInviteImportResult>(raw)?} catch { _ => GoogleInviteImportResult {error:"Calendar save unconfirmed. Check Google Calendar before retrying."} }
+    let note=if !result.ok {
+        if result.error.is_empty() {"Calendar save unconfirmed. Check Google Calendar before retrying."} else {result.error.clone()}
+    } else {
+        match result.status {
+            "saved"=>"Invitation saved to Google Calendar.",
+            "removed"=>"Saved invitation removed from Google Calendar.",
+            "absent"=>"No saved invitation copy was found.",
+            "existing"=>"An existing calendar event was kept unchanged.",
+            "newer"=>"A newer saved invitation was kept unchanged.",
+            _=>"Calendar save unconfirmed. Check Google Calendar before retrying."
+        }
+    }
+    if s.attachments.account==state.mailbox && s.attachments.identity==state.identity {
+        s.attachments.responseNote=note.clone()
+    }
+    s.notice=note.clone()
+    if !raw.is_empty() {google_calendar_remove(path)}
+    s.inviteSave=GoogleInviteSaveState {}
+    if result.ok {google_calendar_refresh_cache(mut s)}
+}
+
+test "private invitation copies require a unique invited address and resolved times" {
+    let event=AttachmentEvent {uid:"meeting@example.test",method:"REQUEST",summary:"Review",start:"20261228T140000Z",
+        end:"20261228T150000Z",organizer:"mailto:host@example.test",attendees:["mailto:reader@example.test"],sequence:"2"}
+    let payload=google_invite_base(event,"imap:0123456789abcdef","reader@example.test","yes") ?? GoogleInviteImport {
+        mailbox:"",uid:"",organizer:"",sequence:0,answer:""}
+    assert payload.sequence==2
+    assert google_invite_utc_literal(event.start)==.Some("2026-12-28T14:00:00Z")
+    assert google_invite_utc_literal("20261228T140000").is_none()
+    assert google_invite_base(event,"imap:0123456789abcdef","other@example.test","yes").is_none()
+    assert google_invite_base(AttachmentEvent {recurrence:"FREQ=DAILY",..event.clone()},"imap","reader@example.test","yes").is_none()
+    assert google_invite_base(AttachmentEvent {sequence:"-1",..event.clone()},"imap","reader@example.test","yes").is_none()
+    assert google_invite_base(AttachmentEvent {method:"CANCEL",..event.clone()},"imap","reader@example.test","cancel").is_some()
+}

@@ -29,6 +29,8 @@ class AssistantTest(unittest.TestCase):
                 "if os.environ.get('FAKE_FAIL'): sys.exit(3)\n"
                 "answer = json.dumps({'answer': 'Synthetic answer', 'draft': {'subject': 'Re: Test', 'body': 'Hello'}})\n"
                 "if os.environ.get('EVENT_ONLY'): answer = json.dumps({'answer': 'Meeting', 'event': {'title': 'Office hours', 'date': '2026-12-24', 'start': '13:00', 'end': '14:00'}})\n"
+                "if os.environ.get('EVENTS_ONLY'): answer = json.dumps({'answer': '', 'events': [{'title': 'Call ' + str(i), 'date': '2026-12-24', 'start': '13:00', 'end': '14:00', 'notes': 'Bring notes'} for i in range(12)]})\n"
+                "if os.environ.get('EVENT_ARRAY'): answer = 'Result: ```json\\n' + json.dumps([{'title':'Call ] review','start':'2026-12-24T14:00:00+02:00','end':'2026-12-24T15:00:00+02:00'}, {'title':'Holiday','start':'2026-12-25','end':'2026-12-28','allDay':True}]) + '\\n```'\n"
                 "print(json.dumps({'type': 'text', 'part': {'type': 'text', 'text': answer}}) if os.path.basename(sys.argv[0]) == 'opencode' else answer)\n"
             )
             executable.chmod(0o755)
@@ -82,6 +84,28 @@ class AssistantTest(unittest.TestCase):
         self.assertFalse(answer.get("draft"))
         self.assertEqual(len(self.calls()), 1)
         self.assertNotIn(self.request["body"], " ".join(self.calls()[0]["args"]))
+
+    def test_multiple_event_proposals_are_bounded_and_keep_notes(self):
+        self.env["EVENTS_ONLY"] = "1"
+        result = self.ask(dict(self.request, question="Find calendar events", history=[]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answer = json.loads(result.stdout)
+        self.assertEqual(answer["answer"], "10 events found")
+        self.assertEqual([e["title"] for e in answer["events"]], ["Call " + str(i) for i in range(10)])
+        self.assertEqual(answer["events"][1]["notes"], "Bring notes")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn("one object per occasion", self.calls()[0]["input"])
+
+    def test_upstream_event_array_converts_offsets_and_exclusive_all_day_end(self):
+        self.env.update(EVENT_ARRAY="1", TZ="UTC")
+        result = self.ask(dict(self.request, question="Find calendar events", history=[]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answer = json.loads(result.stdout)
+        first, second = answer["events"]
+        self.assertEqual((first["title"], first["date"], first["start"], first["end"]),
+                         ("Call ] review", "2026-12-24", "12:00", "13:00"))
+        self.assertEqual((second["date"], second["endDate"], second["allDay"], second["start"]),
+                         ("2026-12-25", "2026-12-27", True, ""))
 
     def test_refuses_without_consent_or_supported_agent(self):
         for request in (dict(self.request, consent=False), dict(self.request, agent="unknown"),

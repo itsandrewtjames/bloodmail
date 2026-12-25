@@ -1,0 +1,113 @@
+namespace bloodmail_provider
+
+@derive(std.Json)
+struct WatchGraphMessage {
+    id:str, conversationId:str="", subject:Option<str>=.None, r#from:Option<GraphSender>=.None,
+    receivedDateTime:str="", isRead:bool=false, isDraft:Option<bool>=.None, bodyPreview:str=""
+}
+
+@derive(std.Json)
+struct WatchGraphPage {value:Vec<WatchGraphMessage>}
+
+fn graph_watch_inbox() -> Option<Messages> needs {std.sys.Env,std.sys.Process} {
+    let .Some(token)=graph_token() else {return .None}
+    let url="https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$$top=50&$$filter=receivedDateTime%20ge%200001-01-01T00:00:00Z%20and%20isRead%20eq%20false&$$orderby=receivedDateTime%20desc&$$select=id,conversationId,subject,from,receivedDateTime,isRead,isDraft,bodyPreview"
+    let .Some(raw)=request("GET",url,token,"","IdType=\"ImmutableId\"") else {return .None}
+    let page=try {std.json.decode<WatchGraphPage>(raw)?} catch {_=>return .None}
+    if page.value.len()>50 {return .None}
+    let ids=Set.new<str>()
+    let messages=Vec.new<Message>()
+    for row in page.value {
+        if !valid_message_id(row.id) || !ids.insert(row.id.clone()) {return .None}
+        if row.isRead || (row.isDraft ?? false) {continue}
+        let message=graph_message(GraphMessage {id:row.id.clone(),conversationId:row.conversationId.clone(),
+            subject:row.subject.clone(),r#from:row.r#from.clone(),receivedDateTime:row.receivedDateTime.clone(),isRead:row.isRead},"Inbox",false)
+        message.body=row.bodyPreview.clone()
+        messages.push(message)
+    }
+    .Some(Messages {messages})
+}
+
+@derive(std.Json)
+struct WatchJmapPreview {preview:str=""}
+@derive(std.Json)
+struct WatchJmapPreviews {list:Vec<WatchJmapPreview>}
+
+fn jmap_watch_inbox() -> Option<Messages> needs {std.sys.Env,std.sys.Process} {
+    let .Some(ctx)=jmap_context() else {return .None}
+    let .Some(inbox)=mailbox_role(ctx.boxes,"inbox") else {return .None}
+    let args=std.text.join(["{\"accountId\":",std.json.encode(ctx.account),
+        ",\"position\":0,\"limit\":50,\"sort\":[{\"property\":\"receivedAt\",\"isAscending\":false}],\"filter\":{\"inMailbox\":",
+        std.json.encode(inbox),",\"notKeyword\":\"$$seen\"}}"],"")
+    let .Some(raw)=jmap_call(ctx.api,ctx.token,"Email/query",args) else {return .None}
+    let .Some(query)=jmap_response<Query>(raw,"Email/query") else {return .None}
+    if query.ids.len()>50 {return .None}
+    let ids=Set.new<str>()
+    for id in query.ids {if !valid_message_id(id) || !ids.insert(id.clone()) {return .None}}
+    let messages=Vec.new<Message>()
+    if query.ids.is_empty() {return .Some(Messages {messages})}
+    let get=GetArgs {accountId:ctx.account.clone(),ids:query.ids.clone(),
+        properties:["id","threadId","mailboxIds","keywords","from","subject","receivedAt","preview"],
+        fetchTextBodyValues:false,fetchHTMLBodyValues:false}
+    let .Some(raw)=jmap_call(ctx.api,ctx.token,"Email/get",std.json.encode(get)) else {return .None}
+    let .Some(emails)=jmap_response<Emails>(raw,"Email/get") else {return .None}
+    let .Some(previews)=jmap_response<WatchJmapPreviews>(raw,"Email/get") else {return .None}
+    if !emails.notFound.is_empty() || emails.list.len()!=query.ids.len() || previews.list.len()!=emails.list.len() {return .None}
+    let found=Set.new<str>()
+    for i in 0..emails.list.len() {
+        let email=emails.list[i]
+        if !ids.contains(email.id) || !found.insert(email.id.clone()) || !(email.mailboxIds.lookup(inbox) ?? false) {return .None}
+        if email.keywords.lookup("$$seen") ?? false {continue}
+        let .Some(message)=jmap_message(email,ctx.boxes,false,"","") else {return .None}
+        if message.folder!="Inbox" {continue}
+        message.body=previews.list[i].preview.clone()
+        messages.push(message)
+    }
+    .Some(Messages {messages})
+}
+
+fn hey_watch_inbox() -> Option<Messages> needs {std.sys.Env,std.sys.Process} {
+    let .Some(raw)=hey_read(["box","imbox","--json","--limit","100"]) else {return .None}
+    let root=std.json.Cursor.new(std.bytes.of_str(raw))
+    let data=try {root.field("data")?} catch {_=>return .None}
+    let listing=(try {data.kind()?} catch {_=>.Null})==.Array
+    let postings=if listing {data} else {try {data.field("postings")?} catch {_=>return .None}}
+    if (try {postings.kind()?} catch {_=>.Null})!=.Array {return .None}
+    let messages=Vec.new<Message>()
+    let seen=Set.new<str>()
+    for i in 0..100 {
+        let row=try {postings.index(i)?} catch {_=>break}
+        let posting=hey_field(row,"id")
+        let topic=if listing {hey_field(row,"topic_id")} else {
+            let .Some(id)=hey_topic(hey_field(row,"app_url")) else {return .None}
+            id
+        }
+        if !hey_number(posting) || !hey_number(topic) {return .None}
+        let id=std.text.join([posting,":",topic.clone()],"")
+        if !seen.insert(id.clone()) {return .None}
+        if (try {row.opt_bool("seen")?} catch {_=>return .None}) ?? false {continue}
+        let newest=if listing {
+            let entries=try {row.field("messages")?} catch {_=>return .None}
+            let last=row
+            let count=0u64
+            for n in 0..10000 {
+                let entry=try {entries.index(n)?} catch {_=>break}
+                last=entry
+                count+=1
+            }
+            if count==0 || count==10000 {return .None}
+            last
+        } else {row}
+        let creator=try {newest.field("creator")?} catch {_=>newest}
+        let address=hey_field(creator,"email_address")
+        let name=hey_field(row,"alternative_sender_name")
+        let display=if name.is_empty() {hey_field(creator,"name")} else {name}
+        let sender=if display.is_empty() || address.is_empty() {address.clone()} else {"${display} <${address}>"}
+        let subject=if hey_field(row,"subject").is_empty() {hey_field(row,"name")} else {hey_field(row,"subject")}
+        let date=if hey_field(row,"active_at").is_empty() {hey_field(newest,"created_at")} else {hey_field(row,"active_at")}
+        let preview=hey_field(newest,"summary")
+        messages.push(Message {id,thread:topic,sender,subject,body:preview,date,unread:true,starred:false,folder:"Inbox"})
+        if messages.len()>=50 {break}
+    }
+    .Some(Messages {messages})
+}

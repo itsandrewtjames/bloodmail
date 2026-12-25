@@ -33,21 +33,22 @@ fn web_message(m:Letter) -> str {
 }
 
 fn link_host(url:str) -> str {
-    if !url.starts_with("https://") || url.len()>4096 {return ""}
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.len()>4096 {return ""}
     for i in 0..url.len() {
         let c=url.byte(i)
         if c<=32 || c>=127 || c==92 || c==60 || c==62 || c==34 {return ""}
     }
-    let end=8u64
+    let start=if url.starts_with("https://") {8u64} else {7u64}
+    let end=start
     while end<url.len() {
         let c=url.byte(end)
         if c==47 || c==63 || c==35 {break}
         if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45 || c==46) {return ""}
         end+=1
     }
-    let host=url[8..end]
+    let host=url[start..end]
     if !host.contains(".") || host.starts_with(".") || host.ends_with(".") || host.contains("..") {return ""}
-    lower(host)
+    if public_address(lower(host)) {lower(host)} else {""}
 }
 
 fn link_space(b:u8) -> bool {b==32 || b==9 || b==10 || b==13}
@@ -87,7 +88,8 @@ fn message_links(m:Letter) -> Vec<str> {
     let hidden=""
     let limit=html.floor_char_boundary(std.num.min(html.len(),120000u64))
     while i<limit && links.len()<60 {
-        if html.byte(i)!=60 {i+=1;continue}
+        i=try {html.find_from("<",i)?} catch {_=>break}
+        if i>=limit {break}
         if html[i..].starts_with("<!--") {
             i=try {html.find_from("-->",i+4)?+3} catch { _ => limit }
             continue
@@ -106,40 +108,47 @@ fn message_links(m:Letter) -> Vec<str> {
         if name=="script" || name=="style" || name=="head" || name=="template" || name=="svg" || name=="iframe" || name=="object" {
             hidden="/${name}"
         } else if name=="a" {
-            let url=anchor_href(tag)
-            if !link_host(url).is_empty() && !links.contains(url) {links.push(move url)}
+            let url=reviewable_link(anchor_href(tag))
+            if !url.is_empty() && !links.contains(url) {links.push(move url)}
         }
     }
     let text=m.body
     i=0
     let length=text.floor_char_boundary(std.num.min(text.len(),120000u64))
     while i<length && links.len()<60 {
-        if text.byte(i)!=104 || !text[i..].starts_with("https://") {i+=1;continue}
-        let start=i
+        let colon=try {text.find_from(":",i)?} catch {_=>break}
+        if colon>=length {break}
+        let start=colon
+        if colon>=i+4 && text.floor_char_boundary(colon-4)==colon-4 && lower(text[colon-4..colon])=="http" {start=colon-4}
+        else if colon>=i+5 && text.floor_char_boundary(colon-5)==colon-5 && lower(text[colon-5..colon])=="https" {start=colon-5}
+        else if colon>=i+6 && text.floor_char_boundary(colon-6)==colon-6 && lower(text[colon-6..colon])=="mailto" {start=colon-6}
+        i=colon+1
+        if start==colon || (colon-start!=6 && !text[i..].starts_with("//")) {continue}
         while i<length && text.byte(i)>32 && text.byte(i)!=62 && text.byte(i)!=34 {i+=1}
         let end=i
         while end>start && (text.byte(end-1)==46 || text.byte(end-1)==44 || text.byte(end-1)==41) {end-=1}
-        let url=text[start..end].clone()
-        if !link_host(url).is_empty() && !links.contains(url) {links.push(move url)}
+        let url=reviewable_link(text[start..end])
+        if !url.is_empty() && !links.contains(url) {links.push(move url)}
     }
     links
 }
 
 fn links_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
     if s.panel=="Open link?" {
-        v.text_box("host",link_host(s.url),.Fill,.Hug,hint)
+        let draft=s.url.starts_with("mailto:")
+        v.text_box("host",if draft {"Email link"} else {link_host(s.url)},.Fill,.Hug,hint)
         v.scroll("address",ui.Box {w:.Fill,h:.Fill}) {mut v =>
             v.text_box("full",s.url,.Fill,.Hug,field)
         }
-        v.text_box("privacy","Opening this link lets the site know you visited it.",.Fill,.Hug,hint)
-        v.button_box("open","Open in browser",.Fill,.Hug,primary,.OpenLink)
+        v.text_box("privacy",if draft {"Review all recipients and the message before sending."} else if s.url.starts_with("http:") {"Unencrypted HTTP link. The site can record your visit."} else {"Opening this link lets the site know you visited it."},.Fill,.Hug,hint)
+        v.button_box("open",if draft {"Review draft"} else {"Open in browser"},.Fill,.Hug,primary,.OpenLink)
     } else {
-        v.text_box("warning","Review a destination before opening it. Only HTTPS links are listed.",.Fill,.Hug,hint)
+        v.text_box("warning","Select a web or email link to review its destination.",.Fill,.Hug,hint)
         if s.links.is_empty() {v.text_box("empty","No supported links in this message.",.Fill,.Hug,hint)}
         v.scroll("links",ui.Box {w:.Fill,h:.Fill,gap:8.0}) {mut v =>
             for j in 0..s.links.len() {
                 let url=s.links[j]
-                v.button_box("link-${j}",clipped(url,60),.Fill,.Hug,field,.ReviewLink(j))
+                v.button_box("link-${j}",clipped(url,60),.Fill,.Hug,if s.link_index==j {primary} else {field},.ReviewLink(j))
             }
         }
     }
@@ -154,4 +163,10 @@ test "message links exclude active content, trackers and misleading authorities"
     assert link_host("javascript:alert(0)").is_empty()
     assert web_message(Letter {account:"hey",id:"2:42",..m.clone()})=="https://app.hey.com/topics/42"
     assert web_message(Letter {account:"gmail:a@b",id:"a/b",..m.clone()}).ends_with("a%2Fb")
+}
+
+test "plain links preserve UTF-8 boundaries and skip malformed schemes" {
+    let m=Letter {id:"1",sender:"",subject:"",body:"時間: 12:45 📨:https:bad HTTPS://example.org/calendar, mailto:reader@example.org"}
+    let links=message_links(m)
+    assert links.len()==2 && links[0]=="https://example.org/calendar" && links[1]=="mailto:reader@example.org"
 }

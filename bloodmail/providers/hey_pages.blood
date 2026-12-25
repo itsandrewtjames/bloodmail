@@ -1,0 +1,82 @@
+namespace bloodmail_provider
+
+fn hey_search_page(req: SearchPageRequest) -> Option<ProviderSearchPage> needs { std.sys.Env, std.sys.Process } {
+    let .Some(query) = search_query(req.query) else { return .None }
+    if query.starts_with("-") { return .None }
+    let .Some(email) = hey_profile_email() else { return .None }
+    let scope = std.text.ascii_lower_str(email)
+    let .Some(cursor) = search_cursor_open(req, "hey", scope) else { return .None }
+    let page = if cursor.link.is_empty() { 1u64 } else {
+        let n = try { std.num.parse_u64(cursor.link)? } catch { _ => return .None }
+        if n < 1 || n > 1000 || std.text.show(n) != cursor.link { return .None }
+        n
+    }
+    if cursor.position > 10000 || (cursor.position > 0 && cursor.state.is_empty()) { return .None }
+    let args = Vec.new<str>()
+    for arg in ["search", query, "--json"] { args.push(arg.clone()) }
+    if page > 1 { args.push("--page"); args.push(std.text.show(page)) }
+    let .Some(raw) = hey_read(args) else { return .None }
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let data = try { root.field("data")? } catch { _ => return .None }
+    if (try { data.kind()? } catch { _ => .Null }) != .Array { return .None }
+    let ids = Vec.new<str>()
+    let seen = Set.new<str>()
+    let complete = false
+    for i in 0..10000 {
+        let row = try { data.index(i)? } catch { _ => { complete = true; break } }
+        let posting = hey_field(row, "id")
+        let topic = hey_field(row, "topic_id")
+        if !hey_number(posting) || !hey_number(topic) { return .None }
+        let id = std.text.join([posting, ":", topic], "")
+        if !seen.insert(id.clone()) { return .None }
+        ids.push(id)
+    }
+    if !complete || cursor.position > ids.len() { return .None }
+    let digest = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(std.text.join(ids, ","))), .Standard)
+    if !cursor.state.is_empty() &&
+        ((cursor.position > 0 && cursor.state != digest) || (cursor.position == 0 && cursor.state == digest)) { return .None }
+    let messages = Vec.new<Message>()
+    let size = 0u64
+    let end = cursor.position
+    while end < ids.len() && messages.len() < req.pageSize {
+        let row = try { data.index(end)? } catch { _ => return .None }
+        let id = ids[end].clone()
+        let colon = try { id.find(":")? } catch { _ => return .None }
+        let topic = id[(colon+1)..].clone()
+        let .Some(message) = hey_search_row(row, id, topic, false) else { return .None }
+        size += search_row_size(message)
+        if size > 50331648 { return .None }
+        messages.push(message)
+        end += 1
+    }
+    let estimate = cursor.estimate + messages.len()
+    if estimate > 1000000 { return .None }
+    let next = ""
+    if !ids.is_empty() {
+        if end < ids.len() {
+            let .Some(token) = search_cursor_seal(SearchCursor { provider: "hey", query: req.query.clone(),
+                scope, size: req.pageSize, position: end, state: digest, link: std.text.show(page), estimate }) else { return .None }
+            next = token
+        } else {
+            if page >= 1000 { return .None }
+            let .Some(token) = search_cursor_seal(SearchCursor { provider: "hey", query: req.query.clone(),
+                scope, size: req.pageSize, position: 0, state: digest, link: std.text.show(page+1), estimate }) else { return .None }
+            next = token
+        }
+    }
+    .Some(ProviderSearchPage { messages: Messages { messages }, next, estimate: estimate + if next.is_empty() { 0 } else { 1 } })
+}
+
+fn hey_search_page_command() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let raw = try { std.sys.Stdio.read_all_bytes(65537)? } catch { _ => return 2 }
+    if raw.len() > 65536 { return 2 }
+    let text = try { raw.to_str()?.clone() } catch { _ => return 2 }
+    let req = try { std.json.decode<SearchPageRequest>(text)? } catch { _ => return 2 }
+    if !search_page_request_valid(req) || req.query.trim().starts_with("-") { return 2 }
+    let .Some(page) = hey_search_page(req) else { return failed() }
+    let messages = encode_messages(page.messages)
+    let encoded = std.text.join([messages[0..messages.len()-1].clone(),",\"nextPageToken\":",std.json.encode(page.next),
+        ",\"estimate\":",std.text.show(page.estimate),"}"],"")
+    if encoded.len() > 67108864 { return failed() }
+    emit(encoded)
+}

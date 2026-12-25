@@ -1,4 +1,5 @@
 import hashlib
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -57,7 +58,7 @@ def fake_curl():
             actual = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
             if actual != Path(os.environ["MOCK_CHALLENGE"]).read_text() or form["code"] != ["test-code"]:
                 status = 400
-        result = {"access_token": "test-access", "refresh_token": "test-refresh", "expires_in": 3600,
+        result = {"access_token": os.environ.get("MOCK_TOKEN", "test-access"), "refresh_token": "test-refresh", "expires_in": 3600,
                   "scope": "openid email https://www.googleapis.com/auth/calendar.events"}
     elif url == "https://openidconnect.googleapis.com/v1/userinfo":
         result = {"email": os.environ.get("MOCK_EMAIL", "reader@example.test"), "email_verified": True}
@@ -68,7 +69,10 @@ def fake_curl():
         event = json.loads(event_path.read_text())
         path = urllib.parse.urlsplit(url)
         if method == "GET" and path.path.endswith("/events"):
-            result = {"items": [event]}
+            if os.environ.get("MOCK_FAIL_ACCOUNT") and "Authorization: Bearer test-other" in headers:
+                status = 503
+            else:
+                result = {"items": [event], "defaultReminders": json.loads(os.environ.get("MOCK_DEFAULTS", "[]"))}
         elif method == "GET" and path.path.endswith("/events/series_1"):
             master = event_path.with_name("master")
             if master.exists():
@@ -117,12 +121,16 @@ class CalendarTests(unittest.TestCase):
             script = root / "bin" / name
             script.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{HERE}" {mode} "$@"\n')
             script.chmod(0o700)
+        notify = root / "bin" / "notify-send"
+        notify.write_text('#!/bin/sh\n[ -z "$MOCK_NOTIFY_FAIL" ] || exit 1\nprintf "%s\\n" "$*" >> "$MOCK_NOTIFY"\n')
+        notify.chmod(0o700)
         self.env = dict(os.environ, HOME=str(root / "home"), XDG_DATA_HOME=str(root / "data"),
                         BLOODMAIL_GCAL_DIR=str(root / "gcal"), BLOODMAIL_DIR=str(root / "app"),
                         PATH=str(root / "bin") + ":/usr/bin:/bin",
                         TZ="UTC",
+                        BLOODMAIL_NOTIFICATIONS="1",
                         MOCK_CHALLENGE=str(root / "challenge"), MOCK_LOG=str(root / "log"),
-                        MOCK_EVENT=str(root / "event"))
+                        MOCK_EVENT=str(root / "event"), MOCK_NOTIFY=str(root / "notify"))
         for name in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR"):
             self.env.pop(name, None)
         (root / "app").mkdir(mode=0o700)
@@ -342,6 +350,116 @@ class CalendarTests(unittest.TestCase):
         event = json.loads((self.root / "event").read_text())
         self.assertEqual(event["start"]["timeZone"], "America/New_York")
         self.assertEqual(event["recurrence"], ["RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR;UNTIL=20270101T045959Z"])
+
+    def test_reminder_delivery_deduplicates_and_snoozes(self):
+        self.login()
+        self.env["MOCK_DEFAULTS"] = json.dumps([{"method": "popup", "minutes": 5},
+                                               {"method": "email", "minutes": 10}])
+        start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+        end = start + timedelta(hours=1)
+        event = dict(self.event, start={"dateTime": start.isoformat().replace("+00:00", "Z")},
+                     end={"dateTime": end.isoformat().replace("+00:00", "Z")})
+        (self.root / "event").write_text(json.dumps(event))
+        self.assertTrue(self.job({"operation": "remind"}, 1)["ok"])
+        notice = (self.root / "notify").read_text().splitlines()
+        self.assertEqual(len(notice), 1)
+        ledger = self.root / "app" / "google-reminder-ledger.json"
+        self.assertEqual(ledger.stat().st_mode & 0o077, 0)
+        record = json.loads(ledger.read_text())["records"][0]
+        self.assertEqual(json.loads(record["key"])["lead"], 5)
+        self.assertTrue(self.job({"operation": "remind"}, 2)["ok"])
+        self.assertEqual(len((self.root / "notify").read_text().splitlines()), 1)
+        data = json.loads(ledger.read_text())
+        data["records"][0]["snoozeUntil"] = 1
+        ledger.write_text(json.dumps(data))
+        self.assertTrue(self.job({"operation": "remind"}, 3)["ok"])
+        self.assertEqual(len((self.root / "notify").read_text().splitlines()), 2)
+        data = json.loads(ledger.read_text())
+        data["records"][0]["dismissed"] = True
+        data["records"][0]["snoozeUntil"] = 1
+        ledger.write_text(json.dumps(data))
+        self.assertTrue(self.job({"operation": "remind"}, 4)["ok"])
+        self.assertEqual(len((self.root / "notify").read_text().splitlines()), 2)
+
+    def test_reminder_policy_and_settings_disable_delivery(self):
+        self.login()
+        self.env["MOCK_DEFAULTS"] = json.dumps([{"method": "popup", "minutes": 5}])
+        start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+        end = start + timedelta(hours=1)
+        event = dict(self.event, start={"dateTime": start.isoformat().replace("+00:00", "Z")},
+                     end={"dateTime": end.isoformat().replace("+00:00", "Z")},
+                     reminders={"useDefault": False, "overrides": []})
+        (self.root / "event").write_text(json.dumps(event))
+        self.assertTrue(self.job({"operation": "remind"}, 1)["ok"])
+        self.assertFalse((self.root / "notify").exists())
+        (self.root / "app" / "google-reminder-events.json").unlink()
+        event["reminders"] = {"useDefault": True}
+        (self.root / "event").write_text(json.dumps(event))
+        settings = self.root / "app" / "calendar-settings.json"
+        settings.write_text(json.dumps({"reminders": True, "reminderDisabled": ["gcal:reader@example.test"]}))
+        self.assertTrue(self.job({"operation": "remind"}, 2)["ok"])
+        self.assertFalse((self.root / "notify").exists())
+        settings.write_text(json.dumps({"reminders": False}))
+        self.assertTrue(self.job({"operation": "remind"}, 3)["ok"])
+        self.assertFalse((self.root / "notify").exists())
+
+    def test_reminder_setting_is_private_and_validated(self):
+        self.login()
+        request = {"operation": "patch", "account": "reader@example.test", "eventId": "event_1",
+                   "etag": '"rev1"', "uid": "uid@example.test", "organizer": "reader@example.test",
+                   "updateGuests": False, "notify": True, "reminder": {"mode": "custom", "minutes": 15}}
+        self.assertTrue(self.job(request, 1)["ok"])
+        writes = [entry for entry in self.log() if entry["method"] == "PATCH"]
+        self.assertIn("sendUpdates=none", writes[0]["url"])
+        self.assertEqual(json.loads(writes[0]["body"])["reminders"],
+                         {"useDefault": False, "overrides": [{"method": "popup", "minutes": 15}]})
+        request.update(etag='"next"', reminder={"mode": "custom", "minutes": 40321})
+        self.assertFalse(self.job(request, 2)["ok"])
+
+    def test_failed_notification_retries_without_duplicate_claim(self):
+        self.login()
+        self.env["MOCK_DEFAULTS"] = json.dumps([{"method": "popup", "minutes": 5}])
+        start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+        event = dict(self.event, start={"dateTime": start.isoformat().replace("+00:00", "Z")},
+                     end={"dateTime": (start + timedelta(hours=1)).isoformat().replace("+00:00", "Z")})
+        (self.root / "event").write_text(json.dumps(event))
+        self.env["MOCK_NOTIFY_FAIL"] = "1"
+        self.assertTrue(self.job({"operation": "remind"}, 1)["ok"])
+        ledger = self.root / "app" / "google-reminder-ledger.json"
+        data = json.loads(ledger.read_text())
+        self.assertEqual(data["records"][0]["delivered"], 0)
+        self.assertGreater(data["records"][0]["snoozeUntil"], 0)
+        data["records"][0]["snoozeUntil"] = 1
+        ledger.write_text(json.dumps(data))
+        del self.env["MOCK_NOTIFY_FAIL"]
+        self.assertTrue(self.job({"operation": "remind"}, 2)["ok"])
+        self.assertEqual(len((self.root / "notify").read_text().splitlines()), 1)
+        self.assertEqual(len(json.loads(ledger.read_text())["records"]), 1)
+
+    def test_all_day_reminder_cache_uses_local_midnight(self):
+        self.login()
+        today = datetime.now(timezone.utc).date()
+        event = dict(self.event, start={"date": today.isoformat()},
+                     end={"date": (today + timedelta(days=1)).isoformat()},
+                     reminders={"useDefault": False, "overrides": [{"method": "popup", "minutes": 0}]})
+        (self.root / "event").write_text(json.dumps(event))
+        self.assertTrue(self.job({"operation": "remind"}, 1)["ok"])
+        cache = json.loads((self.root / "app" / "google-reminder-events.json").read_text())
+        row = cache["rows"][0]
+        self.assertEqual(row["startMs"], int(datetime.combine(today, datetime.min.time(), timezone.utc).timestamp() * 1000))
+        self.assertEqual(row["endMs"] - row["startMs"], 86400000)
+
+    def test_one_unavailable_account_does_not_block_other_reminders(self):
+        self.login()
+        self.call("login", "other@example.test", env=dict(self.env, MOCK_EMAIL="other@example.test", MOCK_TOKEN="test-other"))
+        self.env.update(MOCK_FAIL_ACCOUNT="1", MOCK_DEFAULTS=json.dumps([{"method": "popup", "minutes": 5}]))
+        start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+        event = dict(self.event, start={"dateTime": start.isoformat().replace("+00:00", "Z")},
+                     end={"dateTime": (start + timedelta(hours=1)).isoformat().replace("+00:00", "Z")})
+        (self.root / "event").write_text(json.dumps(event))
+        self.assertFalse(self.job({"operation": "remind"}, 1)["ok"])
+        self.assertEqual(len((self.root / "notify").read_text().splitlines()), 1)
+        self.assertFalse((self.root / "app" / "google-reminder-events.json").exists())
 
 
 if __name__ == "__main__":

@@ -510,15 +510,22 @@ struct Guest {
 }
 
 @derive(std.Json)
+struct PopupReminder {method:str="",minutes:i64=-1}
+
+@derive(std.Json)
+struct ReminderPolicy {useDefault:bool=true,overrides:Vec<PopupReminder>=[]}
+
+@derive(std.Json)
 struct Event {
     id:str,etag:str="",iCalUID:str="",summary:str="",description:str="",location:str="",
     start:EventTime=EventTime {},end:EventTime=EventTime {},attendees:Vec<Guest>=[],
     organizer:Guest=Guest {},attendeesOmitted:bool=false,guestsCanModify:bool=false,
-    status:str="",eventType:str="",recurringEventId:str="",recurrence:Vec<str>=[],locked:bool=false
+    status:str="",eventType:str="",recurringEventId:str="",recurrence:Vec<str>=[],locked:bool=false,
+    reminders:ReminderPolicy=ReminderPolicy {},extendedProperties:InviteProperties=InviteProperties {}
 }
 
 @derive(std.Json)
-struct Page {items:Vec<Event>=[],nextPageToken:str=""}
+struct Page {items:Vec<Event>=[],nextPageToken:str="",defaultReminders:Vec<PopupReminder>=[]}
 
 @derive(std.Json)
 struct CalendarGuest {
@@ -530,7 +537,8 @@ struct CalendarRow {
     eventId:u64=0,sourceId:str,title:str,date:str,time:str,endTime:str,endDate:str,allDay:bool,
     location:str,description:str,calendar:str,recurring:bool,startMs:Option<i64>,
     uid:str,guests:str,organizer:str,canEdit:bool,canReply:bool,
-    canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false
+    canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,
+    reminderLeads:Vec<i64>=[],endMs:Option<i64>=.None,reminderMode:str="default",reminderMinutes:str=""
 }
 
 fn stamp(raw: str) -> Option<i64> {
@@ -625,6 +633,30 @@ fn guest_status(status: str) -> str {
     }
 }
 
+fn reminder_leads(e: Event, defaults: Vec<PopupReminder>, email: str) -> Vec<i64> {
+    let out=Vec.new<i64>()
+    if e.status=="cancelled" {return out}
+    for guest in e.attendees {
+        if (guest.r#self || lower(guest.email)==lower(email)) && lower(guest.responseStatus)=="declined" {return out}
+    }
+    let seen=Set.new<i64>()
+    let rules=if e.reminders.useDefault {defaults} else {e.reminders.overrides}
+    for rule in rules {
+        if rule.method=="popup" && rule.minutes>=0 && rule.minutes<=40320 && seen.insert(rule.minutes) {out.push(rule.minutes)}
+    }
+    out
+}
+
+fn reminder_mode(policy: ReminderPolicy) -> (str,str) {
+    if policy.useDefault {return ("default","")}
+    if policy.overrides.is_empty() {return ("none","")}
+    if policy.overrides.len()==1 {
+        let rule=policy.overrides[0]
+        if rule.method=="popup" && rule.minutes>=0 && rule.minutes<=40320 {return ("custom","${rule.minutes}")}
+    }
+    ("advanced","")
+}
+
 fn event_row(e: Event, email: str) -> Option<CalendarRow> {
     if !safe_id(e.id) || !safe_uid(e.iCalUID) || !safe_etag(e.etag) || e.status=="cancelled" {return .None}
     let all=!e.start.date.is_empty()
@@ -660,13 +692,15 @@ fn event_row(e: Event, email: str) -> Option<CalendarRow> {
         guestRows.push(CalendarGuest {name:if guest.displayName.is_empty() {guest.email.clone()} else {guest.displayName.clone()},
             email:guest.email.clone(),status:guest_status(guest.responseStatus),optional:guest.optional,isSelf:own,isOrganizer:host})
     }
+    let (reminderMode,reminderMinutes)=reminder_mode(e.reminders)
     .Some(CalendarRow {sourceId:"gcal:${escape(lower(email))}:${escape(e.id)}:${escape(e.etag)}",
         title:if e.summary.is_empty() {"(No title)"} else {e.summary.clone()},date,time,endTime:endtime,endDate:enddate,
         allDay:all,location:e.location.clone(),description:e.description.clone(),calendar:"Google · ${email}",
         recurring:!e.recurringEventId.is_empty() || !e.recurrence.is_empty(),startMs:ms,uid:e.iCalUID.clone(),
         guests:std.text.join(guests,", "),organizer:e.organizer.email.clone(),
         canEdit:can_edit(e,email),canReply:can_reply(e,email),canManageGuests:can_manage_guests(e,email),guestRows,
-        canDelete:can_delete(e),hasOtherGuests:has_other_guests(e,email)})
+        canDelete:can_delete(e),hasOtherGuests:has_other_guests(e,email),
+        endMs:if all {.None} else {stamp(e.end.dateTime)},reminderMode,reminderMinutes})
 }
 
 fn get_event(store: Store, id: str) -> Option<Event> needs {std.sys.Process} {
@@ -694,6 +728,7 @@ fn list_events(store: Store, first: str, last: str) -> Option<Vec<CalendarRow>> 
         let page=try {std.json.decode<Page>(raw)?} catch { _ => return .None }
         for e in page.items {
             let .Some(row)=event_row(e,store.email) else {continue}
+            row.reminderLeads=reminder_leads(e,page.defaultReminders,store.email)
             let end=if row.endDate.is_empty() {row.date.clone()} else {row.endDate.clone()}
             if row.date<=last && end>=first {rows.push(row)}
             if rows.len()>20000 {return .None}
@@ -714,14 +749,36 @@ struct EventDetails {
 struct Recurrence {frequency:str,interval:str="",days:str="",count:str="",until:str=""}
 
 @derive(std.Json)
+struct ReminderSetting {mode:str,minutes:i64=0}
+
+@derive(std.Json)
 struct Job {
     operation:str, account:str="", eventId:str="", etag:str="", uid:str="", organizer:str="",
     guests:Vec<str>=[], notify:Option<bool>=.None, answer:str="", from:str="", to:str="",
-    details:Option<EventDetails>=.None,updateGuests:bool=true,recurrence:Option<Recurrence>=.None
+    details:Option<EventDetails>=.None,updateGuests:bool=true,recurrence:Option<Recurrence>=.None,
+    reminder:Option<ReminderSetting>=.None,invitation:Option<InviteImport>=.None
 }
 
 @derive(std.Json)
-struct JobResult {ok:bool=false,rows:Vec<CalendarRow>=[],error:str=""}
+struct JobResult {ok:bool=false,rows:Vec<CalendarRow>=[],error:str="",status:str=""}
+
+@derive(std.Json)
+struct ReminderPreferences {reminders:bool=true,reminderDisabled:Vec<str>=[]}
+
+@derive(std.Json)
+struct ReminderKey {uid:str,organizer:str,startMs:i64,lead:i64}
+
+@derive(std.Json)
+struct ReminderRecord {
+    key:str,sourceId:str,account:str,title:str,date:str,time:str,startMs:i64,endMs:i64,due:i64,
+    delivered:i64=0,snoozeUntil:i64=0,dismissed:bool=false
+}
+
+@derive(std.Json)
+struct ReminderLedger {records:Vec<ReminderRecord>=[]}
+
+@derive(std.Json)
+struct ReminderCache {fetched:i64=0,from:str="",to:str="",accounts:Vec<str>=[],rows:Vec<CalendarRow>=[],complete:bool=true}
 
 fn guest_json(g: Guest) -> str {
     let body="{\"email\":${std.json.encode(g.email)},\"optional\":${g.optional},\"resource\":${g.resource},\"additionalGuests\":${g.additionalGuests}"
@@ -749,6 +806,24 @@ fn guests_payload(e: Event, wanted: Vec<str>) -> Option<str> {
         guests.push(guest_json(match_guest ?? Guest {email:email.clone()}))
     }
     .Some("{\"attendees\":[${std.text.join(guests,",")}]}")
+}
+
+fn reminder_payload(setting: ReminderSetting) -> Option<str> {
+    match setting.mode {
+        "default"=>.Some("{\"useDefault\":true}"),
+        "none"=>.Some("{\"useDefault\":false,\"overrides\":[]}"),
+        "custom"=>{
+            if setting.minutes<0 || setting.minutes>40320 {return .None}
+            .Some("{\"useDefault\":false,\"overrides\":[{\"method\":\"popup\",\"minutes\":${setting.minutes}}]}")
+        },
+        _=>.None
+    }
+}
+
+fn reminder_matches(policy: ReminderPolicy, setting: ReminderSetting) -> bool {
+    let (mode,minutes)=reminder_mode(policy)
+    if mode!=setting.mode {return false}
+    mode!="custom" || minutes=="${setting.minutes}"
 }
 
 fn valid_day(raw: str) -> Option<std.time.Date> {
@@ -939,6 +1014,10 @@ fn create_payload(job: Job) -> Option<str> needs {std.sys.Process,std.sys.Env,st
     fields.push("\"summary\":${std.json.encode(d.title)}")
     fields.push("\"location\":${std.json.encode(d.location)}")
     fields.push("\"description\":${std.json.encode(d.description)}")
+    if job.reminder is .Some(setting) {
+        let .Some(policy)=reminder_payload(setting) else {return .None}
+        fields.push("\"reminders\":${policy}")
+    }
     let allDay=d.time.is_empty() && d.endTime.is_empty()
     let zone=Option<str>.None
     if job.recurrence is .Some(r) {
@@ -984,6 +1063,9 @@ fn create_event(store: Store, job: Job) -> JobResult needs {std.sys.Process,std.
     }
     let .Some(row)=event_row(saved,store.email) else {return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}}
     if job.recurrence is .Some(_) && saved.recurrence.is_empty() {
+        return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}
+    }
+    if job.reminder is .Some(setting) && !reminder_matches(saved.reminders,setting) {
         return JobResult {error:"Creation unconfirmed. Check the calendar before retrying."}
     }
     let .Some(d)=job.details else {return JobResult {error:"Creation unconfirmed."}}
@@ -1050,9 +1132,13 @@ fn mutation(store: Store, job: Job) -> JobResult needs {std.sys.Process} {
             }
             for change in changes {fields.push(change.clone())}
         }
+        if job.reminder is .Some(setting) {
+            let .Some(policy)=reminder_payload(setting) else {return JobResult {error:"Invalid reminder setting."}}
+            fields.push("\"reminders\":${policy}")
+        }
         if fields.is_empty() {return JobResult {error:"No changes to save."}}
         body="{${std.text.join(fields,",")}}"
-        notify=choice
+        notify=if job.reminder is .Some(_) && !job.updateGuests && job.details is .None {false} else {choice}
     } else if job.operation=="respond" {
         if !can_reply(e,store.email) {return JobResult {error:"This account cannot respond to the event."}}
         let response=match job.answer {"yes"=>"accepted","maybe"=>"tentative","no"=>"declined",_=>return JobResult {error:"Invalid response."}}
@@ -1092,11 +1178,217 @@ fn mutation(store: Store, job: Job) -> JobResult needs {std.sys.Process} {
                 return JobResult {error:"Change unconfirmed. Refresh before trying again."}
             }
         }
+        if job.reminder is .Some(setting) && !reminder_matches(saved.reminders,setting) {
+            return JobResult {error:"Reminder change unconfirmed. Refresh before trying again."}
+        }
     }
     JobResult {ok:true}
 }
 
+fn app_path(name: str) -> Option<str> needs {std.sys.Env} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !dir.starts_with("/") || dir=="/" {return .None}
+    .Some(std.path.join(dir,name))
+}
+
+fn read_private_text(path: str, limit: u64) -> Option<str> needs {std.sys.Fs} {
+    try {
+        let st=std.sys.Fs.lstat(path)?
+        if st.mode/4096!=8 || st.mode%64!=0 {return .None}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,limit)?
+        .Some(bytes.to_str()?.clone())
+    } catch { _ => .None }
+}
+
+fn write_private_json(path: str, raw: str) -> bool needs {std.sys.Fs} {
+    let file=try {std.sys.AtomicFile.create(path,384)?} catch { _ => return false }
+    try {file.write_all(std.bytes.of_str(raw))?} catch { _ => {file.abort();return false} }
+    try {file.commit()?;true} catch { _ => false }
+}
+
+fn reminder_preferences() -> Option<ReminderPreferences> needs {std.sys.Env,std.sys.Fs} {
+    let .Some(path)=app_path("calendar-settings.json") else {return .None}
+    if !(try {std.sys.Fs.exists(path)?} catch { _ => true }) {return .Some(ReminderPreferences {})}
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(path,262144)?.to_str()?} catch { _ => return .None }
+    try {.Some(std.json.decode<ReminderPreferences>(raw)?)} catch { _ => .None }
+}
+
+fn reminder_midnight(date: str) -> Option<i64> needs {std.sys.Process} {
+    let .Some(_)=valid_day(date) else {return .None}
+    let .Some(raw)=local_date_command("${date} 00:00:00","+%s|%Y-%m-%dT%H:%M") else {return .None}
+    let parts=raw.split("|")
+    if parts.len()!=2 || parts[1]!="${date}T00:00" {return .None}
+    try {.Some((std.num.parse_i64(parts[0])?)*1000)} catch { _ => .None }
+}
+
+fn same_accounts(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len()!=b.len() {return false}
+    let values=Set.new<str>()
+    for x in a {let _=values.insert(lower(x))}
+    for x in b {if !values.contains(lower(x)) {return false}}
+    true
+}
+
+fn reminder_cache(dir: str, first: str, last: str, linked: Vec<str>) -> Option<ReminderCache> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    let .Some(path)=app_path("google-reminder-events.json") else {return .None}
+    if read_private_text(path,16777216) is .Some(raw) {
+        let parsed:Option<ReminderCache>=try {.Some(std.json.decode<ReminderCache>(raw)?)} catch { _ => .None }
+        if parsed is .Some(cache) {
+            if cache.from==first && cache.to==last && cache.fetched<=now() && now()-cache.fetched<300 &&
+                same_accounts(cache.accounts,linked) {return .Some(cache)}
+        }
+    }
+    let rows=Vec.new<CalendarRow>()
+    let midnights=Vec.new<(str,i64)>()
+    let completed=0u64
+    for email in linked {
+        let store=Option<Store>.None
+        if lock(dir) is .Some(fd) {
+            store=active_store(dir,email)
+            std.sys.Fs.close_quiet(move fd)
+        }
+        let .Some(access)=store else {continue}
+        let .Some(items)=list_events(access,first,last) else {continue}
+        completed+=1
+        for borrowed in items {
+            let item=borrowed.clone()
+            if item.reminderLeads.is_empty() {continue}
+            if item.allDay {
+                let day=try {std.time.parse_date(item.date)?} catch { _ => continue }
+                let lastday=if item.endDate.is_empty() {day} else {
+                    try {std.time.parse_date(item.endDate)?} catch { _ => continue }
+                }
+                let end=std.time.format_date(std.time.add_days(lastday,1))
+                for point in [[item.date.clone(),"start"],[end,"end"]] {
+                    let ms=Option<i64>.None
+                    for pair in midnights {if pair.0==point[0] {ms=.Some(pair.1);break}}
+                    if ms is .None {
+                        ms=reminder_midnight(point[0])
+                        if ms is .Some(value) {midnights.push((point[0].clone(),value))}
+                    }
+                    if point[1]=="start" {item.startMs=ms} else {item.endMs=ms}
+                }
+            }
+            if item.startMs is .Some(_) && item.endMs is .Some(_) {rows.push(item.clone())}
+            if rows.len()>5000 {return .None}
+        }
+    }
+    if completed==0 {return .None}
+    let cache=ReminderCache {fetched:now(),from:first.clone(),to:last.clone(),accounts:linked.clone(),rows,complete:completed==linked.len()}
+    if !cache.complete {return .Some(cache)}
+    let raw=std.json.encode(cache)
+    if raw.len()>16777216 || !write_private_json(path,raw) {return .None}
+    .Some(cache)
+}
+
+fn reminder_notify(record: ReminderRecord) -> bool needs {std.sys.Process} {
+    let cmd=std.sys.command("notify-send")
+    for arg in ["--app-name=BloodMail","--",record.title.clone(),"${record.date} ${record.time}"] {
+        std.sys.arg(mut cmd,arg.clone())
+    }
+    std.sys.timeout(mut cmd,2000000000)
+    try {let result=std.sys.Process.run(cmd)?;!result.timed_out && (result.status is .Code {code:0})} catch { _ => false }
+}
+
+fn reminder_dispatch(cache: ReminderCache, prefs: ReminderPreferences, millis: i64) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let .Some(path)=app_path("google-reminder-ledger.json") else {return false}
+    let .Some(lockpath)=app_path("google-reminder-ledger.lock") else {return false}
+    let fd=try {std.sys.Fs.open(lockpath,.ReadWriteCreateNoFollow)?} catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    if !(try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?;true} catch { _ => false }) {return false}
+    let ledger=ReminderLedger {}
+    if try {std.sys.Fs.exists(path)?} catch { _ => true } {
+        let .Some(raw)=read_private_text(path,16777216) else {return false}
+        let old=try {std.json.decode<ReminderLedger>(raw)?} catch { _ => return false }
+        ledger=old
+    }
+    let keep=Vec.new<ReminderRecord>()
+    for record in ledger.records {
+        if record.endMs>millis-1209600000 {keep.push(record.clone())}
+    }
+    ledger.records=move keep
+    let indices=std.Map.new<str,u64>()
+    let caught=Set.new<str>()
+    for i in 0..ledger.records.len() {
+        let record=ledger.records[i]
+        let _=indices.insert(record.key.clone(),i)
+        if record.delivered>0 {
+            let parsed:Option<ReminderKey>=try {.Some(std.json.decode<ReminderKey>(record.key)?)} catch { _ => .None }
+            if parsed is .Some(key) {
+                let _=caught.insert("${key.uid}\n${key.organizer}\n${key.startMs}")
+            }
+        }
+    }
+    let seen=Set.new<str>()
+    let sent=0u64
+    for row in cache.rows {
+        let parts=row.sourceId.split(":")
+        if parts.len()!=4 || parts[0]!="gcal" {continue}
+        let .Some(id)=unescape(parts[1]) else {continue}
+        if !safe_email(id) || !cache.accounts.contains(lower(id)) {continue}
+        if prefs.reminderDisabled.contains("gcal:${lower(id)}") {continue}
+        let .Some(start)=row.startMs else {continue}
+        let .Some(end)=row.endMs else {continue}
+        if end<=millis || end<=start {continue}
+        for lead in row.reminderLeads {
+            let key=std.json.encode(ReminderKey {uid:row.uid.clone(),organizer:lower(row.organizer),startMs:start,lead})
+            let occurrence="${row.uid}\n${lower(row.organizer)}\n${start}"
+            if !seen.insert(key.clone()) {continue}
+            let due=start-lead*60000
+            let index:Option<u64>=try {.Some(indices.get(key)?)} catch { _ => .None }
+            if index is .Some(i) {
+                let old=ledger.records[i]
+                if old.dismissed || old.snoozeUntil==0 || old.snoozeUntil>millis {continue}
+            } else {
+                let ontime=due<=millis && millis-due<=60000
+                let catchup=start<=millis && millis-start<=600000
+                if !ontime && (!catchup || caught.contains(occurrence)) {continue}
+            }
+            if sent>=10 {continue}
+            let record=ReminderRecord {key:key.clone(),sourceId:row.sourceId.clone(),account:id.clone(),title:row.title.clone(),
+                date:row.date.clone(),time:row.time.clone(),startMs:start,endMs:end,due,delivered:millis}
+            let pos=if index is .Some(i) {i} else {
+                if ledger.records.len()>=10000 {return false}
+                ledger.records.push(record.clone())
+                let i=ledger.records.len()-1
+                let _=indices.insert(key.clone(),i)
+                i
+            }
+            ledger.records[pos]=record.clone()
+            if !write_private_json(path,std.json.encode(ledger)) {return false}
+            if !reminder_notify(record) {
+                ledger.records[pos].delivered=0
+                ledger.records[pos].snoozeUntil=millis+60000
+                if !write_private_json(path,std.json.encode(ledger)) {return false}
+            } else {let _=caught.insert(occurrence)}
+            sent+=1
+            if millis>=start && millis-due>60000 {break}
+        }
+    }
+    true
+}
+
+fn remind(dir: str) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    let .Some(prefs)=reminder_preferences() else {return JobResult {error:"Reminder settings unavailable."}}
+    if !prefs.reminders {return JobResult {ok:true}}
+    let setting=std.sys.Env.var("BLOODMAIL_NOTIFICATIONS") ?? ""
+    if setting=="0" || setting=="false" || setting=="off" {return JobResult {ok:true}}
+    let linked=accounts(dir).accounts
+    if linked.is_empty() {return JobResult {ok:true}}
+    let stamp=std.time.Timestamp {ns:std.time.wall_ns()}
+    let today=try {std.time.local(stamp)?} catch { _ => std.time.utc(stamp) }
+    let first=std.time.format_date(std.time.add_days(today.date,-2))
+    let last=std.time.format_date(std.time.add_days(today.date,30))
+    let .Some(cache)=reminder_cache(dir,first,last,linked) else {return JobResult {error:"Google reminders could not refresh."}}
+    let .Some(fresh)=reminder_preferences() else {return JobResult {error:"Reminder settings unavailable."}}
+    if !fresh.reminders || !same_accounts(cache.accounts,accounts(dir).accounts) {return JobResult {ok:true}}
+    if !reminder_dispatch(cache,fresh,std.time.wall_ns()/1000000) {return JobResult {error:"Google reminder delivery is busy or unavailable."}}
+    if !cache.complete {return JobResult {error:"Some Google calendars could not refresh reminders."}}
+    JobResult {ok:true}
+}
+
 fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    if job.operation=="remind" {return remind(dir)}
     if job.operation=="sync" {
         let rows=Vec.new<CalendarRow>()
         for email in accounts(dir).accounts {
@@ -1105,6 +1397,11 @@ fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,st
             for item in items {rows.push(item.clone())}
         }
         return JobResult {ok:true,rows}
+    }
+    if job.operation=="import-invite" {
+        let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
+        let .Some(invitation)=job.invitation else {return JobResult {error:"Invalid invitation."}}
+        return import_invitation(store,invitation)
     }
     if job.operation=="create" || job.operation=="patch" || job.operation=="respond" || job.operation=="delete" || job.operation=="series" {
         let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
@@ -1127,10 +1424,14 @@ fn run_job(dir: str, token: str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys
     let .Some(result)=job_path(token,"result") else {return 2}
     let raw=try {std.sys.Fs.read_regular_bounded_nofollow(request,262144)?.to_str()?} catch { _ => return 1 }
     let job=try {std.json.decode<Job>(raw)?} catch { _ => return 2 }
-    let out=if lock(dir) is .Some(fd) {
+    let out=if job.operation=="remind" {remind(dir)} else if lock(dir) is .Some(fd) {
         defer std.sys.Fs.close_quiet(move fd)
         execute(dir,job)
     } else {JobResult {error:"Google Calendar storage is busy. Refresh before retrying."}}
+    if out.ok && (job.operation=="create" || job.operation=="patch" || job.operation=="delete" ||
+        job.operation=="respond" || job.operation=="import-invite") {
+        if app_path("google-reminder-events.json") is .Some(path) {let _=try {std.sys.Fs.remove(path)?;true} catch { _ => false }}
+    }
     let written=try {std.sys.Fs.write_atomic(result,std.bytes.of_str(std.json.encode(out)))?;true} catch { _ => false }
     if !written || !private_file_mode(result) {return 1}
     let _=unlink_store(request)
@@ -1236,4 +1537,20 @@ test "Only organizers manage guests and attendee rows retain response and roles"
     assert can_edit(delegated,"reader@example.test") && !can_manage_guests(delegated,"reader@example.test")
     let fromMail=Event {eventType:"fromGmail",..event.clone()}
     assert !can_edit(fromMail,"reader@example.test")
+}
+
+test "Popup reminders honor explicit policy, limits and declined invitations" {
+    let defaults:Vec<PopupReminder>=[PopupReminder {method:"popup",minutes:10},PopupReminder {method:"email",minutes:30},
+        PopupReminder {method:"popup",minutes:10},PopupReminder {method:"popup",minutes:40321}]
+    let event=Event {id:"event_1"}
+    let leads=reminder_leads(event,defaults,"reader@example.test")
+    assert leads.len()==1 && leads[0]==10
+    let none=Event {reminders:ReminderPolicy {useDefault:false},..event.clone()}
+    assert reminder_leads(none,defaults,"reader@example.test").is_empty()
+    let declined=Event {attendees:[Guest {email:"reader@example.test",responseStatus:"declined"}],..event.clone()}
+    assert reminder_leads(declined,defaults,"reader@example.test").is_empty()
+    let custom=ReminderSetting {mode:"custom",minutes:40320}
+    assert !reminder_payload(custom).is_none()
+    assert reminder_payload(ReminderSetting {mode:"custom",minutes:40321}).is_none()
+    assert reminder_matches(ReminderPolicy {useDefault:false,overrides:[PopupReminder {method:"popup",minutes:40320}]},custom)
 }

@@ -4,11 +4,20 @@ namespace bloodmail
 struct CalendarSource { id: str, name: str }
 
 @derive(std.Json)
+struct CalendarDefault { owner: str, id: str }
+
+@derive(std.Json)
+struct CalendarInvitationTarget { mailbox: str, target: str }
+
+@derive(std.Json)
 struct CalendarPreferences {
     hidden: Vec<CalendarSource> = []
     reminders: bool = true
     snoozeMinutes: i64 = 5
     dismissed: Vec<str> = []
+    reminderDisabled:Vec<str> = []
+    defaults:Vec<CalendarDefault> = []
+    invitationTargets:Vec<CalendarInvitationTarget> = []
 }
 
 @derive(std.Json)
@@ -73,6 +82,105 @@ fn calendar_add_source(mut sources: Vec<CalendarSource>, id: str, name: str) {
 
 @derive(std.Json)
 struct CalendarChoice { id: str, name: str, supports_events: bool }
+
+fn calendar_choice_owner(id: str) -> str {
+    if id=="local" {return "local"}
+    if google_calendar_id(id) is .Some(_) {return ""}
+    if id.starts_with("gcal:") {
+        let account=id[5..]
+        if contact_email_valid(account) {return "google:${lower(account)}"}
+        return ""
+    }
+    let parts=id.split(":")
+    if parts.len()==3 && parts[0]=="google" {
+        let .Some(account)=unsubscribe_unescape(parts[1]) else {return ""}
+        if contact_email_valid(account) && !parts[2].is_empty() {return "google:${lower(account)}"}
+    }
+    if parts.len()==5 && parts[0]=="dav" && parts[1]=="calendar" &&
+        calendar_hex_text(parts[2]).is_some() && calendar_hex_text(parts[3]).is_some() &&
+        calendar_hex_text(parts[4]).is_some() {
+        return "dav:${parts[2]}:${parts[3]}"
+    }
+    ""
+}
+
+fn calendar_choice_default(choices: Vec<CalendarChoice>, prefs: CalendarPreferences, owner: str) -> Option<u64> {
+    if owner.is_empty() {return .None}
+    for preferred in prefs.defaults {
+        if preferred.owner!=owner {continue}
+        for i in 0..choices.len() {
+            if choices[i].supports_events && choices[i].id==preferred.id && calendar_choice_owner(choices[i].id)==owner {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+fn calendar_preferred_destination(choices: Vec<CalendarChoice>, prefs: CalendarPreferences, mailbox: str) -> u64 {
+    let owner=if mailbox.starts_with("gmail:") && contact_email_valid(mailbox[6..]) {
+        "google:${lower(mailbox[6..])}"
+    } else {""}
+    if calendar_choice_default(choices,prefs,owner) is .Some(i) {return i}
+    if !owner.is_empty() {
+        for i in 0..choices.len() {
+            if choices[i].supports_events && calendar_choice_owner(choices[i].id)==owner {return i}
+        }
+    }
+    for i in 0..choices.len() {if choices[i].id=="local" && choices[i].supports_events {return i}}
+    0
+}
+
+fn calendar_default_set(prefs: CalendarPreferences, choices: Vec<CalendarChoice>, index: u64) -> Option<CalendarPreferences> {
+    if index>=choices.len() || !choices[index].supports_events {return .None}
+    let choice=choices[index]
+    let owner=calendar_choice_owner(choice.id)
+    if owner.is_empty() || owner=="local" {return .None}
+    let next=prefs.clone()
+    let keep=Vec.new<CalendarDefault>()
+    for old in prefs.defaults {if old.owner!=owner {keep.push(old.clone())}}
+    keep.push(CalendarDefault {owner:owner.clone(),id:choice.id.clone()})
+    next.defaults=move keep
+    .Some(next)
+}
+
+fn calendar_choice_group_size(choices: Vec<CalendarChoice>, owner: str) -> u64 {
+    if owner.is_empty() {return 0}
+    let count=0u64
+    for choice in choices {if choice.supports_events && calendar_choice_owner(choice.id)==owner {count+=1}}
+    count
+}
+
+fn calendar_invitation_mailbox(mailbox: str) -> bool {
+    is_imap(mailbox) || is_jmap(mailbox) || microsoft_profile(mailbox) || mailbox=="hey"
+}
+
+fn calendar_invitation_target(prefs: CalendarPreferences, mailbox: str) -> Option<str> {
+    if !calendar_invitation_mailbox(mailbox) {return .None}
+    let found=Option<str>.None
+    for entry in prefs.invitationTargets {
+        if entry.mailbox!=mailbox {continue}
+        if found is .Some(_) || !entry.target.starts_with("gcal:") ||
+            !contact_email_valid(entry.target[5..]) {return .None}
+        found=.Some("gcal:${lower(entry.target[5..])}")
+    }
+    found
+}
+
+fn calendar_invitation_target_read(mailbox: str) -> Option<str> needs {std.sys.Fs,std.sys.Env} {
+    calendar_invitation_target(calendar_preferences_read(),mailbox)
+}
+
+fn calendar_invitation_target_set(prefs: CalendarPreferences, mailbox: str, target: str) -> Option<CalendarPreferences> {
+    if !calendar_invitation_mailbox(mailbox) {return .None}
+    if !target.is_empty() && (!target.starts_with("gcal:") || !contact_email_valid(target[5..])) {return .None}
+    let next=prefs.clone()
+    let keep=Vec.new<CalendarInvitationTarget>()
+    for old in prefs.invitationTargets {if old.mailbox!=mailbox {keep.push(old.clone())}}
+    if !target.is_empty() {keep.push(CalendarInvitationTarget {mailbox:mailbox.clone(),target:"gcal:${lower(target[5..])}"})}
+    next.invitationTargets=move keep
+    .Some(next)
+}
 
 fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process,std.sys.Env } {
     let sources=Vec.new<CalendarSource>()
@@ -140,14 +248,17 @@ fn calendar_reminder_unique(rows: Vec<CalendarReminder>, index: u64) -> bool {
 }
 
 fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if calendar_google_reminder_option(mut s,option) {return true}
     if option=="settings" {
         s.month.sources=calendar_sources(s)
+        s.month.destinations=calendar_destinations()
         s.month.error=""
         s.panel="Calendar settings"
         return true
     }
     if option=="reminders" {
         s.month.receipts=if s.month.prefs.reminders {calendar_receipts(local_day(),calendar_now_minute())} else {[]}
+        calendar_google_reminders_load(mut s)
         s.month.error=""
         s.panel="Calendar reminders"
         return true
@@ -158,7 +269,38 @@ fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.P
         calendar_open(mut s,day,mode)
         return true
     }
-    if option=="reminders-enabled" || option.starts_with("source|") || option.starts_with("snooze-minutes|") || option.starts_with("dismiss|") {
+    if option.starts_with("invite-target|") {
+        if s.panel!="Calendar settings" {return true}
+        let raw=option[14..option.len()].clone()
+        let values=raw.split("|")
+        if values.len()!=2 {return true}
+        let i=try {std.num.parse_u64(values[0])?} catch { _ => return true }
+        let j=try {std.num.parse_u64(values[1])?} catch { _ => return true }
+        if i>=s.accounts.len() || !calendar_invitation_mailbox(s.accounts[i]) {return true}
+        let target=""
+        if j>0 {
+            if j-1>=s.month.destinations.len() {return true}
+            let choice=s.month.destinations[j-1]
+            if !choice.supports_events || !choice.id.starts_with("gcal:") {return true}
+            if !google_calendar_accounts().contains(lower(choice.id[5..])) {return true}
+            target=choice.id.clone()
+        }
+        let .Some(prefs)=calendar_invitation_target_set(s.month.prefs,s.accounts[i],target) else {return true}
+        if !calendar_preferences_write(prefs) {s.month.error="Calendar settings could not be saved.";return true}
+        s.month.prefs=move prefs
+        s.month.error=""
+        return true
+    }
+    if option.starts_with("calendar-default|") {
+        if s.panel!="Calendar settings" {return true}
+        let i=try {std.num.parse_u64(option[17..option.len()])?} catch { _ => return true }
+        let .Some(prefs)=calendar_default_set(s.month.prefs,s.month.destinations,i) else {return true}
+        if !calendar_preferences_write(prefs) {s.month.error="Calendar settings could not be saved.";return true}
+        s.month.prefs=move prefs
+        s.month.error=""
+        return true
+    }
+    if option=="reminders-enabled" || option.starts_with("source|") || option.starts_with("reminder-source|") || option.starts_with("snooze-minutes|") || option.starts_with("dismiss|") {
         let prefs=s.month.prefs.clone()
         if option=="reminders-enabled" {
             prefs.reminders= !prefs.reminders
@@ -172,6 +314,16 @@ fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.P
                 for old in prefs.hidden {if old.id!=source.id {keep.push(old.clone())}}
                 prefs.hidden=move keep
             } else {prefs.hidden.push(source.clone())}
+        } else if option.starts_with("reminder-source|") {
+            let i=try {std.num.parse_u64(option[16..option.len()])?} catch { _ => return true }
+            if i>=s.month.sources.len() {return true}
+            let id=s.month.sources[i].id
+            if !id.starts_with("gcal:") {return true}
+            if prefs.reminderDisabled.contains(id) {
+                let keep=Vec.new<str>()
+                for old in prefs.reminderDisabled {if old!=id {keep.push(old.clone())}}
+                prefs.reminderDisabled=move keep
+            } else {prefs.reminderDisabled.push(id.clone())}
         } else if option.starts_with("snooze-minutes|") {
             let n=try {std.num.parse_i64(option[15..option.len()])?} catch { _ => return true }
             if n<1 || n>60 {return true}
@@ -215,6 +367,7 @@ fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.P
     }
     if option=="refresh-reminders" {
         s.month.receipts=if s.month.prefs.reminders {calendar_receipts(local_day(),calendar_now_minute())} else {[]}
+        calendar_google_reminders_load(mut s)
         s.month.error=""
         return true
     }
@@ -236,9 +389,61 @@ fn calendar_settings_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, act
             v.button_box("source-${i}","${if shown {"Shown"} else {"Hidden"}}  ·  ${source.name}",.Fill,.Hug,if shown {active} else {button},.CalendarOption("source|${i}"))
         }
         if s.month.sources.is_empty() {v.text_box("empty","No calendar sources found.",.Fill,.Hug,field)}
+        let has_defaults=false
+        for i in 0..s.month.destinations.len() {
+            let choice=s.month.destinations[i]
+            let owner=calendar_choice_owner(choice.id)
+            if owner.is_empty() || calendar_choice_group_size(s.month.destinations,owner)<2 {continue}
+            let first=true
+            let current=i
+            for j in 0..i {if calendar_choice_owner(s.month.destinations[j].id)==owner {first=false}}
+            if !first {continue}
+            has_defaults=true
+            if calendar_choice_default(s.month.destinations,s.month.prefs,owner) is .Some(j) {current=j}
+            v.text_box("default-group-${i}","Default for new events · ${owner}",.Fill,.Hug,hint)
+            for j in i..s.month.destinations.len() {
+                let candidate=s.month.destinations[j]
+                if !candidate.supports_events || calendar_choice_owner(candidate.id)!=owner {continue}
+                v.button_box("default-${j}",calendar_destination_label(candidate),.Fill,.Hug,if j==current {active} else {button},.CalendarOption("calendar-default|${j}"))
+            }
+        }
+        if has_defaults {v.text_box("default-help","Choose the calendar used when creating events for that account.",.Fill,.Hug,field)}
+        let has_mail_only=false
+        for i in 0..s.accounts.len() {
+            let mailbox=s.accounts[i]
+            if !calendar_invitation_mailbox(mailbox) {continue}
+            if !has_mail_only {
+                v.text_box("invite-title","Accepted invitations",.Fill,.Hug,hint)
+                v.text_box("invite-help","Save Yes and Maybe replies to a connected Google calendar after the mail reply succeeds.",.Fill,.Hug,field)
+                has_mail_only=true
+            }
+            let target=calendar_invitation_target(s.month.prefs,mailbox) ?? ""
+            v.text_box("invite-mail-${i}",account_title(s,mailbox),.Fill,.Hug,hint)
+            v.button_box("invite-off-${i}","Do not save to a calendar",.Fill,.Hug,if target.is_empty() {active} else {button},.CalendarOption("invite-target|${i}|0"))
+            let available=false
+            for j in 0..s.month.destinations.len() {
+                let choice=s.month.destinations[j]
+                if !choice.supports_events || !choice.id.starts_with("gcal:") {continue}
+                available=true
+                v.button_box("invite-${i}-${j}",choice.name,.Fill,.Hug,if target==choice.id {active} else {button},.CalendarOption("invite-target|${i}|${j+1}"))
+            }
+            if !available {v.text_box("invite-unavailable-${i}","Connect a Google Calendar to select a destination.",.Fill,.Hug,field)}
+            else if !target.is_empty() {
+                let found=false
+                for choice in s.month.destinations {if choice.id==target {found=true}}
+                if !found {v.text_box("invite-missing-${i}","Saved destination is disconnected.",.Fill,.Hug,hint)}
+            }
+        }
         v.text_box("reminders","Reminder inbox",.Fill,.Hug,hint)
-        v.button_box("enabled",if s.month.prefs.reminders {"Show recent reminders: on"} else {"Show recent reminders: off"},.Fill,.Hug,button,.CalendarOption("reminders-enabled"))
-        v.text_box("delivery","Desktop delivery is controlled by BloodCal.",.Fill,.Hug,field)
+        v.button_box("enabled",if s.month.prefs.reminders {"BloodMail reminders: on"} else {"BloodMail reminders: off"},.Fill,.Hug,button,.CalendarOption("reminders-enabled"))
+        v.text_box("delivery","Google reminders are delivered while BloodMail is open. BloodCal manages its own desktop reminders.",.Fill,.Hug,field)
+        if !s.calendarReminders.error.is_empty() {v.text_box("reminder-error",s.calendarReminders.error,.Fill,.Hug,hint)}
+        for i in 0..s.month.sources.len() {
+            let source=s.month.sources[i]
+            if !source.id.starts_with("gcal:") {continue}
+            let enabled= !s.month.prefs.reminderDisabled.contains(source.id)
+            v.button_box("reminder-source-${i}","${if enabled {"Remind"} else {"Silent"}} · ${source.name}",.Fill,.Hug,if enabled {active} else {button},.CalendarOption("reminder-source|${i}"))
+        }
         v.text_box("snooze","Snooze duration",.Fill,.Hug,hint)
         v.row("duration",ui.Box {w:.Fill,gap:4.0}) {mut v =>
             for minutes in [5i64,15i64,30i64,60i64] {
@@ -252,9 +457,22 @@ fn calendar_settings_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, act
 
 fn calendar_reminders_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, active: ui.StyleId, field: ui.StyleId, hint: ui.StyleId) {
     v.scroll("calendar-reminders",ui.Box {w:.Fill,h:.Fill,gap:8.0}) {mut v =>
-        v.text_box("label","Recent BloodCal reminders",.Fill,.Hug,hint)
+        v.text_box("label","Recent calendar reminders",.Fill,.Hug,hint)
         if !s.month.prefs.reminders {v.text_box("off","Reminder inbox is off in calendar settings.",.Fill,.Hug,field)}
         let shown=0u64
+        for i in 0..s.calendarReminders.records.len() {
+            let record=s.calendarReminders.records[i]
+            if record.dismissed || record.delivered<=0 {continue}
+            shown+=1
+            let status=if record.snoozeUntil>0 {"Snoozed"} else {"Delivered"}
+            v.text_box("google-title-${i}","${record.title} · ${record.date} ${record.time} · ${status}",.Fill,.Hug,field)
+            v.row("google-actions-${i}",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                v.button_box("open","Open day",.Hug,.Hug,button,.CalendarOption("google-reminder-open|${i}"))
+                v.button_box("snooze","Snooze ${s.month.prefs.snoozeMinutes} min",.Hug,.Hug,active,.CalendarOption("google-reminder-snooze|${i}"))
+                if record.snoozeUntil>0 {v.button_box("cancel","Cancel snooze",.Hug,.Hug,button,.CalendarOption("google-reminder-cancel|${i}"))}
+                v.button_box("dismiss","Dismiss",.Hug,.Hug,button,.CalendarOption("google-reminder-dismiss|${i}"))
+            }
+        }
         for i in 0..s.month.receipts.len() {
             let row=s.month.receipts[i]
             if s.month.prefs.dismissed.contains(calendar_receipt_token(row.receipt)) {continue}
@@ -288,6 +506,30 @@ test "calendar source visibility uses provider identities" {
     let prefs=CalendarPreferences {hidden:[CalendarSource {id:calendar_source_id(google),name:"Work"}]}
     assert calendar_source_hidden(prefs,calendar_source_id(google))
     assert !calendar_source_hidden(prefs,calendar_source_id(dav))
+}
+
+test "calendar defaults and invitation targets remain account scoped" {
+    let choices=Vec.new<CalendarChoice>()
+    choices.push(CalendarChoice {id:"local",name:"Local",supports_events:true})
+    choices.push(CalendarChoice {id:"google:one%40example.test:primary",name:"Primary",supports_events:true})
+    choices.push(CalendarChoice {id:"google:one%40example.test:work",name:"Work",supports_events:true})
+    choices.push(CalendarChoice {id:"gcal:two@example.test",name:"Other",supports_events:true})
+    choices.push(CalendarChoice {id:"google:one%40example.test:readonly",name:"Read only",supports_events:false})
+    let prefs=calendar_default_set(CalendarPreferences {},choices,2) ?? CalendarPreferences {}
+    assert calendar_preferred_destination(choices,prefs,"gmail:one@example.test")==2
+    assert calendar_preferred_destination(choices,prefs,"gmail:two@example.test")==3
+    assert calendar_preferred_destination(choices,prefs,"imap")==0
+    assert calendar_default_set(prefs,choices,4).is_none()
+    let fewer=Vec.new<CalendarChoice>()
+    fewer.push(choices[0].clone())
+    fewer.push(choices[1].clone())
+    assert calendar_preferred_destination(fewer,prefs,"gmail:one@example.test")==1
+    let with_target=calendar_invitation_target_set(prefs,"imap:0123456789abcdef","gcal:two@example.test") ?? CalendarPreferences {}
+    assert calendar_invitation_target(with_target,"imap:0123456789abcdef")==.Some("gcal:two@example.test")
+    assert calendar_invitation_target(with_target,"imap:other").is_none()
+    assert calendar_invitation_target_set(with_target,"gmail:two@example.test","gcal:two@example.test").is_none()
+    let cleared=calendar_invitation_target_set(with_target,"imap:0123456789abcdef","") ?? with_target
+    assert calendar_invitation_target(cleared,"imap:0123456789abcdef").is_none()
 }
 
 test "reminder snooze requires a unique BloodCal identity" {

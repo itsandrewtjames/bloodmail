@@ -83,6 +83,16 @@ fn across_paragraphs(mut s:State,index:u64,offset:u64,c:ui.FieldChange) -> bool 
     let f=s.lines[index].clone()
     if c.basis is .Some(rev) && rev!=f.rev {return true}
     if offset>f.value.len() || c.selection.end()>f.value.len()-offset {return true}
+    if c.operation is .Select && c.text.starts_with("paragraph-hit:") {
+        let fields=c.text.split(":")
+        if fields.len()!=3 {return true}
+        let anchor=try {std.num.parse_u64(fields[1])?} catch {_=>return true}
+        let caret=try {std.num.parse_u64(fields[2])?} catch {_=>return true}
+        let text=body_text(s)
+        if anchor>text.len() || caret>text.len() || text.floor_char_boundary(anchor)!=anchor || text.floor_char_boundary(caret)!=caret {return true}
+        project_range(mut s,anchor,caret)
+        return true
+    }
     let active=s.range.first!=s.range.last && index==s.line
     let local=paragraph_selection(f,offset,c)
     if c.operation is .Select && c.text.starts_with("paragraph-nav:") && s.lines.len()>1 {

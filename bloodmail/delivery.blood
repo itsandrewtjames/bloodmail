@@ -35,9 +35,6 @@ fn launch(mut s: State, op: str, account: str) -> bool needs { std.sys.Process, 
         let .Some(request)=s.pages.request else {return false}
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(request)))?} catch { _ => return false }
     }
-    if op=="search" {
-        try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(s.search_query))?} catch { _ => return false }
-    }
     if op=="create-folder" {
         let request=CreateFolderRequest {parent:s.new_folder.parent.clone(),leaf:s.new_folder.field.value.clone()}
         try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(request)))?} catch {_=>return false}
@@ -168,7 +165,18 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     }
     if device {try {std.sys.Fs.remove("${s.job}.code")?} catch { _ => {} }}
     s.job = ""
-    if s.job_account=="calendar" {finish_calendar_access(mut s,ok,ready)}
+    if s.job_op=="watch-inbox" {
+        let account=s.job_account.clone()
+        if s.auto_sync && s.accounts.contains(account) && !s.offline.contains(account) {
+            if ok && notification_watch_enabled(s) && read_box(ready) is .Some(fresh) {
+                notification_dispatch_watch(mut s.notification_watches,account,fresh)
+            }
+            // The bounded response contains headers only. Never replace cached
+            // bodies or infer deleted messages from it, even on success.
+            let _=launch(mut s,"sync",account)
+        }
+    }
+    else if s.job_account=="calendar" {finish_calendar_access(mut s,ok,ready)}
     else if s.job_op=="search-page" {finish_search_page(mut s,ready,ok,now)}
     else if s.job_op=="labels" || s.job_op=="label" {finish_labels(mut s,ready,ok)}
     else if s.job_op=="check-release" {release_result(mut s,ok,ready)}
@@ -232,19 +240,12 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
         let selected: Option<Letter> = if s.rows.is_empty() { .None } else { .Some(before.messages[s.rows[s.selected]].clone()) }
         let checked=s.checked.clone()
         let member_key=if s.reading && s.focused_member.is_some() && !s.rows.is_empty() {merge_key(before.messages[reader_index(s)])} else {""}
-        if s.job_op=="search" && s.search_query==s.query.value && search_source(s)==s.job_account {
-            s.hits=Set.new<str>()
-            for m in fresh.messages {let _=s.hits.insert(merge_key(m))}
-            s.online=true
-            s.selected=0
-        }
         s.mail = merge_snapshot(before,fresh,now,s.job_account,s.job_op)
         if persist(mut s,before) {
-            if selected is .Some(previous) && s.job_op!="search" {restore_sync_cursor(mut s,previous,member_key)}
-            if s.job_op!="search" {preserve_checks(mut s,before,checked)}
+            if selected is .Some(previous) {restore_sync_cursor(mut s,previous,member_key)}
+            preserve_checks(mut s,before,checked)
             if !s.group.accounts.is_empty() {s.group.updated+=1}
             if !s.accounts.contains(s.job_account) {s.accounts.push(s.job_account.clone())}
-            if s.job_op=="sync" {notify_new(before,fresh)}
             s.notice = "Updated ${fresh.messages.len()} messages"
             s.undo = .None
             for item in fresh.messages { if !s.accounts.contains(item.account) {s.accounts.push(item.account.clone())} }
@@ -281,7 +282,14 @@ fn background_sync(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Env, std.
     let index=s.check_index % eligible.len()
     s.check_index=index+1
     s.next_check=now+refresh_spacing(s.interval,eligible.len())
-    let _ = launch(mut s,"sync",eligible[index])
+    let account=eligible[index]
+    if notification_watch_enabled(s) && launch(mut s,"watch-inbox",account) {return}
+    let _=launch(mut s,"sync",account)
+}
+
+fn notification_watch_enabled(s:State) -> bool needs {std.sys.Env} {
+    let setting=std.sys.Env.var("BLOODMAIL_NOTIFICATIONS") ?? ""
+    s.notifications_enabled && setting!="0" && setting!="off" && setting!="false"
 }
 
 @derive(std.Json)

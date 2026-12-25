@@ -11,7 +11,7 @@ struct AssistantTurn { role: str, text: str }
 struct AssistantDraft { subject: str, body: str }
 
 @derive(std.Json)
-struct AssistantAnswer { answer: str, event:Option<EventCandidate> = .None, draft: Option<AssistantDraft> = .None }
+struct AssistantAnswer { answer: str, event:Option<EventCandidate> = .None, events:Vec<EventCandidate> = [], draft: Option<AssistantDraft> = .None }
 
 @derive(std.Json)
 struct AssistantRequest {
@@ -59,6 +59,7 @@ struct AssistantState {
     pending_question: str = ""
     draft: Option<AssistantDraft> = .None
     event:Option<EventCandidate> = .None
+    events:Vec<EventCandidate> = []
     history_index: u64 = 0
     canceling: bool = false
 }
@@ -220,7 +221,7 @@ fn open_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     }
     s.assistant.record = .None
     s.assistant.draft=.None
-    s.assistant.event=.None
+    set_assistant_events(mut s,[])
     s.assistant.page = ""
     s.assistant.diagnostic = ""
     s.assistant.question.set("")
@@ -245,7 +246,7 @@ fn update_assistant_preferences(mut s: State, agent: str, model: str) needs { st
     s.assistant.model_field.set(model)
     s.assistant.revision=revision
     s.assistant.draft=.None
-    s.assistant.event=.None
+    set_assistant_events(mut s,[])
     s.assistant.page=""
     if s.assistant.record is .Some(record) {
         let next=fresh_chat(record,agent,s.assistant.model,revision,"")
@@ -282,7 +283,7 @@ fn assistant_command(mut s: State, question: str) -> bool needs { std.sys.Env, s
         if !write_assistant_record(dir, next) { s.notice = "Cannot save private assistant history."; return true }
         s.assistant.record = .Some(next)
         s.assistant.draft=.None
-        s.assistant.event=.None
+        set_assistant_events(mut s,[])
         s.assistant.page = ""
         s.assistant.question.set("")
         s.notice = "Started a fresh chat. Earlier chats remain in history."
@@ -326,7 +327,7 @@ fn assistant_resume_history(mut s: State) needs {std.sys.Env,std.sys.Fs} {
     s.assistant.record=.Some(next)
     s.assistant.page=""
     s.assistant.draft=.None
-    s.assistant.event=.None
+    set_assistant_events(mut s,[])
     s.notice="Continued the saved chat as a new branch."
 }
 
@@ -372,7 +373,7 @@ fn ask_mail(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
     s.assistant.record = .Some(active)
     s.assistant.pending_question = question
     s.assistant.draft=.None
-    s.assistant.event=.None
+    set_assistant_events(mut s,[])
     s.assistant.page = ""
     s.assistant.question.set("")
     s.assistant.job = path
@@ -413,7 +414,7 @@ fn poll_assistant(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
                 s.assistant.record = .Some(next.clone())
                 if s.assistant.selection.is_empty() {
                     s.assistant.draft = answer.draft.clone()
-                    if answer.event is .Some(event) && candidate_valid(event) {s.assistant.event=.Some(event.clone())}
+                    set_assistant_events(mut s,valid_event_candidates(answer.events,answer.event))
                 }
                 let saved = if assistant_dir() is .Some(dir) { write_assistant_record(dir, next) } else { false }
                 s.notice = if saved { "Assistant replied." } else { "Assistant replied, but private history could not be saved." }
@@ -480,6 +481,8 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
     }
     v.row("model",ui.Box {w:.Fill,gap:8.0}) {mut v =>
         v.text_field("model-field","Model ID (optional)",s.assistant.model_field,ui.FieldSpec {style:field},{move c => Msg.AssistantModelEdit(move c)})
+        v.on_key(.Enter,ui.Mods {},.AssistantModelSave)
+        v.on_key(.Enter,ui.Mods {cmd:true},.AssistantModelSave)
         v.button_box("model-save","Save model",.Hug,.Hug,btn,.AssistantModelSave)
     }
     let options=local_choices(s.assistant.question.value)
@@ -489,7 +492,7 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
                 v.button_box(options[i],options[i],.Fill,.Hug,if s.assistant.command_index==i {selected} else {btn},.LocalCommand(i))
             }
         }
-    } else {v.text_box("commands","Type / for local commands    Ctrl+Enter to share",.Fill,.Hug,hint)}
+    } else {v.text_box("commands","Type / for commands    Enter to share",.Fill,.Hug,hint)}
     v.scroll("transcript",ui.Box {w:.Fill,h:.Fill,gap:8.0}) { mut v =>
         if s.assistant.page == "diagnose" {
             v.text_box("diagnose",s.assistant.diagnostic,.Fill,.Hug,text)
@@ -532,6 +535,9 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
         }
     }
     v.text_field("question",if !s.assistant.selection.is_empty() {"Ask about these messages"} else if s.editor_context.is_some() {"Ask about this draft"} else {"Ask about this message"},s.assistant.question,ui.FieldSpec {style:field,h:.Fixed {pt:56.0}},{move c => Msg.AssistantEdit(move c)})
+    if s.assistant.job.is_empty() && local_choices(s.assistant.question.value).is_empty() && !s.assistant.question.value.trim().is_empty() {
+        v.on_key(.Enter,ui.Mods {},.AssistantAsk)
+    }
     if s.assistant.job.is_empty() {
         if s.assistant.page=="history-chat" {
             v.row("history-actions",ui.Box {w:.Fill,gap:7.0}) {mut v =>
@@ -552,9 +558,11 @@ fn draw_assistant(s: State, mut v: ui.View<Msg>) {
         }
         if s.assistant.record is .Some(record) {
             if assistant_matches(record,m) && s.editor_context.is_none() && s.assistant.selection.is_empty() && s.assistant.page.is_empty() {
-                if s.assistant.event is .Some(event) {
-                    v.button_box("review-event","Review event    ${event.date}    ${clipped(event.title,30)}",.Fill,.Hug,btn,.SuggestEvent(true))
-                } else if s.assistant.question.value.is_empty() {
+                for i in 0..s.assistant.events.len() {
+                    let event=s.assistant.events[i]
+                    v.button_box("review-event-${i}","Review event    ${event.date}    ${clipped(event.title,30)}",.Fill,.Hug,btn,.ReviewAssistantEvent(i))
+                }
+                if s.assistant.events.is_empty() && s.assistant.question.value.is_empty() {
                     v.button_box("suggest-event","Ask about a calendar event…",.Fill,.Hug,btn,.SuggestEvent(false))
                 }
             }

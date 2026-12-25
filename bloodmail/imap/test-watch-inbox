@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent
+TLSFixture = runpy.run_path(str(ROOT / "test-cli"))["TLSFixture"]
+BIN = Path(os.environ.get("WATCH_IMAP_BIN", ROOT / "bloodmail-imap"))
+
+
+class WatchServer(TLSFixture):
+    def __init__(self, directory, mode="normal"):
+        self.mode = mode
+        super().__init__(directory, "imap")
+
+    def serve_imap(self, connection, stream):
+        while line := stream.readline():
+            command = line.decode().strip()
+            self.commands.append(command)
+            if command.startswith("B001 LOGIN "):
+                answer = ""
+            elif command == 'B001 EXAMINE "INBOX"':
+                answer = "* OK [UIDVALIDITY 42] stable\r\n"
+                if self.mode != "missing-next":
+                    answer += "* OK [UIDNEXT 5000] stable\r\n"
+            elif command == "B001 UID SEARCH UID 904:4999 UNSEEN":
+                answer = "* SEARCH 4997 4999" + (" 5" if self.mode == "bad-uid" else "") + "\r\n"
+            elif command in [f"B001 UID FETCH {uid} (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"
+                             for uid in (4997, 4999)]:
+                uid = command.split()[3]
+                flags = r"\Seen" if self.mode == "seen" else ""
+                header = f"From: ada@example.test\r\nSubject: Message {uid}\r\n\r\n".encode()
+                prefix = (f'* 1 FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE "24-Dec-2025 12:00:00 +0200" '
+                          f'BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {{{len(header)}}}\r\n').encode()
+                connection.sendall(prefix + header + b")\r\nB001 OK fetched\r\n")
+                continue
+            else:
+                raise AssertionError(command)
+            connection.sendall((answer + "B001 OK done\r\n").encode())
+
+
+class WatchTests(unittest.TestCase):
+    def run_watch(self, mode="normal"):
+        with tempfile.TemporaryDirectory() as tmp:
+            server = WatchServer(tmp, mode)
+            env = {"PATH":"/usr/bin:/bin", "HOME":tmp, "SSL_CERT_FILE":server.cert,
+                   "BLOODMAIL_IMAP_HOST":"localhost", "BLOODMAIL_IMAP_PORT":str(server.port),
+                   "BLOODMAIL_IMAP_USER":"ada", "BLOODMAIL_IMAP_PASSWORD":"synthetic"}
+            result = subprocess.run([BIN, "watch-inbox"], env=env, text=True, capture_output=True, timeout=20)
+            server.finish()
+            return result, server.commands
+
+    def test_reads_only_recent_uid_headers(self):
+        result, commands = self.run_watch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["watchEpoch"], "42")
+        self.assertEqual([m["id"] for m in data["messages"]], ["42.4999:Inbox", "42.4997:Inbox"])
+        self.assertTrue(all(m["unread"] and not m["body"] and m["date"] == "2025-12-24T10:00:00Z"
+                            for m in data["messages"]))
+        self.assertFalse(any(" STORE " in c or " SELECT " in c or "BODY.PEEK[]" in c for c in commands))
+
+    def test_invalid_or_racing_server_fails_closed(self):
+        for mode in ["missing-next", "bad-uid", "seen"]:
+            with self.subTest(mode=mode):
+                result, _ = self.run_watch(mode)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

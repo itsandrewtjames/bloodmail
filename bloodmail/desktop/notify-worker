@@ -2,9 +2,12 @@
 import html
 import json
 import os
+import secrets
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -13,10 +16,18 @@ def valid(value, limit):
 
 
 def publish(directory, account, message):
-    target = directory / "notification-open.json"
+    queue = directory / "notification-requests"
     name = None
     try:
-        with tempfile.NamedTemporaryFile(dir=directory, prefix=".notification-", delete=False) as output:
+        try:
+            queue.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        info = queue.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return False
+        target = queue / f"notice-{time.time_ns():020d}-{secrets.token_hex(8)}.json"
+        with tempfile.NamedTemporaryFile(dir=queue, prefix=".notification-", delete=False) as output:
             name = output.name
             os.chmod(name, 0o600)
             output.write(json.dumps({"account": account, "id": message}).encode())

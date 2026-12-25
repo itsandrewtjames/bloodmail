@@ -101,7 +101,7 @@ fn open_suite(target: str) -> bool needs { std.sys.Process } {
     if target=="BloodCal" {
         std.sys.arg(mut cmd,"bloodcal")
         std.sys.arg(mut cmd,"--tray-open")
-    } else if target.starts_with("https://") {
+    } else if target.starts_with("https://") || (target.starts_with("http://") && !link_host(target).is_empty()) {
         std.sys.arg(mut cmd,"xdg-open")
         std.sys.arg(mut cmd,target.clone())
     } else { return false }
@@ -138,6 +138,10 @@ fn check_compose(mut s: State) needs { std.sys.Fs, std.sys.Env } {
         data
     } catch { _ => { s.notice="Cannot open compose request."; return } }
     compose(mut s,"Compose")
+    fill_envelope(mut s,draft)
+}
+
+fn fill_envelope(mut s:State,draft:Envelope) {
     s.fields[0].set(draft.recipient)
     s.fields[1].set(draft.subject)
     body_set(mut s,draft.body)

@@ -66,9 +66,11 @@ fn senders_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,btn:ui.StyleId,prima
     if s.accounts.len()>1 && s.provider_draft.is_empty() {
         v.button_box("cycle","Switch mailbox",.Fill,.Hug,btn,.Source)
     }
-    if s.source.starts_with("gmail:") || is_jmap(s.source) {
+    if supports_reply_to(s.source) {
         v.text_box("reply","Reply-To",.Fill,.Hug,hint)
         v.text_field("address","Same as sender",s.sender.reply,ui.FieldSpec {style:field},{move c => Msg.SenderAction(.Reply(move c))})
+    }
+    if s.source.starts_with("gmail:") || is_jmap(s.source) {
         v.button_box("list",if is_jmap(s.source) {"Load JMAP sending identities"} else {"Load Gmail sending addresses"},.Fill,.Hug,btn,.SenderAction(.Fetch))
         v.scroll("aliases",ui.Box {w:.Fill,h:.Fill,gap:5.0}) {mut v =>
             for i in 0..s.sender.aliases.len() {
@@ -106,4 +108,17 @@ test "reply all chooses the receiving alias and retains other connected accounts
     compose(mut s,"Reply all")
     assert s.fields[0].value=="other@example.test" && s.fields[3].value=="second@example.test"
     assert s.sender.alias=="info@example.test" && s.sender.reply.value=="support@example.test"
+}
+
+fn supports_reply_to(account:str) -> bool {
+    account.starts_with("gmail:") || is_jmap(account) || is_graph(account)
+}
+
+test "editing a Graph draft retains Reply-To without selecting an alias" {
+    let m=Letter {id:"draft-7",draftId:"draft-7",folder:"Drafts",sender:"Me",subject:"Hello",body:"Draft",
+        account:"graph",fromAddress:"author@example.test",replyTo:"responses@example.test",recipient:"other@example.test"}
+    let s=State {theme:dark_palette(),path:"",rows:[0],mail:Mailbox {messages:[m]}}
+    compose(mut s,"Edit")
+    assert s.sender.alias.is_empty() && s.sender.reply.value=="responses@example.test"
+    assert s.provider_draft=="draft-7" && s.source=="graph"
 }

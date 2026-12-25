@@ -17,7 +17,7 @@ class MailCliTest(unittest.TestCase):
         cls.addClassCleanup(cls.build_dir.cleanup)
         root = Path(cls.build_dir.name)
         source = Path(__file__).resolve().parent
-        for name in ("package.blood", "mailcli.blood"):
+        for name in ("package.blood", "mailcli.blood", "chronology.blood"):
             shutil.copy2(source / name, root / name)
         subprocess.run(["blood", "build", "mailcli.main", "-o", "bloodmail-cli"], cwd=root, check=True)
         imap = root / "imap"
@@ -171,6 +171,76 @@ class MailCliTest(unittest.TestCase):
         self.messages[0]["subject"] = "Changed"
         self.write_cache()
         self.cli("list", *args, "--page-token", token, "--json", ok=False)
+
+    def test_chronology_uses_received_instants_and_stable_pages_for_each_provider(self):
+        accounts = ("gmail:me@example.org", "graph:one", "jmap:two", "imap:three",
+                    "outlook:four", "hey")
+        self.messages = []
+        for account in accounts:
+            for ident, date, received in (
+                ("unknown", "Unknown", ""),
+                ("older", "2026-12-25 01:50", "2026-12-25T01:50:00+04:00"),
+                ("newer", "2026-12-24 23:10", "2026-12-24T23:10:00.987Z"),
+                ("tie", "Thu, 24 Dec 2026 18:10:00 -0500", ""),
+                ("latest", "2026-12-24 23:10", "2026-12-24T23:10:00.988Z"),
+            ):
+                if account.startswith("gmail:") and ident == "newer":
+                    received = "1798153800987"
+                self.messages.append({"id": ident, "account": account, "sender": "Ada", "subject": "Test",
+                                      "body": "", "folder": "Inbox", "date": date, "receivedAt": received})
+        self.write_cache()
+        for account in accounts:
+            with self.subTest(account=account):
+                args = ("list", "--account", account, "--limit", "2")
+                ids = []
+                token = ""
+                while True:
+                    page = self.data(*args, *(("--page-token", token) if token else ()))
+                    ids.extend(row["id"] for row in page["messages"])
+                    token = page["nextPageToken"]
+                    if not token:
+                        break
+                self.assertEqual(ids, ["latest", "newer", "tie", "older", "unknown"])
+
+    def test_pending_drafts_precede_remote_drafts_and_unknown_dates(self):
+        self.messages = [
+            {"id": ident, "account": "imap", "sender": "Ada", "subject": "Draft", "body": "",
+             "folder": "Drafts", "date": date, **extra}
+            for ident, date, extra in (
+                ("unknown", "Draft", {}),
+                ("remote", "2026-12-24T23:00:00Z", {}),
+                ("local-1", "Draft", {}),
+                ("queued", "Sent", {"sendToken": "1"}),
+                ("edited", "Draft", {"localEdits": True}),
+            )
+        ]
+        self.write_cache()
+        rows = self.data("list", "--account", "imap", "--mailbox", "drafts")["messages"]
+        self.assertEqual([row["id"] for row in rows], ["local-1", "queued", "edited", "remote", "unknown"])
+
+    def test_timestamp_parser_matches_ui(self):
+        source = Path(__file__).resolve().parent
+        ui = (source.parent / "chronology.blood").read_text()
+        cli = (source / "chronology.blood").read_text()
+        ui_parser = ui[ui.index("struct ChronoStamp"):ui.index("fn chronological_letter_stamp")]
+        cli_parser = cli[cli.index("struct ChronoStamp"):cli.index("fn chronological_message_stamp")]
+        self.assertEqual(cli_parser.strip(), ui_parser.strip(), "Keep the CLI and UI timestamp parsers in sync")
+
+    def test_omamail_provider_discovery_reports_capabilities(self):
+        providers = self.data("--omamail", "providers", "list")
+        self.assertEqual([row["id"] for row in providers], ["gmail", "outlook", "m365", "hey", "jmap", "imap"])
+        by_id = {row["id"]: row for row in providers}
+        flags = {"labels", "move", "threads", "conversations", "archive", "spam", "star", "batch",
+                 "web", "webBox", "search", "manageLabels", "send"}
+        for row in providers:
+            self.assertEqual(set(row), {"id", "name", "summary", "auth", "capabilities"})
+            self.assertEqual(set(row["capabilities"]), flags)
+            self.assertTrue(row["capabilities"]["search"])
+        self.assertTrue(by_id["gmail"]["capabilities"]["move"])
+        self.assertFalse(by_id["hey"]["capabilities"]["archive"])
+        self.assertFalse(by_id["m365"]["capabilities"]["spam"])
+        self.assertEqual(by_id["imap"]["auth"], "password")
+        self.assertEqual(set(self.data("providers", "list")[0]), {"id", "name"})
 
     def test_exclusive_lock_blocks_read_without_writes(self):
         before = self.cache.read_bytes()

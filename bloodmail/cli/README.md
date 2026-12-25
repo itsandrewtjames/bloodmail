@@ -17,6 +17,10 @@ Omit `--execute` to preview mutations. The native `--confirm` flag remains avail
 
 This mode covers the mail commands. It does not provide the upstream persistent RPC service or arbitrary backend calls. Message content comes from the local cache and can differ from a fresh upstream read.
 
+See [the CLI comparison](PARITY.md) for supported behavior and remaining differences.
+
+Lists and searches order cached messages by their received instant across provider date formats. Pending local drafts appear first. Messages with unknown dates appear last, and equal timestamps retain their cache order. Pagination uses the same ordering and invalidates its token when the cache changes.
+
 ## Parse a message
 
 ```sh

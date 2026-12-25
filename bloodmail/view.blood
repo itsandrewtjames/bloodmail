@@ -23,11 +23,6 @@ fn ink(mut v: ui.View<Msg>, c: ui.Color, size: f32, bold: bool) -> ui.StyleId {
     v.style(ui.Style { color:.Some(c), font:ui.Font {size_pt:size, explicit_face:true, face:if bold {ui.FACE_SEMIBOLD} else {ui.FACE_REGULAR}}, clip_children:true })
 }
 
-fn rtl_ink(mut v:ui.View<Msg>,color:ui.Color,size:f32,bold:bool) -> ui.StyleId {
-    v.style(ui.Style {color:.Some(color),text_align:.Some(.Right),font:ui.Font {size_pt:size,explicit_face:true,
-        face:if bold {ui.FACE_SEMIBOLD} else {ui.FACE_REGULAR}},clip_children:true})
-}
-
 fn control(mut v: ui.View<Msg>, p: ui.Theme, chosen: bool) -> ui.StyleId {
     v.style(ui.Style { bg:.Some(if chosen {p.accent} else {p.surface}), color:.Some(if chosen {p.bg} else {p.text}),
         hover_bg:.Some(if chosen {blend(p.accent,p.text,0.22)} else {blend(p.surface,p.text,0.1)}),
@@ -51,7 +46,11 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         for i in 0..10u64 {v.key(.Char {ch:48+i.to_u32()},ui.Mods {opt:true},.Switch(i))}
     }
     if s.panel=="Attach files" { v.key(.Enter,plain,.Visit(s.picker.path.value.clone())) }
-    if s.panel=="Save draft?" { v.key(.Enter,plain,.Save) }
+    if s.panel=="Save draft?" {
+        v.key(.Tab,plain,.DraftChoice((s.draft_choice+1)%3))
+        v.key(.Tab,ui.Mods {shift:true},.DraftChoice((s.draft_choice+2)%3))
+        v.key(.Enter,plain,match s.draft_choice {1=>Msg.Discard,2=>Msg.Close,_=>Msg.Save})
+    }
     if s.panel == "Compose" {
         v.key(.Char {ch:103},ui.Mods {opt:true},.AskDraft)
         if cloud_drafts(s.source) {v.key(.Char {ch:115},ui.Mods {cmd:true,shift:true},.CloudSave)}
@@ -89,7 +88,12 @@ fn keys(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
-    if s.panel=="Links" && s.links.len()==1 {v.key(.Enter,plain,.ReviewLink(0))}
+    if s.panel=="Links" {
+        v.key(.Up,plain,.LinkStep(-1))
+        v.key(.Down,plain,.LinkStep(1))
+        v.key(.Enter,plain,.ReviewLink(s.link_index))
+    }
+    if s.panel=="Open link?" {v.key(.Enter,ui.Mods {cmd:true},.OpenLink)}
     if s.panel=="Mailbox settings" && !s.offline.contains(s.managed) {v.key(.Char {ch:100},plain,.AccountAction(.Disconnect))}
     if s.panel=="Disconnect mailbox?" {v.key(.Enter,ui.Mods {cmd:true},.AccountAction(.Confirm))}
     if s.panel=="Server actions" {v.key(.Char {ch:109},plain,.Folder(.Browse))}
@@ -285,9 +289,6 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
     let p = s.theme
     let title = ink(mut v,p.text,21.0,true)
     let normal = ink(mut v,p.text,14.0,false)
-    let rtl_normal=rtl_ink(mut v,p.text,14.0,false)
-    let rtl_bold=rtl_ink(mut v,p.text,14.0,true)
-    let rtl_hint=rtl_ink(mut v,blend(p.text,p.bg,0.25),12.0,false)
     let bold = ink(mut v,p.text,14.0,true)
     let secondary = ink(mut v,blend(p.text,p.bg,0.25),12.0,false)
     let accent = ink(mut v,p.accent,13.0,true)
@@ -315,18 +316,27 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                 let style = v.style(ui.Style {bg:.Some(if chosen {blend(p.bg,p.accent,0.17)} else {p.bg}),hover_bg:.Some(p.surface),
                     pad:ui.Insets.xy(11.0,9.0),radius:9.0,clip_children:true})
                 let card = v.open_col("thread-${pos}",ui.Box {w:.Fill,h:.Fixed {pt:82.0},style,gap:4.0})
-                v.on_click(.Pick(pos))
+                v.on_click(.PreviewRow(pos))
                     v.row("sender",ui.Box {w:.Fill,align:.Center,gap:6.0}) { mut v =>
                         if s.checked.contains(s.rows[pos]) { v.text("checked","[x]",accent) }
                         else if flags.unread { v.text("new","●",accent) }
                         if flags.starred { v.text("star","*",accent) }
                         let name = if m.folder == "Drafts" || m.folder == "Sent" { "To: ${m.recipient}" } else { m.sender.clone() }
-                        v.text_box("name",clipped(name,if wide {19} else {26}),.Fill,.Fixed {pt:19.0},if flags.unread {bold} else {normal})
+                        let from_style=message_ink(mut v,name,p.text,14.0,flags.unread,resolve_body_rtl(name,s.direction),if flags.unread {bold} else {normal})
+                        v.text_box("name",clipped(name,if wide {19} else {26}),.Fill,.Fixed {pt:19.0},from_style)
                         v.text("time",clipped(m.date,10),secondary)
                     }
-                    let rtl=resolve_subject_rtl(m.subject,s.direction)
-                    v.text_box("subject",if m.subject.is_empty() {"(No subject)"} else {clipped(m.subject,34)},.Fill,.Fixed {pt:18.0},if rtl {if flags.unread {rtl_bold} else {rtl_normal}} else if flags.unread {bold} else {normal})
-                    v.text_box("preview",clipped(m.body.replace("\n"," ").replace("\r"," "),40),.Fill,.Fixed {pt:17.0},if resolve_body_rtl(m.body,s.direction) {rtl_hint} else {secondary})
+                    draw_subject(mut v,m.subject,s.direction,p,if flags.unread {bold} else {normal},flags.unread,true)
+                    let summary=clipped(m.body,40).replace("\n"," ").replace("\r"," ")
+                    let summary_style=message_ink(mut v,summary,blend(p.text,p.bg,0.25),12.0,false,resolve_body_rtl(summary,s.direction),secondary)
+                    v.row("snippet",ui.Box {w:.Fill,h:.Fixed {pt:17.0},gap:6.0,align:.Center}) {mut v =>
+                        if s.account.is_empty() && s.accounts.len()>1 {
+                            let mailbox=account_title(s,m.account)
+                            v.text_box("origin",clipped(mailbox,18),.Hug,.Hug,secondary)
+                            v.text("separator","·",secondary)
+                        }
+                        v.text_box("preview",summary,.Fill,.Fixed {pt:17.0},summary_style)
+                    }
                 v.end(move card)
                 v.on_input {move e =>
                     if e.kind is .Wheel {dy,..} {return .Send(.ScrollRows(dy,height))}
@@ -351,8 +361,6 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
     let p = s.theme
     let reader_width = v.width() - 44.0 - (if wide {334.0} else {0.0}) - (if v.width() >= 670.0 && s.sidebar {174.0} else {0.0})
     let hero = ink(mut v,p.text,22.0,true)
-    let rtl_hero=rtl_ink(mut v,p.text,22.0,true)
-    let rtl_body=rtl_ink(mut v,p.text,reader_points(s.zoom),false)
     let body = ink(mut v,p.text,reader_points(s.zoom),false)
     let detail = ink(mut v,blend(p.text,p.bg,0.23),13.0,false)
     let label = ink(mut v,p.accent,14.0,true)
@@ -391,12 +399,19 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                 }
             }
             v.scroll("message-${reader_index(s)}",ui.Box {w:.Fill,h:.Fill,gap:14.0}) { mut v =>
-                v.text_box("subject",if m.subject.is_empty() {"(No subject)"} else {m.subject.clone()},.Fill,.Hug,if resolve_subject_rtl(m.subject,s.direction) {rtl_hero} else {hero})
-                if !s.scans.agent.is_empty() && s.scans.key==merge_key(m) && s.scans.event is .Some(candidate) {
-                    v.text_box("suggestion","${candidate.title}    ${candidate.date}  ${candidate.start}",.Fill,.Hug,label)
-                    v.row("suggestion-actions",ui.Box {w:.Fill,gap:7.0}) {mut v =>
-                        v.button_box("review","Review event",.Hug,.Hug,selected,.EventScan("review"))
-                        v.button_box("dismiss","Dismiss",.Hug,.Hug,btn,.EventScan("dismiss"))
+                draw_subject(mut v,m.subject,s.direction,p,hero,true,false)
+                if !s.scans.agent.is_empty() && s.scans.key==merge_key(m) {
+                    for i in 0..s.scans.events.len() {
+                        let candidate=s.scans.events[i]
+                        v.col("suggestion-${i}",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                            v.text_box("title",candidate.title,.Fill,.Hug,label)
+                            let when=if candidate.allDay {"All day"} else {"${candidate.start} – ${candidate.end}"}
+                            v.text_box("date","${candidate.date}    ${when}",.Fill,.Hug,detail)
+                            v.row("actions",ui.Box {w:.Fill,gap:7.0}) {mut v =>
+                                v.button_box("review","Review event",.Hug,.Hug,selected,.EventScan("review:${i}"))
+                                v.button_box("dismiss","Dismiss",.Hug,.Hug,btn,.EventScan("dismiss:${i}"))
+                            }
+                        }
                     }
                 }
                 for i in reader_sequence(s) {
@@ -407,7 +422,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                         if !item.listUnsubscribe.is_empty() && !unsubscribe_options(item).is_empty() {
                             v.button_box("unsubscribe","Unsubscribe…",.Hug,.Hug,btn,.ListAction(.Options(i)))
                         }
-                        if item.body.contains("https://") || item.html.contains("https://") {
+                        if !message_links(item).is_empty() {
                             v.button_box("links","Review links…",.Hug,.Hug,btn,.Links(i))
                         }
                         if !item.html.is_empty() {
@@ -422,7 +437,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                         if !item.html.is_empty() && s.body_mode!="Plain text" && !deferred {
                             formatted_body_width_direction(mut v,item.html,p,s.zoom,reader_width,s.body_mode=="Original",s.direction)
                         } else {
-                        let plain_style=if resolve_body_rtl(item.body,s.direction) {rtl_body} else {body}
+                        let plain_style=message_ink(mut v,item.body,p.text,reader_points(s.zoom),false,resolve_body_rtl(item.body,s.direction),body)
                         let lines = item.body.lines()
                         for j in 0..lines.len() {
                             let line = lines[j]
@@ -459,9 +474,9 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
     let editing=s.panel=="Compose" || s.panel=="Assistant"
     let inset=if compact && editing {14.0f32} else {22.0f32}
     let bg = v.style(ui.Style {bg:.Some(p.surface),border:.Some(p.border),border_w:1.0,radius:14.0,pad:ui.Insets.all(inset),blocks_input:true})
-    let calendar=s.panel=="Month" && s.month.mode!="month"
+    let calendar=s.panel=="Month"
     let width=if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {940.0f32} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
-    let height=if s.panel=="Message actions" {if s.checked.len()>1 {320.0f32} else {480.0f32}} else if s.panel=="Image preview" || s.panel=="Remote images" {760.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {210.0f32} else {530.0f32}
+    let height=if s.panel=="Message actions" {if s.checked.len()>1 {320.0f32} else {480.0f32}} else if s.panel=="Image preview" || s.panel=="Remote images" {760.0f32} else if calendar && s.month.mode=="month" {740.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {210.0f32} else {530.0f32}
     let pad = if s.detached && s.panel=="Compose" {ui.Insets.all(0.0)} else {ui.Insets.xy(panel_margin(v.width(),width),panel_margin(v.height(),height))}
     v.stack("shade",ui.Box {w:.Fill,h:.Fill,style:overlay}) { mut v =>
         v.describe_dialog()
@@ -476,7 +491,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     v.button_box("close","Esc",.Hug,.Hug,btn,.Close)
                 }
                 if s.panel=="Compose" {
-                    if s.source.starts_with("gmail:") || is_jmap(s.source) || (s.accounts.len()>1 && s.provider_draft.is_empty()) {
+                    if supports_reply_to(s.source) || (s.accounts.len()>1 && s.provider_draft.is_empty()) {
                         v.row("from",ui.Box {w:.Fill,gap:8.0,align:.Center}) {mut v =>
                             v.text("label","From",hint)
                             v.text_box("identity",sender_name(s),.Fill,.Fixed {pt:20.0},hint)
@@ -502,13 +517,15 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     let code=v.style(ui.Style {color:.Some(p.text),font:ui.Font {size_pt:14.0,explicit_face:true,face:ui.FACE_MONO}})
                     let usable=std.num.max(100.0f32,v.width()-84.0-(if s.detached {0.0f32} else {2.0*panel_margin(v.width(),width)}))
                     v.scroll("body",ui.Box {w:.Fill,h:.Fill,style:paper,gap:2.0}) {mut v =>
+                        let paragraph_base=0u64
                         for i in 0..s.lines.len() {
                             let style=if s.styles[i]=="Heading" {heading} else if s.styles[i]=="Bold" {bold} else if s.styles[i]=="Code" {code} else if s.styles[i]=="Quote" {hint} else {line}
                             let font=if s.styles[i]=="Heading" {ui.Font {size_pt:17.0,explicit_face:true,face:ui.FACE_SEMIBOLD}}
                                 else if s.styles[i]=="Bold" {ui.Font {size_pt:15.0,explicit_face:true,face:ui.FACE_SEMIBOLD}}
                                 else if s.styles[i]=="Code" {ui.Font {size_pt:14.0,explicit_face:true,face:ui.FACE_MONO}}
                                 else {ui.Font {size_pt:15.0}}
-                            wrapped_paragraph(s,mut v,i,s.lines[i],style,font,usable)
+                            wrapped_paragraph(s,mut v,i,s.lines[i],style,font,usable,paragraph_base)
+                            paragraph_base+=s.lines[i].value.len()+1
                         }
                     }
                     if !s.body_quote.is_empty() {
@@ -640,9 +657,9 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                 } else if s.panel=="Save draft?" {
                     v.text_box("desc","Keep your edits in local Drafts?",.Fill,.Hug,hint)
                     v.row("choices",ui.Box {w:.Fill,gap:8.0}) { mut v =>
-                        v.button_box("save","Save draft",.Hug,.Hug,primary,.Save)
-                        v.button_box("discard","Discard",.Hug,.Hug,btn,.Discard)
-                        v.button_box("cancel","Cancel",.Hug,.Hug,btn,.Close)
+                        v.button_box("save","Save draft",.Fill,.Hug,if s.draft_choice==0 {primary} else {btn},.Save)
+                        v.button_box("discard","Discard",.Fill,.Hug,if s.draft_choice==1 {primary} else {btn},.Discard)
+                        v.button_box("cancel","Cancel",.Fill,.Hug,if s.draft_choice==2 {primary} else {btn},.Close)
                     }
                 } else if s.panel=="Confirm" {
                     let body = ink(mut v,p.text,15.0,false)
@@ -722,7 +739,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 else { v.button_box("boxes","Folders",.Hug,.Hug,btn,.Act("Mailboxes")) }
                 if s.searching {
                     v.text_field("search","Search mail",s.query,ui.FieldSpec {style:field},{move c => Msg.Filter(move c)})
-                    if !search_source(s).is_empty() {v.button_box("online",if can_page(s) {"Load more"} else {"Search server"},.Hug,.Hug,btn,.OnlineSearch)}
+                    let targets=search_accounts(s)
+                    if !targets.is_empty() {v.button_box("online",if can_page(s) {"Load more"} else if targets.len()>1 {"Search all"} else {"Search server"},.Hug,.Hug,btn,.OnlineSearch)}
                 } else {
                     let caption=if s.query.value.is_empty() {"Search mail     /"} else {clipped(s.query.value,if v.width()<670.0 {16u64} else {42u64})}
                     v.button_box("find",caption,.Fill,.Fixed {pt:35.0},field,.Search)

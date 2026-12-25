@@ -1,14 +1,16 @@
 namespace bloodmail
 
 enum Msg {
-    CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
-    Paragraph(u64,u64,ui.FieldChange), HeaderDetails, CopyHeader(str,str), RenderHeavy, ExpandBody(str), CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Interval(i64), PageSize(i64), Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str), CalendarDrag(CalendarDragInput), CalendarSlotDrag(CalendarSlotInput)
+    CalendarAccess(CalendarAccessAction), Appearance(str), ReadMode(str), TextDirection(str), EventScan(str), SuggestEvent(bool), ReviewAssistantEvent(u64), CommandStep(i64), LocalCommand(u64), AssistantCancel, AssistantHistory(u64), AssistantResume, AdditionalProfile, NewFolder(NewFolderAction), Folder(FolderAction), About(AboutAction), AskDraft, ReplaceDraftText, SenderAction(SenderAction), AccountAction(AccountAction), Preview(PreviewMsg), ShowRemoteImages(u64), RemoteImages(RemoteImageMsg), ListAction(ListAction), CalendarMove(i64), HourHeight(i64), AgendaEvent(u64), ToggleQuote, Links(u64), ReviewLink(u64), LinkStep(i64), OpenLink, WebMessage, ForwardFiles(ForwardFilesMsg), DetachWindow, Format, Style(str), SignatureEdit(u64,ui.FieldChange), SignatureSave, SignatureSkip, DefaultMail(str), Labels, GmailMove(u64), Label(u64), FoldBranch(str), LabelNew(str), LabelEdit(ui.FieldChange), LabelSave, LabelCancel, RefreshFolders, OnlineSearch, Switch(u64), ClientPath(ui.FieldChange), MicrosoftEdit(bool,ui.FieldChange), MicrosoftWork, GraphSending(bool), ProfileEdit(u64,ui.FieldChange), ProfileAction(str), Contacts(ContactsMsg), Login(str), Extend(i64,f32), RowAction(u64,str), Member(i64), Suggest(i64), Complete(u64), Tick, Pick(u64), PreviewRow(u64), DraftChoice(u64), Step(i64,f32), ScrollRows(f32,f32), ReadScroll(f32), Box(str), Act(str), Close, Edit(u64,ui.FieldChange),
+    Paragraph(u64,u64,ui.FieldChange), HeaderDetails, CopyHeader(str,str), RenderHeavy, ExpandBody(str), CloudSave, Save, Send, Confirm, Account, Search, Filter(ui.FieldChange), Sync(str), UndoSend, Delay(i64), Zoom(i64), Sidebar, Mark(bool), Calendar, OpenCalendar, Join(str), Source, AssistantEdit(ui.FieldChange), AssistantAgent(str), AssistantModelEdit(ui.FieldChange), AssistantModelSave, AssistantAsk, AssistantApply, AssistantClose, Remote(str), Line(i64), Discard, Parts(AttachmentMsg), AutoSync, Interval(i64), PageSize(i64), Attach, Visit(str), Detach(u64), FilePath(ui.FieldChange), Month(i64), Day(std.time.Date), Event(u64), EventEdit(u64,ui.FieldChange), GoogleReminderEdit(ui.FieldChange), Answer(str), CalendarSave, CalendarOption(str), CalendarDrag(CalendarDragInput), CalendarSlotDrag(CalendarSlotInput)
 }
 
 struct State {
     forward_files:ForwardFiles = ForwardFiles {}
     body_quote:str = ""
     include_quote:bool = false
+    link_from:str=""
+    link_index:u64=0
     links:Vec<str> = []
     url:str = ""
     list_message:Option<Letter> = .None
@@ -47,6 +49,7 @@ struct State {
     preview:PreviewState = PreviewState {}
     image_host:u64=0
     picker: Picker = Picker {}
+    inviteSave:GoogleInviteSaveState=GoogleInviteSaveState {}
     attachments: AttachmentState = AttachmentState {}
     editor_context:Option<Letter> = .None
     scans:EventScans=EventScans {}
@@ -73,7 +76,6 @@ struct State {
     folded: Vec<str> = []
     label_id: str = ""
     pages:ServerPages=ServerPages {}
-    search_query: str = ""
     online: bool = false
     hits: Set<str> = Set.new<str>()
     client_path: ui.TextField = ui.TextField {}
@@ -82,6 +84,7 @@ struct State {
     suggestions: Vec<str> = []
     suggestion: u64 = 0
     dirty: bool = false
+    draft_choice:u64=0
     body_mode:str="Reader"
     direction:str="Auto"
     render_heavy:bool=false
@@ -109,6 +112,8 @@ struct State {
     interval:i64=120
     page_size:i64=25
     remembered_account:str=""
+    calendarReminders:CalendarReminderState=CalendarReminderState {}
+    notification_watches:NotificationWatches=NotificationWatches {}
     auto_sync: bool = false
     check_index: u64 = 0
     next_check: i64 = 0
@@ -204,6 +209,8 @@ fn compose(mut s: State, kind: str) {
             s.refs=m.references.clone()
             if m.account.starts_with("gmail:") || is_jmap(m.account) {
                 s.sender.alias=m.fromAddress.clone()
+            }
+            if supports_reply_to(m.account) {
                 s.sender.reply.set(m.replyTo)
             }
             s.fields[0].set(m.recipient)
@@ -266,7 +273,7 @@ fn open_row(mut s: State, pos: u64) needs { std.sys.Fs,std.sys.Process,std.sys.E
     s.focused_member=.None
     s.reading = true
     let i = s.rows[pos]
-    if s.mail.messages[i].folder == "Drafts" { compose(mut s,"Edit"); return }
+    if s.mail.messages[i].folder == "Drafts" {return}
     if !row_flags(s,s.mail.messages[i]).unread {return}
     let members=action_members(s.mail,i,[],"read")
     let changes=Changes {automatic:true}
@@ -429,6 +436,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .TextDirection(mode) => {s.direction=direction_mode(mode);save_preferences(mut s)}
         .ReadMode(mode) => {s.body_mode=reading_mode(mode);save_preferences(mut s)}
         .EventScan(action) => event_scan_action(mut s,action)
+        .ReviewAssistantEvent(i) => review_assistant_event(mut s,i)
         .SuggestEvent(review) => suggest_event(mut s,review)
         .AssistantCancel => cancel_assistant(mut s)
         .AssistantHistory(index) => assistant_select_history(mut s,index)
@@ -447,7 +455,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             checkpoint_draft(mut s)
             poll_outbox(mut s,now)
             poll_job(mut s,now)
-            if !s.detached {google_calendar_tick(mut s)}
+            if !s.detached {google_calendar_tick(mut s);calendar_reminder_tick(mut s);google_invite_save_tick(mut s)}
             flush_open_reads(mut s)
             poll_assistant(mut s)
             poll_event_scan(mut s)
@@ -475,6 +483,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             cmds.after(std.time.millis(1000), .Tick)
         }
         .Switch(i) => {
+            s.pages=ServerPages {}
             if i==0 || i<=s.accounts.len() {
                 s.account=if i==0 {""} else {s.accounts[i-1].clone()}
                 remember_account(mut s)
@@ -496,15 +505,20 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .Links(idx) => {
             if idx<s.mail.messages.len() {
+                s.link_index=0
+                s.link_from=merge_key(s.mail.messages[idx])
                 s.links=message_links(s.mail.messages[idx])
                 s.panel="Links"
             }
         }
+        .LinkStep(step) => {
+            if !s.links.is_empty() {s.link_index=std.num.clamp(s.link_index.to_i64()+step,0i64,s.links.len().to_i64()-1).to_u64()}
+        }
         .ReviewLink(idx) => {
-            if idx<s.links.len() {s.url=s.links[idx].clone();s.panel="Open link?"}
+            if idx<s.links.len() {s.link_index=idx;s.url=s.links[idx].clone();s.panel="Open link?"}
         }
         .OpenLink => {
-            if s.panel=="Open link?" && !link_host(s.url).is_empty() && open_suite(s.url) {s.panel=""}
+            follow_link(mut s)
         }
         .DetachWindow => detach_draft(mut s)
         .ToggleQuote => {s.include_quote= !s.include_quote;s.dirty=true}
@@ -580,10 +594,30 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 cmds.animate(key,.Scroll,delta,ui.motion.SWIFT)
             }
         }
+        .DraftChoice(i) => {
+            if s.panel=="Save draft?" && i<3 {
+                s.draft_choice=i
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("choices").child(["save","discard","cancel"][i]))
+            }
+        }
+        .PreviewRow(pos) => {
+            if s.panel.is_empty() && pos<s.rows.len() {
+                s.searching=false
+                if s.mail.messages[s.rows[pos]].folder!="Drafts" {consider_event(mut s,pos)}
+                open_row(mut s,pos)
+            }
+        }
         .Pick(pos) => {
             if pos<s.rows.len() {s.searching=false}
-            if pos<s.rows.len() && s.panel.is_empty() {consider_event(mut s,pos)}
-            open_row(mut s,pos)
+            if pos<s.rows.len() && s.panel.is_empty() {
+                let draft=s.mail.messages[s.rows[pos]].folder=="Drafts"
+                if !draft {consider_event(mut s,pos)}
+                open_row(mut s,pos)
+                if draft {
+                    compose(mut s,"Edit")
+                    if s.panel=="Compose" {cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("body").child("line-0"))}
+                }
+            }
         }
         .Step(delta,h) => {
             s.free_scroll=false
@@ -593,7 +627,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 if next!=s.selected {
                     s.selected=next
                     s.focused_member=.None
-                    if (delta==1 || delta== -1) && s.mail.messages[s.rows[next]].folder!="Drafts" {
+                    if delta==1 || delta== -1 {
                         open_row(mut s,next)
                     }
                 }
@@ -660,7 +694,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .FilePath(c) => {let _=s.picker.path.apply_change(c)}
         .Interval(d) => {s.interval=refresh_step(s.interval,d);s.next_check=0;save_preferences(mut s)}
         .PageSize(d) => {s.page_size=std.num.clamp(s.page_size+d,10i64,100i64);save_preferences(mut s)}
-        .AutoSync => { s.auto_sync = !s.auto_sync; s.next_check=0; save_preferences(mut s) }
+        .AutoSync => { s.auto_sync = !s.auto_sync; s.notification_watches=NotificationWatches {}; s.next_check=0; save_preferences(mut s) }
         .Source => {
             if !s.provider_draft.is_empty() {s.notice="A synced draft belongs to its original account.";return move cmds}
             let next = ""
@@ -685,7 +719,13 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .Month(n) => {let day=if n==0 {local_day()} else {std.time.add_months(s.month.day,n)}; month_open(mut s,day)}
         .Day(day) => {s.month.day=day;s.month.cursor=.None}
-        .Event(index) => event_form(mut s,index)
+        .Event(index) => {
+            event_form(mut s,index)
+            if s.panel=="New event" {
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("event-form").child("event-0"))
+            }
+        }
+        .GoogleReminderEdit(c) => calendar_google_reminder_edit(mut s,c)
         .EventEdit(i,c) => calendar_event_edit(mut s,i,c)
         .Answer(answer) => {s.month.answer=answer.clone();s.panel="Confirm RSVP"}
         .CalendarOption(option) => month_option(mut s,option)
@@ -720,6 +760,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             refresh(mut s)
         }
         .Account => {
+            s.pages=ServerPages {}
             s.online=false
             let next = ""
             if s.account.is_empty() && !s.accounts.is_empty() { next = s.accounts[0].clone() }
@@ -792,8 +833,18 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             else if s.panel=="Contacts" {close_contacts(mut s)}
             else if s.panel=="Confirm RSVP" { s.panel="Event" }
             else if s.panel=="Event" || s.panel=="New event" { s.panel="Month";s.month.error="" }
-            else if s.panel=="Sender" || s.panel=="Formatting" || s.panel=="Attach files" || s.panel == "Confirm" || s.panel == "Save draft?" { s.panel = "Compose" }
-            else if s.panel == "Compose" { s.panel = if s.dirty { "Save draft?" } else { "" } }
+            else if s.panel=="Save draft?" {
+                s.panel="Compose"
+                cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("body").child("line-${s.line}"))
+            }
+            else if s.panel=="Sender" || s.panel=="Formatting" || s.panel=="Attach files" || s.panel == "Confirm" { s.panel = "Compose" }
+            else if s.panel == "Compose" {
+                s.panel=if s.dirty {"Save draft?"} else {""}
+                if s.dirty {
+                    s.draft_choice=0
+                    cmds.focus(ui.key("window").child("shade").child("center").child("dialog").child("choices").child("save"))
+                }
+            }
             else if !s.panel.is_empty() { s.panel = "" }
             else if s.searching {clear_query(mut s);refresh(mut s)}
             else if !s.checked.is_empty() {s.checked=[];s.anchor=.None}
@@ -923,6 +974,7 @@ pub fn main() -> u8 {
             let win = ui.Window.open(width,height,if detached {"BloodMail Draft"} else {"BloodMail"},if light_palette(state.theme) { .Light } else { .Dark },.Standard {})
             if !win.is_open() { return 2u8 }
             defer win.close()
+            register_message_fonts(mut win)
             state.image_host=win.host_handle()
             let scene = ui.Scene.new<Msg>(width,height)
             ui.dispatch_with(mut scene, mut state, Msg.Tick, draw, { mut st, move msg, move cmd => on(mut st, move msg, move cmd) })

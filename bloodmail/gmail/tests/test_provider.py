@@ -170,7 +170,11 @@ def fake_curl():
         save_drafts(drafts)
         result = {"id": "sent1", "threadId": "thread1"}
     elif "/messages?" in url:
-        if os.environ.get("MOCK_LIST_DRAFTS"):
+        if "labelIds=INBOX" in url and "labelIds=UNREAD" in url:
+            result = {"messages":[{"id":"m1"}]}
+            if os.environ.get("MOCK_WATCH_DUPLICATE"):
+                result["messages"].append({"id":"m1"})
+        elif os.environ.get("MOCK_LIST_DRAFTS"):
             result = {"messages": [{"id": item["message"]["id"]} for item in draft_store().values()]}
         elif os.environ.get("MOCK_SEARCH_PAGE"):
             second = "pageToken=" in url
@@ -185,8 +189,17 @@ def fake_curl():
             result = {"messages": [{"id": "m2"}]}
         else:
             result = {"messages": [{"id": "m1"}], "nextPageToken": "page+2"}
+    elif "/attachments/" in url and url.endswith("/syntheticDraftFile"):
+        data = (Path(os.environ["MOCK_DRAFTS"]).parent / "remote-file").read_bytes()
+        result = {"data": b64(data), "size": len(data)}
     elif "/attachments/" in url:
         result = {"data": b64(bytes([0, 255, 1, 2])), "size": 4}
+    elif "?format=metadata&" in url:
+        mid = url.split("/")[-1].split("?")[0]
+        result = {"id":mid, "threadId":"thread1", "internalDate":"1760000000000",
+                  "labelIds":["INBOX","UNREAD"], "snippet":"Preview",
+                  "payload":{"headers":[{"name":"From","value":"Ada <ada@example.test>"},
+                                        {"name":"Subject","value":"Synthetic"}]}}
     elif url.endswith("?format=full"):
         mid = url.split("/")[-1].split("?")[0]
         matching = [item["message"] for item in draft_store().values() if item["message"]["id"] == mid]
@@ -311,6 +324,18 @@ class ProviderTest(unittest.TestCase):
         store = self.root / "state" / "account.json"
         self.assertEqual(store.stat().st_mode & 0o077, 0)
         return store
+
+    def test_watch_inbox_uses_metadata_and_rejects_duplicates(self):
+        self.connect()
+        start = len(self.requests())
+        result = json.loads(self.cli("watch-inbox").stdout)
+        self.assertEqual([row["id"] for row in result["messages"]], ["m1"])
+        self.assertTrue(result["messages"][0]["unread"])
+        calls = self.requests()[start:]
+        self.assertTrue(any("format=metadata" in call["url"] for call in calls))
+        self.assertFalse(any("format=full" in call["url"] for call in calls))
+        self.env["MOCK_WATCH_DUPLICATE"] = "1"
+        self.cli("watch-inbox", ok=False)
 
     def requests(self):
         path = self.root / "requests"
@@ -785,6 +810,83 @@ class ProviderTest(unittest.TestCase):
             self.assertTrue(view["draftUnsafe"], key)
             self.assertEqual(view["html"], raw_html if key == "html" else "")
         self.assertEqual(json.loads(self.cli("draft-get", "html").stdout)["body"], "Hello world")
+
+    def test_draft_updates_preserve_remote_attachments(self):
+        self.connect()
+        first = self.root / "report.bin"
+        first.write_bytes(b"first\x00\xff")
+        remote = self.root / "remote-file"
+        remote.write_bytes(first.read_bytes())
+        compose = {"recipient": "a@example.org", "subject": "Report", "body": "First",
+                   "attachments": [str(first)]}
+        created = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)
+        draft_id = created["id"]
+        path = Path(self.env["MOCK_DRAFTS"])
+        drafts = json.loads(path.read_text())
+        part = drafts[draft_id]["message"]["payload"]["parts"][1]
+        part["body"] = {"attachmentId": "syntheticDraftFile", "size": len(remote.read_bytes())}
+        path.write_text(json.dumps(drafts))
+        compose.update(body="Edited", draftId=draft_id)
+        updated = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)
+        self.assertEqual(updated["id"], draft_id)
+        self.assertTrue(any(r["url"].endswith("/attachments/syntheticDraftFile") for r in self.requests()))
+
+        for replacement in ([], [str(self.root / "different.bin")]):
+            (self.root / "different.bin").write_bytes(first.read_bytes())
+            before = path.read_text()
+            count = len(self.requests())
+            bad = dict(compose, attachments=replacement)
+            self.cli("draft", data=json.dumps(bad), ok=False)
+            bad.pop("draftId")
+            self.cli("draft-send", draft_id, data=json.dumps(bad), ok=False)
+            self.assertEqual(path.read_text(), before)
+            self.assertFalse(any(r["method"] in ("PUT", "POST") and "/drafts" in r["url"]
+                                 for r in self.requests()[count:]))
+        first.write_bytes(b"changed")
+        self.cli("draft", data=json.dumps(compose), ok=False)
+        first.write_bytes(b"first\x00\xff")
+        compose.pop("draftId")
+        self.cli("draft-send", draft_id, data=json.dumps(compose))
+
+    def test_stale_unsafe_or_non_draft_cannot_be_replaced(self):
+        self.connect()
+        compose = {"recipient": "a@example.org", "body": "Original"}
+        draft_id = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)["id"]
+        path = Path(self.env["MOCK_DRAFTS"])
+        original = json.loads(path.read_text())
+        for change in ("html", "not-draft", "wrong-id"):
+            drafts = json.loads(json.dumps(original))
+            message = drafts[draft_id]["message"]
+            if change == "html":
+                message["payload"] = {"mimeType": "text/html", "body": {"data": b64(b"<p>Hi</p>"), "size": 9}}
+            elif change == "not-draft":
+                message["labelIds"] = ["SENT"]
+            else:
+                drafts[draft_id]["id"] = "another"
+            path.write_text(json.dumps(drafts))
+            count = len(self.requests())
+            self.cli("draft", data=json.dumps(dict(compose, draftId=draft_id)), ok=False)
+            self.cli("draft-send", draft_id, data=json.dumps(compose), ok=False)
+            self.assertEqual(json.loads(path.read_text()), drafts)
+            self.assertFalse(any(r["method"] in ("PUT", "POST") and "/drafts" in r["url"]
+                                 for r in self.requests()[count:]))
+
+    def test_rich_draft_requires_html_to_be_preserved(self):
+        self.connect()
+        attachment = self.root / "report.bin"
+        attachment.write_bytes(b"report")
+        for files in ([], [str(attachment)]):
+            compose = {"recipient": "a@example.org", "body": "Hello", "htmlBody": "<b>Hello</b>",
+                       "attachments": files}
+            draft_id = json.loads(self.cli("draft", data=json.dumps(compose)).stdout)["id"]
+            self.assertTrue(json.loads(self.cli("draft-get", draft_id).stdout)["draftUnsafe"])
+            count = len(self.requests())
+            self.cli("draft", data=json.dumps(dict(compose, draftId=draft_id, htmlBody="")), ok=False)
+            self.assertFalse(any(r["method"] == "PUT" for r in self.requests()[count:]))
+            edited = dict(compose, draftId=draft_id, body="Edited", htmlBody="<b>Edited</b>")
+            self.cli("draft", data=json.dumps(edited))
+            edited.pop("draftId")
+            self.cli("draft-send", draft_id, data=json.dumps(edited))
 
     def test_draft_subject_decodes_rfc2047_words(self):
         self.connect()

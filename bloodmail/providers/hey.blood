@@ -130,7 +130,8 @@ fn hey_thread(topic: str) -> Option<HeyThread> needs { std.sys.Env, std.sys.Proc
 
 fn hey_postings(box: str, folder: str) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
     let messages = Vec.new<Message>()
-    let seen = Vec.new<str>()
+    let seen = Set.new<str>()
+    let cursors = Set.new<str>()
         let cursor = ""
         let completed = false
         for _ in 0..1000 {
@@ -163,8 +164,7 @@ fn hey_postings(box: str, folder: str) -> Option<Messages> needs { std.sys.Env, 
                 }
                 if !hey_number(posting) || !hey_number(topic) { return .None }
                 let id = std.text.join([posting, ":", topic.clone()], "")
-                if seen.contains(id) { continue }
-                seen.push(id.clone())
+                if !seen.insert(id.clone()) { return .None }
                 let sender = ""
                 let creator = try { row.field("creator")? } catch { _ => row }
                 if listing {
@@ -201,9 +201,10 @@ fn hey_postings(box: str, folder: str) -> Option<Messages> needs { std.sys.Env, 
                 })
             }
             if !finished_page { return .None }
-            let next = hey_field(data, "next_page")
+            let meta=try {root.field("meta")?} catch {_=>data}
+            let next=if listing {hey_field(meta,"next_page")} else {hey_field(data,"next_page")}
             if next.is_empty() { completed = true; break }
-            if next == cursor || next.starts_with("-") || next.len() > 1024 { return .None }
+            if !cursors.insert(next.clone()) || next.starts_with("-") || next.len() > 1024 { return .None }
             cursor = next
         }
         if !completed { return .None }
@@ -228,6 +229,30 @@ fn hey_send() -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Fs,
 
 fn hey_save_draft() -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Fs,std.os.Libc} {
     hey_compose(true)
+}
+
+fn hey_search_row(row: std.json.Cursor, id: str, topic: str, trash: bool) -> Option<Message> needs { std.sys.Env, std.sys.Process } {
+    let newest = row
+    let entries = try { row.field("messages")? } catch { _ => return .None }
+    let count = 0u64
+    for n in 0..10000 {
+        let entry = try { entries.index(n)? } catch { _ => break }
+        newest = entry
+        count += 1
+    }
+    if count == 0 || count == 10000 { return .None }
+    let creator = try { newest.field("creator")? } catch { _ => newest }
+    let address = hey_field(creator, "email_address")
+    let name = hey_field(newest, "alternative_sender_name")
+    let display = if name.is_empty() { hey_field(creator, "name") } else { name }
+    let sender = if address.is_empty() { "" } else if display.is_empty() { address } else {
+        std.text.join([display, " <", address, ">"], "")
+    }
+    let subject = if hey_field(row, "subject").is_empty() { hey_field(row, "name") } else { hey_field(row, "subject") }
+    let date = hey_field(newest, "created_at")
+    let .Some(thread) = hey_thread(topic) else { return .None }
+    .Some(Message { id: id.clone(), thread: topic.clone(), sender, subject, body:thread.body, date, unread: false, starred: false,
+        hasAttachments:thread.hasAttachments || hey_attachment_metadata(row), folder: if trash { "Trash" } else { "Mail" } })
 }
 
 fn hey_find(query: str, trash: bool) -> Option<Messages> needs { std.sys.Env, std.sys.Process } {
@@ -260,27 +285,7 @@ fn hey_find(query: str, trash: bool) -> Option<Messages> needs { std.sys.Env, st
             let id = std.text.join([posting, ":", topic.clone()], "")
             if !seen.insert(id.clone()) { continue }
             added += 1
-            let newest = row
-            let entries = try { row.field("messages")? } catch { _ => return .None }
-            let count = 0u64
-            for n in 0..10000 {
-                let entry = try { entries.index(n)? } catch { _ => break }
-                newest = entry
-                count += 1
-            }
-            if count == 0 || count == 10000 { return .None }
-            let creator = try { newest.field("creator")? } catch { _ => newest }
-            let address = hey_field(creator, "email_address")
-            let name = hey_field(newest, "alternative_sender_name")
-            let display = if name.is_empty() { hey_field(creator, "name") } else { name }
-            let sender = if address.is_empty() { "" } else if display.is_empty() { address } else {
-                std.text.join([display, " <", address, ">"], "")
-            }
-            let subject = if hey_field(row, "subject").is_empty() { hey_field(row, "name") } else { hey_field(row, "subject") }
-            let date = hey_field(newest, "created_at")
-            let .Some(thread) = hey_thread(topic) else { return .None }
-            let message = Message { id, thread: topic, sender, subject, body:thread.body, date, unread: false, starred: false,
-                hasAttachments:thread.hasAttachments || hey_attachment_metadata(row), folder: if trash { "Trash" } else { "Mail" } }
+            let .Some(message) = hey_search_row(row, id, topic, trash) else { return .None }
             size += search_row_size(message)
             if size > 50331648 || messages.len() >= 10000 { return .None }
             messages.push(message)

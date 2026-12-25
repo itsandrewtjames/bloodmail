@@ -674,6 +674,7 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertEqual(json.loads(result.stdout), {"attachments":[
                 {"part":"a1","name":"report.bin","contentType":"application/octet-stream","size":9},
                 {"part":"cal","name":"meeting.ics","contentType":"text/calendar","size":len(calendar)},
+                {"part":"item","name":"item","contentType":"message/rfc822","size":10},
             ]})
             (root / "inline-cid").touch()
             result = self.run_cli(["graph", "parts", "m1"], env)

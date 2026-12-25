@@ -1,0 +1,183 @@
+namespace mailcli
+
+struct ChronoStamp {seconds:i64,nanos:i64}
+struct ChronoRow {index:u64,ordinal:u64,pending:bool,stamp:Option<ChronoStamp>}
+
+fn chrono_digits(value:str) -> bool {
+    if value.is_empty() {return false}
+    for i in 0..value.len() {
+        if value.byte(i)<48 || value.byte(i)>57 {return false}
+    }
+    true
+}
+
+fn chrono_number(value:str) -> Option<i64> {
+    if value.len()>9 || !chrono_digits(value) {return .None}
+    try {.Some(std.num.parse_i64(value)?)} catch {_=>.None}
+}
+
+fn chrono_day(value:str) -> Option<i64> {
+    if value.len()!=10 || value.byte(4)!=45 || value.byte(7)!=45 {return .None}
+    for i in 0..10 {
+        if i!=4 && i!=7 && (value.byte(i)<48 || value.byte(i)>57) {return .None}
+    }
+    let day=try {std.time.parse_date(value)?} catch {_=>return .None}
+    let valid=try {std.time.date(day.year,day.month,day.day)?} catch {_=>return .None}
+    .Some(std.time.days_from_civil(valid))
+}
+
+fn chrono_clock(value:str) -> Option<ChronoStamp> {
+    let fractions=value.split(".")
+    if fractions.len()>2 {return .None}
+    let parts=fractions[0].split(":")
+    if parts.len()!=2 && parts.len()!=3 {return .None}
+    if parts[0].len()!=2 || parts[1].len()!=2 || (parts.len()==3 && parts[2].len()!=2) {return .None}
+    let hour=chrono_number(parts[0]) ?? -1
+    let minute=chrono_number(parts[1]) ?? -1
+    let second=if parts.len()==3 {chrono_number(parts[2]) ?? -1} else {0i64}
+    if hour<0 || hour>23 || minute<0 || minute>59 || second<0 || second>59 {return .None}
+    let nanos=0i64
+    if fractions.len()==2 {
+        let fraction=fractions[1]
+        if parts.len()!=3 || !chrono_digits(fraction) || fraction.len()>18 {return .None}
+        for i in 0..9 {
+            nanos=nanos*10
+            if i<fraction.len() {nanos+=fraction.byte(i).to_i64()-48}
+        }
+    }
+    .Some(ChronoStamp {seconds:hour*3600+minute*60+second,nanos})
+}
+
+fn chrono_offset(value:str) -> Option<i64> {
+    let zone=lower(value)
+    if zone=="z" || zone=="ut" || zone=="utc" || zone=="gmt" {return .Some(0)}
+    if zone.len()!=5 && zone.len()!=6 {return .None}
+    let sign=if zone.byte(0)==43 {1i64} else if zone.byte(0)==45 {-1i64} else {return .None}
+    let hour=chrono_number(zone[1..3].clone()) ?? -1
+    let minute=if zone.len()==6 {
+        if zone.byte(3)!=58 {return .None}
+        chrono_number(zone[4..6].clone()) ?? -1
+    } else {chrono_number(zone[3..5].clone()) ?? -1}
+    if hour<0 || hour>23 || minute<0 || minute>59 {return .None}
+    .Some(sign*(hour*3600+minute*60))
+}
+
+fn chrono_iso(value:str) -> Option<ChronoStamp> {
+    if value.len()<10 {return .None}
+    let .Some(day)=chrono_day(value[0..10].clone()) else {return .None}
+    if value.len()==10 {return .Some(ChronoStamp {seconds:day*86400,nanos:0})}
+    if value.byte(10)!=84 && value.byte(10)!=116 && value.byte(10)!=32 {return .None}
+    let time=value[11..value.len()].trim()
+    if time.is_empty() {return .None}
+    let split=time.len()
+    for i in 0..time.len() {
+        if time.byte(i)==43 || time.byte(i)==45 || time.byte(i)==90 || time.byte(i)==122 {
+            split=i
+            break
+        }
+    }
+    let .Some(clock)=chrono_clock(time[0..split].trim()) else {return .None}
+    let offset=if split==time.len() {0i64} else {
+        let .Some(offset)=chrono_offset(time[split..time.len()].clone()) else {return .None}
+        offset
+    }
+    .Some(ChronoStamp {seconds:day*86400+clock.seconds-offset,nanos:clock.nanos})
+}
+
+fn chrono_month(value:str) -> str {
+    match lower(value) {
+        "jan"=>"01","feb"=>"02","mar"=>"03","apr"=>"04","may"=>"05","jun"=>"06",
+        "jul"=>"07","aug"=>"08","sep"=>"09","oct"=>"10","nov"=>"11","dec"=>"12",
+        _=>""
+    }
+}
+
+fn chrono_rfc(value:str) -> Option<ChronoStamp> {
+    let raw=value.clone()
+    let comment=try {raw.find("(")?} catch {_=>raw.len()}
+    if comment<raw.len() {
+        if !raw.ends_with(")") {return .None}
+        raw=raw[0..comment].trim()
+    }
+    let commas=raw.split(",")
+    if commas.len()>2 {return .None}
+    if commas.len()==2 {
+        let weekday=lower(commas[0].trim())
+        if weekday!="mon" && weekday!="tue" && weekday!="wed" && weekday!="thu" &&
+           weekday!="fri" && weekday!="sat" && weekday!="sun" {return .None}
+    }
+    let words=Vec.new<str>()
+    for word in commas[commas.len()-1].trim().replace("\t"," ").split(" ") {
+        if !word.is_empty() {words.push(word.clone())}
+    }
+    if words.len()!=5 || words[0].len()>2 || words[1].len()!=3 || words[2].len()!=4 ||
+       !chrono_digits(words[0]) || !chrono_digits(words[2]) {return .None}
+    let month=chrono_month(words[1])
+    if month.is_empty() {return .None}
+    let day=if words[0].len()==1 {"0${words[0]}"} else {words[0].clone()}
+    let .Some(days)=chrono_day("${words[2]}-${month}-${day}") else {return .None}
+    let .Some(clock)=chrono_clock(words[3]) else {return .None}
+    let .Some(offset)=chrono_offset(words[4]) else {return .None}
+    .Some(ChronoStamp {seconds:days*86400+clock.seconds-offset,nanos:clock.nanos})
+}
+
+fn chronological_stamp(value:str) -> Option<ChronoStamp> {
+    let raw=value.trim()
+    if raw.is_empty() || raw.len()>160 {return .None}
+    for i in 0..raw.len() {
+        if raw.byte(i)>127 || (raw.byte(i)<32 && raw.byte(i)!=9) {return .None}
+    }
+    if raw.len()==13 && chrono_digits(raw) {
+        let ms=try {std.num.parse_i64(raw)?} catch {_=>return .None}
+        return .Some(ChronoStamp {seconds:ms/1000,nanos:(ms%1000)*1000000})
+    }
+    if raw.len()>=10 && raw.byte(4)==45 {return chrono_iso(raw)}
+    chrono_rfc(raw)
+}
+
+fn chrono_epoch_millis(raw:str) -> Option<ChronoStamp> {
+    if raw.is_empty() || raw.len()>16 {return .None}
+    let digits=if raw.byte(0)==45 {raw[1..raw.len()].clone()} else {raw.clone()}
+    if digits.is_empty() || digits.len()>15 || !chrono_digits(digits) {return .None}
+    let ms=try {std.num.parse_i64(raw)?} catch {_=>return .None}
+    let seconds=ms/1000
+    let nanos=(ms%1000)*1000000
+    if nanos<0 {seconds-=1;nanos+=1000000000}
+    .Some(ChronoStamp {seconds,nanos})
+}
+
+
+fn chronological_message_stamp(m:Message) -> Option<ChronoStamp> {
+    if m.date=="Sent" {return .None}
+    if !m.receivedAt.is_empty() {
+        if m.account.starts_with("gmail:") && chrono_epoch_millis(m.receivedAt) is .Some(stamp) {return .Some(stamp)}
+        if chronological_stamp(m.receivedAt) is .Some(stamp) {return .Some(stamp)}
+    }
+    chronological_stamp(m.date)
+}
+
+fn chronological_indices(cache:Cache,indices:Vec<u64>) -> Vec<u64> {
+    let ordered=Vec.new<ChronoRow>()
+    for ordinal in 0..indices.len() {
+        let index=indices[ordinal]
+        if index>=cache.messages.len() {continue}
+        let m=cache.messages[index]
+        let pending=m.folder=="Drafts" && (m.localEdits || m.id.starts_with("local-") || !m.sendToken.is_empty())
+        ordered.push(ChronoRow {index,ordinal,pending,stamp:if pending {.None} else {chronological_message_stamp(m)}})
+    }
+    ordered.sort_by(|a,b| {
+        if a.pending!=b.pending {return if a.pending {.Less} else {.Greater}}
+        if !a.pending {
+            if a.stamp is .Some(x) {
+                if b.stamp is .Some(y) {
+                    if x.seconds!=y.seconds {return y.seconds.cmp(x.seconds)}
+                    if x.nanos!=y.nanos {return y.nanos.cmp(x.nanos)}
+                } else {return .Less}
+            } else if b.stamp.is_some() {return .Greater}
+        }
+        a.ordinal.cmp(b.ordinal)
+    })
+    let result=Vec.new<u64>()
+    for row in ordered {result.push(row.index)}
+    result
+}

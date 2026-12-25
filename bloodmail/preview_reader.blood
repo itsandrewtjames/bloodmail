@@ -122,6 +122,17 @@ fn reader_preview_supported(m: Letter) -> bool {
         is_graph(m.account) || is_outlook(m.account) || (m.account=="Local" && m.id.starts_with("local:/"))
 }
 
+fn reader_preview_candidate(m: Letter) -> bool {
+    m.hasAttachments || !inline_cid_sources(m.html).is_empty()
+}
+
+test "Inline-only messages offer explicit picture previews" {
+    let m=Letter {id:"m1",account:"graph",sender:"",subject:"",body:"",html:"<img src='cid:logo'>"}
+    assert !m.hasAttachments && reader_preview_candidate(m)
+    assert !reader_preview_candidate(Letter {html:"<img hidden src='cid:logo'>",..m.clone()})
+    assert !reader_preview_candidate(Letter {html:"<img src='https://example.test/logo.png'>",..m.clone()})
+}
+
 fn reader_preview_request(mut s: State, index: u64) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,ui.WindowHost} {
     if s.rows.is_empty() || s.selected>=s.rows.len() || index>=s.mail.messages.len() ||
         !s.reader_preview.job.is_empty() || !s.attachments.job.is_empty() {return}
@@ -243,7 +254,7 @@ fn reader_thumbnails(s: State, mut v: ui.View<Msg>, m: Letter) {
     let hint=ink(mut v,blend(p.text,p.bg,0.25),13.0,false)
     let tile=control(mut v,p,false)
     if !reader_preview_matches(s,m) {
-        if m.hasAttachments && reader_preview_supported(m) && !s.offline.contains(m.account) {
+        if reader_preview_candidate(m) && reader_preview_supported(m) && !s.offline.contains(m.account) {
             for i in reader_members(s.mail,s.rows[s.selected]) {
                 if s.mail.messages[i].account==m.account && s.mail.messages[i].id==m.id {
                     v.button_box("show-previews","Show picture previews…",.Hug,.Hug,tile,.Preview(.ReaderInspect(i)))
@@ -261,7 +272,7 @@ fn reader_thumbnails(s: State, mut v: ui.View<Msg>, m: Letter) {
         return
     }
     if s.reader_preview.entries.is_empty() {
-        if m.hasAttachments && !s.reader_preview.attempted {
+        if reader_preview_candidate(m) && !s.reader_preview.attempted {
             for i in reader_members(s.mail,s.rows[s.selected]) {
                 if s.mail.messages[i].account==m.account && s.mail.messages[i].id==m.id {
                     v.button_box("show-previews","Show picture previews…",.Hug,.Hug,tile,.Preview(.ReaderInspect(i)))

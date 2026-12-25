@@ -174,6 +174,11 @@ fn imap_page_add_word(mut group: ImapPageGroup, word: ImapPageWord, user: str) -
             group.attachment = wanted
             return true
         }
+        if field == "label" && folded == "important" {
+            if !group.criteria.is_empty() { group.criteria.push(" ") }
+            group.criteria.push(if negative { "NOT KEYWORD $$Important" } else { "KEYWORD $$Important" })
+            return true
+        }
         if field == "in" || field == "label" || (field == "is" &&
             (folded == "sent" || folded == "spam" || folded == "trash" || folded == "inbox" || folded == "archived")) {
             if folded == "unread" || folded == "starred" {
@@ -181,7 +186,7 @@ fn imap_page_add_word(mut group: ImapPageGroup, word: ImapPageWord, user: str) -
                 let part = if negative { "NOT ${flag}" } else { flag.clone() }
                 if !group.criteria.is_empty() { group.criteria.push(" ") }
                 group.criteria.push(part)
-            } else if folded == "anywhere" || folded == "all" || folded == "all mail" {
+            } else if field == "in" && (folded == "anywhere" || folded == "all" || folded == "all mail") {
                 if negative { group.impossible = true }
                 else { group.scopes.push(ImapPageScope { name: "anywhere", negative: false }) }
             } else {
@@ -229,13 +234,20 @@ fn imap_page_groups(query: str, user: str) -> Option<Vec<ImapPageGroup>> {
     let groups = Vec.new<ImapPageGroup>()
     let group = ImapPageGroup {}
     let has_word = false
-    for word in words {
+    let at = 0u64
+    while at < words.len() {
+        let word = words[at].clone()
+        at += 1
         if word.alternative {
             if !has_word { return .None }
             groups.push(group)
             group = ImapPageGroup {}
             has_word = false
             continue
+        }
+        if word.field && word.text.ends_with(":") && at < words.len() {
+            word.text.push(words[at].text)
+            at += 1
         }
         has_word = true
         if !imap_page_add_word(mut group, word, user) { return .None }
@@ -518,6 +530,8 @@ test "IMAP page positions bind query and account and preserve timezone ordering"
 
 test "IMAP page searches quote terms and reject unsupported operators" {
     assert imap_page_groups("from:ada subject:\"team review\"", "ada").is_some()
+    let .Some(quoted) = imap_page_groups("from: \"Ada Mail\" \"from:literal\"", "ada") else { assert false; return }
+    assert quoted[0].criteria == "FROM \"Ada Mail\" TEXT \"from:literal\""
     assert imap_page_groups("is:unread OR -from:ada", "ada").is_some()
     assert imap_page_groups("has:unknown", "").is_none()
     assert imap_page_groups("from:", "").is_none()

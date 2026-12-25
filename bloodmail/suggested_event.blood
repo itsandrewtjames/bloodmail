@@ -2,20 +2,49 @@ namespace bloodmail
 
 @derive(std.Json)
 struct EventCandidate {
-    title:str="",date:str="",start:str="",end:str="",location:str="",allDay:bool=false
+    title:str="",date:str="",start:str="",end:str="",endDate:str="",location:str="",notes:str="",allDay:bool=false
 }
 
 fn candidate_valid(event:EventCandidate) -> bool {
-    if event.title.trim().is_empty() || event.title.len()>512 || event.location.len()>1024 || event.date.len()!=10 {return false}
+    if event.title.trim().is_empty() || event.title.len()>512 || event.location.len()>1024 || event.notes.len()>8000 || event.date.len()!=10 {return false}
     for text in [event.title.clone(),event.location.clone()] {
         for i in 0..text.len() {if text.byte(i)<32 || text.byte(i)==127 {return false}}
     }
+    for i in 0..event.notes.len() {
+        let c=event.notes.byte(i)
+        if (c<32 && c!=10 && c!=9) || c==127 {return false}
+    }
     let day=try {std.time.parse_date(event.date)?} catch {_=>return false}
     if std.time.format_date(day)!=event.date {return false}
+    let end_day=if event.endDate.is_empty() {day} else {
+        let last=try {std.time.parse_date(event.endDate)?} catch {_=>return false}
+        if std.time.format_date(last)!=event.endDate || std.time.days_from_civil(last)<std.time.days_from_civil(day) {return false}
+        last
+    }
     if event.allDay {return event.start.is_empty() && event.end.is_empty()}
     let from=calendar_minute(event.start)
+    if from<0 {return false}
+    if event.end.is_empty() {return true}
     let until=calendar_minute(event.end)
-    from>=0 && from<until && until<1440
+    until>=0 && (std.time.days_from_civil(end_day)>std.time.days_from_civil(day) || from<until)
+}
+
+fn valid_event_candidates(events:Vec<EventCandidate>,legacy:Option<EventCandidate>) -> Vec<EventCandidate> {
+    let valid=Vec.new<EventCandidate>()
+    if events.is_empty() {
+        if legacy is .Some(event) && candidate_valid(event) {valid.push(event.clone())}
+        return valid
+    }
+    for event in events {
+        if valid.len()>=10 {break}
+        if candidate_valid(event) {valid.push(event.clone())}
+    }
+    valid
+}
+
+fn set_assistant_events(mut s:State,events:Vec<EventCandidate>) {
+    s.assistant.events=events.clone()
+    s.assistant.event=if s.assistant.events.is_empty() {.None} else {.Some(s.assistant.events[0].clone())}
 }
 
 fn suggest_event(mut s:State,review:bool) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
@@ -26,12 +55,19 @@ fn suggest_event(mut s:State,review:bool) needs {std.sys.Process,std.sys.Clock,s
     if !assistant_matches(record,m) {return}
     if !review {
         if !s.assistant.question.value.is_empty() {return}
-        s.assistant.question.set("Find a calendar event in this message. Only suggest it if the date and local times are clear. Today is ${std.time.format_date(local_day())}.")
+        s.assistant.question.set("Find a calendar event or events in this message. Only suggest them if the dates and local times are clear. Today is ${std.time.format_date(local_day())}.")
         s.notice="Review the question before sharing the message."
         return
     }
-    let .Some(event)=s.assistant.event.clone() else {return}
-    review_candidate(mut s,event)
+    review_assistant_event(mut s,0)
+}
+
+fn review_assistant_event(mut s:State,index:u64) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if !s.assistant.selection.is_empty() || s.panel!="Assistant" || !s.assistant.job.is_empty() || s.editor_context.is_some() {return}
+    let .Some(m)=assistant_context(s) else {return}
+    let .Some(record)=s.assistant.record else {return}
+    if !assistant_matches(record,m) || index>=s.assistant.events.len() {return}
+    review_candidate(mut s,s.assistant.events[index].clone())
 }
 
 fn review_candidate(mut s:State,event:EventCandidate) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
@@ -43,9 +79,13 @@ fn review_candidate(mut s:State,event:EventCandidate) needs {std.sys.Process,std
     month_field(mut s,1,event.date)
     if !event.allDay {
         month_field(mut s,2,event.start)
-        month_field(mut s,3,event.end)
+        let end=calendar_minute(event.start)+60
+        month_field(mut s,3,if event.end.is_empty() {calendar_drag_clock(end%1440)} else {event.end})
+        if event.end.is_empty() && end>=1440 {month_field(mut s,6,std.time.format_date(std.time.add_days(day,1)))}
     }
+    if !event.endDate.is_empty() {month_field(mut s,6,event.endDate)}
     month_field(mut s,4,event.location)
+    month_field(mut s,5,event.notes)
     s.month.allDay=event.allDay
     s.month.error="Suggested from mail. Verify the time and calendar before saving."
 }
@@ -59,11 +99,49 @@ test "calendar suggestions require an unambiguous date and same-day time range" 
     assert candidate_valid(EventCandidate {title:"Holiday",date:"2026-12-25",allDay:true})
 }
 
+test "calendar suggestions retain multiple valid occasions and support old records" {
+    let first=EventCandidate {title:"Call",date:"2026-12-24",start:"13:00",end:"14:00",notes:"Bring notes"}
+    let second=EventCandidate {title:"Holiday",date:"2026-12-25",allDay:true}
+    let invalid=EventCandidate {title:"Bad",date:"unknown"}
+    let rows=Vec.new<EventCandidate>()
+    rows.push(invalid)
+    rows.push(first.clone())
+    rows.push(second.clone())
+    for _ in 0..12 {rows.push(first.clone())}
+    let valid=valid_event_candidates(rows,.None)
+    assert valid.len()==10 && valid[0].title=="Call" && valid[1].title=="Holiday" && valid[0].notes=="Bring notes"
+    let legacy=valid_event_candidates([],.Some(second))
+    assert legacy.len()==1 && legacy[0].allDay
+    assert scan_action_index("review:1")==.Some(1)
+    assert scan_action_index("dismiss")==.Some(0)
+    assert scan_action_index("review:invalid").is_none()
+}
 // Automatic checks never include chat history, draft text or attachments.
 // Pin consent to a particular provider and model, including across restarts.
 struct EventScans {
     agent:str="",model:str="",key:str="",result:str="",job:str="",pending_key:str="",pending_path:str=""
     event:Option<EventCandidate> = .None
+    events:Vec<EventCandidate> = []
+}
+
+fn set_scan_events(mut s:State,events:Vec<EventCandidate>) {
+    s.scans.events=events.clone()
+    s.scans.event=if s.scans.events.is_empty() {.None} else {.Some(s.scans.events[0].clone())}
+}
+
+fn read_scan_events(path:str) -> Vec<EventCandidate> needs {std.sys.Fs} {
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(path,131072)?.to_str()?} catch {_=>return []}
+    let list:Option<Vec<EventCandidate>>=try {.Some(std.json.decode<Vec<EventCandidate>>(raw)?)} catch {_=>.None}
+    if list is .Some(events) {return valid_event_candidates(events,.None)}
+    let legacy:Option<EventCandidate>=try {.Some(std.json.decode<EventCandidate>(raw)?)} catch {_=>.None}
+    valid_event_candidates([],legacy)
+}
+
+fn scan_action_index(action:str) -> Option<u64> {
+    let pieces=action.split(":")
+    if pieces.len()==1 {return .Some(0)}
+    if pieces.len()!=2 || pieces[1].is_empty() || pieces[1].len()>2 {return .None}
+    try {.Some(std.num.parse_u64(pieces[1])?)} catch {_=>.None}
 }
 
 fn event_scan_action(mut s:State,action:str) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
@@ -76,7 +154,7 @@ fn event_scan_action(mut s:State,action:str) needs {std.sys.Process,std.sys.Cloc
         } else {
             s.scans.agent=""
             s.scans.model=""
-            s.scans.event=.None
+            set_scan_events(mut s,[])
             if !s.scans.job.is_empty() {
                 try {std.sys.Fs.write_atomic("${s.scans.job}.cancel",std.bytes.of_str(""))?} catch {_=>s.notice="Could not stop the current check."}
             }
@@ -85,10 +163,15 @@ fn event_scan_action(mut s:State,action:str) needs {std.sys.Process,std.sys.Cloc
         return
     }
     if s.scans.agent.is_empty() || !s.panel.is_empty() || s.rows.is_empty() || s.scans.key!=merge_key(s.mail.messages[reader_index(s)]) {return}
-    if action=="review" && s.scans.event is .Some(event) {review_candidate(mut s,event)}
-    if action=="dismiss" {
-        try {std.sys.Fs.remove(s.scans.result)?} catch {_=>{s.notice="Could not dismiss suggestion.";return}}
-        s.scans.event=.None
+    let verb=action.split(":")[0]
+    let .Some(index)=scan_action_index(action) else {return}
+    if index>=s.scans.events.len() {return}
+    if verb=="review" {review_candidate(mut s,s.scans.events[index].clone())}
+    if verb=="dismiss" {
+        let remaining=Vec.new<EventCandidate>()
+        for i in 0..s.scans.events.len() {if i!=index {remaining.push(s.scans.events[i].clone())}}
+        try {std.sys.Fs.write_atomic(s.scans.result,std.bytes.of_str(std.json.encode(remaining)))?} catch {_=>{s.notice="Could not dismiss suggestion.";return}}
+        set_scan_events(mut s,remaining)
     }
 }
 
@@ -96,15 +179,14 @@ fn consider_event(mut s:State,pos:u64) needs {std.sys.Process,std.sys.Clock,std.
     if s.scans.agent.is_empty() || s.detached {return}
     let m=s.mail.messages[s.rows[pos]]
     s.scans.key=merge_key(m)
-    s.scans.event=.None
+    set_scan_events(mut s,[])
     if s.offline.contains(m.account) || !event_eligible(m,std.time.days_from_civil(local_day())) {return}
     let .Some(dir)=assistant_dir() else {return}
     let mark="${assistant_record_path(dir,m.account,m.id)}.look"
     let result="${mark}/event.json"
     s.scans.result=result.clone()
     if try {std.sys.Fs.exists(mark)?} catch {_=>true} {
-        let event=try {std.json.decode<EventCandidate>(std.sys.Fs.read_regular_bounded_nofollow(result,8192)?.to_str()?)?} catch {_=>return}
-        if candidate_valid(event) {s.scans.event=.Some(event)}
+        set_scan_events(mut s,read_scan_events(result))
         return
     }
     if !s.scans.job.is_empty() || !s.assistant.job.is_empty() {return}
@@ -112,7 +194,7 @@ fn consider_event(mut s:State,pos:u64) needs {std.sys.Process,std.sys.Clock,std.
     if prefs.agent!=s.scans.agent || prefs.model!=s.scans.model {return}
     let request=AssistantRequest {agent:prefs.agent.clone(),model:prefs.model.clone(),consent:true,history:[],
         sender:m.sender.clone(),subject:m.subject.clone(),body:m.body.clone(),
-        question:"Find a calendar event only if the date and local times are clear. Today is ${std.time.format_date(local_day())}."}
+        question:"Find a calendar event or events only if the dates and local times are clear. Today is ${std.time.format_date(local_day())}."}
     try {std.sys.Fs.create_dir_mode(mark,448)?} catch {_=>return}
     let .Some(path)=start_assistant_job(mut s,request) else {return}
     s.scans.pending_key=s.scans.key.clone()
@@ -131,10 +213,9 @@ fn poll_event_scan(mut s:State) needs {std.sys.Fs} {
         try {std.sys.Fs.remove(file)?} catch {_=>{}}
         if s.scans.agent.is_empty() || suffix!="ready" {return}
         let .Some(reply)=answer else {return}
-        let .Some(event)=reply.event else {return}
-        if !candidate_valid(event) {return}
-        try {std.sys.Fs.write_atomic(s.scans.pending_path,std.bytes.of_str(std.json.encode(event)))?} catch {_=>return}
-        if s.scans.pending_key==s.scans.key {s.scans.event=.Some(event)}
+        let events=valid_event_candidates(reply.events,reply.event)
+        try {std.sys.Fs.write_atomic(s.scans.pending_path,std.bytes.of_str(std.json.encode(events)))?} catch {_=>return}
+        if s.scans.pending_key==s.scans.key {set_scan_events(mut s,events)}
         return
     }
 }

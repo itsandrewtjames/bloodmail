@@ -10,7 +10,7 @@ struct MonthEvent {
     eventId: u64, sourceId: str, title: str, date: str, time: str, endTime: str,
     endDate: str, allDay: bool, location: str, description: str, calendar: str,
     recurring: bool, startMs: Option<i64>, uid: str = "", guests:str="", organizer:str="", canEdit:bool=false, canReply:bool=false,
-    canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false
+    canManageGuests:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,reminderMode:str="default",reminderMinutes:str=""
 }
 
 struct MonthState {
@@ -105,6 +105,7 @@ fn month_field(mut s: State, index: u64, value: str) {
 }
 
 fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env } {
+    calendar_google_reminder_form_reset(mut s)
     s.month.fields=[]
     s.month.baseline=[]
     s.month.guestSuggestions=[]
@@ -132,6 +133,7 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env } {
     } else {
         s.panel="New event"
         s.month.destinations=calendar_destinations()
+        s.month.destination=calendar_preferred_destination(s.month.destinations,s.month.prefs,s.account)
     }
     for value in values {
         let f=ui.TextField {}
@@ -380,9 +382,11 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
         v.row("week",ui.Box {w:.Fill,gap:3.0}) {mut v =>
             for name in ["Mo","Tu","We","Th","Fr","Sa","Su"] { v.text_box(name,name,.Fill,.Hug,weekday) }
         }
+        let selected=v.style(ui.Style {text_align:.Some(.Center),bg:.Some(s.theme.accent),color:.Some(s.theme.bg),radius:5.0,font:ui.Font {size_pt:13.0}})
+        let chipLimit=if v.width()<480.0 {3u64} else if v.width()<700.0 {6u64} else {10u64}
         let heights=Vec.new<i64>()
         for w in 0..6u64 {heights.push(calendar_month_week_height(s.month.rows,start,w))}
-        v.scroll("month-grid",ui.Box {w:.Fill,h:.Fixed {pt:340.0},gap:3.0}) {mut v =>
+        v.scroll("month-grid",ui.Box {w:.Fill,h:.Fill,gap:3.0}) {mut v =>
             for w in 0..6u64 {
                 v.row("week-${w}",ui.Box {w:.Fill,h:.Fixed {pt:heights[w].to_f32()},gap:3.0,align:.Start}) {mut v =>
                     for d in 0..7u64 {
@@ -392,12 +396,12 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                         for e in s.month.rows {if month_contains_day(e,n) {marked=true;break}}
                         v.col("cell-${d}",ui.Box {w:.Fill,h:.Fixed {pt:heights[w].to_f32()},gap:3.0}) {mut v =>
                             if n.month!=day.month {v.spacer(key,.Fill,.Fixed {pt:27.0})}
-                            else {v.button_box(key,"${n.day.to_i64()}",.Fill,.Fixed {pt:27.0},if key==date {active} else if marked {busy} else {cell},.Day(n))}
+                            else {v.button_box(key,"${n.day.to_i64()}",.Fill,.Fixed {pt:27.0},if key==date {selected} else if marked {busy} else {cell},.Day(n))}
                             let chip=0u64
                             for i in 0..s.month.rows.len() {
                                 let e=s.month.rows[i]
                                 if e.date!=key {continue}
-                                v.button_box("event-${i}",e.title,.Fill,.Fixed {pt:20.0},if s.month.cursor==.Some(i) {active} else {field},.Event(i))
+                                v.button_box("event-${i}",clipped(e.title,chipLimit),.Fill,.Fixed {pt:20.0},if s.month.cursor==.Some(i) {selected} else {busy},.Event(i))
                                 if calendar_drag_allowed(e) {
                                     v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
                                         let (offset,over)=calendar_month_target(ev,d,w,chip,heights)
@@ -415,7 +419,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
             v.text_box("day",date,.Fill,.Hug,hint)
             v.button_box("new","New event",.Hug,.Hug,btn,.Event(s.month.rows.len()))
         }
-        v.scroll("events-${date}",ui.Box {w:.Fill,h:.Fill,gap:5.0}) {mut v =>
+        v.scroll("events-${date}",ui.Box {w:.Fill,h:.Fixed {pt:if v.height()<600.0 {58.0} else {90.0}},gap:5.0}) {mut v =>
             let found=false
             for i in 0..s.month.rows.len() {
                 let e=s.month.rows[i]
@@ -466,16 +470,19 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 for i in 0..7u64 {
                     if s.month.allDay && (i==2 || i==3) {continue}
                     v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
+                    if !s.month.deleting && i!=5 {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
                 }
                 if e.canManageGuests {
                     v.text_box("guest-label","Guest email addresses, separated by commas",.Fill,.Hug,hint)
                     v.text_field("guests","Guests",s.month.fields[7],ui.FieldSpec {style:field},{move c => Msg.EventEdit(7,move c)})
+                    if !s.month.deleting && s.month.guestSuggestions.is_empty() {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
                     for i in 0..s.month.guestSuggestions.len() {
                         let person=s.month.guestSuggestions[i]
                         let label=if person.name.is_empty() {"${person.email}"} else {"${person.name} · ${person.email}"}
                         v.button_box("guest-suggest-${i}",label,.Fill,.Hug,if i==s.month.guestHighlight {active} else {btn},.CalendarOption("guest-pick|${i}"))
                     }
                 }
+                calendar_google_reminder_form_view(s,mut v,field,btn,active,hint)
                 v.button_box("notify",if s.month.notifyGuests {"Notify guests on save: on"} else {"Notify guests on save: off"},.Hug,.Hug,btn,.CalendarOption("notify-google-guests"))
                 v.button_box("save-google-event","Save event",.Hug,.Hug,active,.CalendarSave)
             } else {
@@ -544,21 +551,25 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
             for i in 0..7u64 {
                 if s.month.allDay && (i==2 || i==3) {continue}
                 v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
+                if !s.month.deleting && i!=5 {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
             }
             if google && s.month.fields.len()>7 {
                 v.text_box("guest-label","Guest email addresses, separated by commas",.Fill,.Hug,hint)
                 v.text_field("guests","Guests",s.month.fields[7],ui.FieldSpec {style:field},{move c => Msg.EventEdit(7,move c)})
+                if !s.month.deleting && s.month.guestSuggestions.is_empty() {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
                 for i in 0..s.month.guestSuggestions.len() {
                     let person=s.month.guestSuggestions[i]
                     let label=if person.name.is_empty() {person.email.clone()} else {"${person.name} · ${person.email}"}
                     v.button_box("guest-suggest-${i}",label,.Fill,.Hug,if i==s.month.guestHighlight {active} else {btn},.CalendarOption("guest-pick|${i}"))
                 }
+                calendar_google_reminder_form_view(s,mut v,field,btn,active,hint)
                 v.button_box("notify",if s.month.notifyGuests {"Notify guests on save: on"} else {"Notify guests on save: off"},.Hug,.Hug,btn,.CalendarOption("notify-google-guests"))
             }
             if local {
                 v.text_box("reminder-label","Reminder (minutes before event)",.Fill,.Hug,hint)
                 if !s.month.clearReminder {
                     v.text_field("reminder",if editing {"Leave blank to keep current reminder"} else {"Optional, 0 to 10080 minutes"},s.month.fields[11],ui.FieldSpec {style:field},{move c => Msg.EventEdit(11,move c)})
+                    if !s.month.deleting {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
                 }
                 if editing {
                     v.button_box("clear-reminder",if s.month.clearReminder {"Keep current reminder"} else {"Remove reminder"},.Hug,.Hug,btn,.CalendarOption("clear-reminder"))
@@ -584,6 +595,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                         if i==1 && s.month.repeat!="weekly" {continue}
                         let index=if google {i+8} else {i+7}
                         v.text_field("rule-${i}",labels[i],s.month.fields[index],ui.FieldSpec {style:field},{move c => Msg.EventEdit(index,move c)})
+                        if !s.month.deleting {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
                     }
                 }
             }

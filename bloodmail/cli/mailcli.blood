@@ -3,7 +3,8 @@ namespace mailcli
 @derive(std.Json)
 struct Message {
     id:str, sender:str, subject:str, body:str, account:str="Local", folder:str="Inbox",
-    thread:str="", date:str="", unread:bool=true, starred:bool=false, recipient:str="", cc:str="", sendToken:str=""
+    thread:str="", date:str="", unread:bool=true, starred:bool=false, recipient:str="", cc:str="", sendToken:str="",
+    receivedAt:str="", localEdits:bool=false
 }
 
 @derive(std.Json)
@@ -118,6 +119,16 @@ struct Version { version:str="0.1.0" }
 
 @derive(std.Json)
 struct Provider { id:str, name:str }
+
+@derive(std.Json)
+struct ProviderCapabilities {
+    labels:bool=false, r#move:bool=false, threads:bool=false, conversations:bool=false, archive:bool=false,
+    spam:bool=false, star:bool=false, batch:bool=false, web:bool=false, webBox:bool=false,
+    search:bool=false, manageLabels:bool=false, send:bool=false
+}
+
+@derive(std.Json)
+struct ProviderDetail {id:str, name:str, summary:str, auth:str, capabilities:ProviderCapabilities}
 
 struct Options {
     command:str="", positional:Vec<str> = [], account:str="", mailbox:str="inbox", query:str="",
@@ -346,7 +357,7 @@ fn list_page(snap:Snapshot,account:str,o:Options) -> Option<Page> {
         }
         indices.push(i)
     }
-    indices.sort_by(|a,b| std.text.cmp(snap.cache.messages[b].date,snap.cache.messages[a].date))
+    let indices=chronological_indices(snap.cache,indices)
     let offset=0u64
     if !o.token.is_empty() {
         let parts=o.token.split(".")
@@ -385,6 +396,23 @@ fn providers() -> Vec<Provider> {
     [Provider {id:"gmail",name:"Gmail"},Provider {id:"outlook",name:"Outlook"},
      Provider {id:"m365",name:"Microsoft 365"},Provider {id:"hey",name:"HEY"},
      Provider {id:"jmap",name:"JMAP"},Provider {id:"imap",name:"IMAP"}]
+}
+
+fn provider_details() -> Vec<ProviderDetail> {
+    let gmail=ProviderCapabilities {labels:true,r#move:true,threads:true,archive:true,spam:true,star:true,
+        batch:true,web:true,webBox:true,search:true,manageLabels:true,send:true}
+    let imap=ProviderCapabilities {r#move:true,manageLabels:true,archive:true,star:true,batch:true,search:true,send:true}
+    [
+        ProviderDetail {id:"gmail",name:"Gmail",summary:"Google's own API. Needs an OAuth client you create once.",auth:"oauth",capabilities:gmail},
+        ProviderDetail {id:"outlook",name:"Outlook",summary:"Outlook.com and Hotmail, signed in securely with Microsoft.",auth:"oauth",capabilities:imap.clone()},
+        ProviderDetail {id:"m365",name:"Microsoft 365",summary:"Work or school Microsoft 365 mail and calendar over Microsoft Graph, with one sign-in code.",auth:"oauth",
+            capabilities:ProviderCapabilities {archive:true,star:true,batch:true,search:true,send:true}},
+        ProviderDetail {id:"hey",name:"HEY",summary:"37signals' own mailbox, read through the HEY CLI they publish.",auth:"cli",
+            capabilities:ProviderCapabilities {labels:true,threads:true,conversations:true,spam:true,batch:true,web:true,search:true,send:true}},
+        ProviderDetail {id:"jmap",name:"JMAP",summary:"Any server that speaks JMAP",auth:"password",
+            capabilities:ProviderCapabilities {threads:true,conversations:true,archive:true,spam:true,star:true,batch:true,search:true,send:true}},
+        ProviderDetail {id:"imap",name:"IMAP",summary:"Any standard mailbox — Fastmail, iCloud, Zoho, your own server.",auth:"password",capabilities:imap},
+    ]
 }
 
 fn printable(s:str) -> str {
@@ -992,6 +1020,7 @@ fn run(mut o:Options) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.
         return if emit(if o.json {std.json.encode(Info {})} else {"BloodMail CLI 0.1.0 (cached reads, confirmed mailbox changes)"}) {0} else {1}
     }
     if o.command=="providers" && o.positional.len()==1 && o.positional[0]=="list" {
+        if o.omamail && o.json {return if emit(std.json.encode(provider_details())) {0} else {1}}
         if o.json {return if emit(std.json.encode(providers())) {0} else {1}}
         for provider in providers() {let _=emit("${provider.id}\t${provider.name}")}
         return 0

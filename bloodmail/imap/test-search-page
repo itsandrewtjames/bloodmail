@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -78,9 +79,20 @@ class SearchServer(TLSFixture):
                 answer = "".join(f"* {i} FETCH (UID {uid})\r\n" for i, (uid, _) in enumerate(self.rows[folder], 1))
             elif match := re.fullmatch(r"B001 UID SEARCH (?:CHARSET UTF-8 )?UID (\d+):(\d+) UNDELETED (.+)", command):
                 first, last, criteria = match.groups()
-                if not (criteria.startswith("FROM ") or criteria.startswith("TEXT ") or criteria.startswith("SUBJECT ")):
+                date_match = re.fullmatch(r"(SENTSINCE|SENTBEFORE|SENTON) (\d{2}-[A-Za-z]{3}-\d{4})", criteria)
+                if not (criteria.startswith(("FROM ", "TEXT ", "SUBJECT ", "NOT ")) or criteria == "ALL" or date_match):
                     raise AssertionError(criteria)
-                ids = [str(uid) for uid, _ in self.rows[folder] if int(first) <= uid <= int(last)]
+                ids = []
+                for uid, date in self.rows[folder]:
+                    if not int(first) <= uid <= int(last):
+                        continue
+                    if date_match:
+                        actual = datetime.strptime(date.split()[0], "%d-%b-%Y")
+                        wanted = datetime.strptime(date_match[2], "%d-%b-%Y")
+                        if not {"SENTSINCE": actual >= wanted, "SENTBEFORE": actual < wanted,
+                                "SENTON": actual == wanted}[date_match[1]]:
+                            continue
+                    ids.append(str(uid))
                 answer = "* SEARCH" + (" " + " ".join(ids) if ids else "") + "\r\n"
             elif match := re.fullmatch(r"B001 UID FETCH ([\d,]+) \(UID INTERNALDATE\)", command):
                 ids = set(map(int, match[1].split(",")))
@@ -90,8 +102,16 @@ class SearchServer(TLSFixture):
                 uid = int(match[1])
                 if uid not in dict(self.rows[folder]):
                     raise AssertionError((folder, uid))
-                data = (f"From: ada@example.test\r\nSubject: {folder} {uid}\r\n"
-                        f"Date: Tue, 23 Dec 2025 10:00:00 +0000\r\n\r\nBody {uid}").encode()
+                date = datetime.strptime(dict(self.rows[folder])[uid], "%d-%b-%Y %H:%M:%S %z")
+                headers = f"From: ada@example.test\r\nSubject: {folder} {uid}\r\nDate: {date.strftime('%a, %d %b %Y %H:%M:%S %z')}\r\n"
+                if folder == "Inbox" and uid == 8:
+                    body = ("Content-Type: multipart/mixed; boundary=x\r\n\r\n"
+                            "--x\r\nContent-Type: text/plain\r\n\r\nHello\r\n"
+                            "--x\r\nContent-Type: application/pdf\r\n"
+                            "Content-Disposition: attachment; filename=report.pdf\r\n\r\nfile\r\n--x--\r\n")
+                else:
+                    body = f"\r\nBody {uid}"
+                data = (headers + body).encode()
                 answer = f"* 1 FETCH (UID {uid} FLAGS () BODY[] {{{len(data)}}}\r\n"
                 connection.sendall(answer.encode() + data + b")\r\nB001 OK fetched\r\n")
                 continue
@@ -157,9 +177,28 @@ class SearchPageTests(unittest.TestCase):
         result, _ = self.page(dict(req, pageToken=token), validity=43)
         self.assertNotEqual(result.returncode, 0)
 
+    def test_dates_and_mailbox_scopes(self):
+        page, commands = self.page(dict(query="in:inbox after:2025/12/24", pageSize=10), all_mail=True)
+        self.assertEqual([m["id"] for m in page["messages"]], ["42.9:Inbox", "42.8:Inbox"])
+        self.assertTrue(any("SENTSINCE 24-Dec-2025" in c for c in commands))
+        page, commands = self.page(dict(query="in:spam OR in:trash", pageSize=10), all_mail=True)
+        self.assertEqual([m["id"] for m in page["messages"]], ["42.2:Spam", "42.1:Trash"])
+        page, _ = self.page(dict(query="in:inbox before:2025-12-24", pageSize=10))
+        self.assertEqual([m["id"] for m in page["messages"]], ["42.7:Inbox"])
+        page, _ = self.page(dict(query="in:archive on:2025-12-25", pageSize=10))
+        self.assertEqual([m["id"] for m in page["messages"]], ["42.3:Archive"])
+
+    def test_attachment_filters_and_alternatives(self):
+        page, commands = self.page(dict(query="in:inbox has:attachment", pageSize=10))
+        self.assertEqual([m["id"] for m in page["messages"]], ["42.8:Inbox"])
+        self.assertTrue(page["messages"][0]["hasAttachments"])
+        self.assertTrue(any("BODY.PEEK[]" in c for c in commands))
+        page, _ = self.page(dict(query="in:inbox -has:attachment OR in:archive has:attachment", pageSize=10))
+        self.assertEqual([m["id"] for m in page["messages"]], ["42.9:Inbox", "42.7:Inbox"])
+
     def test_invalid_request_rejected_before_connection(self):
         for req in (dict(query=""), dict(query="x\r\nLOGOUT"), dict(query="x", pageSize=101),
-                    dict(query="has:attachment"), dict(query="from:")):
+                    dict(query="has:unknown"), dict(query="on:2025/02/30"), dict(query="from:")):
             with self.subTest(req=req):
                 result = subprocess.run([BINARY, "search-page"], input=json.dumps(req), capture_output=True,
                                         text=True, timeout=3)

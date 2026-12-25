@@ -1,0 +1,88 @@
+namespace bloodmail_imap
+
+@derive(std.Json)
+struct InboxWatch {watchEpoch:str,messages:Vec<Mail>}
+
+fn inbox_uid_next(lines:Vec<str>) -> Option<u64> {
+    let result=0u64
+    for line in lines {
+        let at=position(lower(line),"[uidnext ")
+        if at==line.len() {continue}
+        let end=from_position(line,"]",at+9)
+        if end==line.len() {return .None}
+        let .Some(n)=decimal(line[(at+9)..end]) else {return .None}
+        if n==0 || n>4294967295 || (result!=0 && result!=n) {return .None}
+        result=n
+    }
+    if result==0 {.None} else {.Some(result)}
+}
+
+fn inbox_watch_message(handle:i64,uid:u64,validity:u64) -> Option<Mail> needs {Transport} {
+    if !write_wire(handle,"B001 UID FETCH ${uid} (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])\r\n") {return .None}
+    let raw=Option<Vec<u8>>.None
+    let metadata=""
+    for _ in 0..10000 {
+        let .Some(line)=read_line(handle) else {return .None}
+        if line.starts_with("B001 ") {
+            if !line.starts_with("B001 OK") {return .None}
+            let .Some(header)=raw else {return .None}
+            if (fetch_uid(metadata) ?? 0)!=uid {return .None}
+            let flags=lower(metadata)
+            if flags.contains("\\seen") {return .None}
+            let .Some(date)=imap_page_internal_date(metadata) else {return .None}
+            if date < -9223372036 || date > 9223372036 {return .None}
+            let message=parse_mail_bytes(header,"${validity}.${uid}:Inbox","Inbox",true,flags.contains("\\flagged"))
+            message.date=std.time.format_civil(std.time.utc(std.time.Timestamp {ns:date*1000000000}),"%Y-%m-%dT%H:%M:%SZ")
+            message.body=""
+            message.html=""
+            return .Some(message)
+        }
+        if literal_size(line) is .Some(n) {
+            if n>65536 || raw.is_some() {return .None}
+            let .Some(header)=read_literal_bytes(handle,n) else {return .None}
+            raw=.Some(header)
+            metadata.push(line)
+            metadata.push(" ")
+        } else if raw.is_some() || lower(line).contains(" fetch ") {
+            metadata.push(line)
+            metadata.push(" ")
+        }
+    }
+    .None
+}
+
+fn inbox_watch_command() -> u8 needs {Transport,std.sys.Env,std.sys.Stdio} {
+    let handle=imap_from_settings()
+    if handle==0 {return failure("IMAP connection or authentication failed.")}
+    defer Transport.close(handle)
+    let .Some(selection)=imap_request(handle,"EXAMINE \"INBOX\"") else {return failure("IMAP inbox selection failed.")}
+    let .Some(validity)=uid_validity(selection) else {return failure("IMAP inbox has no UIDVALIDITY.")}
+    let .Some(next)=inbox_uid_next(selection) else {return failure("IMAP inbox has no UIDNEXT.")}
+    let messages=Vec.new<Mail>()
+    if next>1 {
+        let first=if next>4096 {next-4096} else {1}
+        let last=next-1
+        let .Some(lines)=imap_request(handle,"UID SEARCH UID ${first}:${last} UNSEEN") else {return failure("IMAP inbox search failed.")}
+        let .Some(ids)=search_uids(lines) else {return failure("IMAP inbox returned invalid UIDs.")}
+        if ids.len()>4096 {return failure("IMAP inbox returned too many UIDs.")}
+        for uid in ids {if uid<first || uid>last {return failure("IMAP inbox returned an unexpected UID.")}}
+        ids.sort()
+        let count=if ids.len()>50 {50} else {ids.len()}
+        for i in 0..count {
+            let .Some(message)=inbox_watch_message(handle,ids[ids.len()-1-i],validity) else {
+                return failure("IMAP inbox metadata could not be verified.")
+            }
+            messages.push(message)
+        }
+    }
+    output("${std.json.encode(InboxWatch {watchEpoch:std.text.show(validity),messages})}\n")
+    0
+}
+
+test "Inbox UIDNEXT is unambiguous and bounded" {
+    assert inbox_uid_next(["* OK [UIDNEXT 49]"])==.Some(49)
+    assert inbox_uid_next(["* OK [UIDNEXT 49]","* OK [UIDNEXT 50]"]).is_none()
+    assert inbox_uid_next(["* OK [UIDNEXT 0]"]).is_none()
+    assert inbox_uid_next(["* OK [UIDNEXT 4294967296]"]).is_none()
+    assert inbox_uid_next(["* OK [UIDNEXT 42"]).is_none()
+}

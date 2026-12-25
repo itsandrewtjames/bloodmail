@@ -1,0 +1,65 @@
+--- view.blood
++++ view.blood
+@@ -1646,2 +1646,3 @@
+     paragraph_offset: u64 = 0
++    body_offset: u64 = 0
+     paragraph_selection: ui.FieldSelection = ui.FieldSelection {}
+@@ -2219,2 +2220,3 @@
+         v.fields[index].paragraph_offset = f.clause.anchor
++        v.fields[index].body_offset = f.clause.caret
+         v.fields[index].paragraph_selection = f.marked
+--- slab/field.blood
++++ slab/field.blood
+@@ -243,5 +243,5 @@
+-        let anchor: u32 = match eph.selection {
++        let anchor: u32 = if !focused && f.paragraph {field_clamp_u32(f.selection.anchor.to_u32(),value_len)} else {match eph.selection {
+             .Some(s) => if s.field == f.id { field_clamp_u32(s.anchor, value_len) } else { fallback }
+             .None => fallback
+-        }
++        }}
+         let head: u32 = match eph.selection {
+@@ -1034 +1034,32 @@
+ }
++
++// Resolve the endpoint with the renderer's own glyph stops. Ignore a stale
++// route or a release outside the composer instead of guessing a byte offset.
++fn paragraph_release<Msg>(mut w: ui.Scene<Msg>, origin: ui.Id, target: ui.Id, up: ui.authority.Pick, x: f32) -> Option<PendingField> {
++    if w.eph.focus != origin || w.eph.preedit.is_some() {return .None}
++    let .Some(first)=current_field(w,origin) else {return .None}
++    let .Some(last)=current_field(w,target) else {return .None}
++    if !first.paragraph || !last.paragraph || first.read_only || last.read_only {return .None}
++    let .Some(start)=w.pointer_field_route(origin) else {return .None}
++    let route=if w.routing.pointer_frozen {ui.authority.field_route(w.routing.pointer_routes,up)?} else {ui.authority.field_route(w.latch.routes(),up)?}
++    if start.text_rev!=first.text_rev || route.text_rev!=last.text_rev {return .None}
++    let .Some(df)=w.pointer_displayed_field(route.target) else {return .None}
++    let stops:[ui.authority.GlyphStop]=if w.routing.pointer_frozen {w.routing.pointer_routes.stops.view_of()} else {w.latch.routes().stops.view_of()}
++    let base=x-df.text_rect.x-df.slide_dx
++    let hit=if field_stops_valid(stops,route.first_stop,route.stop_count) {
++        let width=if df.value_len==0u32 {0.0} else {field_stops_width(stops,route.first_stop,route.stop_count)}
++        let local=base-field_align_offset(df.align,df.text_rect.w,width,df.wide_field)
++        if df.value_len==0u32 {0u32} else {field_hit_stops(stops,route.first_stop,route.stop_count,local)}
++    } else {
++        let span=current_span(w,target)?
++        if span.1!=df.value_len {return .None}
++        let bytes:[u8]=if w.staged {w.draft.decl.bytes.view_of()} else {w.slab.v.decl.bytes.view_of()}
++        let width=if df.value_len==0u32 {0.0} else {df.line_w}
++        let local=base-field_align_offset(df.align,df.text_rect.w,width,df.wide_field)
++        field_hit_clusters(bytes,span,local,width)
++    }
++    let sel=input_selection(w,origin,first)
++    let anchor=first.body_offset+sel.anchor
++    let caret=last.body_offset+hit.to_u64()
++    field_change(mut w,origin,ui.FieldOperation.Select,"paragraph-hit:${anchor}:${caret}")
++}
+--- step.blood
++++ step.blood
+@@ -3796,2 +3796,9 @@
+             }
++            if held is .Some(down) && w.pick(.Control,x,y) is .Some(up) {
++                let origin=ui.Id {bits:down.target.owner.key}
++                let target=ui.Id {bits:up.target.owner.key}
++                if ui.engine.paragraph_release(mut w,origin,target,up,x) is .Some(change) {
++                    return .Ready {need:paint_if(released),action:.Edit {pending:move change}}
++                }
++            }
+             if held is .Some(down) && w.pick(.Control, x, y) is .Some(up) && down.target == up.target {

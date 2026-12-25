@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export XDG_DATA_HOME="$tmp/data" HOME="$tmp/home"
+mkdir -p "$XDG_DATA_HOME/bloodmail" "$HOME"
+cp worker "$tmp/worker"
+cat >"$tmp/run-linux" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ${!#} == watch-inbox ]] || exit 2
+account=$1
+[[ $account == gmail ]] && account=gmail:reader@example.test
+epoch='null'
+[[ ${account%%:*} =~ ^(imap|outlook)$ ]] && epoch='"42"'
+row='{"id":"message1","folder":"Inbox","unread":true,"date":"1793513400987","localEdits":true}'
+case ${WATCH_BAD:-} in
+    duplicate) printf '{"watchEpoch":%s,"messages":[%s,%s]}' "$epoch" "$row" "$row" ;;
+    folder) printf '{"watchEpoch":%s,"messages":[%s]}' "$epoch" "${row/Inbox/Trash}" ;;
+    epoch) printf '{"messages":[%s]}' "$row" ;;
+    *) printf '{"watchEpoch":%s,"messages":[%s]}' "$epoch" "$row" ;;
+esac
+MOCK
+chmod +x "$tmp/run-linux"
+dir="$XDG_DATA_HOME/bloodmail"
+index=100
+for account in gmail:reader@example.test graph jmap hey imap outlook graph:abcdef0123456789 imap:abcdef0123456789; do
+    ((index+=1))
+    TZ=America/New_York "$tmp/worker" "$index" watch-inbox "$account"
+    jq -e --arg account "$account" '.messages[0] | .account==$account and .id=="message1" and
+        .receivedAt=="1793513400987" and (.localEdits|not)' "$dir/job-$index.ready" >/dev/null
+    if [[ ${account%%:*} =~ ^(imap|outlook)$ ]]; then
+        jq -e '.watchEpoch=="42"' "$dir/job-$index.ready" >/dev/null
+    fi
+done
+for bad in duplicate folder epoch; do
+    ((index+=1))
+    if WATCH_BAD=$bad "$tmp/worker" "$index" watch-inbox imap; then exit 1; fi
+    [[ -e $dir/job-$index.failed && ! -e $dir/job-$index.ready ]]
+done
+echo "Bounded inbox worker fixtures passed."

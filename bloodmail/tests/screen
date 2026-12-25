@@ -48,13 +48,15 @@ case ${DATA:-demo} in
         cp "$BLOODMAIL_DIR/mail.json" "$tmp/mail.json" ;;
     unsubscribe)
         jq '.messages[0].listUnsubscribe="<mailto:leave@example.test?subject=Stop&body=Remove%20me>, <https://example.test/unsubscribe>" | .messages[0].listUnsubscribePost="List-Unsubscribe=One-Click"' tests/demo.json > "$tmp/mail.json" ;;
+    email-link)
+        jq '.messages[0].html="<a href=\"mailto:studio@example.org?subject=Review&amp;body=Hello&amp;cc=team@example.org\">Write to us</a>"' tests/demo.json >"$tmp/mail.json" ;;
     links)
-        jq '.messages[0].html="<p>Read <a href=\"https://example.test/report\">this report</a>.</p><img src=\"https://example.test/pixel\">"' tests/demo.json >"$tmp/mail.json" ;;
+        jq '.messages[0].html="<p>Read <a href=\"https://example.org/report\">this report</a>.</p><img src=\"https://example.test/pixel\">"' tests/demo.json >"$tmp/mail.json" ;;
     original)
         jq '.messages[0].html="<div align=\"center\"><h2 style=\"color:#162035;background-color:#c2d6ff\">Studio open house</h2><p>Friday at 6 pm</p></div><p style=\"color:#ffffff;background-color:#ffffff\">Bring a printed proof for the review.</p><table role=\"presentation\"><tr><td>Studio A</td><td>East gate</td></tr></table>"' tests/demo.json >"$tmp/mail.json"
         if [[ ${INITIAL_ORIGINAL:-1} == 1 ]]; then echo '{"bodyMode":"Original"}' > "$tmp/mail.json.settings"; fi ;;
     rich)
-        jq '.messages[0].html="<h1>Lakefront review</h1><p>Open the notes before the review.</p><h2>Next steps</h2><ul><li>Approve the proofs</li><li>Book the studio</li></ul><blockquote>Thanks for your help.</blockquote><script>Never display me</script><img src=\"https://example.test/pixel\">"' tests/demo.json >"$tmp/mail.json" ;;
+        jq '.messages[0].html="<h1>Lakefront review</h1><p>Open <em>the notes</em> before <b><i>the review.</i></b></p><h2>Next steps</h2><ul><li>Approve the proofs</li><li>Book the studio</li></ul><blockquote>Thanks for your help.</blockquote><script>Never display me</script><img src=\"https://example.test/pixel\">"' tests/demo.json >"$tmp/mail.json" ;;
     setup)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
@@ -92,7 +94,11 @@ case "$*" in
   'imap draft'|'outlook draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted" || exit 2; echo '{"id":"44.83:Drafts","saved":true,"warning":""}' ;;
   'hey draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted" || exit 2; echo '{"id":"draft:77"}' ;;
   'gmail --account reader@example.test draft'|'graph draft'|'jmap draft') jq -e '.body=="First\nSecond" and .recipient=="mail@example.test"' >"$HOME/accepted"; echo '{"id":"draft-7"}' ;;
-  'gmail --account reader@example.test search-page'|'outlook search-page'|'imap search-page'|'graph search-page'|'jmap search-page')
+  'gmail --account reader@example.test search-page'|'outlook search-page'|'imap search-page'|'imap:1111111111111111 search-page'|'imap:2222222222222222 search-page'|'graph search-page'|'jmap search-page')
+    if [[ $1 == imap:2222222222222222 && ${FAIL_SEARCH:-} == once && ! -e $HOME/retry ]]; then
+        touch "$HOME/retry"
+        exit 2
+    fi
     request=$(cat)
     token=$(jq -er 'select(.query=="forest" and .pageSize==25) | .pageToken' <<<"$request")
     if [[ -z $token ]]; then
@@ -119,7 +125,17 @@ case "$*" in
   'imap move a1 Projects/Plans') touch "$HOME/moved"; echo '{"ok":true,"id":"33.44:Projects/Plans"}' ;;
   'imap:1111111111111111 sync') echo '{"messages":[{"id":"a1","sender":"First","subject":"Only mailbox one","body":"First","folder":"Inbox","date":"2026-12-24"}]}' ;;
   'imap:2222222222222222 sync') echo '{"messages":[{"id":"a1","sender":"Second","subject":"Only mailbox two","body":"Second","folder":"Inbox","date":"2026-12-24"}]}' ;;
-  'imap sync') jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
+  'imap watch-inbox')
+    [[ -f $HOME/watch-fixture ]] || exit 2
+    if [[ -f $HOME/watched ]]; then
+      echo '{"watchEpoch":"42","messages":[{"id":"42.2:Inbox","subject":"Arrival","body":"Private content","sender":"New","folder":"Inbox","unread":true,"date":"2026-12-25T12:00:00Z"}]}'
+    else
+      echo '{"watchEpoch":"42","messages":[{"id":"42.1:Inbox","subject":"Existing","body":"","sender":"Old","folder":"Inbox","unread":true,"date":"2026-12-25T11:00:00Z"}]}'
+    fi
+    touch "$HOME/watched" ;;
+  'imap sync')
+    if [[ -f $HOME/watch-fixture ]]; then echo sync >>"$HOME/full-sync"; exit 2; fi
+    jq '.messages=[.messages[0]] | .messages[0].id="fresh"' "$HOME/mail.json" ;;
   'imap send') jq -e '.recipient=="mail@example.test" and .subject=="News" and .body=="Hello"' >> "$HOME/submitted" ;;
   *) exit 2 ;;
 esac
@@ -153,15 +169,31 @@ if [[ -n ${SCAN_CASE:-} ]]; then
     mkdir -p "$BLOODMAIL_ROOT/assistant"
     jq --arg date "$(date +%F)" '.messages[0] |= (.sender="Maya <maya@example.test>" | .subject="Lunch tomorrow at 1pm" | .date=$date | .unread=false | .body="See you there!")' "$tmp/mail.json" > "$tmp/input"
     mv "$tmp/input" "$tmp/mail.json"
-    if [[ $SCAN_CASE == on ]]; then echo '{"eventAgent":"opencode"}' > "$tmp/mail.json.settings"; fi
+    if [[ $SCAN_CASE == on || $SCAN_CASE == multi ]]; then echo '{"eventAgent":"opencode"}' > "$tmp/mail.json.settings"; fi
     cat > "$BLOODMAIL_ROOT/assistant/worker" <<'MOCK'
 #!/bin/bash
 set -eu
 jq -e '.agent=="opencode" and .consent and .history==[] and .body=="See you there!" and .sender=="Maya <maya@example.test>"' "$1.request" >>"$HOME/scans"
 rm -f "$1.request"
+if [[ $SCAN_CASE == multi ]]; then
+    echo '{"answer":"Two events","events":[{"title":"Lunch","date":"2026-12-24","start":"13:00","end":"14:00"},{"title":"Team meeting","date":"2026-12-25","start":"10:00","end":"11:00"}]}' >"$1.ready"
+    exit 0
+fi
 echo '{"answer":"Lunch","event":{"title":"Lunch","date":"2026-12-24","start":"13:00","end":"14:00"}}' >"$1.ready"
 MOCK
     chmod +x "$BLOODMAIL_ROOT/assistant/worker"
+fi
+if [[ ${WATCH_CASE:-} == oversized ]]; then
+    [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+    export BLOODMAIL_NOTIFICATIONS=1 BLOODMAIL_AUTO_SYNC=1
+    touch "$tmp/watch-fixture"
+    echo '{"autoSync":true,"refreshIntervalSec":15}' >"$tmp/mail.json.settings"
+    mkdir -p "$BLOODMAIL_ROOT/desktop"
+    cat >"$BLOODMAIL_ROOT/desktop/notify-worker" <<'MOCK'
+#!/bin/bash
+printf '%s|%s|%s|%s\n' "$@" >> "$HOME/notices"
+MOCK
+    chmod +x "$BLOODMAIL_ROOT/desktop/notify-worker"
 fi
 if [[ ${DATA:-} == mailto ]]; then
     "$PREFIX/bin/bloodmail" 'mailto:reader@example.test?subject=Review&body=First%0ASecond' &
@@ -174,6 +206,16 @@ kill -0 "$pid"
 export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
+        watch-inbox)
+            [[ ${WATCH_CASE:-} == oversized ]]
+            for i in {1..125}; do
+                if [[ -f $tmp/notices && -f $tmp/full-sync && $(wc -l <"$tmp/full-sync") -ge 2 ]]; then break; fi
+                sleep .2
+            done
+            [[ $(wc -l <"$tmp/notices") == 1 ]]
+            grep -Eq '^imap\|42\.2:Inbox\|' "$tmp/notices"
+            ! grep -Fq 'Private content' "$tmp/notices"
+            jq -e '(.messages|length)>1 and all(.messages[]; .id!="42.2:Inbox")' "$tmp/mail.json" ;;
         calendar-login)
             [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 250 -k c -s 1200 -d 55 "reader@example.test" -s 250 -M ctrl -k Return -m ctrl -s 1800
@@ -230,6 +272,9 @@ for k in "${@:2}"; do
             wtype -s 200 -k b -s 450
             grep -Fxq 'https://mail.google.com/mail/u/0/#all/a1' "$tmp/opened-url" ;;
         quote-off) wtype -s 150 -M alt -k q -m alt -s 200 ;;
+        open-mail)
+            wtype -s 250 -k l -s 300 -k Return -s 300 -M ctrl -k Return -m ctrl -s 500
+            test ! -e "$tmp/opened-url" ;;
         review-link)
             [[ $DATA == links ]]
             wtype -s 180 -k l -s 200 -k Return -s 300
@@ -275,10 +320,27 @@ for k in "${@:2}"; do
         scan-message)
             test ! -e "$HOME/scans"
             wtype -s 200 -k Return -s 2300 -k Escape -s 300 -k Return -s 1200
-            if [[ $SCAN_CASE == on ]]; then
+            if [[ $SCAN_CASE == on || $SCAN_CASE == multi ]]; then
                 [[ $(cat "$HOME/scans") == true ]]
+                if [[ $SCAN_CASE == multi ]]; then
+                    jq -e 'length==2 and .[1].title=="Team meeting"' "$(find "$BLOODMAIL_DIR/assistant" -name event.json -print -quit)"
+                fi
                 test "$(find "$BLOODMAIL_DIR/assistant" -name event.json | wc -l)" == 1
             else test ! -e "$HOME/scans"; fi ;;
+        ask-enter)
+            [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            mkdir -p "$BLOODMAIL_ROOT/assistant"
+            cat > "$BLOODMAIL_ROOT/assistant/worker" <<'MOCK'
+#!/bin/bash
+set -eu
+jq -e '.consent and .question=="Summarize"' "$1.request" >"$HOME/sent-question"
+echo '{"answer":"Two proofs arrived for review."}' >"$1.ready"
+MOCK
+            chmod +x "$BLOODMAIL_ROOT/assistant/worker"
+            wtype -s 220 -M alt -k g -m alt -s 400 -d 60 Summarize -s 350
+            test ! -e "$HOME/sent-question"
+            wtype -s 180 -k Return -s 2400
+            grep -Fxq true "$HOME/sent-question" || { grim "$1";exit 1; } ;;
         event-suggestion)
             [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" && -z ${LOCAL_CALENDAR:-} ]]
             mkdir -p "$BLOODMAIL_ROOT/assistant"
@@ -369,6 +431,29 @@ MOCK
         format) wtype -s 180 -M alt -k f -m alt -s 250 ;;
         edit-wrap) wtype -s 150 -k Left -s 150 -d 55 "!" -s 250 ;;
         undo-edit) wtype -s 150 -M ctrl -k z -m ctrl -s 350 ;;
+        unified-search)
+            [[ $DATA == profiles ]]
+            wtype -s 250 -M alt -k 0 -m alt -s 250 -k slash -s 350 -d 90 forest -s 350 -M ctrl -k Return -m ctrl
+            count=2
+            if [[ ${FAIL_SEARCH:-} == once ]]; then count=1; fi
+            for round in 1 2 3; do
+                for i in {1..40}; do
+                    [[ $(jq '[.messages[]|select(.id=="r1" or .id=="r2")]|length' "$tmp/mail.json") == "$count" ]] && break
+                    sleep .2
+                done
+                jq -e --argjson n "$count" '[.messages[]|select(.id=="r1" or .id=="r2")]|length==$n' "$tmp/mail.json"
+                if [[ $count == 4 ]]; then break; fi
+                # A failing account writes no cache rows. Wait for the second
+                # receipt to be consumed before requesting the next page.
+                for i in {1..40}; do
+                    if [[ $count != 1 || -e $HOME/retry ]] && ! compgen -G "$BLOODMAIL_DIR/job-*.*" >/dev/null; then break; fi
+                    sleep .2
+                done
+                wtype -s 350 -M ctrl -k Return -m ctrl
+                count=$((count+2))
+                if ((count>4)); then count=4;fi
+            done
+            jq -e '[.messages[]|select(.id=="r2")|.account]|unique|length==2' "$tmp/mail.json" ;;
         search-pages)
             wtype -s 280 -k slash -s 350 -d 100 forest -s 350 -M ctrl -k Return -m ctrl -s 2200
             if [[ ! -e $HOME/first-page ]]; then grim "$1"; exit 1; fi
@@ -401,12 +486,15 @@ MOCK
         wrap) wtype -s 180 -k c -s 220 -d 35 "mail@example.test" -k Tab -s 120 "News" -k Tab -s 160 -d 32 "The first sentence has a few words to wrap onto a second line. This second sentence is still part of the original paragraph." -s 250 ;;
         paragraphs) wtype -s 180 -k c -s 220 -d 55 "mail@example.test" -k Tab -s 120 "News" -k Tab -s 160 "First" -k Return -s 230 "Second" -s 200 ;;
         save) wtype -s 150 -M ctrl -k s -m ctrl -s 300 ;;
+        draft-discard) wtype -s 200 -k Escape -s 350 -k Tab -s 250 -k Return -s 400 ;;
+        draft-cancel) wtype -s 200 -k Escape -s 350 -M shift -k Tab -m shift -s 250 -k Return -s 350 -d 50 "!" -s 350 ;;
         draft) wtype -s 180 -k c -s 300 -d 70 "mail@example.test" -k Tab -s 160 "News" -k Tab -s 160 "Hello" -s 300 -k Escape -s 400 -k Return -s 400 ;;
         save-link)
             wtype -s 180 -M ctrl -k s -m ctrl -s 500
             jq -e '.messages[0].recipient=="reader@example.test" and .messages[0].subject=="Review" and .messages[0].body=="First\nSecond" and .messages[0].folder=="Drafts"' "$BLOODMAIL_DIR/mail.json" ;;
         rename) wtype -s 180 -M ctrl -k a -m ctrl -d 65 "Updated meeting" ;;
         type:*) wtype -d 55 -- "${k#type:}" ;;
+        verify-drag) wtype -s 450 -M ctrl -k c -m ctrl -s 500; timeout 3 wl-paste -n >"$tmp/copied"; printf "First\nSecond" >"$tmp/expected"; cmp "$tmp/copied" "$tmp/expected" ;;
         verify-to-copy) timeout 3 wl-paste -n >"$tmp/copied"; printf "%s" "Alex <alex@example.test>, Lee <lee@example.test>" >"$tmp/expected"; cmp "$tmp/copied" "$tmp/expected" ;;
         click:*) "$POINTER" ${k#click:} ;;
         *) wtype -s 150 -k "$k" ;;

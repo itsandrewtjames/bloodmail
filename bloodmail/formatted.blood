@@ -426,13 +426,15 @@ fn styled_blocks(html:str,original:bool) -> Vec<MailBlock> {
 }
 
 fn mail_font(kind: u64, flags: u64, size: f32) -> ui.Font {
-    let face=if flags & 4 != 0 {ui.FACE_MONO} else if flags & 1 != 0 || kind==1 || kind==2 {ui.FACE_BOLD}
-        else if flags & 2 != 0 {ui.FACE_LIGHT} else {ui.FACE_REGULAR}
+    let bold=flags & 1 != 0 || kind==1 || kind==2
+    let face=if flags & 4 != 0 {ui.FACE_MONO}
+        else if flags & 2 != 0 {if bold {ui.FACE_USER+3u8} else {ui.FACE_USER+2u8}}
+        else if bold {ui.FACE_BOLD} else {ui.FACE_REGULAR}
     let scale=if kind==1 {size+6.0} else if kind==2 {size+3.0} else if flags & 64 != 0 {size*0.88} else {size}
     ui.Font.sized(scale,face)
 }
 
-fn mail_style(mut v: ui.View<Msg>, kind: u64, flags: u64, theme: ui.Theme, size: f32, sender:SenderStyle) -> ui.StyleId {
+fn mail_style(mut v: ui.View<Msg>, kind: u64, flags: u64, theme: ui.Theme, size: f32, sender:SenderStyle,text:str) -> ui.StyleId {
     let color=if flags & 128 != 0 {theme.accent} else if kind==4 || flags & 8 != 0 {blend(theme.text,theme.bg,0.25)} else {theme.text}
     let bg:Option<ui.Color>=if flags & 4 != 0 || kind==3 || flags & 32 != 0 { .Some(blend(theme.surface,theme.accent,if flags & 32 != 0 {0.18} else {0.04})) } else {.None}
     if sender.foreground.is_some() || sender.background.is_some() {
@@ -441,7 +443,7 @@ fn mail_style(mut v: ui.View<Msg>, kind: u64, flags: u64, theme: ui.Theme, size:
         if sender_contrast(fg,surface) {color=fg;bg=.None}
     }
     let align=if sender.align=="right" {ui.TextAlign.Right} else if sender.align=="center" {ui.TextAlign.Center} else {ui.TextAlign.Left}
-    v.style(ui.Style {text_align:.Some(align),color:.Some(color),bg,font:mail_font(kind,flags,size),clip_children:true})
+    v.style(ui.Style {text_align:.Some(align),color:.Some(color),bg,font:script_font(text,mail_font(kind,flags,size)),clip_children:true})
 }
 
 struct MailRun { text: str, flags: u64, width: f32 }
@@ -472,7 +474,7 @@ fn mail_lines(mut v: ui.View<Msg>, block: MailBlock, size: f32, width: f32) -> V
             if words>160 || at-first>240 {return []}
             let token=span.text[first..at].clone()
             let with_space=if first>space && line.width>0.0 {" ${token}"} else {token.clone()}
-            let font=mail_font(block.kind,span.flags,size)
+            let font=script_font(span.text,mail_font(block.kind,span.flags,size))
             let measured=v.measure_text(with_space,font)
             if line.width>0.0 && line.width+measured+3.0>width {
                 lines.push(line)
@@ -509,7 +511,7 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
     let lines=if rich {mail_lines(mut v,block,size,width)} else {[]}
     if lines.is_empty() {
         let flags=if block.spans.len()==1 {block.spans[0].flags | base_flags} else {base_flags}
-        let style=mail_style(mut v,block.kind,flags,theme,size,sender)
+        let style=mail_style(mut v,block.kind,flags,theme,size,sender,block.text)
         v.text_box(key,block.text,.Fill,.Hug,style)
         return
     }
@@ -525,7 +527,7 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
                     let j=if rtl {line.runs.len()-1-k} else {k}
                     let run=line.runs[j]
                     let flags=run.flags | base_flags
-                    let style=mail_style(mut v,block.kind,flags,theme,size,sender)
+                    let style=mail_style(mut v,block.kind,flags,theme,size,sender,run.text)
                     let w=run.width+1.5
                     if flags & 8 != 0 {
                         v.stack("run-${j}",ui.Box {w:.Fixed {pt:w},h:.Hug}) {mut v =>

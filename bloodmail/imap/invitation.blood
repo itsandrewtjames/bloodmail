@@ -16,6 +16,8 @@ struct Invitation {
     summary: str = ""
     start: str = ""
     end: str = ""
+    duration: str = ""
+    timezones: Vec<str> = []
     timezone: str = ""
     endTimezone: str = ""
     location: str = ""
@@ -118,6 +120,18 @@ fn ics_lines(s: str) -> Vec<str> {
 
 fn parse_invitations(data: [u8], mut events: Vec<Invitation>) {
     let text = std.text.from_utf8_lossy(data)
+    let zones = Vec.new<str>()
+    let zone = ""
+    let in_zone = false
+    for line in ics_lines(text) {
+        if lower(line) == "begin:vtimezone" { in_zone = true; zone = "" }
+        if in_zone {
+            if zone.len() > 65536 || zones.len() >= 32 { in_zone = false; zone = ""; continue }
+            if !zone.is_empty() { zone.push("\r\n") }
+            zone.push(line)
+            if lower(line) == "end:vtimezone" { zones.push(zone); in_zone = false; zone = "" }
+        }
+    }
     let method = ""
     let current = Invitation {}
     let in_event = false
@@ -140,6 +154,7 @@ fn parse_invitations(data: [u8], mut events: Vec<Invitation>) {
         if key == "end" {
             if in_event && nested > 0 { nested -= 1; continue }
             if in_event && lower(value) == "vevent" {
+                current.timezones = zones.clone()
                 events.push(current)
                 current = Invitation {}
                 in_event = false
@@ -161,6 +176,7 @@ fn parse_invitations(data: [u8], mut events: Vec<Invitation>) {
             current.endTimezone = ics_parameter(head, "tzid")
         }
         else if key == "location" { current.location = value }
+        else if key == "duration" { current.duration = value }
         else if key == "description" { current.description = value }
         else if key == "organizer" {
             current.organizer = value
