@@ -1,0 +1,37 @@
+namespace bloodmail
+
+fn hey_thread_reply(s:State) -> bool {s.source=="hey" && !s.reply_thread.is_empty()}
+
+fn hey_delivery_problem(s:State,upload:bool) -> str {
+    if s.source!="hey" {return ""}
+    if !upload && !s.provider_draft.is_empty() {
+        return "Send this saved HEY draft in HEY. The CLI can edit it but cannot send it by ID."
+    }
+    if !message_html(s).is_empty() {return "HEY requires plain text. Remove paragraph styles and rich signatures first."}
+    if hey_thread_reply(s) {
+        for i in [0u64,3u64,4u64] {
+            if !s.fields[i].value.is_empty() {return "HEY replies use the original thread. Start a new message to change recipients."}
+        }
+    }
+    ""
+}
+
+test "HEY replies preserve their local subject and only submit the topic and body" {
+    provide {std.sys.Host} {
+        let s=State {theme:dark_palette(),path:"unused",mail:Mailbox {},accounts:["hey"]}
+        let m=Letter {id:"23:456",account:"hey",thread:"456",sender:"Ada",subject:"Design review",body:"Hello"}
+        compose_from(mut s,"Reply all",.Some(m))
+        assert hey_thread_reply(s) && s.fields[0].value.is_empty()
+        assert s.fields[1].value=="Re: Design review"
+        body_set(mut s,"Agreed")
+        let local=draft_message(s)
+        let sent=std.json.decode<Envelope>(envelope(local))?
+        assert sent.threadId=="456" && sent.body.contains("Agreed")
+        assert sent.subject.is_empty() && sent.recipient.is_empty() && sent.cc.is_empty() && sent.bcc.is_empty()
+        assert hey_delivery_problem(s,false).is_empty()
+        s.provider_draft="draft:34"
+        assert !hey_delivery_problem(s,false).is_empty() && hey_delivery_problem(s,true).is_empty()
+        s.fields[3].set("cc@example.test")
+        assert !hey_delivery_problem(s,true).is_empty()
+    }
+}

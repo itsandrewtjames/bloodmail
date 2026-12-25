@@ -1,0 +1,59 @@
+namespace bloodmail
+
+// Remote URLs have a separate consent screen. Join the two sets only when
+// their originating reader and attachment inventory still agree.
+fn gallery_files(s:State) -> Vec<u64> {
+    if !remote_images_current(s) || !s.reader_preview.job.is_empty() || !s.attachments.job.is_empty() || !s.preview.job.is_empty() {return []}
+    let m=s.mail.messages[reader_index(s)]
+    if !reader_preview_matches(s,m) {return []}
+    let parts=Vec.new<AttachmentPart>()
+    for entry in s.reader_preview.entries {parts.push(entry.part.clone())}
+    preview_gallery_order(parts,inline_image_indices(m,parts))
+}
+
+fn gallery_remote_count(s:State) -> u64 {
+    if !s.preview.from_reader || s.selected>=s.rows.len() || !s.remote_images.job.is_empty() {return 0}
+    let m=s.mail.messages[reader_index(s)]
+    if !reader_preview_matches(s,m) || s.attachments.account!=m.account || s.attachments.identity!=reader_preview_id(m) {return 0}
+    s.preview.body_count
+}
+
+fn gallery_to_remote(mut s:State, last:bool) needs {std.sys.Fs,ui.WindowHost} {
+    let count=gallery_remote_count(s)
+    if count==0 || s.panel!="Image preview" {return}
+    let index=reader_index(s)
+    if remote_image_sources(s.mail.messages[index]).len()!=count {return}
+    preview_close(mut s)
+    remote_images_open(mut s,index)
+    s.remote_images.selected=if last {count-1} else {0}
+    s.remote_images.zoom=100
+    remote_images_show(mut s)
+}
+
+fn gallery_to_file(mut s:State,last:bool) needs {std.sys.Fs,ui.WindowHost} {
+    if s.panel!="Remote images" || !s.remote_images.job.is_empty() {return}
+    let files=gallery_files(s)
+    if files.is_empty() {return}
+    let index=if last {files[files.len()-1]} else {files[0]}
+    remote_images_close(mut s)
+    reader_preview_open(mut s,index)
+    // Crossing the consent boundary must never initiate a download.
+    if s.panel=="Image preview" {preview_show(mut s)}
+}
+
+fn gallery_has_image(s:State) -> bool {
+    if s.panel=="Image preview" {return !s.preview.image.is_none()}
+    let remote=s.remote_images
+    !remote.image.is_none() || (remote.selected<remote.entries.len() && !remote.entries[remote.selected].inline.is_none())
+}
+
+fn gallery_canvas(mut v:ui.View<Msg>,w:u64,h:u64,zoom:u64,image:ui.ImageId,limit:f32) {
+    let width=std.num.max(100.0f32,std.num.min(752.0f32,v.width()-84.0))
+    let height=std.num.max(100.0f32,std.num.min(limit,v.height()-(720.0-limit)))
+    let scale=std.num.min(width/w.to_f32(),height/h.to_f32())*zoom.to_f32()/100.0
+    let size=ui.Size {w:w.to_f32()*scale,h:h.to_f32()*scale}
+    v.scroll("picture",ui.Box {w:.Fill,h:.Fixed {pt:height},align:.Center}) {mut v =>
+        if size.h<height {v.rect("top",ui.Box {w:.Fill,h:.Fixed {pt:(height-size.h)/2.0}})}
+        v.image("image",size,image)
+    }
+}

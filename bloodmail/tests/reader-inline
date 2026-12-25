@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${BLOODMAIL_READER_TEST_BINARY:?Set this to an isolated BloodMail test build}"
+[[ $BLOODMAIL_READER_TEST_BINARY == /* && -x $BLOODMAIL_READER_TEST_BINARY ]]
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bm-row-screen-XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/tests" "$scratch/home"
+cp tests/screen tests/demo.json "$scratch/tests/"
+ln -s "$BLOODMAIL_READER_TEST_BINARY" "$scratch/bloodmail"
+cc -Wall -Wextra -O2 tests/row-pointer.c -lwayland-client -o "$scratch/pointer"
+python3 - "$scratch/tests/screen" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+assert s.count('    many) jq ') == 1 and s.count('        click:*) "$POINTER"') == 1
+s = s.replace('    many) jq ', '''    reader-inline)
+        jq '.messages[0].html="<p>Alpha <strong>bold</strong> words.</p><p>Second line here.</p><p><a href=\\\"https://example.test/review\\\">Review link</a></p>"' tests/demo.json >"$tmp/mail.json" ;;
+    many) jq ''')
+actions = '''
+        drag:*) "$POINTER" --drag ${k#drag:} ;;
+        inline-copy)
+            wtype -s 200 -M ctrl -k c -m ctrl -s 400
+            timeout 3 wl-paste -n >"$tmp/copied"
+            printf '%s' "$READER_EXPECT" >"$tmp/expected"
+            cmp "$tmp/copied" "$tmp/expected" ;;
+        inline-all)
+            wtype -s 200 -M ctrl -k a -m ctrl -s 250 ;;
+'''
+s = s.replace('        click:*) "$POINTER"', actions + '        click:*) "$POINTER"')
+p.write_text(s)
+PY
+run_screen() {
+    local name=$1 expected=$2
+    shift 2
+    env -i HOME="$scratch/home" PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
+        TMPDIR="$scratch" BLOODMAIL_ROW_TEST_POINTER=1 POINTER="$scratch/pointer" \
+        DATA=reader-inline MODE=1280x800 SCALE=1 READER_EXPECT="$expected" \
+        ./tests/screen "$scratch/$name.png" "$@"
+}
+cd "$scratch"
+run_screen forward $'Alpha bold words.\nSecond line here.' 'drag:531 276 650 299' inline-copy
+run_screen reverse $'Alpha bold words.\nSecond line here.' 'drag:650 299 531 276' inline-copy
+run_screen all $'Alpha bold words.\nSecond line here.\nReview link' 'click:550 276' inline-all inline-copy
+echo 'Reader inline tests passed.'

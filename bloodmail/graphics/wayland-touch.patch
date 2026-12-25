@@ -1,0 +1,285 @@
+--- pkg/ui/linux/shell_linux.h
++++ pkg/ui/linux/shell_linux.h
+@@ -130,6 +130,11 @@
+     uint32_t              wl_seat_ver;
+     struct wl_keyboard   *wl_kbd;
+     struct wl_pointer    *wl_ptr;
++    struct wl_touch      *wl_touch;
++    bool                  touch_active;
++    int32_t               touch_id;
++    int                   touch_axis;
++    double                touch_x, touch_y, touch_start_x, touch_start_y;
+     struct wl_output     *wl_out[MAX_OUTPUTS];
+     int32_t               out_x[MAX_OUTPUTS];
+     int32_t               out_y[MAX_OUTPUTS];
+--- pkg/ui/linux/wayland_linux.c
++++ pkg/ui/linux/wayland_linux.c
+@@ -498,6 +498,84 @@
+     .frame = ptr_frame, .axis_source = ptr_source, .axis_stop = ptr_stop, .axis_discrete = ptr_discrete,
+ };
+
++// A single contact owns the gesture. Additional fingers cannot trigger row actions.
++#define WL_TOUCH_FLAG 0x01000000u
++#define EV_TOUCH_CANCEL 19u
++static void touch_point(LinuxShell *s, uint32_t kind, double x, double y) {
++    ui_linux_push(s, (HostEvent){ .kind = kind, .mods = WL_TOUCH_FLAG,
++        .a = clamp_fp16(x), .b = clamp_fp16(y), .t_ns = mono_ns() });
++}
++static void touch_down(void *d, struct wl_touch *t, uint32_t serial, uint32_t ms,
++                       struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
++    (void)t; (void)ms;
++    LinuxShell *s = d;
++    if (s->touch_active || surface != s->wl_surf) return;
++    wl_clip_set_serial(s, serial);
++    double scale = (double)ui_scale_of(s);
++    s->touch_active = true; s->touch_id = id; s->touch_axis = 0;
++    s->touch_x = s->touch_start_x = wl_fixed_to_double(x) / scale;
++    s->touch_y = s->touch_start_y = wl_fixed_to_double(y) / scale;
++    touch_point(s, EV_DOWN, s->touch_x, s->touch_y);
++}
++static void touch_up(void *d, struct wl_touch *t, uint32_t serial, uint32_t ms, int32_t id) {
++    (void)t; (void)serial; (void)ms;
++    LinuxShell *s = d;
++    if (!s->touch_active || s->touch_id != id) return;
++    if (s->touch_axis != 2) touch_point(s, EV_UP, s->touch_x, s->touch_y);
++    s->touch_active = false;
++}
++static void touch_motion(void *d, struct wl_touch *t, uint32_t ms, int32_t id, wl_fixed_t x, wl_fixed_t y) {
++    (void)t; (void)ms;
++    LinuxShell *s = d;
++    if (!s->touch_active || s->touch_id != id) return;
++    double scale = (double)ui_scale_of(s);
++    double nx = wl_fixed_to_double(x) / scale, ny = wl_fixed_to_double(y) / scale;
++    double dx = nx - s->touch_start_x, dy = ny - s->touch_start_y;
++    if (dx < 0) dx = -dx;
++    if (dy < 0) dy = -dy;
++    int prior = s->touch_axis;
++    if (!prior) {
++        if (dx >= 12.0 && dx >= dy) s->touch_axis = 1;
++        else if (dy > 10.0 && dy > dx) s->touch_axis = 2;
++    }
++    if (s->touch_axis == 2) {
++        double delta = ny - (prior == 2 ? s->touch_y : s->touch_start_y);
++        if (prior != 2) {
++            touch_point(s, EV_MOVE, nx, ny);
++            touch_point(s, EV_TOUCH_CANCEL, nx, ny);
++        }
++        if (delta != 0) ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = WL_TOUCH_FLAG,
++            .b = clamp_fp16(delta), .t_ns = mono_ns() });
++    } else {
++        touch_point(s, EV_MOVE, nx, ny);
++    }
++    s->touch_x = nx; s->touch_y = ny;
++}
++static void touch_frame(void *d, struct wl_touch *t) { (void)d; (void)t; }
++static void touch_cancel(void *d, struct wl_touch *t) {
++    (void)t;
++    LinuxShell *s = d;
++    if (s->touch_active && s->touch_axis != 2) touch_point(s, EV_TOUCH_CANCEL, s->touch_x, s->touch_y);
++    s->touch_active = false;
++}
++static void touch_shape(void *d, struct wl_touch *t, int32_t id, wl_fixed_t major, wl_fixed_t minor) {
++    (void)d; (void)t; (void)id; (void)major; (void)minor;
++}
++static void touch_orientation(void *d, struct wl_touch *t, int32_t id, wl_fixed_t angle) {
++    (void)d; (void)t; (void)id; (void)angle;
++}
++static const struct wl_touch_listener touch_l = {
++    .down = touch_down, .up = touch_up, .motion = touch_motion, .frame = touch_frame,
++    .cancel = touch_cancel, .shape = touch_shape, .orientation = touch_orientation,
++};
++static void release_wl_touch(LinuxShell *s) {
++    if (!s->wl_touch) return;
++    touch_cancel(s, s->wl_touch);
++    if (s->wl_seat_ver >= 3u) wl_touch_release(s->wl_touch);
++    else wl_touch_destroy(s->wl_touch);
++    s->wl_touch = NULL;
++}
++
+ static void release_wl_keyboard(LinuxShell *s) {
+     if (!s->wl_kbd) return;
+     if (s->wl_seat_ver >= 3u) wl_keyboard_release(s->wl_kbd);
+@@ -530,6 +608,14 @@
+         }
+     } else if (s->wl_ptr) {
+         release_wl_pointer(s);
++    }
++    if (!s->ignores_mouse && (caps & WL_SEAT_CAPABILITY_TOUCH)) {
++        if (!s->wl_touch) {
++            s->wl_touch = wl_seat_get_touch(seat);
++            if (s->wl_touch) wl_touch_add_listener(s->wl_touch, &touch_l, s);
++        }
++    } else if (s->wl_touch) {
++        release_wl_touch(s);
+     }
+ }
+ static void seat_name(void *d, struct wl_seat *seat, const char *name) { (void)d; (void)seat; (void)name; }
+@@ -790,6 +876,7 @@
+     if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
+     release_wl_keyboard(s);
+     release_wl_pointer(s);
++    release_wl_touch(s);
+     if (s->wl_seat) {
+         if (s->wl_seat_ver >= 5u) wl_seat_release(s->wl_seat);
+         else wl_seat_destroy(s->wl_seat);
+--- pkg/ui/routing/ephemera.blood
++++ pkg/ui/routing/ephemera.blood
+@@ -43,6 +43,7 @@
+     rect: ui.Rect
+     start_x: f32
+     start_y: f32
++    touch: bool = false
+ }
+
+ /// Whether something sliding under the pointer's last place would be under a pointer at all.
+@@ -131,6 +132,8 @@
+     press: ui.Id
+     grip: Option<ui.authority.Pick> = .None
+     grip_serial: u64 = 0
++    touch_down: bool = false
++    event_time_ns: u64 = 0
+     drag: Option<ui.engine.DragGrip> = .None
+     input_grip: Option<ui.engine.InputGrip> = .None
+     input_hover: Option<ui.engine.InputTarget> = .None
+--- pkg/ui/step.blood
++++ pkg/ui/step.blood
+@@ -1577,6 +1577,7 @@
+     text_scalar: u32 = 0u32
+     repeat: bool = false
+     from_text: bool = false
++    touch: bool = false
+ }
+
+ priv fn default_input_meta(ev: ui.Input, now_ns: u64) -> InputMeta {
+@@ -1692,7 +1693,7 @@
+         let drag_ev = ui.DragEvent {
+             kind: .Start, x: ng.start_x, y: ng.start_y,
+             start_x: ng.start_x, start_y: ng.start_y,
+-            dx: 0.0, dy: 0.0, rect: ng.rect,
++            dx: 0.0, dy: 0.0, rect: ng.rect, touch: ng.touch, time_ns: w.eph.event_time_ns,
+         }
+         d.flags = d.flags | DRV_DRAG_START
+         d.phase = .AfterDragDraw
+@@ -2387,7 +2388,7 @@
+     if prev_drag is .Some(pd) && drag_grip_live(w.authority, w.members, pd) {
+         let (px, py) = ui.finite_drag_pt(prev_x, prev_y, pd.start_x, pd.start_y, pd)
+         d.phase = .AfterDragDraw
+-        ui.begin_drag_request(mut w, DragRequest { key: pd.owner.key, event: ui.DragEvent { kind: .Cancel, x: px, y: py, start_x: pd.start_x, start_y: pd.start_y, dx: px - pd.start_x, dy: py - pd.start_y, rect: pd.rect } })
++        ui.begin_drag_request(mut w, DragRequest { key: pd.owner.key, event: ui.DragEvent { kind: .Cancel, x: px, y: py, start_x: pd.start_x, start_y: pd.start_y, dx: px - pd.start_x, dy: py - pd.start_y, rect: pd.rect, touch: pd.touch, time_ns: w.eph.event_time_ns } })
+         return .Draw
+     }
+     .Done
+@@ -2431,6 +2432,11 @@
+     w.input_stashed = .None
+     w.input_pending_msg.clear()
+     w.input_pending_grip = .None
++    w.eph.event_time_ns = meta.time_ns
++    if ev is ui.Input.Down { .. } && meta.button is .Left {
++        w.eph.touch_down = meta.touch
++        if meta.touch { w.eph.pointer = .Touches { serial } }
++    }
+     let pointer_lifted = w.eph.follow_pointer(ev, serial)
+     if pointer_lifted && w.eph.hover_to(ui.Id.none()) {
+         ui.clear_hover_only_paint(mut w)
+@@ -3767,7 +3773,7 @@
+                         kind: .End, x: px, y: py,
+                         start_x: dg.start_x, start_y: dg.start_y,
+                         dx: px - dg.start_x, dy: py - dg.start_y,
+-                        rect: dg.rect,
++                        rect: dg.rect, touch: dg.touch, time_ns: w.eph.event_time_ns,
+                     }
+                     return .Ready { need: up_need, action: .Drag { key: dg.owner.key, event: drag_ev } }
+                 }
+@@ -3820,7 +3826,7 @@
+                         kind: .Move, x, y,
+                         start_x: dg.start_x, start_y: dg.start_y,
+                         dx: x - dg.start_x, dy: y - dg.start_y,
+-                        rect: dg.rect,
++                        rect: dg.rect, touch: dg.touch, time_ns: w.eph.event_time_ns,
+                     }
+                     return .Ready { need: hover_need, action: .Drag { key: dg.owner.key, event: drag_ev } }
+                 }
+@@ -3856,7 +3862,7 @@
+                 && w.drag_rect_for(id.bits) is .Some(rect) {
+                 let cand = ui.engine.DragGrip {
+                     owner: p.target.owner, window: p.target.window, epoch: p.target.epoch,
+-                    rect, start_x: x, start_y: y,
++                    rect, start_x: x, start_y: y, touch: w.eph.touch_down,
+                 }
+                 if ui.engine.drag_grip_live(w.authority, w.members, cand) { .Some(cand) } else { .None }
+             } else {
+@@ -3869,13 +3875,13 @@
+                     kind: .Cancel, x: px, y: py,
+                     start_x: prev.start_x, start_y: prev.start_y,
+                     dx: px - prev.start_x, dy: py - prev.start_y,
+-                    rect: prev.rect,
++                    rect: prev.rect, touch: prev.touch, time_ns: w.eph.event_time_ns,
+                 }
+                 return .Ready { need: down_need, action: .Drag { key: prev.owner.key, event: cancel_ev, next: next_grip } }
+             }
+             if next_grip is .Some(ng) {
+                 w.eph.drag = .Some(ng)
+-                let drag_ev = ui.DragEvent { kind: .Start, x, y, start_x: x, start_y: y, dx: 0.0, dy: 0.0, rect: ng.rect }
++                let drag_ev = ui.DragEvent { kind: .Start, x, y, start_x: x, start_y: y, dx: 0.0, dy: 0.0, rect: ng.rect, touch: ng.touch, time_ns: w.eph.event_time_ns }
+                 return .Ready { need: down_need, action: .Drag { key: ng.owner.key, event: drag_ev } }
+             }
+             w.eph.drag = .None
+@@ -3898,7 +3904,7 @@
+                     kind: .Cancel, x: px, y: py,
+                     start_x: dg.start_x, start_y: dg.start_y,
+                     dx: px - dg.start_x, dy: py - dg.start_y,
+-                    rect: dg.rect,
++                    rect: dg.rect, touch: dg.touch, time_ns: w.eph.event_time_ns,
+                 }
+                 return .Ready { need, action: .Drag { key: dg.owner.key, event: drag_ev } }
+             }
+--- pkg/ui/view.blood
++++ pkg/ui/view.blood
+@@ -1466,6 +1466,8 @@
+     pub dx: f32
+     pub dy: f32
+     pub rect: ui.Rect
++    pub touch: bool = false
++    pub time_ns: u64 = 0
+ }
+
+ /// Horizontal pointer position normalized to `[0.0, 1.0]` across `ev.rect.w`.
+--- pkg/ui/window/core.blood
++++ pkg/ui/window/core.blood
+@@ -26,6 +26,8 @@
+ pub const EV_A11Y_ACTION: u32 = 17u32
+ /// Key released: `mods` = modifier bits, `a` = named `HOST_KEY_*` or lowercase unshifted scalar (0 if none), `b` = raw hardware key code.
+ pub const EV_KEY_UP: u32 = 18u32
++pub const EV_TOUCH_CANCEL: u32 = 19u32
++pub const TOUCH_FLAG: u32 = 0x01000000u32
+ /// `EV_COMMIT` `mods` bit set when active marked/preedit text preceded the commit.
+ pub const COMMIT_COMPOSED: u32 = 1u32
+ /// Auto-repeat flag on `EV_KEY`, `EV_TEXT`, and uncomposed `EV_COMMIT` (`UI_MOD_REPEAT` in `ui_host_abi.h`).
+@@ -70,7 +72,7 @@
+ priv fn input_meta_from_host(ev: HostEvent, now_ns: u64) -> InputMeta {
+     let time_ns = if ev.t_ns != 0u64 { ev.t_ns } else { now_ns }
+     if ev.kind == EV_DOWN || ev.kind == EV_UP {
+-        InputMeta { button: button_from_mods(ev.mods), mods: mac_mods(ev.mods), time_ns }
++        InputMeta { button: button_from_mods(ev.mods), mods: mac_mods(ev.mods), time_ns, touch: (ev.mods & TOUCH_FLAG) != 0u32 }
+     } else if ev.kind == EV_MOVE || ev.kind == EV_SCROLL {
+         InputMeta { mods: mac_mods(ev.mods), time_ns }
+     } else if ev.kind == EV_KEY {
+@@ -486,6 +488,8 @@
+         Option<ui.Input>.Some { value: ui.Input.Down { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
+     } else if ev.kind == ui.engine.EV_UP {
+         Option<ui.Input>.Some { value: ui.Input.Up { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
++    } else if ev.kind == ui.engine.EV_TOUCH_CANCEL {
++        .Some(ui.Input.Cancel)
+     } else if ev.kind == ui.engine.EV_SCROLL {
+         Option<ui.Input>.Some {
+             value: ui.Input.Wheel {
+--- app/row_swipe_device.blood
++++ app/row_swipe_device.blood
+@@ -1,5 +1,5 @@
+ namespace bloodmail
+
+ // The Linux build patches this adapter to read the staged UI's touch metadata.
+-fn row_event_touch(ev:ui.DragEvent) -> bool {false}
+-fn row_event_time(ev:ui.DragEvent) -> u64 {0u64}
++fn row_event_touch(ev:ui.DragEvent) -> bool {ev.touch}
++fn row_event_time(ev:ui.DragEvent) -> u64 {ev.time_ns}

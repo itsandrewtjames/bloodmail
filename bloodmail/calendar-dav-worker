@@ -52,6 +52,53 @@ def prompt_password(host):
         return None, "Password entry was canceled or failed."
 
 
+def native_request(value):
+    if not isinstance(value, dict) or set(value) != {"url", "username", "operation", "name", "id"}:
+        return False
+    if any(not isinstance(v, str) for v in value.values()):
+        return False
+    if value["operation"] not in ("connect", "rotate", "remove") or not re.fullmatch(r"cd[0-9]{3,62}", value["id"]):
+        return False
+    if value["operation"] == "remove":
+        return True
+    name = value["name"]
+    path = urllib.parse.urlsplit(value["url"]).path if valid_request(
+        {"url": value["url"], "username": value["username"]}) else ""
+    decoded = urllib.parse.unquote(path)
+    return (1 <= len(name) <= 256 and not any(ord(c) < 32 or ord(c) == 127 for c in name)
+            and valid_request({"url": value["url"], "username": value["username"]})
+            and value["url"].endswith("/")
+            and not any(x in value["url"] for x in ("/../", "/./", "%25", "%2e", "%2E", "%2f", "%2F", "%5c", "%5C", "\\"))
+            and not any(ord(c) < 32 or ord(c) == 127 for c in decoded))
+
+
+def setup_native(request):
+    if not native_request(request):
+        return False, "Invalid CalDAV source settings."
+    root = os.environ.get("BLOODMAIL_ROOT", "")
+    if not os.path.isabs(root) or root == "/":
+        return False, "CalDAV companion is unavailable."
+    program = os.path.join(root, "caldav", "bloodmail-caldav")
+    operation = request["operation"]
+    args = [program, operation, request["id"]]
+    password = None
+    if operation != "remove":
+        password, error = prompt_password(urllib.parse.urlsplit(request["url"]).hostname)
+        if password is None:
+            return False, error
+    if operation == "connect":
+        args.extend([request["name"], request["url"], request["username"]])
+    try:
+        result = subprocess.run(args, input=(password + b"\n") if password is not None else b"",
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=180, check=False)
+        response = json.loads(result.stdout)
+        if not isinstance(response, dict) or not isinstance(response.get("message"), str):
+            raise ValueError("Invalid response")
+        return result.returncode == 0 and response.get("ok") is True, response["message"]
+    except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
+        return False, "CalDAV operation is unconfirmed. Check the source before retrying."
+
+
 def setup(request):
     if not valid_request(request):
         return False, "Enter a valid HTTPS CalDAV URL and username."
@@ -125,7 +172,7 @@ def main():
         except BlockingIOError:
             ok, message = False, "Another CalDAV setup is in progress. Try again after it finishes."
         else:
-            ok, message = setup(request)
+            ok, message = setup_native(request) if isinstance(request, dict) and "operation" in request else setup(request)
         write_result(directory, result_name, ok, message)
         os.unlink(request_name, dir_fd=directory)
         return 0

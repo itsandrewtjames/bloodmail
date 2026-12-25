@@ -52,6 +52,8 @@ fn same_row_identity(a:RowIdentity,b:RowIdentity) -> bool {
     a.account==b.account && a.id==b.id && !a.id.is_empty()
 }
 
+fn row_identity_key(identity:RowIdentity) -> str {"${identity.account.len()}:${identity.account}${identity.id}"}
+
 fn row_focus_capture(s:State) -> RowFocus {
     let focus=RowFocus {valid:true,reading:s.reading}
     if s.selected<s.rows.len() && s.rows[s.selected]<s.mail.messages.len() {
@@ -171,9 +173,9 @@ fn row_menu_capture(s:State) -> RowMenuTarget {row_menu_capture_at(s,s.selected)
 
 fn same_row_target(actual:RowMenuTarget,expected:RowMenuTarget) -> bool {
     if !same_row_identity(actual.current,expected.current) || actual.members.len()!=expected.members.len() {return false}
-    for i in 0..actual.members.len() {
-        if !same_row_identity(actual.members[i],expected.members[i]) {return false}
-    }
+    let members=Set.new<str>()
+    for member in expected.members {if member.id.is_empty() || !members.insert(row_identity_key(member)) {return false}}
+    for member in actual.members {if !members.remove(row_identity_key(member)) {return false}}
     true
 }
 
@@ -327,6 +329,8 @@ test "a recycled row or changed selection cannot retarget an open menu" {
     s.checked=[0,1]
     assert !row_menu_valid(s)
     s.row_menu_target=row_menu_capture(s)
+    assert row_menu_valid(s)
+    s.checked=[1,0]
     assert row_menu_valid(s)
     s.rows=[1,0]
     assert !row_menu_valid(s)

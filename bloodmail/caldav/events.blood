@@ -1,0 +1,361 @@
+namespace caldav
+
+const QUERY:str="<c:calendar-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><d:getetag/><c:calendar-data><c:expand start=\"START\" end=\"END\"/></c:calendar-data></d:prop><c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"VEVENT\"><c:time-range start=\"START\" end=\"END\"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"
+
+fn href_url(source:Source,href:str) -> Option<str> {
+    let url=if href.starts_with("/") && !href.starts_with("//") {"${origin(source.url)}${href}"} else {href.clone()}
+    if !valid_url(url) || origin(url)!=origin(source.url) || !url.starts_with(source.url) || url==source.url {return .None}
+    .Some(url)
+}
+fn strong_etag(s:str) -> bool {
+    if s.len()<2 || s.len()>512 || !s.starts_with("\"") || !s.ends_with("\"") {return false}
+    for i in 1..s.len()-1 {if s.byte(i)<33 || s.byte(i)==34 || s.byte(i)==127 {return false}}
+    true
+}
+fn ical_unescape(s:str) -> str {
+    let out=std.bytes.Bytes.new()
+    let i=0u64
+    while i<s.len() {
+        let c=s.byte(i)
+        if c==92 && i+1<s.len() {
+            let next=s.byte(i+1)
+            if next==110 || next==78 {out.push_byte(10);i+=2;continue}
+            if next==44 || next==59 || next==92 {out.push_byte(next);i+=2;continue}
+        }
+        out.push_byte(c)
+        i+=1
+    }
+    try {out.to_str()?.clone()} catch {_=>s.clone()}
+}
+fn ical_escape(s:str) -> str {
+    s.replace("\\","\\\\").replace("\r","").replace("\n","\\n").replace(";","\\;").replace(",","\\,")
+}
+fn key(line:str) -> str {
+    let i=0u64
+    while i<line.len() && line.byte(i)!=58 && line.byte(i)!=59 {i+=1}
+    line[0..i].clone()
+}
+fn value(line:str) -> str {
+    let quoted=false
+    for i in 0..line.len() {
+        if line.byte(i)==34 {quoted=!quoted}
+        else if line.byte(i)==58 && !quoted {return line[i+1..line.len()].clone()}
+    }
+    ""
+}
+fn day(s:str) -> bool {
+    if s.len()!=10 || s.byte(4)!=45 || s.byte(7)!=45 {return false}
+    try {std.time.parse_date(s)?;true} catch {_=>false}
+}
+fn minute(s:str) -> bool {
+    if s.len()!=5 || s.byte(2)!=58 {return false}
+    for i in [0u64,1,3,4] {if s.byte(i)<48 || s.byte(i)>57 {return false}}
+    s[0..2]<"24" && s[3..5]<"60"
+}
+fn date_run(args:Vec<str>) -> Option<str> needs {std.sys.Process} {
+    let cmd=std.sys.command("date")
+    for arg in args {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let r=try {std.sys.Process.run(cmd)?} catch {_=>return .None}
+    if r.timed_out || !(r.status is .Code {code:0}) || r.stdout.len()>128 {return .None}
+    .Some(r.stdout.trim().clone())
+}
+fn zone_date(zone:str,stamp:str) -> Option<str> needs {std.sys.Process} {
+    if zone.is_empty() || zone.len()>128 || zone.starts_with("/") || zone.contains("..") {return .None}
+    for i in 0..zone.len() {
+        let c=zone.byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==47 || c==95 || c==45 || c==43) {return .None}
+    }
+    let check=std.sys.command("test")
+    for a in ["-f","/usr/share/zoneinfo/${zone}"] {std.sys.arg(mut check,a.clone())}
+    std.sys.timeout(mut check,2000000000)
+    let r=try {std.sys.Process.run(check)?} catch {_=>return .None}
+    if r.timed_out || !(r.status is .Code {code:0}) {return .None}
+    let cmd=std.sys.command("env")
+    for a in ["TZ=${zone}","date","--date",stamp.clone(),"+%F|%H:%M|%s"] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let out=try {std.sys.Process.run(cmd)?} catch {_=>return .None}
+    if out.timed_out || !(out.status is .Code {code:0}) {return .None}
+    .Some(out.stdout.trim().clone())
+}
+fn line_zone(line:str) -> Option<str> {
+    let head=line.split(":")[0]
+    for part in head.split(";") {
+        if part.starts_with("TZID=") {
+            let z=part[5..part.len()].clone()
+            if z.len()>=2 && z.byte(0)==34 && z.byte(z.len()-1)==34 {return .Some(z[1..z.len()-1].clone())}
+            return .Some(z)
+        }
+    }
+    .None
+}
+struct Moment {date:str,time:str,allDay:bool,ms:Option<i64>}
+fn moment(line:str) -> Option<Moment> needs {std.sys.Process} {
+    let v=value(line)
+    if v.len()!=8 && v.len()!=15 && v.len()!=16 {return .None}
+    for i in 0..v.len() {
+        if (i==8 && v.byte(i)==84) || (i==15 && v.byte(i)==90) {continue}
+        if v.byte(i)<48 || v.byte(i)>57 {return .None}
+    }
+    if v.len()==8 {
+        let d="${v[0..4]}-${v[4..6]}-${v[6..8]}"
+        if !day(d) {return .None}
+        return .Some(Moment {date:d,time:"",allDay:true,ms:.None})
+    }
+    if (v.len()!=15 && v.len()!=16) || v.byte(8)!=84 || (v.len()==16 && v.byte(15)!=90) {return .None}
+    let d="${v[0..4]}-${v[4..6]}-${v[6..8]}"
+    let t="${v[9..11]}:${v[11..13]}"
+    if !day(d) || !minute(t) {return .None}
+    let stamp="${d}T${t}:${v[13..15]}${if v.len()==16 {"Z"} else {""}}"
+    let out=if line_zone(line) is .Some(zone) {
+        if v.len()==16 {return .None}
+        let .Some(value)=zone_date(zone,stamp) else {return .None}
+        // Convert the resulting instant to the application's local timezone.
+        let parts=value.split("|")
+        if parts.len()!=3 {return .None}
+        let .Some(local)=date_run(["--date","@${parts[2]}","+%F|%H:%M|%s"]) else {return .None}
+        local
+    } else {
+        let .Some(local)=date_run(["--date",stamp,"+%F|%H:%M|%s"]) else {return .None}
+        local
+    }
+    let parts=out.split("|")
+    if parts.len()!=3 || !day(parts[0]) || !minute(parts[1]) {return .None}
+    let ms=try {std.num.parse_i64(parts[2])?*1000} catch {_=>return .None}
+    .Some(Moment {date:parts[0].clone(),time:parts[1].clone(),allDay:false,ms:.Some(ms)})
+}
+fn lines(raw:str) -> Vec<str> {
+    raw.replace("\r\n","\n").replace("\n ","").replace("\n\t","").split("\n")
+}
+fn row(source:Source,href:str,etag:str,raw:str) -> Option<Row> needs {std.sys.Process} {
+    if raw.len()>1048576 || !raw.contains("BEGIN:VCALENDAR") {return .None}
+    let depth=0i64;let count=0u64;let active=false;let complex=false;let invited=false
+    let title="";let start="";let end="";let location="";let description="";let uid=""
+    for line in lines(raw) {
+        if line=="BEGIN:VEVENT" {count+=1;active=true;depth=1;continue}
+        if !active {continue}
+        if line=="END:VEVENT" && depth==1 {active=false;depth=0;continue}
+        if line.starts_with("BEGIN:") {depth+=1;continue}
+        if line.starts_with("END:") {depth-=1;continue}
+        if depth!=1 {continue}
+        let k=key(line);let v=value(line)
+        if k=="SUMMARY" {title=ical_unescape(v)}
+        else if k=="DTSTART" {start=line.clone()}
+        else if k=="DTEND" {end=line.clone()}
+        else if k=="LOCATION" {location=ical_unescape(v)}
+        else if k=="DESCRIPTION" {description=ical_unescape(v)}
+        else if k=="UID" {uid=v.clone()}
+        else if k=="RRULE" || k=="RDATE" || k=="EXDATE" || k=="RECURRENCE-ID" {complex=true}
+        else if k=="ATTENDEE" {invited=true}
+        else if k=="STATUS" && v=="CANCELLED" {return .None}
+    }
+    if count!=1 || active || title.is_empty() || uid.is_empty() || start.is_empty() {return .None}
+    let .Some(a)=moment(start) else {return .None}
+    let b=if end.is_empty() {a.clone()} else {let .Some(m)=moment(end) else {return .None};m}
+    if a.allDay!=b.allDay {return .None}
+    let last=if a.allDay && !end.is_empty() {
+        let d=try {std.time.parse_date(b.date)?} catch {_=>return .None}
+        std.time.format_date(std.time.add_days(d,-1))
+    } else {b.date.clone()}
+    if last<a.date {return .None}
+    let editable=source.writable && !complex && strong_etag(etag) && !end.is_empty()
+    .Some(Row {sourceId:"ncd:${source.id}:${hex(href)}:${hex(etag)}",title,date:a.date.clone(),time:a.time.clone(),
+        endTime:b.time.clone(),endDate:if last==a.date {""} else {last},allDay:a.allDay,location,description,
+        calendar:source.name.clone(),recurring:complex,startMs:a.ms,uid,canEdit:editable,canDelete:editable,canDrag:false,hasOtherGuests:invited})
+}
+fn range_stamp(date:str,finish:bool) -> Option<str> {
+    if !day(date) {return .None}
+    .Some("${date.replace("-","")}T${if finish {"235959Z"} else {"000000Z"}}")
+}
+fn expanded_rows(source:Source,href:str,etag:str,raw:str) -> Vec<Row> needs {std.sys.Process} {
+    let out=Vec.new<Row>()
+    let components=Vec.new<str>()
+    let component=""
+    let depth=0i64
+    for line in lines(raw) {
+        if depth==0 {
+            if line=="BEGIN:VEVENT" {component="BEGIN:VEVENT\r\n";depth=1}
+            continue
+        }
+        component.push(line.clone());component.push("\r\n")
+        if line.starts_with("BEGIN:") {depth+=1}
+        else if line.starts_with("END:") {
+            depth-=1
+            if depth==0 {components.push(component.clone());component=""}
+        }
+    }
+    if depth!=0 || components.len()>2000 {return out}
+    if components.len()==1 {
+        if row(source,href,etag,raw) is .Some(item) {out.push(item)}
+        return out
+    }
+    for part in components {
+        let calendar="BEGIN:VCALENDAR\r\n${part}END:VCALENDAR\r\n"
+        if row(source,href,etag,calendar) is .Some(item) {
+            let safe=Row {recurring:true,canEdit:false,canDelete:false,canDrag:false,..item}
+            out.push(safe)
+        }
+    }
+    out
+}
+fn list(data:Store,first:str,last:str) -> Result needs {std.sys.Process} {
+    if !day(first) || !day(last) || first>last {return Result {message:"Invalid range."}}
+    let start=try {std.time.parse_date(first)?} catch {_=>return Result {message:"Invalid range."}}
+    let finish=try {std.time.parse_date(last)?} catch {_=>return Result {message:"Invalid range."}}
+    let .Some(a)=range_stamp(std.time.format_date(std.time.add_days(start,-1)),false) else {return Result {message:"Invalid range."}}
+    let .Some(b)=range_stamp(std.time.format_date(std.time.add_days(finish,1)),true) else {return Result {message:"Invalid range."}}
+    let query=QUERY.replace("START",a).replace("END",b)
+    let rows=Vec.new<Row>()
+    let failed=false
+    for source in data.sources {
+        let .Some(pass)=secret(source.id) else {failed=true;continue}
+        let .Some(r)=http(source,pass,"REPORT",source.url,query,"1","") else {failed=true;continue}
+        if r.status!=207 {failed=true;continue}
+        let responses=xml_blocks(r.body,"response")
+        if responses.len()>2000 {failed=true;continue}
+        for block in responses {
+            let .Some(href)=href_url(source,xml_first(block,"href")) else {failed=true;continue}
+            let etag=xml_first(block,"getetag")
+            let raw=xml_first(block,"calendar-data")
+            for item in expanded_rows(source,href,etag,raw) {
+                let end=if item.endDate.is_empty() {item.date.clone()} else {item.endDate.clone()}
+                if item.date<=last && end>=first {rows.push(item.clone())}
+            }
+        }
+    }
+    Result {ok:!failed,message:if failed {"Some CalDAV sources could not be refreshed."} else {""},rows}
+}
+fn identity(data:Store,raw:str) -> Option<(Source,str,str)> {
+    let p=raw.split(":")
+    if p.len()!=4 || p[0]!="ncd" || !safe_id(p[1]) {return .None}
+    let .Some(source)=find(data,p[1]) else {return .None}
+    let .Some(href)=unhex(p[2]) else {return .None}
+    let .Some(etag)=unhex(p[3]) else {return .None}
+    if href_url(source,href) is .None || !strong_etag(etag) {return .None}
+    .Some((source,href,etag))
+}
+fn local_stamp(date:str,time:str) -> Option<str> needs {std.sys.Process} {
+    if !day(date) || !minute(time) {return .None}
+    let .Some(out)=date_run(["--date","${date} ${time}:00","+%F|%H:%M|%Y%m%dT%H%M%SZ"]) else {return .None}
+    let p=out.split("|")
+    if p.len()!=3 || p[0]!=date || p[1]!=time || p[2].len()!=16 {return .None}
+    .Some(p[2].clone())
+}
+fn repeat_rule(req:Request) -> Option<str> {
+    if req.repeat.is_empty() {return .Some("")}
+    let freq=match req.repeat {"daily"|"weekdays"=>"DAILY","weekly"=>"WEEKLY","monthly"=>"MONTHLY","yearly"=>"YEARLY",_=>return .None}
+    let rule="RRULE:FREQ=${freq}"
+    if req.repeat=="weekdays" {rule.push(";BYDAY=MO,TU,WE,TH,FR")}
+    if !req.interval.is_empty() {
+        let n=try {std.num.parse_u64(req.interval)?} catch {_=>return .None}
+        if n<1 || n>999 || "${n}"!=req.interval {return .None}
+        rule.push(";INTERVAL=${n}")
+    }
+    if !req.days.is_empty() {
+        if req.repeat!="weekly" {return .None}
+        let seen=Set.new<str>()
+        for d in req.days.split(",") {
+            if !(d=="MO" || d=="TU" || d=="WE" || d=="TH" || d=="FR" || d=="SA" || d=="SU") || !seen.insert(d.clone()) {return .None}
+        }
+        rule.push(";BYDAY=${req.days}")
+    }
+    if !req.count.is_empty() && !req.until.is_empty() {return .None}
+    if !req.count.is_empty() {
+        let n=try {std.num.parse_u64(req.count)?} catch {_=>return .None}
+        if n<1 || n>10000 || "${n}"!=req.count {return .None}
+        rule.push(";COUNT=${n}")
+    }
+    if !req.until.is_empty() {
+        if !day(req.until) || req.until<req.date {return .None}
+        rule.push(";UNTIL=${req.until.replace("-","")}${if req.allDay {""} else {"T235959Z"}}")
+    }
+    .Some(rule)
+}
+fn event_fields(req:Request) -> Option<Vec<str>> needs {std.sys.Process} {
+    if req.title.trim().is_empty() || req.title.len()>1024 || req.location.len()>2048 || req.description.len()>65536 || !day(req.date) {return .None}
+    let last=if req.endDate.is_empty() {req.date.clone()} else {req.endDate.clone()}
+    if !day(last) || last<req.date {return .None}
+    let fields=Vec.new<str>()
+    if req.allDay {
+        let d=try {std.time.parse_date(last)?} catch {_=>return .None}
+        let end=std.time.format_date(std.time.add_days(d,1)).replace("-","")
+        fields.push("DTSTART;VALUE=DATE:${req.date.replace("-","")}")
+        fields.push("DTEND;VALUE=DATE:${end}")
+    } else {
+        let .Some(a)=local_stamp(req.date,req.time) else {return .None}
+        let .Some(b)=local_stamp(last,req.endTime) else {return .None}
+        if b<=a {return .None}
+        fields.push("DTSTART:${a}");fields.push("DTEND:${b}")
+    }
+    let .Some(rule)=repeat_rule(req) else {return .None}
+    if !rule.is_empty() {fields.push(rule)}
+    fields.push("SUMMARY:${ical_escape(req.title)}")
+    if !req.location.is_empty() {fields.push("LOCATION:${ical_escape(req.location)}")}
+    if !req.description.is_empty() {fields.push("DESCRIPTION:${ical_escape(req.description)}")}
+    .Some(fields)
+}
+fn replace_field(k:str) -> bool {k=="DTSTART" || k=="DTEND" || k=="DURATION" || k=="SUMMARY" || k=="LOCATION" || k=="DESCRIPTION"}
+fn time_field(k:str) -> bool {k=="DTSTART" || k=="DTEND" || k=="DURATION"}
+fn same_times(row:Row,req:Request) -> bool {
+    let a=if row.endDate.is_empty() {row.date.clone()} else {row.endDate.clone()}
+    let b=if req.endDate.is_empty() {req.date.clone()} else {req.endDate.clone()}
+    row.date==req.date && a==b && row.allDay==req.allDay &&
+        (row.allDay || (row.time==req.time && row.endTime==req.endTime))
+}
+fn mutate(data:Store,req:Request) -> Result needs {std.sys.Process,std.sys.Clock} {
+    if req.operation=="create" {
+        let .Some(source)=find(data,req.id) else {return Result {message:"Unknown calendar."}}
+        if !source.writable {return Result {message:"Calendar is read-only."}}
+        let .Some(pass)=secret(source.id) else {return Result {message:"CalDAV password unavailable."}}
+        let .Some(fields)=event_fields(req) else {return Result {message:"Invalid event details."}}
+        let uid="bloodmail-${std.time.wall_ns()}@bloodmail"
+        let href="${source.url}${uid}.ics"
+        let .Some(stamp)=date_run(["-u","+%Y%m%dT%H%M%SZ"]) else {return Result {message:"Cannot timestamp the event."}}
+        let body="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//BloodMail//Calendar//EN\r\nBEGIN:VEVENT\r\nUID:${uid}\r\nDTSTAMP:${stamp}\r\nSEQUENCE:0\r\n${std.text.join(fields,"\r\n")}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let .Some(r)=http(source,pass,"PUT",href,body,"","If-None-Match: *") else {return Result {message:"Creation unconfirmed. Refresh before retrying."}}
+        if r.status<200 || r.status>=300 {return Result {message:"Calendar refused creation. Refresh before retrying."}}
+        return Result {ok:true,message:"CalDAV event created."}
+    }
+    let .Some((source,href,etag))=identity(data,req.source) else {return Result {message:"Invalid event identity."}}
+    if !source.writable {return Result {message:"Calendar is read-only."}}
+    let .Some(pass)=secret(source.id) else {return Result {message:"CalDAV password unavailable."}}
+    let .Some(current)=http(source,pass,"GET",href,"","","If-Match: ${etag}") else {return Result {message:"Cannot verify the event. Refresh before editing."}}
+    if current.status!=200 {return Result {message:"Event changed or is unavailable. Refresh before editing."}}
+    let .Some(item)=row(source,href,etag,current.body) else {return Result {message:"Unsupported event."}}
+    if !item.canEdit {return Result {message:"This event requires a full calendar client."}}
+    if item.hasOtherGuests && !req.reviewed {return Result {message:"Review changes with guests before saving."}}
+    let body=""
+    let method="DELETE"
+    if req.operation=="update" {
+        if !req.repeat.is_empty() {return Result {message:"Recurrence editing requires a full calendar client."}}
+        method="PUT"
+        let .Some(fields)=event_fields(req) else {return Result {message:"Invalid event details."}}
+        let keep_times=same_times(item,req)
+        let out=Vec.new<str>();let depth=0i64;let sequence=0i64
+        for line in lines(current.body) {
+            if line.is_empty() {continue}
+            if line=="END:VEVENT" && depth==1 {
+                for field in fields {if !keep_times || !time_field(key(field)) {out.push(field.clone())}}
+                let .Some(stamp)=date_run(["-u","+%Y%m%dT%H%M%SZ"]) else {return Result {message:"Cannot timestamp the change."}}
+                out.push("DTSTAMP:${stamp}")
+                out.push("SEQUENCE:${sequence+1}")
+                out.push(line.clone());depth=0;continue
+            }
+            if line=="BEGIN:VEVENT" {depth=1;out.push(line.clone());continue}
+            if depth>0 {
+                if line.starts_with("BEGIN:") {depth+=1}
+                else if line.starts_with("END:") {depth-=1}
+                else if depth==1 && key(line)=="SEQUENCE" {
+                    sequence=try {std.num.parse_i64(value(line))?} catch {_=>return Result {message:"Invalid event sequence."}}
+                    if sequence<0 || sequence>=2147483647 {return Result {message:"Invalid event sequence."}}
+                    continue
+                } else if depth==1 && ((replace_field(key(line)) && (!keep_times || !time_field(key(line)))) || key(line)=="DTSTAMP") {continue}
+            }
+            out.push(line.clone())
+        }
+        body="${std.text.join(out,"\r\n")}\r\n"
+    } else if req.operation!="delete" {return Result {message:"Unsupported operation."}}
+    let .Some(r)=http(source,pass,method,href,body,"","If-Match: ${etag}") else {return Result {message:"Change unconfirmed. Refresh before retrying."}}
+    if r.status<200 || r.status>=300 {return Result {message:"Calendar refused the change. Refresh before retrying."}}
+    Result {ok:true,message:if req.operation=="delete" {"CalDAV event deleted."} else {"CalDAV event updated."}}
+}

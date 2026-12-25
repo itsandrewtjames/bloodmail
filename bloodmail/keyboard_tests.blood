@@ -1,0 +1,155 @@
+namespace bloodmail
+
+// Inspect the actual declarations emitted for each surface without performing
+// the actions. The desktop suite separately exercises native event delivery.
+fn shortcut_map(state:State) -> ui.View<Msg> {
+    let view=ui.View.new<Msg>(512,1200.0,800.0)
+    keys(state,mut view)
+    move view
+}
+
+fn bound_key(view:ui.View<Msg>,key:ui.KeyIn,mods:ui.Mods) -> Option<Msg> {
+    for item in view.decl.keys {
+        if item.key==key && item.mods==mods {return .Some(view.msgs[item.msg.to_u64()].clone())}
+    }
+    .None
+}
+
+fn bound_letter(view:ui.View<Msg>,letter:str,mods:ui.Mods) -> Option<Msg> {
+    bound_key(view,.Char {ch:letter.byte(0).to_u32()},mods)
+}
+
+fn keyboard_fixture() -> State {
+    let m=Letter {id:"1",account:"imap",sender:"Ada",subject:"Review",body:"Check the update"}
+    State {theme:dark_palette(),mail:Mailbox {messages:[m]},path:"unused",accounts:["imap"],rows:[0u64]}
+}
+
+test "inbox and reader dispatch navigation, triage and account chords" {
+    let state=keyboard_fixture()
+    let list=shortcut_map(state)
+    let plain=ui.Mods {}
+    let ctrl=ui.Mods {cmd:true}
+    let shift=ui.Mods {shift:true}
+    let alt=ui.Mods {opt:true}
+    for key in [ui.KeyIn.Down,ui.KeyIn.Up,ui.KeyIn.Char {ch:106},ui.KeyIn.Char {ch:107}] {
+        assert bound_key(list,key,plain) is .Some(.Step(_,_))
+    }
+    for key in [ui.KeyIn.Enter,ui.KeyIn.Right,ui.KeyIn.Char {ch:111}] {
+        assert bound_key(list,key,plain) is .Some(.Pick(0))
+    }
+    assert bound_key(list,.Down,ctrl) is .Some(.Pick(0))
+    assert bound_letter(list,"o",ctrl) is .Some(.Pick(0))
+    for (key,action) in [("d","Trash"),("s","Star"),("e","Archive"),("r","Reply"),("a","Reply all"),("f","Forward"),("c","Compose"),("v","Move to")] {
+        assert bound_letter(list,key,plain) is .Some(.Act(op)) && op==action
+    }
+    assert bound_key(list,.Backspace,ctrl) is .Some(.Act("Trash"))
+    assert bound_letter(list,"i",shift) is .Some(.Act("Read"))
+    assert bound_letter(list,"u",shift) is .Some(.Act("Unread"))
+    assert bound_letter(list,"x",plain) is .Some(.Mark(false))
+    assert bound_key(list,.Space,plain) is .Some(.Mark(false))
+    assert bound_letter(list,"a",ctrl) is .Some(.Mark(true))
+    assert bound_key(list,.Up,shift) is .Some(.Extend(-1,_))
+    assert bound_key(list,.Down,shift) is .Some(.Extend(1,_))
+    assert bound_letter(list,"b",plain) is .Some(.WebMessage)
+    assert bound_letter(list,"a",alt) is .Some(.AccountPicker(.Open))
+    for slot in 1..11u64 {
+        let digit=ui.KeyIn.Char {ch:48+(slot%10).to_u32()}
+        assert bound_key(list,digit,alt) is .Some(.Switch(index)) && slot==index
+        if slot<=9 {assert bound_key(list,digit,ctrl) is .Some(.Box(_))}
+    }
+    assert bound_letter(list,"/",plain) is .Some(.Search)
+    assert bound_letter(list,"g",alt) is .Some(.Act("Assistant"))
+    assert bound_letter(list,"c",alt) is .Some(.Calendar)
+    assert bound_letter(list,"c",ui.Mods {cmd:true,shift:true}) is .Some(.Calendar)
+    assert bound_letter(list,"[",plain) is .Some(.Sidebar)
+    assert bound_letter(list,",",ctrl) is .Some(.Act("Preferences"))
+    assert bound_letter(list,"?",shift) is .Some(.Act("Help"))
+    assert bound_letter(list,"r",ctrl) is .Some(.Sync(_))
+    assert bound_key(list,.F {n:5},plain) is .Some(.Sync(_))
+    assert bound_key(list,.Escape,plain) is .Some(.ExitRoot)
+    state.reading=true
+    let reader=shortcut_map(state)
+    assert bound_key(reader,.Left,plain) is .Some(.Close)
+    assert bound_key(reader,.Up,ctrl) is .Some(.Close)
+    assert bound_letter(reader,"u",plain) is .Some(.Close)
+    assert bound_letter(reader,"n",plain) is .Some(.Member(1))
+    assert bound_letter(reader,"p",plain) is .Some(.Member(-1))
+    assert bound_letter(reader,"j",shift) is .Some(.ReadScroll(_))
+    assert bound_letter(reader,"k",shift) is .Some(.ReadScroll(_))
+    assert bound_letter(reader,"=",ctrl) is .Some(.Zoom(1))
+    assert bound_letter(reader,"-",ctrl) is .Some(.Zoom(-1))
+    assert bound_letter(reader,"0",ctrl) is .Some(.Zoom(0))
+}
+
+test "editor and search surfaces suppress inbox shortcuts" {
+    let state=keyboard_fixture()
+    let plain=ui.Mods {}
+    let ctrl=ui.Mods {cmd:true}
+    state.searching=true
+    let search=shortcut_map(state)
+    assert bound_key(search,.Enter,ctrl) is .Some(.OnlineSearch)
+    assert bound_letter(search,"d",plain).is_none()
+    state.searching=false
+    compose_from(mut state,"Compose",.None)
+    let composer=shortcut_map(state)
+    assert bound_key(composer,.Enter,ctrl) is .Some(.Send)
+    assert bound_letter(composer,"s",ctrl) is .Some(.Save)
+    assert bound_letter(composer,"d",plain).is_none()
+    assert bound_letter(composer,"z",ui.Mods {opt:true}) is .Some(.UndoSend)
+    state.panel="Assistant"
+    let chat=shortcut_map(state)
+    assert bound_key(chat,.Enter,ctrl) is .Some(.AssistantAsk)
+    assert bound_letter(chat,"s",plain).is_none()
+    state.panel="Help"
+    let help=shortcut_map(state)
+    assert bound_letter(help,"j",plain) is .Some(.ReadScroll(_))
+    assert bound_key(help,.Escape,plain) is .Some(.Close)
+    assert bound_letter(help,"e",plain).is_none()
+}
+
+test "calendar keys target events and periods without dispatching mail actions" {
+    let state=keyboard_fixture()
+    state.panel="Month"
+    state.month.mode="week"
+    let grid=shortcut_map(state)
+    let plain=ui.Mods {}
+    let ctrl=ui.Mods {cmd:true}
+    for (key,action) in [("t","today"),("h","prev"),("l","next"),("u","undo"),("m","view|month")] {
+        assert bound_letter(grid,key,plain) is .Some(.CalendarOption(op)) && op==action
+    }
+    assert bound_letter(grid,"c",plain) is .Some(.Event(0))
+    assert bound_letter(grid,"o",plain) is .Some(.CalendarMove(0))
+    assert bound_key(grid,.Enter,plain) is .Some(.CalendarMove(0))
+    assert bound_letter(grid,"j",plain) is .Some(.CalendarMove(1))
+    assert bound_letter(grid,"k",plain) is .Some(.CalendarMove(-1))
+    assert bound_letter(grid,"d",plain) is .Some(.OpenGrid("day",_,_))
+    assert bound_letter(grid,"w",plain) is .Some(.OpenGrid("week",_,_))
+    assert bound_letter(grid,"a",plain) is .Some(.Calendar)
+    assert bound_letter(grid,"m",ui.Mods {cmd:true,shift:true}) is .Some(.Close)
+    assert bound_letter(grid,"=",ctrl) is .Some(.HourHeight(_))
+    assert bound_letter(grid,"-",ctrl) is .Some(.HourHeight(_))
+    assert bound_letter(grid,"0",ctrl) is .Some(.HourHeight(0))
+    state.panel="New event"
+    assert bound_key(shortcut_map(state),.Enter,ctrl) is .Some(.CalendarSave)
+}
+
+test "guest and assistant choices own navigation only while visible" {
+    let state=keyboard_fixture()
+    let plain=ui.Mods {}
+    state.panel="New event"
+    state.month.guestSuggestions=[ContactRow {name:"Ada",email:"ada@example.org"}]
+    let guests=shortcut_map(state)
+    assert bound_key(guests,.Down,plain) is .Some(.CalendarOption("guest-next"))
+    assert bound_key(guests,.Up,plain) is .Some(.CalendarOption("guest-prev"))
+    assert bound_key(guests,.Enter,plain) is .Some(.CalendarOption("guest-choose"))
+    state.month.guestSuggestions=[]
+    assert bound_key(shortcut_map(state),.Enter,plain).is_none()
+    state.panel="Assistant"
+    state.assistant.question.value="/"
+    let commands=shortcut_map(state)
+    assert bound_key(commands,.Down,plain) is .Some(.CommandStep(1))
+    assert bound_key(commands,.Up,plain) is .Some(.CommandStep(-1))
+    assert bound_key(commands,.Enter,plain) is .Some(.CommandStep(0))
+    state.assistant.commands_hidden=true
+    assert bound_key(shortcut_map(state),.Down,plain).is_none()
+}

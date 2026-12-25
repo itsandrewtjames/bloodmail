@@ -107,9 +107,12 @@ fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.s
     true
 }
 
-fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock,std.sys.Fs } {
+fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock,std.sys.Fs,ui.WindowHost } {
     match move msg {
-        .InlineImages => { if !preview_open_inline(mut s) { s.attachments.notice = "Inline images unavailable." } }
+        .InlineImages => {
+            if preview_open_inline(mut s) {preview_start_selected(mut s)}
+            else {s.attachments.notice="Inline images unavailable."}
+        }
         .Open => {
             if !s.attachments.job.is_empty() { s.notice = "Wait for the attachment operation to finish."; return }
             if s.rows.is_empty() || s.selected >= s.rows.len() { return }
@@ -118,6 +121,10 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
                 else { m.id.clone() }
             s.attachments = AttachmentState { identity, account: m.account.clone() }
             s.panel = "Attachments"
+            if m.account=="hey" {
+                s.attachments.notice="The HEY CLI does not provide attachment downloads. Open this message in HEY to view its files."
+                return
+            }
             if !m.account.starts_with("gmail:") && !is_imap(m.account) && !is_graph(m.account) && !is_outlook(m.account) && !is_jmap(m.account) && !(m.account=="Local" && m.id.starts_with("local:/")) {
                 s.attachments.notice = "Attachments are unavailable for this message."
                 return
@@ -387,4 +394,15 @@ test "calendar preview preserves event zone and malformed fallback" {
     assert invitation_time("20261228T140000Z")=="2026-12-28  14:00 UTC"
     assert invitation_time("20261228")=="2026-12-28"
     assert invitation_time("unknown")=="unknown"
+}
+
+test "HEY attachment inspection explains the CLI restriction without starting a worker" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let m=Letter {id:"12:34",account:"hey",sender:"sender",subject:"subject",body:"body",hasAttachments:true}
+        let s=State {theme:dark_palette(),path:"",rows:[0],mail:Mailbox {messages:[m]}}
+        handle_parts(mut s,.Open)
+        assert s.panel=="Attachments"
+        assert s.attachments.job.is_empty()
+        assert s.attachments.notice.contains("HEY CLI")
+    }
 }

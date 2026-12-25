@@ -5,11 +5,13 @@ struct PreviewEntry {
     cache: str = ""
     width: u64 = 0
     height: u64 = 0
+    retained: bool = false
 }
 
 struct PreviewState {
     active: bool = false
     from_reader: bool = false
+    body_count: u64 = 0
     entries: Vec<PreviewEntry> = []
     selected: u64 = 0
     image: ui.ImageId = ui.ImageId.none()
@@ -58,15 +60,39 @@ fn preview_release(mut s: State) needs { ui.WindowHost } {
     s.preview.image=ui.ImageId.none()
 }
 
+fn preview_discard_invalid(mut s:State) needs {std.sys.Fs} {
+    let index=s.preview.selected
+    if index>=s.preview.entries.len() {return}
+    let entry=s.preview.entries[index].clone()
+    if entry.retained && s.reader_preview.account==s.attachments.account && s.reader_preview.identity==s.attachments.identity {
+        for i in 0..s.reader_preview.entries.len() {
+            if s.reader_preview.entries[i].full_cache==entry.cache {
+                s.reader_preview.entries[i].full_cache=""
+                s.reader_preview.entries[i].full_width=0
+                s.reader_preview.entries[i].full_height=0
+            }
+        }
+    }
+    preview_remove(entry.cache)
+    s.preview.entries[index].cache=""
+    s.preview.entries[index].width=0
+    s.preview.entries[index].height=0
+    s.preview.entries[index].retained=false
+}
+
 fn preview_show(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
     preview_release(mut s)
     if s.preview.selected>=s.preview.entries.len() || s.image_host==0 {return}
     let entry=s.preview.entries[s.preview.selected]
     if entry.cache.is_empty() {return}
+    if entry.width==0 || entry.height==0 || entry.width>1024 || entry.height>1024 {
+        preview_discard_invalid(mut s);s.preview.notice="Invalid image preview.";return
+    }
     let expected=entry.width*entry.height*4
-    if entry.width==0 || entry.height==0 || entry.width>1024 || entry.height>1024 {return}
-    let bytes=try {std.sys.Fs.read_regular_bounded_nofollow(entry.cache,4194304)?.into_vec()} catch { _ => {s.preview.notice="Cannot read the image preview.";return} }
-    if bytes.len()!=expected {s.preview.notice="Invalid image preview.";return}
+    let bytes=try {std.sys.Fs.read_regular_bounded_nofollow(entry.cache,4194304)?.into_vec()} catch { _ => {
+        preview_discard_invalid(mut s);s.preview.notice="Cannot read the image preview.";return
+    } }
+    if bytes.len()!=expected {preview_discard_invalid(mut s);s.preview.notice="Invalid image preview.";return}
     let raw=ui.WindowHost.image(s.image_host,0,bytes.view_of(),entry.width,entry.height).to_u32()
     s.preview.image=ui.ImageId {raw}
     if s.preview.image.is_none() {s.preview.notice="The image renderer is unavailable."}
@@ -80,7 +106,7 @@ fn preview_close(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
     reader_preview_accept(mut s)
     let from_reader=s.preview.from_reader
     preview_release(mut s)
-    for entry in s.preview.entries {preview_remove(entry.cache)}
+    for entry in s.preview.entries {if !entry.retained {preview_remove(entry.cache)}}
     s.preview.active=false
     if s.preview.job.is_empty() {s.preview=PreviewState {}}
     else {
@@ -93,21 +119,28 @@ fn preview_open(mut s: State, index: u64) {
     if !s.preview.job.is_empty() {s.attachments.notice="Wait for the image preview to finish.";return}
     if index>=s.attachments.items.len() || preview_kind(s.attachments.items[index]).is_empty() {return}
     let next=PreviewState {active:true}
-    let indices=Vec.new<u64>()
-    let chosen=0u64
-    for i in 0..s.attachments.items.len() {
-        if preview_kind(s.attachments.items[i]).is_empty() {continue}
-        if i==index {chosen=indices.len()}
-        indices.push(i)
-    }
+    let indices=preview_gallery_order(s.attachments.items,preview_inline_indices(s))
     for i in 0..indices.len() {
-        if i==chosen {next.selected=next.entries.len()}
-        next.entries.push(PreviewEntry {part:s.attachments.items[indices[i]].clone()})
+        if indices[i]==index {next.selected=next.entries.len()}
+        next.entries.push(reader_preview_cached(s,s.attachments.items[indices[i]]))
     }
     if next.entries.is_empty() {return}
     s.preview=move next
     s.attachments.notice=""
     s.panel="Image preview"
+}
+
+// Body pictures come first in document order, followed by other pictures in
+// attachment order. A CID part appears only once in the gallery.
+fn preview_gallery_order(items:Vec<AttachmentPart>, inline:Vec<u64>) -> Vec<u64> {
+    let indices=Vec.new<u64>()
+    for i in inline {
+        if i<items.len() && !indices.contains(i) && !preview_kind(items[i]).is_empty() {indices.push(i)}
+    }
+    for i in 0..items.len() {
+        if !indices.contains(i) && !preview_kind(items[i]).is_empty() {indices.push(i)}
+    }
+    indices
 }
 
 fn preview_inline_indices(s: State) -> Vec<u64> {
@@ -126,12 +159,8 @@ fn preview_open_inline(mut s: State) -> bool {
     if !s.preview.job.is_empty() { return false }
     let indices = preview_inline_indices(s)
     if indices.is_empty() { return false }
-    let next = PreviewState { active:true }
-    for index in indices {
-        next.entries.push(PreviewEntry { part:s.attachments.items[index].clone() })
-    }
-    s.preview = move next
-    s.panel = "Image preview"
+    preview_open(mut s,indices[0])
+    if s.panel!="Image preview" {return false}
     true
 }
 
@@ -159,27 +188,40 @@ fn preview_load(mut s: State) -> bool needs { std.sys.Env, std.sys.Process, std.
     true
 }
 
+fn preview_start_selected(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs,ui.WindowHost} {
+    if s.preview.selected>=s.preview.entries.len() {return}
+    if !s.preview.entries[s.preview.selected].cache.is_empty() {preview_show(mut s)}
+    else {let _=preview_load(mut s)}
+}
+
 fn handle_preview(mut s: State, move msg: PreviewMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
     match move msg {
         .Open(i) => {
             preview_open(mut s,i)
-            if s.panel=="Image preview" {let _=preview_load(mut s)}
+            if s.panel=="Image preview" {preview_start_selected(mut s)}
         }
         .ReaderInspect(i) => reader_preview_request(mut s,i)
         .ReaderOpen(i) => {
             reader_preview_open(mut s,i)
-            if s.panel=="Image preview" {let _=preview_load(mut s)}
+            if s.panel=="Image preview" {preview_start_selected(mut s)}
         }
         .ReaderRetry => {
             if !s.rows.is_empty() && s.selected<s.rows.len() {reader_preview_request(mut s,reader_index(s))}
         }
         .Close => preview_close(mut s)
         .Load => {
-            if !preview_load(mut s) {s.preview.notice="Could not load this image. The limit is 16 MiB."}
+            if s.preview.selected<s.preview.entries.len() && !s.preview.entries[s.preview.selected].cache.is_empty() {
+                s.preview.notice=""
+                preview_show(mut s)
+            } else if !preview_load(mut s) {s.preview.notice="Could not load this image. The limit is 16 MiB."}
         }
         .Step(delta) => {
             let count=s.preview.entries.len()
             if count==0 {return}
+            if gallery_remote_count(s)>0 && ((delta<0 && s.preview.selected==0) || (delta>0 && s.preview.selected+1==count)) {
+                gallery_to_remote(mut s,delta<0)
+                return
+            }
             let next=(s.preview.selected.to_i64()+delta%count.to_i64()+count.to_i64())%count.to_i64()
             s.preview.selected=next.to_u64()
             s.preview.zoom=100
@@ -254,11 +296,13 @@ fn preview_view(s: State, mut v: ui.View<Msg>) {
     let active=control(mut v,p,true)
     if s.preview.entries.is_empty() {return}
     let entry=s.preview.entries[s.preview.selected]
-    v.text_box("name",preview_label(entry.part.name),.Fill,.Hug,label)
-    v.text_box("position","${s.preview.selected+1} / ${s.preview.entries.len()}    ·    ${s.preview.zoom}%",.Fill,.Hug,hint)
+    v.text_box("name",clipped(preview_label(entry.part.name),if v.width()<540.0 {32} else {60}),.Fill,.Hug,label)
+    let offset=gallery_remote_count(s)
+    v.text_box("position","${offset+s.preview.selected+1} / ${offset+s.preview.entries.len()}    ·    ${s.preview.zoom}%",.Fill,.Hug,hint)
+    let narrow=v.width()<540.0
     v.row("nav",ui.Box {w:.Fill,gap:6.0}) {mut v =>
-        if s.preview.entries.len()>1 {
-            v.button_box("previous","Previous",.Hug,.Hug,btn,.Preview(.Step(-1)))
+        if offset+s.preview.entries.len()>1 {
+            v.button_box("previous",if narrow {"Prev"} else {"Previous"},.Hug,.Hug,btn,.Preview(.Step(-1)))
             v.button_box("next","Next",.Hug,.Hug,btn,.Preview(.Step(1)))
         }
         if !s.preview.image.is_none() {
@@ -268,23 +312,19 @@ fn preview_view(s: State, mut v: ui.View<Msg>) {
         }
     }
     v.row("image-actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
-        v.button_box("download-image","Save to Downloads",.Hug,.Hug,btn,.Preview(.Download))
-        v.button_box("open-image","Open in another app…",.Hug,.Hug,btn,.Preview(.OpenDesktop))
+        v.button_box("download-image",if narrow {"Save"} else {"Save to Downloads"},.Fill,.Hug,btn,.Preview(.Download))
+        v.button_box("open-image",if narrow {"Open with…"} else {"Open in another app…"},.Fill,.Hug,btn,.Preview(.OpenDesktop))
     }
     if !s.attachments.notice.is_empty() {v.text_box("attachment-notice",s.attachments.notice,.Fill,.Hug,hint)}
     if !s.preview.notice.is_empty() {v.text_box("notice",s.preview.notice,.Fill,.Hug,hint)}
     if !s.preview.image.is_none() && entry.width>0 && entry.height>0 {
-        let scale=if entry.width*260>entry.height*420 {420.0/entry.width.to_f32()} else {260.0/entry.height.to_f32()}
-        let zoom=s.preview.zoom.to_f32()/100.0
-        v.scroll("image-area",ui.Box {w:.Fill,h:.Fixed {pt:300.0}}) {mut v =>
-            v.image("image",ui.Size {w:entry.width.to_f32()*scale*zoom,h:entry.height.to_f32()*scale*zoom},s.preview.image)
-        }
+        gallery_canvas(mut v,entry.width,entry.height,s.preview.zoom,s.preview.image,380.0)
     } else if entry.part.size>16777216 {
         v.text_box("large","Image exceeds the 16 MiB preview limit.",.Fill,.Hug,hint)
     } else if s.preview.job.is_empty() {
-        v.button_box("load",if s.preview.notice.is_empty() {"Load image"} else {"Try again"},.Hug,.Hug,active,.Preview(.Load))
+        v.button_box("load",if s.preview.notice.is_empty() {"Load image    Enter"} else {"Try again"},.Fill,.Hug,active,.Preview(.Load))
     }
-    v.button_box("close","Back to attachments",.Hug,.Hug,btn,.Preview(.Close))
+    v.button_box("back-gallery",if s.preview.from_reader {"Back to message"} else {"Back to attachments"},.Fill,.Hug,btn,.Preview(.Close))
 }
 
 test "gallery includes pictures after the thumbnail strip" {
@@ -297,4 +337,35 @@ test "gallery includes pictures after the thumbnail strip" {
     assert s.preview.entries.len()==18
     assert s.preview.selected==15
     assert s.preview.entries[17].part.part=="17"
+}
+
+test "gallery orders visible body pictures first and includes other attachments once" {
+    let items:Vec<AttachmentPart>=[AttachmentPart {part:"1",name:"one.png",contentType:"image/png",size:1},
+        AttachmentPart {part:"2",name:"doc.pdf",contentType:"application/pdf",size:1},
+        AttachmentPart {part:"3",name:"three.jpg",contentType:"image/jpeg",size:1},
+        AttachmentPart {part:"4",name:"four.gif",contentType:"image/gif",size:1}]
+    let inline:Vec<u64>=[2u64,0u64,2u64,1u64,9u64]
+    let order=preview_gallery_order(items,inline)
+    assert order.len()==3
+    assert order[0]==2 && order[1]==0 && order[2]==3
+}
+
+test "invalid retained preview is discarded and can be loaded again" {
+    provide {std.sys.Host} {
+        let .Some(dir)=std.sys.Env.var("TMPDIR") else {return}
+        let path="${dir}/bloodmail-preview-fixture-${std.time.wall_ns()}"
+        let wrote=try {std.sys.Fs.write_atomic(path,std.bytes.of_str("bad"))?;true} catch {_=>false}
+        assert wrote
+        let part=AttachmentPart {part:"1",name:"photo.png",contentType:"image/png",size:3}
+        let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+        s.attachments=AttachmentState {account:"graph:one",identity:"msg"}
+        s.reader_preview=ReaderPreviewState {account:"graph:one",identity:"msg",entries:[ReaderThumbnail {
+            part:part.clone(),full_cache:path.clone(),full_width:1,full_height:1}]}
+        s.preview=PreviewState {active:true,entries:[PreviewEntry {part,cache:path.clone(),width:1,height:1,retained:true}]}
+        preview_discard_invalid(mut s)
+        assert s.preview.entries[0].cache.is_empty() && !s.preview.entries[0].retained
+        assert s.reader_preview.entries[0].full_cache.is_empty()
+        let exists=try {std.sys.Fs.exists(path)?} catch {_=>false}
+        assert !exists
+    }
 }

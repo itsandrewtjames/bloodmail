@@ -974,13 +974,23 @@ print("302" if (root / "redirect").exists() else "204", end="")
             self.assertEqual([c["args"] for c in calls()], [["draft", "edit", "--help"]])
             (root / "hey-no-stdin").unlink()
 
-            result = self.run_cli(["hey", "send"], env, json.dumps(dict(payload, threadId="12:34")))
+            reply = {"threadId":"12:34", "body":payload["body"], "attachments":[str(attachment)]}
+            result = self.run_cli(["hey", "send"], env, json.dumps(reply))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {"accepted":True})
             recorded = calls()
             self.assertEqual(recorded[0]["args"], ["reply", "--help"])
             self.assertEqual(recorded[1]["args"][:2], ["reply", "34"])
             self.assertEqual(recorded[1]["body"], payload["body"])
+            for action, changes in (("send", {"recipient":"a@example.org"}),
+                                    ("send", {"cc":"b@example.org"}),
+                                    ("send", {"bcc":"c@example.org"}),
+                                    ("send", {"subject":"Changed"}),
+                                    ("draft", {"subject":"Changed"}),
+                                    ("send", {"draftId":"draft:81"})):
+                result = self.run_cli(["hey", action], env, json.dumps(dict(reply, **changes)))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(calls(), [])
             (root / "hey-no-attach").touch()
             result = self.run_cli(["hey", "send"], env, json.dumps(payload))
             self.assertEqual(result.returncode, 2)

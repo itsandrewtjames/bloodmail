@@ -1,0 +1,38 @@
+namespace ui.wayland_touch_tests
+
+fn touch_test_draw(_s:Vec<ui.DragEvent>,mut v:ui.View<ui.DragEvent>) {
+    v.rect("handle",ui.Box {w:.Fixed {pt:100.0},h:.Fixed {pt:40.0}})
+    v.on_drag(|ev| .Some(ev))
+}
+
+fn touch_test_on(mut s:Vec<ui.DragEvent>,move ev:ui.DragEvent,move cmds:ui.Cmds<ui.DragEvent>) -> ui.Cmds<ui.DragEvent> {
+    s.push(ev)
+    move cmds
+}
+
+fn touch_test_host(kind:u32,mods:u32,x:i32,y:i32,time:u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent {kind,mods,a:x*16,b:y*16,t_ns:time}
+}
+
+test "Wayland touch metadata survives drag and cancellation without changing mouse input" {
+    provide {ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let w=ui.Scene.open<ui.DragEvent>(32,200.0,100.0)
+        w.prefer(.Instant)
+        let events=Vec.new<ui.DragEvent>()
+        let _=w.step_with(events,mut sh,ui.OutlineText {},touch_test_draw)
+        let flag=ui.engine.TOUCH_FLAG
+        assert sh.route_event_with(touch_test_host(ui.engine.EV_DOWN,0u32,10,10,1u64),mut w,mut events,touch_test_draw,touch_test_on)
+        assert sh.route_event_with(touch_test_host(ui.engine.EV_UP,0u32,20,10,2u64),mut w,mut events,touch_test_draw,touch_test_on)
+        assert events.len()==2 && !events[0].touch && !events[1].touch
+        assert sh.route_event_with(touch_test_host(ui.engine.EV_DOWN,flag,10,10,3u64),mut w,mut events,touch_test_draw,touch_test_on)
+        assert sh.route_event_with(touch_test_host(ui.engine.EV_MOVE,flag,55,10,4u64),mut w,mut events,touch_test_draw,touch_test_on)
+        assert sh.route_event_with(touch_test_host(ui.engine.EV_UP,flag,70,10,5u64),mut w,mut events,touch_test_draw,touch_test_on)
+        assert events.len()==5 && events[2].touch && events[3].touch && events[4].touch
+        assert events[2].kind is .Start && events[3].kind is .Move && events[4].kind is .End
+        assert events[4].time_ns==5u64 && events[4].dx==60.0
+        assert sh.route_event_with(touch_test_host(ui.engine.EV_DOWN,flag,10,10,6u64),mut w,mut events,touch_test_draw,touch_test_on)
+        assert sh.route_event_with(touch_test_host(ui.engine.EV_TOUCH_CANCEL,flag,10,10,7u64),mut w,mut events,touch_test_draw,touch_test_on)
+        assert events.len()==7 && events[6].kind is .Cancel && events[6].touch
+    }
+}

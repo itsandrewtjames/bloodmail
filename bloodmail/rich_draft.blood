@@ -27,7 +27,7 @@ fn rich_draft_history(input:str) -> bool {
 
 // Only the markup emitted by message_html is editable. Other HTML stays in
 // the provider's draft so unsupported formatting cannot be discarded.
-fn rich_draft(html:str, plain:str, derived:bool) -> Option<RichDraft> {
+fn rich_draft_native(html:str, plain:str, derived:bool) -> Option<RichDraft> {
     if html.len()>1048576 || !html.starts_with("<div>") || !html.ends_with("</div>") || html.len()<11 {return .None}
     let rest=html[5..html.len()-6].clone()
     let lines=Vec.new<str>()
@@ -72,4 +72,160 @@ fn rich_draft(html:str, plain:str, derived:bool) -> Option<RichDraft> {
     if !quote.is_empty() {expected.push("\n\n${quote}")}
     if !derived && expected.trim()!=plain.replace("\r\n","\n").trim() {return .None}
     .Some(RichDraft {body,styles,signature,quote})
+}
+
+// Accept a small, attribute-free subset of external HTML. Rebuild it with
+// the editor's own tags, so unknown markup never enters an outgoing message.
+fn rich_foreign_starts(input:str,tag:str) -> bool {
+    if input.len()<tag.len() {return false}
+    for i in 0..tag.len() {
+        let c=input.byte(i)
+        if (if c>=65 && c<=90 {c+32} else {c})!=tag.byte(i) {return false}
+    }
+    true
+}
+
+fn rich_foreign_segment(input:str,open:str,close:str) -> Option<(str,str)> {
+    if !rich_foreign_starts(input,open) {return .None}
+    let at=open.len()
+    while at<input.len() {
+        let end=try {input.find_from("<",at)?} catch {_=>return .None}
+        if end==input.len() {return .None}
+        if rich_foreign_starts(input[end..],close) {
+            return .Some((input[open.len()..end].clone(),input[end+close.len()..].clone()))
+        }
+        at=end+1
+    }
+    .None
+}
+
+fn rich_foreign_text(input:str) -> Option<str> {
+    let out=""
+    let i=0u64
+    while i<input.len() {
+        let c=input.byte(i)
+        if c==60 || c<32 || c==127 {return .None}
+        if c==38 {
+            let found=false
+            for entity in [("&amp;","&"),("&lt;","<"),("&gt;",">"),("&quot;","\""),
+                           ("&apos;","'"),("&#39;","'"),("&#x27;","'"),("&#34;","\""),
+                           ("&nbsp;"," "),("&#160;"," ")] {
+                if input[i..].starts_with(entity.0) {
+                    out.push(entity.1);i+=entity.0.len();found=true;break
+                }
+            }
+            if !found {return .None}
+        } else {
+            let end=i+1
+            while end<input.len() && input.byte(end)!=38 && input.byte(end)!=60 && input.byte(end)>=32 && input.byte(end)!=127 {end+=1}
+            out.push(input[i..end]);i=end
+        }
+    }
+    .Some(out)
+}
+
+fn rich_foreign_break(input:str) -> Option<u64> {
+    for tag in ["<br>","<br/>","<br />"] {if rich_foreign_starts(input,tag) {return .Some(tag.len())}}
+    .None
+}
+
+fn rich_foreign_lines(input:str) -> Option<Vec<str>> {
+    let lines=Vec.new<str>()
+    let at=0u64
+    let line=""
+    loop {
+        let end=try {input.find_from("<",at)?} catch { _ => input.len() }
+        let .Some(text)=rich_foreign_text(input[at..end]) else {return .None}
+        line.push(text)
+        if end==input.len() {lines.push(line);break}
+        let .Some(n)=rich_foreign_break(input[end..]) else {return .None}
+        lines.push(line);line=""
+        if lines.len()>=4096 {return .None}
+        at=end+n
+    }
+    .Some(lines)
+}
+
+fn rich_foreign_canonical(html:str, paragraph_gap:bool) -> Option<str> {
+    if html.len()>131072 {return .None}
+    let rest=html.trim().clone()
+    if rich_foreign_starts(rest,"<html>") {
+        let .Some(shell)=rich_foreign_segment(rest,"<html>","</html>") else {return .None}
+        if !shell.1.trim().is_empty() {return .None}
+        rest=shell.0.trim().clone()
+    }
+    if rich_foreign_starts(rest,"<body>") {
+        let .Some(shell)=rich_foreign_segment(rest,"<body>","</body>") else {return .None}
+        if !shell.1.trim().is_empty() {return .None}
+        rest=shell.0.trim().clone()
+    }
+    if rich_foreign_starts(rest,"<div><p>") || rich_foreign_starts(rest,"<div><div>") {
+        let .Some(shell)=rich_foreign_segment(rest,"<div>","</div>") else {return .None}
+        // Nested divs cannot be safely matched by the first closing tag.
+        let end=lower(rest).ends_with("</div>")
+        if !end {return .None}
+        rest=rest[5..rest.len()-6].trim().clone()
+    }
+    let out="<div>"
+    let blocks=0u64
+    let previous_p=false
+    let explicit_break=false
+    while !rest.is_empty() {
+        if blocks>=256 {return .None}
+        if rich_foreign_break(rest) is .Some(n) {
+            out.push("<br>");rest=rest[n..].trim().clone();explicit_break=true;blocks+=1;continue
+        }
+        let found=false
+        for entry in [("<p>","</p>","Normal"),("<div>","</div>","Normal"),
+                      ("<h2>","</h2>","Heading"),("<blockquote>","</blockquote>","Quote"),
+                      ("<pre>","</pre>","Code")] {
+            let .Some(segment)=rich_foreign_segment(rest,entry.0,entry.1) else {continue}
+            let content=segment.0.clone()
+            let style=entry.2.clone()
+            // Common wrappers around a single quoted paragraph or code block
+            // carry no additional styling. Multiple nested blocks stay locked.
+            if style=="Quote" || style=="Code" {
+                let wrapper=if style=="Quote" {("<p>","</p>")} else {("<code>","</code>")}
+                if rich_foreign_segment(content,wrapper.0,wrapper.1) is .Some(inner) {
+                    if !inner.1.trim().is_empty() {return .None}
+                    content=inner.0.clone()
+                }
+            }
+            if style=="Normal" {
+                for bold in [("<strong>","</strong>"),("<b>","</b>")] {
+                    if rich_foreign_segment(content,bold.0,bold.1) is .Some(b) {
+                        if !b.1.is_empty() {return .None}
+                        content=b.0.clone();style="Bold";break
+                    }
+                }
+            }
+            let .Some(lines)=rich_foreign_lines(content) else {return .None}
+            if paragraph_gap && previous_p && entry.0=="<p>" && !explicit_break {out.push("<br>")}
+            for line in lines {
+                if line.is_empty() {out.push("<br>");continue}
+                let text=escape_mail(line)
+                if style=="Bold" {out.push("<div><strong>${text}</strong></div>")}
+                else if style=="Heading" {out.push("<h2>${text}</h2>")}
+                else if style=="Quote" {out.push("<blockquote>${text}</blockquote>")}
+                else if style=="Code" {out.push("<pre>${text}</pre>")}
+                else {out.push("<div>${text}</div>")}
+            }
+            previous_p=entry.0=="<p>";explicit_break=false
+            rest=segment.1.trim().clone();blocks+=1;found=true;break
+        }
+        if !found || out.len()>1048576 {return .None}
+    }
+    out.push("</div>")
+    .Some(out)
+}
+
+fn rich_draft(html:str, plain:str, derived:bool) -> Option<RichDraft> {
+    if rich_draft_native(html,plain,derived) is .Some(native) {return .Some(move native)}
+    // An alternative text part must agree with the reconstructed text. Some
+    // providers separate HTML paragraphs by one newline, others by two.
+    for gap in [true,false] {
+        let .Some(canonical)=rich_foreign_canonical(html,gap) else {continue}
+        if rich_draft_native(canonical,plain,derived) is .Some(parsed) {return .Some(move parsed)}
+    }
+    .None
 }

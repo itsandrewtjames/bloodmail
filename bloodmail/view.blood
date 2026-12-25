@@ -47,8 +47,9 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     if s.panel=="Remote images" && !s.remote_images.entries.is_empty() {
         let i=s.remote_images.selected
         let entry=s.remote_images.entries[i]
-        if i>0 {v.key(.Left,plain,.RemoteImages(.Select(i-1)))}
-        if i+1<s.remote_images.entries.len() {v.key(.Right,plain,.RemoteImages(.Select(i+1)))}
+        let linked=s.remote_images.job.is_empty() && !gallery_files(s).is_empty()
+        if i>0 {v.key(.Left,plain,.RemoteImages(.Select(i-1)))} else if linked {v.key(.Left,plain,.RemoteImages(.Attachment(true)))}
+        if i+1<s.remote_images.entries.len() {v.key(.Right,plain,.RemoteImages(.Select(i+1)))} else if linked {v.key(.Right,plain,.RemoteImages(.Attachment(false)))}
         if s.remote_images.job.is_empty() && entry.inline.is_none() && entry.cache.is_empty() {
             v.key(.Enter,ui.Mods {cmd:true},.RemoteImages(.Load))
         }
@@ -86,8 +87,8 @@ fn keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char {ch:98},ui.Mods {cmd:true},.Style(if s.styles[s.line]=="Bold" {"Normal"} else {"Bold"}))
         if !s.body_quote.is_empty() {v.key(.Char {ch:113},ui.Mods {opt:true},.ToggleQuote)}
         if s.forward_files.origin.is_some() {v.key(.Char {ch:114},ui.Mods {opt:true},.ForwardFiles(.Retry))}
-        v.key(.Char {ch:112},ui.Mods {opt:true},.Contacts(.OpenPicker))
-        v.key(.Char {ch:115},ui.Mods {opt:true},.SenderAction(.Show))
+        if !hey_thread_reply(s) {v.key(.Char {ch:112},ui.Mods {opt:true},.Contacts(.OpenPicker))}
+        if !hey_thread_reply(s) {v.key(.Char {ch:115},ui.Mods {opt:true},.SenderAction(.Show))}
         v.key(.Char {ch:102},ui.Mods {opt:true},.Format)
         if !s.detached {v.key(.Char {ch:100},ui.Mods {opt:true},.DetachWindow)}
         v.key(.Enter,plain,.Line(0))
@@ -179,11 +180,23 @@ fn keys(s: State, mut v: ui.View<Msg>) {
     }
     if s.panel=="Connect IMAP" && !s.setup.disconnect {v.key(.Char {ch:115},ui.Mods {opt:true},.ProfileAction("suggest"))}
     if (s.panel=="Connect IMAP" || s.panel=="Connect JMAP") && !s.setup.disconnect {v.key(.Enter,ui.Mods {cmd:true},.ProfileAction("setup"))}
+    if s.panel=="Image preview" || s.panel=="Remote images" {
+        let remote=s.panel=="Remote images"
+        let larger=if remote {Msg.RemoteImages(.Zoom(1))} else {Msg.Preview(.Zoom(1))}
+        let smaller=if remote {Msg.RemoteImages(.Zoom(-1))} else {Msg.Preview(.Zoom(-1))}
+        let fit=if remote {Msg.RemoteImages(.Zoom(0))} else {Msg.Preview(.Zoom(0))}
+        for mods in [plain,ui.Mods {cmd:true}] {
+            v.key(.Char {ch:61},mods,larger.clone())
+            v.key(.Char {ch:43},mods,larger.clone())
+            v.key(.Char {ch:43},ui.Mods {shift:true,cmd:mods.cmd},larger.clone())
+            v.key(.Char {ch:45},mods,smaller.clone())
+            v.key(.Char {ch:48},mods,fit.clone())
+        }
+    }
     if s.panel=="Image preview" {
         v.key(.Left,plain,.Preview(.Step(-1)))
         v.key(.Right,plain,.Preview(.Step(1)))
-        v.key(.Char {ch:61},ui.Mods {cmd:true},.Preview(.Zoom(1)))
-        v.key(.Char {ch:45},ui.Mods {cmd:true},.Preview(.Zoom(-1)))
+        v.key(.Enter,plain,.Preview(.Load))
     }
     if s.panel=="Month" || s.panel=="Calendar" {
         v.key(.Char {ch:106},plain,.CalendarMove(1))
@@ -393,6 +406,7 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                 v.button_box("connect","Mailbox setup",.Hug,.Hug,add,.Act("Accounts"))
             } else if items == 0 { v.text_box("empty",if !s.query.value.is_empty() {"No matches"} else {"No messages here"},.Fill,.Hug,secondary) }
             let hover=row_drop_hover(s,v.hovered())
+            let swipe_clip=v.style(ui.Style {clip_children:true,radius:9.0})
             for pos in at.first..at.end {
                 let m = s.mail.messages[s.rows[pos]]
                 let flags=row_flags(s,m)
@@ -400,6 +414,9 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                 let checked=row_menu_checked(s,s.rows[pos])
                 let style = v.style(ui.Style {bg:.Some(if chosen {blend(p.bg,p.accent,0.18)} else if checked {blend(p.bg,p.accent,0.10)} else {p.bg}),hover_bg:.Some(if chosen || checked {blend(p.bg,p.accent,0.21)} else {p.surface}),
                     pad:ui.Insets.xy(11.0,9.0),radius:9.0,clip_children:true})
+                let (reveal,swipe_label,leading)=row_swipe_reveal(s,pos)
+                let swipe=v.open_row("swipe-${pos}",ui.Box {w:.Fill,h:.Fixed {pt:82.0},style:swipe_clip,gap:0.0})
+                if leading && reveal>0.0 {row_swipe_hint(mut v,reveal,swipe_label,p)}
                 let card = v.open_col("thread-${pos}",ui.Box {w:.Fill,h:.Fixed {pt:82.0},style,gap:4.0})
                 let card_id=v.last_id()
                 let quick=v.hover_within(card_id) && s.panel.is_empty() && !s.row_drag.active && s.checked.is_empty() &&
@@ -450,6 +467,8 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
                     }
                     .Pass
                 }
+                if !leading && reveal>0.0 {row_swipe_hint(mut v,reveal,swipe_label,p)}
+                v.end(move swipe)
             }
         }
         v.on_input {move e =>
@@ -547,7 +566,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                             v.button_box("show-large","Show formatting anyway",.Hug,.Hug,btn,.ExpandBody(merge_key(item)))
                         }
                         if !item.html.is_empty() && s.body_mode!="Plain text" && !deferred {
-                            embedded=formatted_body_width_direction(mut v,item.html,p,s.zoom,reader_width,s.body_mode=="Original",s.direction,merge_key(item),approved_pictures(s,item))
+                            embedded=formatted_body_selectable(mut v,item.html,p,s.zoom,reader_width,s.body_mode=="Original",s.direction,merge_key(item),approved_pictures(s,item),s.reader_inline)
                         } else {
                             let plain=reader_plain_text(item.body)
                             let lines=plain.lines()
@@ -593,12 +612,12 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
     let inset=if compact && editing {14.0f32} else {22.0f32}
     let bg = v.style(ui.Style {bg:.Some(p.surface),border:.Some(p.border),border_w:1.0,radius:14.0,pad:ui.Insets.all(inset),blocks_input:true})
     let calendar=s.panel=="Month"
-    let width=if date_picker_active(s) {380.0f32} else if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {940.0f32} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
-    let height=if date_picker_active(s) {426.0f32} else if s.panel=="Switch account" {
+    let width=if s.panel=="Help" {900.0f32} else if date_picker_active(s) {380.0f32} else if s.panel=="Message actions" {370.0f32} else if s.panel=="Image preview" || s.panel=="Remote images" {if gallery_has_image(s) {820.0f32} else {550.0f32}} else if calendar && s.month.mode=="week" {1020.0f32} else if calendar {700.0f32} else if editing {660.0f32} else {570.0f32}
+    let height=if s.panel=="Help" {730.0f32} else if date_picker_active(s) {426.0f32} else if s.panel=="Switch account" {
         200.0f32+std.num.min(8u64,s.accounts.len()+1).to_f32()*39.0
     } else if s.panel=="Unsubscribe" || s.panel=="Review unsubscribe" {380.0f32} else if s.panel=="Connect Outlook" {if s.ms_work {610.0f32} else {550.0f32}} else if s.panel=="Restore attachments" {180.0f32} else if s.panel=="Connect Microsoft" {400.0f32} else if s.panel=="Connect HEY" {if compact {280.0f32} else {230.0f32}} else if s.panel=="Preferences" {627.0f32} else if s.panel=="Connect Gmail" {375.0f32} else if s.panel=="Open link?" {
         if s.url.len()>250 {440.0f32} else if s.url.starts_with("mailto:") {338.0f32} else if v.width()<520.0 {320.0f32} else {248.0f32}
-    } else if s.panel=="Message actions" {if s.checked.len()>1 {320.0f32} else {480.0f32}} else if s.panel=="Image preview" || s.panel=="Remote images" {760.0f32} else if calendar && s.month.mode=="month" {740.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {155.0f32} else {530.0f32}
+    } else if s.panel=="Message actions" {if s.checked.len()>1 {320.0f32} else {480.0f32}} else if s.panel=="Image preview" || s.panel=="Remote images" {if gallery_has_image(s) {720.0f32} else if s.panel=="Remote images" {512.0f32} else {360.0f32}} else if calendar && s.month.mode=="month" {740.0f32} else if calendar {870.0f32} else if editing {650.0f32} else if s.panel=="Event" || s.panel=="New event" {710.0f32} else if s.panel=="Save draft?" {155.0f32} else {530.0f32}
     let pad = if s.detached && s.panel=="Compose" {ui.Insets.all(0.0)} else if s.panel=="Message actions" {
         row_menu_pointer_pad(s,v.width(),v.height(),width,height)
     } else {ui.Insets.xy(panel_margin(v.width(),width),panel_margin(v.height(),height))}
@@ -625,7 +644,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         v.button_box("retry","Retry",.Hug,.Hug,primary,.RetryDraftFiles)
                     }
                 } else if s.panel=="Compose" {
-                    if supports_reply_to(s.source) || (s.accounts.len()>1 && s.provider_draft.is_empty()) {
+                    if !hey_thread_reply(s) && (supports_reply_to(s.source) || (s.accounts.len()>1 && s.provider_draft.is_empty())) {
                         v.row("from",ui.Box {w:.Fill,gap:8.0,align:.Center}) {mut v =>
                             v.text("label","From",hint)
                             v.text_box("identity",if sender_blocked(s) {sender_reason(s)} else {sender_name(s)},.Fill,.Fixed {pt:20.0},hint)
@@ -634,8 +653,13 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     }
                     else { v.text_box("sender",if can_send(s.source) {"From    ${account_title(s,s.source)}"} else {"Offline draft"},.Fill,.Hug,hint) }
                     if s.delivery_uncertain {v.text_box("delivery-warning","Earlier delivery unconfirmed. Check Sent before sending again.",.Fill,.Hug,hint)}
-                    recipient_chips_view(s,mut v,0,field,btn,hint)
-                    v.text_field("field-1","Subject",s.fields[1],ui.FieldSpec {style:field},{move change => Msg.Edit(1,move change)})
+                    if hey_thread_reply(s) {
+                        v.text_box("topic",s.fields[1].value,.Fill,.Hug,head)
+                        v.text_box("destination","Reply to the original HEY conversation · Topic ${s.reply_thread}",.Fill,.Hug,hint)
+                    } else {
+                        recipient_chips_view(s,mut v,0,field,btn,hint)
+                        v.text_field("field-1","Subject",s.fields[1],ui.FieldSpec {style:field},{move change => Msg.Edit(1,move change)})
+                    }
                     if !s.suggestions.is_empty() {
                         v.scroll("suggestions",ui.Box {w:.Fill,h:.Fixed {pt:66.0},gap:2.0}) {mut v =>
                             for i in 0..s.suggestions.len() {
@@ -668,20 +692,24 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                         let label=if s.signature.is_empty() {"Image signature"} else {clipped(s.signature.replace("\n"," · "),55)}
                         v.text_box("signature",label,.Fill,.Hug,hint)
                     }
-                    for i in [3u64,4u64] {recipient_chips_view(s,mut v,i,field,btn,hint)}
+                    if !hey_thread_reply(s) {for i in [3u64,4u64] {recipient_chips_view(s,mut v,i,field,btn,hint)}}
                     if s.forward_files.origin.is_some() {
                         forward_progress(s,mut v,hint,field)
                     } else if !s.forward_files.identity.is_empty() {
                         v.button_box("forward-files","Load original attachments…",.Fill,.Hug,btn,.ForwardFiles(.Open))
                     }
                     v.row("tools",ui.Box {w:.Fill,gap:6.0}) {mut v =>
-                        v.button_box("people","Contacts",.Hug,.Hug,field,.Contacts(.OpenPicker))
+                        if !hey_thread_reply(s) {v.button_box("people","Contacts",.Hug,.Hug,field,.Contacts(.OpenPicker))}
                         v.button_box("format","Format",.Hug,.Hug,field,.Format)
                         v.button_box("files",if s.picker.files.is_empty() {"Attach files"} else {"Files (${s.picker.files.len()})"},.Fill,.Hug,field,.Attach)
                     }
                     if !s.notice.is_empty() {v.text_box("status",s.notice,.Fill,.Hug,hint)}
                     let connected=can_send(s.source) && !s.offline.contains(s.source)
-                    let sendable=connected && !sender_blocked(s) && !s.receive_only.contains(s.source)
+                    let saved_hey=s.source=="hey" && !s.provider_draft.is_empty()
+                    if saved_hey && s.notice.is_empty() {
+                        v.text_box("hey-draft","Save edits here, then send this draft from HEY.",.Fill,.Hug,hint)
+                    }
+                    let sendable=connected && !saved_hey && !sender_blocked(s) && !s.receive_only.contains(s.source)
                     v.row("save",ui.Box {w:.Fill,gap:6.0}) { mut v =>
                         v.button_box("discard","Discard",.Hug,.Hug,btn,.Discard)
                         v.button_box("save",if compact {"Save"} else {"Save draft"},.Hug,.Hug,if sendable {btn} else {primary},.Save)
@@ -807,7 +835,7 @@ fn dialog(s: State, mut v: ui.View<Msg>) {
                     v.scroll("review",ui.Box {w:.Fill,h:.Fill,gap:8.0}) { mut v =>
                         v.text_box("from","From    ${sender_name(s)}",.Fill,.Hug,hint)
                         if !s.sender.reply.value.is_empty() {v.text_box("reply","Reply-To    ${s.sender.reply.value}",.Fill,.Hug,hint)}
-                        v.text_box("target","To    ${s.fields[0].value}",.Fill,.Hug,hint)
+                        v.text_box("target",if hey_thread_reply(s) {"Original HEY conversation · Topic ${s.reply_thread}"} else {"To    ${s.fields[0].value}"},.Fill,.Hug,hint)
                         if !s.fields[3].value.is_empty() {v.text_box("cc","Cc    ${s.fields[3].value}",.Fill,.Hug,hint)}
                         if !s.fields[4].value.is_empty() {v.text_box("bcc","Bcc    ${s.fields[4].value}",.Fill,.Hug,hint)}
                         for i in 0..s.picker.files.len() {

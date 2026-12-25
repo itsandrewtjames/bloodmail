@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 import importlib.machinery
 import importlib.util
+import hashlib
+import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -64,6 +69,10 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(worker.desktop_openable("invoice.txt", b"#!/bin/sh\necho bad"))
         self.assertFalse(worker.desktop_openable("invoice.txt", b"<html>active</html>"))
         self.assertFalse(worker.desktop_openable("invoice.pdf", b"#!/bin/sh"))
+        self.assertFalse(worker.desktop_openable("invoice.pdf", b"%PDF-1.7\n<script>active</script>"))
+        self.assertFalse(worker.desktop_openable("photo.png", b"\x89PNG\r\n\x1a\n" + "<svg".encode("utf-16-le")))
+        self.assertFalse(worker.desktop_openable("invoice.txt", b"MZexecutable"))
+        self.assertFalse(worker.desktop_openable("invoice.txt", b"\x7fELFexecutable"))
         self.assertEqual(worker.desktop_name("．．／victim.txt"), "victim.txt")
 
     def test_changed_or_missing_parts_and_failed_open(self):
@@ -87,6 +96,84 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(worker.desktop_downloads(self.env), str(self.root / "Incoming files"))
         (config / "user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$(touch /tmp/never)"\n')
         self.assertEqual(worker.desktop_downloads(self.env), str(self.root / "Downloads"))
+
+    @unittest.skipUnless(all(shutil.which(name, path="/usr/bin:/bin") for name in ("xdg-open", "xdg-mime", "file")),
+                         "xdg desktop utilities are unavailable")
+    def test_real_xdg_mime_handoff_uses_only_isolated_fixture_application(self):
+        # No host desktop, display, bus, or application associations are used.
+        # Restrict PATH as well so xdg-open cannot fall back to a host opener.
+        bindir = self.root / "bin"
+        data = self.root / "data"
+        config = self.root / "config"
+        runtime = self.root / "runtime"
+        for directory in (bindir, data / "applications", config, runtime,
+                          self.root / "system-data", self.root / "system-config"):
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for name in ("xdg-open", "xdg-mime", "file", "env", "sed", "grep", "awk", "cut", "tr",
+                     "basename", "dirname", "readlink", "uname", "head", "tail", "sort"):
+            executable = shutil.which(name, path="/usr/bin:/bin")
+            if executable:
+                (bindir / name).symlink_to(executable)
+        viewer = bindir / "bloodmail-fixture-viewer"
+        viewer.write_text('''#!/usr/bin/python3
+import hashlib, json, os, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+record = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+          "mode": path.stat().st_mode & 0o777, "parent_mode": path.parent.stat().st_mode & 0o777}
+with open(os.environ["FIXTURE_LOG"], "a") as log:
+    log.write(json.dumps(record) + "\\n")
+''')
+        viewer.chmod(0o700)
+        desktop = data / "applications" / "bloodmail-fixture.desktop"
+        desktop.write_text("[Desktop Entry]\nType=Application\nName=BloodMail fixture\n"
+                           "Exec=bloodmail-fixture-viewer %f\nMimeType=application/pdf;text/plain;\n")
+        associations = "[Default Applications]\napplication/pdf=bloodmail-fixture.desktop;\ntext/plain=bloodmail-fixture.desktop;\n"
+        (config / "mimeapps.list").write_text(associations)
+        log = self.root / "viewer.log"
+        env = {"PATH": str(bindir), "HOME": str(self.root), "XDG_DATA_HOME": str(data),
+               "XDG_CONFIG_HOME": str(config), "XDG_RUNTIME_DIR": str(runtime),
+               "XDG_DATA_DIRS": str(self.root / "system-data"),
+               "XDG_CONFIG_DIRS": str(self.root / "system-config"),
+               "XDG_CURRENT_DESKTOP": "X-Generic", "DISPLAY": ":fixture", "FIXTURE_LOG": str(log)}
+        fixtures = (("Quarterly report.pdf", "application/pdf", b"%PDF-1.7\nSynthetic report\n%%EOF\n"),
+                    ("Notes for review.txt", "text/plain", b"Synthetic notes for review.\n"))
+        for index, (name, mime, content) in enumerate(fixtures):
+            with self.subTest(name=name):
+                source = self.root / name
+                source.write_bytes(content)
+                query = subprocess.run([str(bindir / "xdg-mime"), "query", "filetype", str(source)],
+                                       env=env, capture_output=True, text=True, timeout=5, check=True)
+                self.assertEqual(query.stdout.strip(), mime)
+                default = subprocess.run([str(bindir / "xdg-mime"), "query", "default", mime],
+                                         env=env, capture_output=True, text=True, timeout=5, check=True)
+                self.assertEqual(default.stdout.strip(), desktop.name)
+                self.item = {"part": str(index + 1), "name": name, "contentType": mime, "size": len(content)}
+                self.data = content
+                with patch.object(worker, "run", side_effect=self.provider):
+                    result = worker.desktop_attachment(self.base, "message", self.item["part"], env, True, self.item)
+                self.assertEqual(result["status"], "opened")
+                deadline = time.monotonic() + 5
+                records = []
+                while time.monotonic() < deadline:
+                    if log.exists():
+                        records = [json.loads(line) for line in log.read_text().splitlines()]
+                    if len(records) > index:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(len(records), index + 1, "fixture desktop application was not invoked")
+                record = records[index]
+                self.assertEqual(record["path"], result["path"])
+                self.assertEqual(record["sha256"], hashlib.sha256(content).hexdigest())
+                self.assertEqual((record["mode"], record["parent_mode"]), (0o600, 0o700))
+                self.assertTrue(Path(result["path"]).is_relative_to(self.root))
+        self.assertEqual((config / "mimeapps.list").read_text(), associations)
+        self.data = b"%PDF-1.7\n<script>active</script>"
+        self.item = {"part": "3", "name": "unsafe.pdf", "contentType": "application/pdf", "size": len(self.data)}
+        with patch.object(worker, "run", side_effect=self.provider):
+            refused = worker.desktop_attachment(self.base, "message", "3", env, True, self.item)
+        self.assertEqual(refused, {"status": "refused"})
+        self.assertEqual(len(log.read_text().splitlines()), len(fixtures))
 
 
 if __name__ == "__main__":

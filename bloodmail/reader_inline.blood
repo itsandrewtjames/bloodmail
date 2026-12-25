@@ -1,0 +1,102 @@
+namespace bloodmail
+
+struct ReaderInline {
+    source:str="", html:str="", mode:str="", focus_start:Option<u64>=.None, text:ui.TextField=ui.TextField {}
+}
+
+fn reader_blocks_document(blocks:Vec<MailBlock>) -> (str,Vec<u64>) {
+    let text=""
+    let offsets=Vec.new<u64>()
+    let previous:Option<MailBlock>=.None
+    for block in blocks {
+        if !block.text.is_empty() {
+            if !text.is_empty() {
+                let same_row=if previous is .Some(prior) {prior.kind==5 && block.kind==5 && prior.row==block.row} else {false}
+                text.push(if same_row {"\t"} else {"\n"})
+            }
+            offsets.push(text.len())
+            text.push(block.text)
+            previous=.Some(block.clone())
+        } else {offsets.push(text.len())}
+    }
+    (text,offsets)
+}
+
+fn reader_inline_context(saved:ReaderInline,source:str,html:str,mode:str,document:str) -> ReaderInline {
+    if saved.source==source && saved.html==html && saved.mode==mode && saved.text.value==document {return saved.clone()}
+    ReaderInline {source:source.clone(),html:html.clone(),mode:mode.clone(),text:ui.TextField {value:document.clone()}}
+}
+
+fn reader_inline_key(source:str,start:u64,end:u64,selection:ui.FieldSelection,command:str) -> Msg {
+    .ReaderInline(source.clone(),start,end,ui.FieldChange {operation:.Select,selection,text:command.clone()})
+}
+
+fn reader_inline_piece(mut v:ui.View<Msg>,inline:ReaderInline,start:u64,end:u64,key:str,style:ui.StyleId,w:ui.Sizing,h:ui.Sizing) {
+    if start>=end || end>inline.text.value.len() ||
+        !inline.text.value.is_char_boundary(start) || !inline.text.value.is_char_boundary(end) {return}
+    let part=paragraph_row(inline.text,start,end)
+    part.clause.caret=start
+    part.marked_line=if inline.focus_start is .Some(at) && at==start {inline.text.value.clone()} else {""}
+    let source=inline.source.clone()
+    v.text_field("line-${key}","",part,ui.FieldSpec {w,h,style},{move c =>
+        .ReaderInline(source.clone(),start,end,c)
+    })
+    let selection=inline.text.selection
+    v.on_key(.Char {ch:97},ui.Mods {cmd:true},reader_inline_key(source,start,end,selection,"paragraph-nav:all:right:plain"))
+    for extend in [false,true] {
+        let suffix=if extend {"shift"} else {"plain"}
+        let mods=ui.Mods {shift:extend}
+        let words=ui.Mods {cmd:true,shift:extend}
+        v.on_key(.Left,mods,reader_inline_key(source,start,end,selection,"paragraph-nav:grapheme:left:${suffix}"))
+        v.on_key(.Right,mods,reader_inline_key(source,start,end,selection,"paragraph-nav:grapheme:right:${suffix}"))
+        v.on_key(.Left,words,reader_inline_key(source,start,end,selection,"paragraph-nav:word:left:${suffix}"))
+        v.on_key(.Right,words,reader_inline_key(source,start,end,selection,"paragraph-nav:word:right:${suffix}"))
+        v.on_key(.Home,mods,reader_inline_key(source,start,end,selection,"paragraph-nav:line:left:${suffix}"))
+        v.on_key(.End,mods,reader_inline_key(source,start,end,selection,"paragraph-nav:line:right:${suffix}"))
+    }
+}
+
+fn reader_inline_change(mut s:State,source:str,start:u64,end:u64,c:ui.FieldChange) {
+    if !(c.operation is .Select) || s.selected>=s.rows.len() {return}
+    let found:Option<Letter> = .None
+    for i in reader_sequence(s) {
+        if merge_key(s.mail.messages[i])==source {found=.Some(s.mail.messages[i].clone());break}
+    }
+    let .Some(item)=found else {return}
+    if item.html.is_empty() || s.body_mode=="Plain text" || defer_rich(s,item) {return}
+    let blocks=parse_reader_blocks(item.html,s.body_mode=="Original",false,approved_pictures(s,item))
+    let (document,_)=reader_blocks_document(blocks)
+    if document.len()>65536 {return}
+    let inline=s.reader_inline.clone()
+    if inline.source!=source || inline.html!=item.html || inline.mode!=s.body_mode || inline.text.value!=document {
+        s.reader_inline=ReaderInline {source:source.clone(),html:item.html.clone(),mode:s.body_mode.clone(),text:ui.TextField {value:document}}
+    }
+    let f=s.reader_inline.text
+    if start>=end || end>f.value.len() || !f.value.is_char_boundary(start) || !f.value.is_char_boundary(end) {return}
+    if c.text.starts_with("paragraph-hit:") {
+        let parts=c.text.split(":")
+        if parts.len()!=3 {return}
+        let a=try {std.num.parse_u64(parts[1])?} catch {_=>return}
+        let b=try {std.num.parse_u64(parts[2])?} catch {_=>return}
+        if a>f.value.len() || b>f.value.len() || !f.value.is_char_boundary(a) || !f.value.is_char_boundary(b) {return}
+        s.reader_inline.text.select(a,b)
+    } else if c.text.starts_with("paragraph-nav:") {
+        let selection=f.selection
+        let _=paragraph_navigate(mut s.reader_inline.text,selection,c.text)
+    } else {
+        if c.selection.anchor>end-start || c.selection.caret>end-start {return}
+        let selection=paragraph_selection(f,start,c)
+        if !f.value.is_char_boundary(selection.anchor) || !f.value.is_char_boundary(selection.caret) {return}
+        s.reader_inline.text.select(selection.anchor,selection.caret)
+    }
+    s.reader_inline.focus_start=.Some(start)
+}
+
+test "reader inline document keeps table and paragraph selection offsets" {
+    let blocks=mail_blocks("<p>One <b>two</b></p><table><tr><th>A</th><th>B</th></tr></table><p>雪</p>")
+    let (text,offsets)=reader_blocks_document(blocks)
+    assert text=="One two\nA\tB\n雪"
+    assert offsets.len()==4 && offsets[0]==0 && offsets[1]==8 && offsets[2]==10 && offsets[3]==12
+    let context=reader_inline_context(ReaderInline {},"message","html","Reader",text)
+    assert context.text.value==text && context.focus_start.is_none()
+}

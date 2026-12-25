@@ -1,0 +1,312 @@
+namespace caldav
+
+@derive(std.Json)
+struct Source {id:str,name:str,url:str,username:str,writable:bool}
+@derive(std.Json)
+struct Store {sources:Vec<Source>=[],cleanup:Vec<str>=[]}
+@derive(std.Json)
+struct Request {
+    operation:str, id:str="", from:str="", to:str="", source:str="",
+    title:str="",date:str="",time:str="",endTime:str="",endDate:str="",allDay:bool=false,
+    location:str="",description:str="",repeat:str="",interval:str="",count:str="",days:str="",until:str="",reviewed:bool=false
+}
+@derive(std.Json)
+struct Result {ok:bool=false,message:str="",sources:Vec<Source>=[],cleanup:Vec<str>=[],rows:Vec<Row>=[]}
+@derive(std.Json)
+struct Row {
+    eventId:u64=0,sourceId:str="",title:str="",date:str="",time:str="",endTime:str="",endDate:str="",
+    allDay:bool=false,location:str="",description:str="",calendar:str="",recurring:bool=false,startMs:Option<i64>=.None,
+    uid:str="",canEdit:bool=false,canDelete:bool=false,canDrag:bool=false,hasOtherGuests:bool=false
+}
+
+fn safe_id(s:str) -> bool {
+    if s.len()<5 || s.len()>64 || !s.starts_with("cd") {return false}
+    for i in 2..s.len() {if s.byte(i)<48 || s.byte(i)>57 {return false}}
+    true
+}
+fn clean(s:str,max:u64) -> bool {
+    if s.is_empty() || s.len()>max {return false}
+    for i in 0..s.len() {if s.byte(i)<32 || s.byte(i)==127 {return false}}
+    true
+}
+fn origin(url:str) -> str {
+    if !url.starts_with("https://") || url.len()>2048 || url.contains("?") || url.contains("#") || url.contains("\\") {return ""}
+    let end=8u64
+    while end<url.len() && url.byte(end)!=47 {
+        let c=url.byte(end)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45 || c==46 || c==58) {return ""}
+        end+=1
+    }
+    if end==8 || url[8..end].starts_with("-") || url[8..end].ends_with(":") {return ""}
+    for i in end..url.len() {if url.byte(i)<33 || url.byte(i)>126 {return ""}}
+    url[0..end].clone()
+}
+fn valid_url(url:str) -> bool {
+    !origin(url).is_empty() && !url.contains("/../") && !url.contains("/./") &&
+        !url.contains("%2e") && !url.contains("%2E") && !url.contains("%2f") && !url.contains("%2F") &&
+        !url.contains("%5c") && !url.contains("%5C") && !url.contains("%25") && !url.ends_with("/..") && !url.ends_with("/.")
+}
+fn hex(s:str) -> str {
+    let digits="0123456789abcdef"
+    let out=""
+    for i in 0..s.len() {
+        let a=s.byte(i).to_u64()/16
+        let b=s.byte(i).to_u64()%16
+        out.push(digits[a..a+1]);out.push(digits[b..b+1])
+    }
+    out
+}
+fn unhex(s:str) -> Option<str> {
+    if s.len()%2!=0 || s.len()>8192 {return .None}
+    let out=std.bytes.Bytes.new()
+    for i in 0..s.len()/2 {
+        let a=s.byte(i*2);let b=s.byte(i*2+1)
+        if !((a>=48 && a<=57) || (a>=97 && a<=102)) || !((b>=48 && b<=57) || (b>=97 && b<=102)) {return .None}
+        out.push_byte((if a<=57 {a-48} else {a-87})*16+(if b<=57 {b-48} else {b-87}))
+    }
+    try {.Some(out.to_str()?.clone())} catch {_=>.None}
+}
+fn root() -> Option<str> needs {std.sys.Env} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !dir.starts_with("/") || dir=="/" {return .None}
+    .Some(dir)
+}
+fn path(name:str) -> Option<str> needs {std.sys.Env} {
+    let .Some(dir)=root() else {return .None}
+    .Some(std.path.join(dir,name))
+}
+fn read_private(file:str,limit:u64) -> Option<str> needs {std.sys.Fs} {
+    try {
+        let st=std.sys.Fs.lstat(file)?
+        if st.mode/4096!=8 || st.mode%64!=0 {return .None}
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(file,limit)?.to_str()?.clone())
+    } catch {_=>.None}
+}
+fn write_private(file:str,raw:str) -> bool needs {std.sys.Fs} {
+    let out=try {std.sys.AtomicFile.create(file,384)?} catch {_=>return false}
+    try {out.write_all(std.bytes.of_str(raw))?} catch {_=>{out.abort();return false}}
+    try {out.commit()?;true} catch {_=>false}
+}
+fn load() -> Option<Store> needs {std.sys.Fs,std.sys.Env} {
+    let .Some(file)=path("native-caldav-sources.json") else {return .None}
+    if !(try {std.sys.Fs.exists(file)?} catch {_=>true}) {return .Some(Store {})}
+    let .Some(raw)=read_private(file,262144) else {return .None}
+    let data=try {std.json.decode<Store>(raw)?} catch {_=>return .None}
+    if data.sources.len()>64 || data.cleanup.len()>256 {return .None}
+    let ids=Set.new<str>()
+    for s in data.sources {
+        if !safe_id(s.id) || !clean(s.name,256) || !valid_url(s.url) || !s.url.ends_with("/") || !clean(s.username,254) ||
+            s.username.contains(":") || !ids.insert(s.id.clone()) {return .None}
+    }
+    for id in data.cleanup {if !safe_id(id) || !ids.insert(id.clone()) {return .None}}
+    .Some(data)
+}
+fn save(data:Store) -> bool needs {std.sys.Env,std.sys.Fs} {
+    let .Some(file)=path("native-caldav-sources.json") else {return false}
+    write_private(file,std.json.encode(data))
+}
+fn find(data:Store,id:str) -> Option<Source> {
+    for source in data.sources {if source.id==id {return .Some(source.clone())}}
+    .None
+}
+fn key_command(id:str,action:str) -> std.sys.Command {
+    let cmd=std.sys.command("secret-tool")
+    std.sys.arg(mut cmd,action.clone())
+    if action=="store" {std.sys.arg(mut cmd,"--label=BloodMail CalDAV")}
+    for a in ["application","bloodmail","caldav-source",id.clone()] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,15000000000)
+    cmd
+}
+fn secret(id:str) -> Option<str> needs {std.sys.Process} {
+    if !safe_id(id) {return .None}
+    let r=try {std.sys.Process.run(key_command(id,"lookup"))?} catch {_=>return .None}
+    let s=r.stdout.trim()
+    if r.timed_out || !(r.status is .Code {code:0}) || !clean(s,8192) {return .None}
+    .Some(s.clone())
+}
+fn store_secret(id:str,password:str) -> bool needs {std.sys.Process} {
+    if !safe_id(id) || !clean(password,8192) {return false}
+    let child=try {std.sys.spawn_stdin(key_command(id,"store"))?} catch {_=>return false}
+    let ok=try {child.write_all(std.bytes.of_str(password))?;true} catch {_=>false}
+    child.close_stdin()
+    let r=try {child.close()?} catch {_=>return false}
+    ok && !r.timed_out && (r.status is .Code {code:0})
+}
+fn clear_secret(id:str) -> bool needs {std.sys.Process} {
+    if !safe_id(id) {return false}
+    let r=try {std.sys.Process.run(key_command(id,"clear"))?} catch {_=>return false}
+    !r.timed_out && (r.status is .Code {code:0})
+}
+struct Http {status:i64,body:str}
+fn http(source:Source,password:str,method:str,url:str,body:str,depth:str,condition:str) -> Option<Http>
+    needs {std.sys.Process} {
+    if !valid_url(source.url) || !valid_url(url) || origin(url)!=origin(source.url) ||
+        !clean(source.username,254) || source.username.contains(":") || !clean(password,8192) ||
+        !(method=="PROPFIND" || method=="REPORT" || method=="GET" || method=="PUT" || method=="DELETE") ||
+        (!condition.is_empty() && !clean(condition,1024)) {return .None}
+    if !url.starts_with(source.url) {return .None}
+    let config="user = ${std.json.encode("${source.username}:${password}")}\nurl = ${std.json.encode(url)}\nrequest = ${std.json.encode(method)}\nsilent\nmax-time = 30\nmax-filesize = 16777216\nwrite-out = \"\\n%{http_code}\"\n"
+    if !depth.is_empty() {config.push("header = ${std.json.encode("Depth: ${depth}")}\n")}
+    if !condition.is_empty() {config.push("header = ${std.json.encode(condition)}\n")}
+    if !body.is_empty() {
+        let content=if method=="PUT" {"Content-Type: text/calendar; charset=utf-8"} else {"Content-Type: application/xml; charset=utf-8"}
+        config.push("header = ${std.json.encode(content)}\ndata-binary = ${std.json.encode(body)}\n")
+    }
+    let cmd=std.sys.command("curl")
+    for a in ["-q","--globoff","--proto","=https","--config","-"] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,35000000000)
+    let child=try {std.sys.spawn_stdin(cmd)?} catch {_=>return .None}
+    let wrote=try {child.write_all(std.bytes.of_str(config))?;true} catch {_=>false}
+    child.close_stdin()
+    let r=try {child.close()?} catch {_=>return .None}
+    if !wrote || r.timed_out || !(r.status is .Code {code:0}) || r.stdout.len()<4 || r.stdout.len()>16777220 {return .None}
+    let end=r.stdout.len()-4
+    if !r.stdout.is_char_boundary(end) || r.stdout.byte(end)!=10 {return .None}
+    let status=try {std.num.parse_i64(r.stdout[end+1..r.stdout.len()])?} catch {_=>return .None}
+    .Some(Http {status,body:r.stdout[0..end].clone()})
+}
+const PROPS:str="<d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><d:displayname/><d:resourcetype/><d:current-user-privilege-set/><c:supported-calendar-component-set/></d:prop></d:propfind>"
+fn verify(source:Source,password:str) -> Option<Source> needs {std.sys.Process} {
+    let .Some(r)=http(source,password,"PROPFIND",source.url,PROPS,"0","") else {return .None}
+    if r.status!=207 && r.status!=200 {return .None}
+    let blocks=xml_blocks(r.body,"response")
+    if blocks.len()!=1 {return .None}
+    let response=blocks[0]
+    let type=xml_first(response,"resourcetype")
+    if xml_blocks(type,"calendar").is_empty() {return .None}
+    let components=xml_first(response,"supported-calendar-component-set")
+    if !components.is_empty() && !components.contains("VEVENT") {return .None}
+    let privileges=xml_first(response,"current-user-privilege-set")
+    let writable= !xml_blocks(privileges,"write").is_empty() || !xml_blocks(privileges,"write-content").is_empty() || !xml_blocks(privileges,"all").is_empty()
+    .Some(Source {writable,..source.clone()})
+}
+fn connect(data:Store,id:str,name:str,url:str,user:str,password:str) -> Result needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
+    let data=data.clone()
+    if !safe_id(id) || !clean(name,256) || !url.ends_with("/") || !valid_url(url) || !clean(user,254) || user.contains(":") ||
+        !clean(password,8192) || data.sources.len()>=64 || find(data,id) is .Some(_) || data.cleanup.contains(id) {
+        return Result {message:"Invalid or duplicate CalDAV source."}
+    }
+    for old in data.sources {if old.url==url && old.username==user {return Result {message:"This CalDAV source is already connected."}}}
+    let .Some(source)=verify(Source {id:id.clone(),name:name.clone(),url:url.clone(),username:user.clone(),writable:false},password) else {
+        return Result {message:"Calendar verification failed. Check the URL and credentials."}
+    }
+    if !store_secret(id,password) {return Result {message:"The system keyring could not save the password."}}
+    data.sources.push(source)
+    if !save(data) {let _=clear_secret(id);return Result {message:"Could not save the CalDAV source."}}
+    Result {ok:true,message:"CalDAV calendar connected."}
+}
+fn rotate(data:Store,id:str,password:str) -> Result needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
+    let data=data.clone()
+    let .Some(source)=find(data,id) else {return Result {message:"Unknown CalDAV source."}}
+    if !clean(password,8192) {return Result {message:"Invalid password."}}
+    let .Some(updated)=verify(source,password) else {return Result {message:"Calendar verification failed. The existing password was kept."}}
+    if !store_secret(id,password) {return Result {message:"The system keyring could not save the password."}}
+    let next=Vec.new<Source>()
+    for old in data.sources {next.push(if old.id==id {updated.clone()} else {old.clone()})}
+    data.sources=move next
+    if !save(data) {return Result {message:"Password changed, but source settings could not be saved."}}
+    Result {ok:true,message:"CalDAV password updated."}
+}
+fn remove(data:Store,id:str) -> Result needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
+    let data=data.clone()
+    if !safe_id(id) || (find(data,id) is .None && !data.cleanup.contains(id)) {return Result {message:"Unknown CalDAV source."}}
+    let next=Vec.new<Source>()
+    for source in data.sources {if source.id!=id {next.push(source.clone())}}
+    data.sources=move next
+    if !data.cleanup.contains(id) {data.cleanup.push(id.clone())}
+    if !save(data) {return Result {message:"Could not remove the CalDAV source."}}
+    if !clear_secret(id) {return Result {message:"Source removed. Keyring cleanup needs a retry."}}
+    let keep=Vec.new<str>()
+    for old in data.cleanup {if old!=id {keep.push(old.clone())}}
+    data.cleanup=move keep
+    if !save(data) {return Result {message:"Source removed. Keyring cleanup needs a retry."}}
+    Result {ok:true,message:"CalDAV source removed locally."}
+}
+fn password() -> Option<str> needs {std.sys.Stdio} {
+    let b=std.bytes.Bytes.new()
+    while b.len()<=8192 {
+        let n=try {std.sys.Stdio.read_in(mut b)?} catch {_=>return .None}
+        if n==0 {break}
+        let text=try {b.to_str()?} catch {_=>return .None}
+        if text.contains("\n") {break}
+    }
+    let raw=try {b.to_str()?} catch {_=>return .None}
+    let value=raw.replace("\r\n","\n")
+    if !value.ends_with("\n") {return .None}
+    let pass=value[0..value.len()-1].clone()
+    if !clean(pass,8192) {return .None}
+    .Some(pass)
+}
+
+fn token(s:str) -> bool {
+    if s.is_empty() || s.len()>32 {return false}
+    for i in 0..s.len() {if s.byte(i)<48 || s.byte(i)>57 {return false}}
+    true
+}
+fn run_job(t:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    if !token(t) {return 2}
+    let .Some(request)=path("native-caldav-job-${t}.request") else {return 2}
+    let .Some(result)=path("native-caldav-job-${t}.result") else {return 2}
+    let .Some(raw)=read_private(request,131072) else {return 2}
+    let req=try {std.json.decode<Request>(raw)?} catch {_=>return 2}
+    let .Some(data)=load() else {return 2}
+    let reply=if req.operation=="list" {list(data,req.from,req.to)}
+        else if req.operation=="remove" || req.operation=="cleanup" {
+            let id=if req.operation=="cleanup" {req.id.clone()} else {req.id.clone()}
+            remove(data,id)
+        } else if req.operation=="create" || req.operation=="update" || req.operation=="delete" {mutate(data,req)}
+        else {Result {message:"Unsupported operation."}}
+    if !write_private(result,std.json.encode(reply)) {return 1}
+    let _=try {std.sys.Fs.remove(request)?;true} catch {_=>false}
+    0
+}
+fn run(args:Vec<str>) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let .Some(lockpath)=path(".native-caldav.lock") else {return 2}
+    let fd=try {std.sys.Fs.open(lockpath,.ReadWriteCreateNoFollow)?} catch {_=>return 1}
+    defer std.sys.Fs.close_quiet(move fd)
+    if !(try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?;true} catch {_=>false}) {
+        if args.len()==2 && args[0]=="job" && token(args[1]) {
+            let .Some(result)=path("native-caldav-job-${args[1]}.result") else {return 1}
+            let _=write_private(result,std.json.encode(Result {message:"Another CalDAV operation is in progress. Try again after it finishes."}))
+        }
+        return 1
+    }
+    if args.len()==2 && args[0]=="job" {return run_job(args[1])}
+    if args.len()==1 && args[0]=="status" {
+        let .Some(data)=load() else {return 1}
+        try {std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(data)}\n"))?;0} catch {_=>1}
+    } else {
+        let .Some(data)=load() else {return 1}
+        let result=if args.len()==5 && args[0]=="connect" {
+            let .Some(pass)=password() else {return 2}
+            connect(data,args[1],args[2],args[3],args[4],pass)
+        } else if args.len()==2 && args[0]=="remove" {
+            remove(data,args[1])
+        } else if args.len()==2 && args[0]=="rotate" {
+            let .Some(pass)=password() else {return 2}
+            rotate(data,args[1],pass)
+        } else {return 2}
+        try {std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(result)}\n"))?;
+            if result.ok {0} else {1}} catch {_=>1}
+    }
+}
+pub fn main() -> u8 {
+    provide {std.sys.Host} {run(std.os.args())}
+}
+
+test "CalDAV endpoints and identities are restricted" {
+    assert valid_url("https://calendar.example.test/dav/")
+    assert !valid_url("http://calendar.example.test/dav/")
+    assert !valid_url("https://user:pass@calendar.example.test/dav/")
+    assert !valid_url("https://calendar.example.test/dav/%2e%2e/")
+    assert safe_id("cd1234") && !safe_id("../cd123")
+    assert unhex(hex("日本語"))==.Some("日本語")
+    assert strong_etag("\"rev1\"") && !strong_etag("W/\"rev1\"")
+}
+test "CalDAV event identities and escaping are restricted" {
+    let source=Source {id:"cd1234",name:"Work",url:"https://calendar.example.test/dav/",username:"reader",writable:true}
+    assert href_url(source,"/dav/event.ics").is_some()
+    assert href_url(source,"https://other.example.test/dav/event.ics").is_none()
+    assert href_url(source,"/dav/../other/event.ics").is_none()
+    assert ical_unescape("Review\\, notes")=="Review, notes"
+}

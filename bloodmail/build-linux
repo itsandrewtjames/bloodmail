@@ -5,6 +5,7 @@ toolchain="$HOME/.local/opt/bloodcal/usr"
 export PATH="$HOME/.blood/bin:$toolchain/bin:$PATH"
 export LD_LIBRARY_PATH="$toolchain/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 blood check
+source_dir="$PWD"
 out="$PWD/bloodmail"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -25,12 +26,22 @@ patch --batch --forward -s "$stage/pkg/ui/step.blood" < graphics/reader-scroll.p
 patch --batch --forward -s -d "$stage/pkg/ui" -p0 < graphics/paragraph-navigation.patch
 patch --batch --forward -s -d "$stage/pkg/ui" -p0 < graphics/paragraph-pointer.patch
 patch --batch --forward -s -d "$stage/pkg/ui" -p0 < graphics/linux-input.patch
+patch --batch --forward -s -d "$stage" -p0 < graphics/wayland-touch.patch
 # Keep layout measurement and glyph rendering on the same fallback family.
 sed -i '/"DejaVu Sans"/{h;s/DejaVu Sans/Noto Sans CJK JP/;p;x;s/if (!/    !/;}' "$stage/pkg/ui/linux/"{native_linux,text_linux}.c
 cp graphics/{shaders.h,common.glsl,vertex.glsl,fragment.glsl} "$stage/pkg/ui/linux/"
 find "$stage/pkg" "$stage/app" -name package.blood -delete
 { echo 'Package { name: "bloodmail", entry: "bloodmail.main"'; cat "$stage/ffi"; echo '}'; } > "$stage/package.blood"
-find "$stage/pkg" -name '*_tests.blood' -delete
+# Keep the staged UI input contract in regression runs. Other UI tests need
+# the framework's own verification package, outside this application lockfile.
+find "$stage/pkg" -name '*_tests.blood' ! -name s_tier_input_tests.blood -delete
 cd "$stage"
+if [[ ${BLOODMAIL_TEST_INPUT:-0} == 1 ]]; then
+    blood test -k "IME preedit defers"
+    cp "$source_dir/graphics/wayland-touch-tests.bloodtest" pkg/ui/wayland_touch_tests.blood
+    blood test -k "Wayland touch metadata"
+    rm pkg/ui/wayland_touch_tests.blood
+fi
+rm pkg/ui/s_tier_input_tests.blood
 blood test -k bloodmail
 blood --db "$stage/gpu-store" build bloodmail.main -o "$out"

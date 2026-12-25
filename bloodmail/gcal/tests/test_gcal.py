@@ -530,6 +530,33 @@ class CalendarTests(unittest.TestCase):
         (self.root / "event").write_text(json.dumps(all_day))
         self.assertFalse(self.job(request, 5)["ok"])
 
+    def test_simple_repeat_edit_preserves_exclusions_and_additions(self):
+        self.login()
+        extras = ["EXDATE:20261228T090000Z", "RDATE:20261229T090000Z"]
+        master = dict(self.event, id="series_1", etag='"master1"',
+                      recurrence=["RRULE:FREQ=WEEKLY;INTERVAL=1;COUNT=5", *extras],
+                      start={"dateTime": "2026-12-25T09:00:00Z", "timeZone": "UTC"},
+                      end={"dateTime": "2026-12-25T10:00:00Z", "timeZone": "UTC"})
+        (self.root / "master").write_text(json.dumps(master))
+        request = {"operation": "patch", "account": "reader@example.test", "eventId": "series_1",
+                   "etag": '"master1"', "uid": "uid@example.test", "organizer": "reader@example.test",
+                   "updateGuests": False, "notify": False,
+                   "recurrence": {"frequency": "monthly", "interval": "2", "count": "4"}}
+        self.assertTrue(self.job(request, 1)["ok"])
+        saved = json.loads((self.root / "master").read_text())
+        self.assertEqual(saved["recurrence"], ["RRULE:FREQ=MONTHLY;INTERVAL=2;COUNT=4", *extras])
+        master["recurrence"].append("RRULE:FREQ=DAILY")
+        (self.root / "master").write_text(json.dumps(master))
+        self.assertFalse(self.job(request, 2)["ok"])
+        master["recurrence"].pop()
+        (self.root / "master").write_text(json.dumps(master))
+        clear = dict(request, clearRecurrence=True, timeZone="Europe/Paris")
+        del clear["recurrence"]
+        self.assertTrue(self.job(clear, 3)["ok"])
+        saved = json.loads((self.root / "master").read_text())
+        self.assertEqual(saved["recurrence"], [])
+        self.assertEqual(saved["start"]["timeZone"], "Europe/Paris")
+
     def test_discovery_failure_and_revoked_write_role_do_not_write(self):
         self.enable_discovery()
         self.env["MOCK_FAIL_DISCOVERY"] = "1"

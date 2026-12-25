@@ -1,0 +1,131 @@
+namespace bloodmail
+
+fn row_swipe_abs(n:f32) -> f32 {if n<0.0 {-n} else {n}}
+
+// Return the side only after the same distance or fling threshold as the touch UI.
+fn row_swipe_outcome(dx:f32,velocity:f32,width:f32) -> str {
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(velocity) || !std.f32.is_finite(width) || width<=0.0 {return ""}
+    let distance=row_swipe_abs(dx)
+    let flung=distance>=40.0 && row_swipe_abs(velocity)>=600.0 && ((dx>0.0 && velocity>0.0) || (dx<0.0 && velocity<0.0))
+    if distance>=width*0.35 || flung {if dx>0.0 {"leading"} else if dx<0.0 {"trailing"} else {""}} else {""}
+}
+
+fn row_swipe_verb(s:State,pos:u64,leading:bool) -> str {
+    if pos>=s.rows.len() || !s.checked.is_empty() || !s.panel.is_empty() || s.detached {return ""}
+    let index=s.rows[pos]
+    if index>=s.mail.messages.len() {return ""}
+    let m=s.mail.messages[index]
+    if m.folder=="Drafts" || !m.sendToken.is_empty() || s.offline.contains(m.account) {return ""}
+    let op=if leading {if row_flags(s,m).unread {"Read"} else {"Unread"}} else {"Trash"}
+    let verb=if op=="Read" {"read"} else if op=="Unread" {"unread"} else if m.folder=="Trash" {"restore"} else {"trash"}
+    if m.account=="hey" && !hey_action_allowed(m,verb) {return ""}
+    op
+}
+
+fn row_swipe_reveal(s:State,pos:u64) -> (f32,str,bool) {
+    let drag=s.row_drag
+    if !drag.active || !drag.touch || !drag.moved || drag.pos!=pos ||
+        !same_row_target(row_menu_capture_at(s,pos),drag.target) {return (0.0,"",false)}
+    let leading=drag.dx>0.0
+    let op=row_swipe_verb(s,pos,leading)
+    if op.is_empty() {return (0.0,"",false)}
+    let label=if op=="Trash" && s.mail.messages[s.rows[pos]].folder=="Trash" {"Restore"} else {op.clone()}
+    (std.num.min(row_swipe_abs(drag.dx),std.num.max(0.0,drag.width-32.0)),label,leading)
+}
+
+fn row_swipe_hint(mut v:ui.View<Msg>,amount:f32,label:str,theme:ui.Theme) {
+    if amount<=0.0 {return}
+    let color=if label=="Trash" {ui.Color.srgb(170,51,65,1.0)} else {theme.accent}
+    let style=v.style(ui.Style {bg:.Some(color),clip_children:true})
+    let text=ink(mut v,theme.bg,12.0,true)
+    v.col("swipe-hint",ui.Box {w:.Fixed {pt:amount},h:.Fill,style,align:.Center,justify:.Center}) {mut v =>
+        v.text("action",label,text)
+    }
+}
+
+fn row_swipe_handle(mut s:State,pos:u64,ev:ui.DragEvent) needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Env} {
+    if ev.kind is .Cancel {s.row_drag=RowDrag {};return}
+    if ev.kind is .Start {
+        s.row_drag=RowDrag {}
+        if !row_event_touch(ev) || !s.panel.is_empty() || s.detached || pos>=s.rows.len() || ev.rect.w<=0.0 {return}
+        let target=row_menu_capture_at(s,pos)
+        if target.members.is_empty() {return}
+        s.row_drag=RowDrag {target,pos,active:true,touch:true,width:ev.rect.w,started:row_event_time(ev),sampled:row_event_time(ev)}
+        return
+    }
+    let drag=s.row_drag.clone()
+    if !drag.active || !drag.touch || pos!=drag.pos || !s.panel.is_empty() ||
+        !same_row_target(row_menu_capture_at(s,pos),drag.target) {
+        s.row_drag=RowDrag {}
+        return
+    }
+    if ev.kind is .Move {
+        let axis=row_drag_axis(ev.dx,ev.dy)
+        if !drag.moved && !drag.rejected {
+            if axis=="horizontal" {drag.moved=true}
+            else if axis=="vertical" {drag.rejected=true}
+        }
+        if drag.moved {
+            if row_event_time(ev)>drag.sampled && ev.dx!=drag.dx {
+                drag.velocity=(ev.dx-drag.dx)*1000000000.0/(row_event_time(ev)-drag.sampled).to_f32()
+                drag.sampled=row_event_time(ev)
+            }
+            drag.dx=ev.dx
+        }
+        s.row_drag=move drag
+        return
+    }
+    if !(ev.kind is .End) {return}
+    s.row_drag=RowDrag {}
+    if drag.rejected {return}
+    if !drag.moved {
+        if row_swipe_abs(ev.dx)>=12.0 || row_swipe_abs(ev.dy)>10.0 {return}
+        if !s.checked.is_empty() || (row_event_time(ev)>=drag.started && row_event_time(ev)-drag.started>=500000000u64) {
+            row_action(mut s,pos,"toggle")
+        } else {
+            s.searching=false
+            if s.mail.messages[s.rows[pos]].folder!="Drafts" {consider_event(mut s,pos)}
+            open_row(mut s,pos)
+        }
+        return
+    }
+    let velocity=if row_event_time(ev)>=drag.sampled && row_event_time(ev)-drag.sampled<=120000000u64 {drag.velocity} else {0.0}
+    let side=row_swipe_outcome(ev.dx,velocity,drag.width)
+    if side.is_empty() || !s.job.is_empty() || s.pending.is_some() {return}
+    let op=row_swipe_verb(s,pos,side=="leading")
+    if op.is_empty() {return}
+    s.selected=pos
+    s.anchor=.None
+    s.focused_member=.None
+    s.searching=false
+    act(mut s,op)
+}
+
+test "touch swipe thresholds and fling direction follow the upstream gesture" {
+    assert row_swipe_outcome(34.0,0.0,100.0)==""
+    assert row_swipe_outcome(35.0,0.0,100.0)=="leading"
+    assert row_swipe_outcome(-35.0,0.0,100.0)=="trailing"
+    assert row_swipe_outcome(40.0,600.0,400.0)=="leading"
+    assert row_swipe_outcome(-40.0,-600.0,400.0)=="trailing"
+    assert row_swipe_outcome(40.0,-900.0,400.0)==""
+    assert row_swipe_outcome(39.0,900.0,400.0)==""
+    assert row_swipe_outcome(50.0,900.0,0.0)==""
+}
+
+test "touch swipe rejects changed targets and selection mode" {
+    let m=Letter {id:"one",account:"imap",sender:"Ada",subject:"",body:""}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[m.clone()]},rows:[0]}
+    assert row_swipe_verb(s,0,true)=="Read" && row_swipe_verb(s,0,false)=="Trash"
+    s.checked=[0]
+    assert row_swipe_verb(s,0,true)=="" && row_swipe_verb(s,0,false)==""
+    s.checked=[]
+    s.offline.insert("imap")
+    assert row_swipe_verb(s,0,true)==""
+    s.offline.clear()
+    s.row_drag=RowDrag {target:row_menu_capture_at(s,0),pos:0,active:true,touch:true,moved:true,dx:60.0,width:200.0}
+    let (amount,label,leading)=row_swipe_reveal(s,0)
+    assert amount==60.0 && label=="Read" && leading
+    s.mail.messages[0]=Letter {id:"replacement",..m.clone()}
+    let (stale,_,_)=row_swipe_reveal(s,0)
+    assert stale==0.0
+}

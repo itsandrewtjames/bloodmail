@@ -1,0 +1,166 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct NativeDavSource {id:str,name:str,url:str,username:str,writable:bool}
+@derive(std.Json)
+struct NativeDavStore {sources:Vec<NativeDavSource>=[],cleanup:Vec<str>=[]}
+@derive(std.Json)
+struct NativeDavJob {
+    operation:str,id:str="",source:str="",from:str="",to:str="",title:str="",date:str="",time:str="",
+    endTime:str="",endDate:str="",allDay:bool=false,location:str="",description:str="",
+    repeat:str="",interval:str="",days:str="",count:str="",until:str="",reviewed:bool=false
+}
+@derive(std.Json)
+struct NativeDavResult {ok:bool=false,message:str="",rows:Vec<MonthEvent>=[]}
+struct NativeDavPending {token:str,started:i64,job:NativeDavJob}
+struct NativeDavState {pending:Option<NativeDavPending>=.None}
+
+fn native_dav_id(raw:str) -> Option<str> {
+    let p=raw.split(":")
+    if p.len()!=2 && p.len()!=4 {return .None}
+    if p[0]!="ncd" || p[1].len()<5 || p[1].len()>64 || !p[1].starts_with("cd") {return .None}
+    for i in 2..p[1].len() {if p[1].byte(i)<48 || p[1].byte(i)>57 {return .None}}
+    .Some(p[1].clone())
+}
+fn native_dav_source_id(raw:str) -> str {
+    if native_dav_id(raw) is .Some(id) {return "ncd:${id}"}
+    ""
+}
+fn native_dav_store() -> NativeDavStore needs {std.sys.Env,std.sys.Fs} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return NativeDavStore {}}
+    if !dir.starts_with("/") || dir=="/" {return NativeDavStore {}}
+    let file=std.path.join(dir,"native-caldav-sources.json")
+    try {
+        let st=std.sys.Fs.lstat(file)?
+        if st.mode/4096!=8 || st.mode%64!=0 {return NativeDavStore {}}
+        std.json.decode<NativeDavStore>(std.sys.Fs.read_regular_bounded_nofollow(file,262144)?.to_str()?)?
+    } catch {_=>NativeDavStore {}}
+}
+fn native_dav_source(raw:str) -> str {
+    if native_dav_id(raw) is .Some(id) {return "ncd:${id}"}
+    ""
+}
+fn native_dav_preferred_destination(s:State) -> u64 {
+    let address=if s.account.starts_with("gmail:") && s.account.len()>6 {lower(s.account[6..])} else {
+        let found=""
+        for profile in s.profile_names {if profile.id==s.account {found=lower(profile.address)}}
+        found
+    }
+    if !address.is_empty() {
+        if calendar_choice_default(s.month.destinations,s.month.prefs,"caldav:${address}") is .Some(i) {return i}
+    }
+    calendar_preferred_destination(s.month.destinations,s.month.prefs,s.account)
+}
+fn native_dav_job_path(token:str,suffix:str) -> Option<str> needs {std.sys.Env} {
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return .None}
+    if !dir.starts_with("/") || dir=="/" || token.is_empty() || token.len()>32 {return .None}
+    for i in 0..token.len() {if token.byte(i)<48 || token.byte(i)>57 {return .None}}
+    .Some(std.path.join(dir,"native-caldav-job-${token}.${suffix}"))
+}
+fn native_dav_start(mut s:State,job:NativeDavJob) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if s.nativeDav.pending is .Some(_) {s.month.error="Wait for the current CalDAV operation.";return false}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    if !root.starts_with("/") || root=="/" {return false}
+    let token="${std.time.wall_ns()}"
+    let .Some(path)=native_dav_job_path(token,"request") else {return false}
+    if !google_calendar_write(path,std.json.encode(job)) {return false}
+    let cmd=std.sys.command("setsid")
+    let script="exec \"$1\" job \"$2\" </dev/null >/dev/null 2>&1"
+    for a in ["-f","sh","-c",script,"sh","${root}/caldav/bloodmail-caldav",token.clone()] {std.sys.arg(mut cmd,a.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let started=try {let r=std.sys.Process.run(cmd)?;!r.timed_out && (r.status is .Code {code:0})} catch {_=>false}
+    if !started {google_calendar_remove(path);return false}
+    s.nativeDav.pending=.Some(NativeDavPending {token,started:std.time.wall_ns()/1000000000,job:job.clone()})
+    true
+}
+fn native_dav_open(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let store=native_dav_store()
+    if store.sources.is_empty() {return}
+    if s.nativeDav.pending is .Some(_) {return}
+    let (first,last)=google_calendar_range(s.month.day,s.month.mode)
+    let _=native_dav_start(mut s,NativeDavJob {operation:"list",from:first,to:last})
+}
+fn native_dav_field(s:State,i:u64) -> str {s.month.fields[i].value.trim().clone()}
+fn native_dav_form_matches(s:State,job:NativeDavJob) -> bool {
+    if s.month.fields.len()<7 || s.month.allDay!=job.allDay {return false}
+    native_dav_field(s,0)==job.title && native_dav_field(s,1)==job.date &&
+        native_dav_field(s,2)==job.time && native_dav_field(s,3)==job.endTime &&
+        native_dav_field(s,4)==job.location && native_dav_field(s,5)==job.description &&
+        native_dav_field(s,6)==job.endDate
+}
+fn native_dav_save(mut s:State) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let editing=s.panel=="Event" && s.month.selected<s.month.rows.len()
+    let operation=if editing && s.month.deleting {"delete"} else if editing {"update"} else {"create"}
+    let id=if editing {
+        let row=s.month.rows[s.month.selected]
+        if !row.sourceId.starts_with("ncd:") {return false}
+        if (s.month.deleting && !row.canDelete) || (!s.month.deleting && !row.canEdit) {
+            s.month.error="This CalDAV event is read-only.";return true
+        }
+        if row.hasOtherGuests && !s.month.deleting && !s.month.nativeDavReview {
+            s.month.nativeDavReview=true
+            return true
+        }
+        native_dav_id(row.sourceId) ?? ""
+    } else {
+        if s.panel!="New event" || s.month.destination>=s.month.destinations.len() {return false}
+        let .Some(id)=native_dav_id(s.month.destinations[s.month.destination].id) else {return false}
+        id
+    }
+    let source=if editing {s.month.rows[s.month.selected].sourceId.clone()} else {""}
+    let job=NativeDavJob {operation:operation.clone(),id,source,reviewed:s.month.nativeDavReview || s.month.deleting}
+    if operation=="delete" {
+        let _=native_dav_start(mut s,job)
+        return true
+    }
+    if s.month.fields.len()<11 {s.month.error="Check the event details.";return true}
+    let job=NativeDavJob {title:native_dav_field(s,0),date:native_dav_field(s,1),time:native_dav_field(s,2),endTime:native_dav_field(s,3),location:native_dav_field(s,4),description:native_dav_field(s,5),
+        endDate:native_dav_field(s,6),allDay:s.month.allDay,repeat:if editing {""} else {s.month.repeat.clone()},
+        interval:native_dav_field(s,7),days:native_dav_field(s,8),count:native_dav_field(s,9),until:native_dav_field(s,10),..job}
+    let _=native_dav_start(mut s,job)
+    true
+}
+fn native_dav_tick(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let .Some(pending)=s.nativeDav.pending.clone() else {return}
+    let .Some(path)=native_dav_job_path(pending.token,"result") else {return}
+    let raw=try {std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?.to_str()?} catch {_=>""}
+    if raw.is_empty() && std.time.wall_ns()/1000000000-pending.started<300 {return}
+    s.nativeDav.pending=.None
+    let result=try {std.json.decode<NativeDavResult>(raw)?} catch {_=>NativeDavResult {message:"CalDAV operation unconfirmed. Refresh before retrying."}}
+    if !raw.is_empty() {google_calendar_remove(path)}
+    if pending.job.operation=="list" {
+        let (first,last)=google_calendar_range(s.month.day,s.month.mode)
+        if s.panel=="Month" && first==pending.job.from && last==pending.job.to {
+            let rows=Vec.new<MonthEvent>()
+            for row in s.month.rows {if !row.sourceId.starts_with("ncd:") {rows.push(row.clone())}}
+            for row in result.rows {
+                if row.sourceId.starts_with("ncd:") && !calendar_source_hidden(s.month.prefs,native_dav_source_id(row.sourceId)) {rows.push(row.clone())}
+            }
+            s.month.rows=move rows
+            if !result.ok {s.month.error=result.message.clone()}
+        } else if s.panel=="Month" {native_dav_open(mut s)}
+    } else {
+        s.notice=result.message.clone()
+        let owns=false
+        if pending.job.operation=="create" && s.panel=="New event" && s.month.fields.len()>=2 &&
+            s.month.destination<s.month.destinations.len() {
+            owns=s.month.destinations[s.month.destination].id=="ncd:${pending.job.id}" && native_dav_form_matches(s,pending.job)
+        } else if s.panel=="Event" && s.month.selected<s.month.rows.len() {
+            owns=s.month.rows[s.month.selected].sourceId==pending.job.source &&
+                (if pending.job.operation=="delete" {s.month.deleting} else {native_dav_form_matches(s,pending.job)})
+        }
+        if result.ok && owns {
+            let day=s.month.day
+            let mode=s.month.mode.clone()
+            calendar_open(mut s,day,mode)
+        } else if s.panel=="Month" {native_dav_open(mut s)}
+        else if !result.ok && owns {s.month.error=result.message.clone()}
+    }
+}
+
+test "Native CalDAV source identifiers are bounded and scoped" {
+    assert native_dav_id("ncd:cd12345")==.Some("cd12345")
+    assert native_dav_source_id("ncd:cd12345:abcd:1234")=="ncd:cd12345"
+    assert native_dav_id("ncd:../bad").is_none()
+    assert native_dav_id("ncd:cd123:abc").is_none()
+}

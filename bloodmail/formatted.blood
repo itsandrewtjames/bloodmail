@@ -479,7 +479,7 @@ fn mail_font(kind: u64, flags: u64, size: f32) -> ui.Font {
     ui.Font.sized(scale,face)
 }
 
-fn mail_style(mut v: ui.View<Msg>, kind: u64, flags: u64, theme: ui.Theme, size: f32, sender:SenderStyle,text:str) -> ui.StyleId {
+fn mail_style(mut v: ui.View<Msg>, kind: u64, flags: u64, theme: ui.Theme, size: f32, sender:SenderStyle,text:str,selectable:bool) -> ui.StyleId {
     let color=if flags & 128 != 0 {theme.accent} else if kind==4 || flags & 8 != 0 {blend(theme.text,theme.bg,0.25)} else {theme.text}
     let bg:Option<ui.Color>=if flags & 4 != 0 || kind==3 || flags & 32 != 0 { .Some(blend(theme.surface,theme.accent,if flags & 32 != 0 {0.18} else {0.04})) } else {.None}
     if sender.foreground.is_some() || sender.background.is_some() {
@@ -487,11 +487,13 @@ fn mail_style(mut v: ui.View<Msg>, kind: u64, flags: u64, theme: ui.Theme, size:
         let surface=sender.background ?? theme.bg
         if sender_contrast(fg,surface) {color=fg;bg=.None}
     }
+    if selectable && bg.is_none() {bg=.Some(blend(theme.bg,theme.surface,0.25))}
     let align=if sender.align=="right" {ui.TextAlign.Right} else if sender.align=="center" {ui.TextAlign.Center} else {ui.TextAlign.Left}
-    v.style(ui.Style {text_align:.Some(align),color:.Some(color),bg,font:script_font(text,mail_font(kind,flags,size)),clip_children:true})
+    v.style(ui.Style {text_align:.Some(align),color:.Some(color),bg,font:script_font(text,mail_font(kind,flags,size)),clip_children:true,
+        pad:if selectable {ui.Insets.xy(0.01,0.01)} else {ui.Insets.zero()}})
 }
 
-struct MailRun { anchor:u64=0, text: str, flags: u64, width: f32 }
+struct MailRun { anchor:u64=0, start:u64=0, text: str, flags: u64, width: f32 }
 struct MailLine { runs: Vec<MailRun>, width: f32 }
 
 fn mail_add_run(mut line: MailLine, text: str, flags: u64, width: f32, anchor:u64) {
@@ -537,16 +539,35 @@ fn mail_lines(mut v: ui.View<Msg>, block: MailBlock, size: f32, width: f32) -> V
     lines
 }
 
-fn mail_render_block(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool, root_rtl:bool) {
+fn mail_line_offsets(mut lines:Vec<MailLine>,text:str) -> bool {
+    let at=0u64
+    for i in 0..lines.len() {
+        for j in 0..lines[i].runs.len() {
+            let run=lines[i].runs[j].clone()
+            let start=try {text.find_from(run.text,at)?} catch {_=>return false}
+            lines[i].runs[j].start=start
+            at=start+run.text.len()
+        }
+    }
+    true
+}
+
+fn mail_run_text(mut v:ui.View<Msg>,inline:Option<ReaderInline>,offset:u64,run:MailRun,key:str,style:ui.StyleId,w:ui.Sizing) {
+    if inline is .Some(doc) {
+        reader_inline_piece(mut v,doc,offset+run.start,offset+run.start+run.text.len(),key,style,w,.Hug)
+    } else {v.text_box(key,run.text,w,.Hug,style)}
+}
+
+fn mail_render_block(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool, root_rtl:bool,inline:Option<ReaderInline>,offset:u64) {
     if block.sender.background is .Some(surface) && sender_contrast(block.sender.foreground ?? theme.text,surface) {
         let box=v.style(ui.Style {bg:.Some(surface),pad:ui.Insets.xy(5.0,5.0),radius:3.0})
         v.col(key,ui.Box {w:.Fill,style:box}) {mut v =>
-            mail_render_text(mut v,block,theme,size,width-10.0,"text",header,root_rtl)
+            mail_render_text(mut v,block,theme,size,width-10.0,"text",header,root_rtl,inline,offset)
         }
-    } else {mail_render_text(mut v,block,theme,size,width,key,header,root_rtl)}
+    } else {mail_render_text(mut v,block,theme,size,width,key,header,root_rtl,inline,offset)}
 }
 
-fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool, root_rtl:bool) {
+fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size: f32, width: f32, key: str, header: bool, root_rtl:bool,inline:Option<ReaderInline>,offset:u64) {
     let rtl=sender_rtl(block.sender,block.text,root_rtl)
     let sender=block.sender.clone()
     sender.align=sender_alignment(block.sender,rtl)
@@ -554,9 +575,22 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
     let decorated=block.spans.len()==1 && (block.spans[0].flags & 152 != 0)
     let rich=(block.spans.len()>1 || decorated) && block.text.len()<=8192 && block.kind!=3
     let lines=if rich {mail_lines(mut v,block,size,width)} else {[]}
+    let mapped=if inline.is_some() {mail_line_offsets(mut lines,block.text)} else {true}
     if lines.is_empty() {
         let flags=if block.spans.len()==1 {block.spans[0].flags | base_flags} else {base_flags}
-        let style=mail_style(mut v,block.kind,flags,theme,size,sender,block.text)
+        let style=mail_style(mut v,block.kind,flags,theme,size,sender,block.text,inline.is_some())
+        if inline is .Some(doc) {
+            let font=script_font(block.text,mail_font(block.kind,flags,size))
+            let rows=assistant_question_rows(mut v,block.text,font,std.num.max(40.0f32,width-2.0))
+            v.col(key,ui.Box {w:.Fill,gap:0.0}) {mut v =>
+                for i in 0..rows.len() {
+                    let row=rows[i]
+                    if row.start==row.end {v.spacer("empty-${i}",.Fill,.Fixed {pt:size*1.3})}
+                    else {reader_inline_piece(mut v,doc,offset+row.start,offset+row.end,"row-${i}",style,.Fill,.Hug)}
+                }
+            }
+            return
+        }
         v.text_box(key,block.text,.Fill,.Hug,style)
         return
     }
@@ -572,11 +606,12 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
                     let j=if rtl {line.runs.len()-1-k} else {k}
                     let run=line.runs[j]
                     let flags=run.flags | base_flags
-                    let style=mail_style(mut v,block.kind,flags,theme,size,sender,run.text)
+                    let style=mail_style(mut v,block.kind,flags,theme,size,sender,run.text,inline.is_some() && mapped)
+                    let selection:Option<ReaderInline>=if mapped {inline} else {.None}
                     let w=run.width+1.5
                     if flags & 8 != 0 {
                         v.stack("run-${j}",ui.Box {w:.Fixed {pt:w},h:.Hug}) {mut v =>
-                            v.text_box("text",run.text,.Fill,.Hug,style)
+                            mail_run_text(mut v,selection,offset,run,"text",style,.Fill)
                             if run.anchor>0 && !block.source.is_empty() {v.on_click(.InlineLink(block.source.clone(),run.anchor))}
                             v.col("strike-layer",ui.Box {w:.Fill,h:.Hug}) {mut v =>
                                 v.spacer("offset",.Fill,.Fixed {pt:size*0.72})
@@ -586,12 +621,12 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
                         }
                     } else if flags & 16 != 0 || flags & 128 != 0 {
                         v.col("run-${j}",ui.Box {w:.Fixed {pt:w},gap:0.0}) {mut v =>
-                            v.text_box("text",run.text,.Fill,.Hug,style)
+                            mail_run_text(mut v,selection,offset,run,"text",style,.Fill)
                             if run.anchor>0 && !block.source.is_empty() {v.on_click(.InlineLink(block.source.clone(),run.anchor))}
                             let rule=v.style(ui.Style {bg:.Some(if flags & 128 != 0 {theme.accent} else {theme.text})})
                             v.col("underline",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:rule}) {mut _v =>}
                         }
-                    } else {v.text_box("run-${j}",run.text,.Fixed {pt:w},.Hug,style)}
+                    } else {mail_run_text(mut v,selection,offset,run,"run-${j}",style,.Fixed {pt:w})}
                 }
             }
         }
@@ -614,6 +649,14 @@ fn formatted_body_width(mut v: ui.View<Msg>, html: str, theme: ui.Theme, zoom: i
 }
 
 fn formatted_body_width_direction(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,available:f32,original:bool,mode:str,source:str,pictures:Vec<InlinePicture>) -> Vec<u64> {
+    formatted_body_render(mut v,html,theme,zoom,available,original,mode,source,pictures,.None)
+}
+
+fn formatted_body_selectable(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,available:f32,original:bool,mode:str,source:str,pictures:Vec<InlinePicture>,selection:ReaderInline) -> Vec<u64> {
+    formatted_body_render(mut v,html,theme,zoom,available,original,mode,source,pictures,.Some(selection.clone()))
+}
+
+fn formatted_body_render(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,available:f32,original:bool,mode:str,source:str,pictures:Vec<InlinePicture>,selection:Option<ReaderInline>) -> Vec<u64> {
     let size=reader_points(zoom)
     let limit=if original {800.0f32} else {size*36.4}
     let width=std.num.max(100.0f32,std.num.min(limit,available-12.0))
@@ -623,13 +666,17 @@ fn formatted_body_width_direction(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoo
     let paragraphs=Vec.new<str>()
     for i in 0..blocks.len() {blocks[i].source=source.clone();paragraphs.push(blocks[i].text.clone())}
     let rtl=resolve_body_rtl(std.text.join(paragraphs,"\n"),mode)
+    let (document,offsets)=reader_blocks_document(blocks)
+    let inline:Option<ReaderInline>=if selection is .Some(saved) && !source.is_empty() && document.len()<=65536 {
+        .Some(reader_inline_context(saved,source,html,if original {"Original"} else {"Reader"},document))
+    } else {.None}
     v.col("formatted-body",ui.Box {w:.Fixed {pt:width},gap:0.0}) {mut v =>
-        render_blocks(mut v,blocks,theme,size,width,rtl)
+        render_blocks(mut v,blocks,theme,size,width,rtl,inline,offsets)
     }
     embedded
 }
 
-fn render_blocks(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,theme:ui.Theme,size:f32,width:f32,root_rtl:bool) {
+fn render_blocks(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,theme:ui.Theme,size:f32,width:f32,root_rtl:bool,inline:Option<ReaderInline>,offsets:Vec<u64>) {
     let quote=v.style(ui.Style {border_w:1.0,border:.Some(blend(theme.text,theme.bg,0.65)),
         pad:ui.Insets.xy(10.0,5.0),radius:3.0,clip_children:true})
     let cell=v.style(ui.Style {bg:.Some(theme.surface),pad:ui.Insets.xy(5.0,4.0),clip_children:true})
@@ -649,22 +696,22 @@ fn render_blocks(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,theme:ui.Theme,size:f3
                     for j in i..end {
                         let item=blocks[j]
                         v.col("cell-${j}",ui.Box {w:.Fill,style:if item.header {cell} else {plain_cell}}) {mut v =>
-                            mail_render_block(mut v,item,theme,size,width/count.to_f32()-14.0,"content",item.header,root_rtl)
+                            mail_render_block(mut v,item,theme,size,width/count.to_f32()-14.0,"content",item.header,root_rtl,inline,offsets[j])
                         }
                     }
                 }
             } else {
                 for j in i..end {
-                    mail_render_block(mut v,blocks[j],theme,size,width,"table-cell-${j}",blocks[j].header,root_rtl)
+                    mail_render_block(mut v,blocks[j],theme,size,width,"table-cell-${j}",blocks[j].header,root_rtl,inline,offsets[j])
                 }
             }
             i=end
         } else {
             if block.kind==4 {
                 v.col("quote-${i}",ui.Box {w:.Fill,style:quote}) {mut v =>
-                    mail_render_block(mut v,block,theme,size,width-22.0,"quote-text",false,root_rtl)
+                    mail_render_block(mut v,block,theme,size,width-22.0,"quote-text",false,root_rtl,inline,offsets[i])
                 }
-            } else {mail_render_block(mut v,block,theme,size,width,"formatted-${i}",false,root_rtl)}
+            } else {mail_render_block(mut v,block,theme,size,width,"formatted-${i}",false,root_rtl,inline,offsets[i])}
             i+=1
         }
         if i<blocks.len() {v.spacer("formatted-gap-${i}",.Fill,.Fixed {pt:5.0})}

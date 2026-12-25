@@ -40,6 +40,9 @@ struct MonthState {
     googleUndo: Option<GoogleCalendarUndo> = .None
     drag: Option<CalendarDrag> = .None
     slot: Option<CalendarSlot> = .None
+    nativeSources:Vec<NativeDavSource>=[]
+    nativeCleanup:Vec<str>=[]
+    nativeDavReview:bool=false
     googlePending:Option<GoogleCalendarPending> = .None
     notifyGuests:bool=false
     guestSuggestions:Vec<ContactRow>=[]
@@ -101,6 +104,7 @@ fn calendar_open(mut s: State, day: std.time.Date, mode: str) needs { std.sys.Pr
     } else {s.month.error="BloodCal is unavailable."}
     google_calendar_open(mut s)
     ms_calendar_open(mut s)
+    native_dav_open(mut s)
 }
 
 fn month_open(mut s: State, day: std.time.Date) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
@@ -112,7 +116,7 @@ fn local_event(e: MonthEvent) -> bool {
 }
 
 fn connected_event(e: MonthEvent) -> bool {
-    e.eventId==0 && (e.sourceId.starts_with("google:") || e.sourceId.starts_with("dav:") || google_calendar_id(e.sourceId).is_some() || ms_calendar_event_id(e.sourceId).is_some())
+    e.eventId==0 && (e.sourceId.starts_with("google:") || e.sourceId.starts_with("dav:") || native_dav_id(e.sourceId).is_some() || google_calendar_id(e.sourceId).is_some() || ms_calendar_event_id(e.sourceId).is_some())
 }
 
 fn month_field(mut s: State, index: u64, value: str) {
@@ -120,6 +124,7 @@ fn month_field(mut s: State, index: u64, value: str) {
 }
 
 fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.sys.Fs } {
+    s.month.nativeDavReview=false
     calendar_google_reminder_form_reset(mut s)
     s.month.fields=[]
     s.month.baseline=[]
@@ -157,7 +162,7 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
     } else {
         s.panel="New event"
         s.month.destinations=calendar_scoped_destinations(calendar_destinations(),s.month.prefs,s.account)
-        s.month.destination=calendar_preferred_destination(s.month.destinations,s.month.prefs,s.account)
+        s.month.destination=native_dav_preferred_destination(s)
         if google_calendar_new_account(s) is .Some(_) {s.month.notifyGuests=true}
     }
     for value in values {
@@ -185,6 +190,7 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
 }
 
 fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if option=="native-dav-review-back" {s.month.nativeDavReview=false;return}
     if google_guest_option(mut s,option) {return}
     if google_calendar_series_edit_option(mut s,option) {return}
     if google_calendar_composer_option(mut s,option) {return}
@@ -268,6 +274,7 @@ fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Cloc
 
 fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     if !s.month.googleMoveDestination.is_empty() {return}
+    if native_dav_save(mut s) {return}
     if ms_calendar_new_target(s) is .Some(_) ||
         (s.month.selected<s.month.rows.len() && ms_calendar_event_id(s.month.rows[s.month.selected].sourceId).is_some()) {
         ms_calendar_save(mut s)
@@ -624,6 +631,34 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
             }
         }
     } else if s.panel=="Event" && s.month.selected<s.month.rows.len() &&
+            native_dav_id(s.month.rows[s.month.selected].sourceId).is_some() {
+        let e=s.month.rows[s.month.selected]
+        v.scroll("native-dav-event-form",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+            v.text_box("calendar-source",e.calendar,.Fill,.Hug,hint)
+            if s.month.deleting {
+                v.text_box("delete-warning",if e.hasOtherGuests {"Delete this CalDAV event? The server may notify guests."} else {"Delete this CalDAV event?"},.Fill,.Hug,hint)
+                if e.canDelete {v.button_box("delete-confirm","Confirm deletion",.Hug,.Hug,active,.CalendarSave)}
+                v.button_box("delete-cancel","Cancel",.Hug,.Hug,btn,.CalendarOption("cancel-delete"))
+            } else if s.month.nativeDavReview {
+                v.text_box("review-warning","This event has guests. The calendar server may send updates when you save.",.Fill,.Hug,hint)
+                v.button_box("review-confirm","Confirm save",.Hug,.Hug,active,.CalendarSave)
+                v.button_box("review-back","Back to editing",.Hug,.Hug,btn,.CalendarOption("native-dav-review-back"))
+            } else if e.canEdit && s.month.fields.len()>=7 {
+                let labels=["Title","Date (YYYY-MM-DD)","Start (HH:MM)","End (HH:MM)","Location","Description","Last date (YYYY-MM-DD, optional)"]
+                for i in 0..7u64 {
+                    if e.allDay && (i==2 || i==3) {continue}
+                    v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
+                }
+                v.button_box("save-native-dav","Save event",.Hug,.Hug,active,.CalendarSave)
+                if e.canDelete {v.button_box("delete-native-dav","Delete event...",.Hug,.Hug,btn,.CalendarOption("delete"))}
+            } else {
+                v.text_box("title-detail",e.title,.Fill,.Hug,hint)
+                v.text_box("details","${e.date}    ${e.time} - ${e.endTime}\n${e.location}\n${e.description}",.Fill,.Hug,text)
+                v.text_box("read-only","This event is read-only in BloodMail.",.Fill,.Hug,hint)
+            }
+            if !s.month.error.is_empty() {v.text_box("error",s.month.error,.Fill,.Hug,hint)}
+        }
+    } else if s.panel=="Event" && s.month.selected<s.month.rows.len() &&
             ms_calendar_event_id(s.month.rows[s.month.selected].sourceId).is_some() {
         let e=s.month.rows[s.month.selected]
         v.scroll("microsoft-event-form",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
@@ -653,7 +688,9 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
         let recurring=editing && s.month.rows[s.month.selected].recurring
         let google=google_calendar_new_account(s) is .Some(_)
         let ms=ms_calendar_new_target(s) is .Some(_)
-        let local= (!editing && !google && !ms) || (editing && local_event(s.month.rows[s.month.selected]))
+        let nativeDav= !editing && s.month.destination<s.month.destinations.len() &&
+            native_dav_id(s.month.destinations[s.month.destination].id).is_some()
+        let local= (!editing && !google && !ms && !nativeDav) || (editing && local_event(s.month.rows[s.month.selected]))
         v.scroll("event-form",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
             if !editing {
                 v.text_box("destination-label","Save to calendar",.Fill,.Hug,hint)
@@ -661,7 +698,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     let choice=s.month.destinations[i]
                     v.button_box("destination-${i}",calendar_destination_label(choice),.Fill,.Hug,if i==s.month.destination {active} else {btn},.CalendarOption("destination|${i}"))
                 }
-                if !google && !ms && s.month.destination<s.month.destinations.len() && s.month.destinations[s.month.destination].id!="local" {
+                if !google && !ms && !nativeDav && s.month.destination<s.month.destinations.len() && s.month.destinations[s.month.destination].id!="local" {
                     v.text_box("guests-help","Add or edit guests in BloodCal after saving.",.Fill,.Hug,hint)
                 }
             }
@@ -712,8 +749,11 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                     v.button_box("clear-reminder",if s.month.clearReminder {"Keep current reminder"} else {"Remove reminder"},.Hug,.Hug,btn,.CalendarOption("clear-reminder"))
                 }
             }
-            if (local || google) && (!recurring || s.month.scope!="this") {
+            if (local || google || nativeDav) && (!recurring || s.month.scope!="this") {
                 v.text_box("repeat-label","Repeat",.Fill,.Hug,hint)
+                if nativeDav && !s.month.allDay && !s.month.repeat.is_empty() {
+                    v.text_box("dav-repeat-zone","Timed CalDAV repeats use UTC and can shift locally across daylight saving changes.",.Fill,.Hug,hint)
+                }
                 for group in 0..2u64 {
                     v.row("repeat-${group}",ui.Box {w:.Fill,gap:4.0}) {mut v =>
                         let choices=if group==0 {["none","daily","weekdays"]} else {["weekly","monthly","yearly"]}

@@ -34,6 +34,20 @@ if [[ -n ${LOCAL_CALENDAR:-} ]]; then
     "$tmp/bin/bloodcal" events create --title "Studio check-in" --date "$(date +%F)" --start 10:30 --end 11:00 --location "Office" >/dev/null
 fi
 export PATH="$tmp/bin:$PATH"
+mock_gallery_worker() {
+        cat >"$BLOODMAIL_ROOT/providers/public-image-worker" <<'MOCK'
+#!/usr/bin/env python3
+import os, json, sys
+from pathlib import Path
+base = Path(os.environ["BLOODMAIL_DIR"]) / ("remote-" + sys.argv[1])
+assert json.loads(base.with_suffix(".request").read_text()) == {"urls":["https://example.test/approved"]}
+(Path.home() / "requested").touch(exist_ok=False)
+base.with_suffix(".0.rgba").write_bytes(bytes([75,177,145,255]) * 200 * 72)
+base.with_suffix(".0.json").write_text('{"width":200,"height":72}')
+base.with_suffix(".ready").touch()
+MOCK
+        chmod +x "$BLOODMAIL_ROOT/providers/public-image-worker"
+}
 case ${DATA:-demo} in
     detach)
         export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
@@ -56,12 +70,15 @@ case ${DATA:-demo} in
         cp tests/demo.json "$tmp/mail.json" ;;
     ten-accounts)
         jq '.messages=[range(1;11) as $n | .messages[0] | .account=("gmail:user"+($n|tostring)+"@example.test") | .id=($n|tostring)]' tests/demo.json >"$tmp/mail.json" ;;
+    hey-reply)
+        printf '%s\n' '{"messages":[{"id":"23:456","account":"hey","sender":"Ada","subject":"Studio review","thread":"456","body":"Does Tuesday work?","folder":"Inbox","date":"2026-12-24"}]}' >"$tmp/mail.json" ;;
     demo) cp tests/demo.json "$tmp/mail.json" ;;
-    inline-picture)
+    inline-picture|mixed-gallery)
         export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_DIR"
-        python3 - <<'PY'
+        python3 - "$DATA" <<'PY'
 from email.message import EmailMessage
+import sys
 from pathlib import Path
 import json,struct,zlib
 def chunk(kind,data):
@@ -70,6 +87,8 @@ home=Path.home()
 source=home/"studio.eml"
 mail=EmailMessage()
 html='<p>The first color study is ready.</p><img src="cid:study"><p>Let me know which shade you prefer.</p>'
+if sys.argv[1]=="mixed-gallery":
+    html += '<img src="https://example.test/approved">'
 mail.set_content(html,subtype="html")
 rows=(b"\0"+b"\x89\xb4\xfa"*96+b"\xa6\xe3\xa1"*96+b"\xfa\xb3\x87"*96)*88
 png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",288,88,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(rows))+chunk(b"IEND",b"")
@@ -79,6 +98,12 @@ m=json.loads(Path("tests/demo.json").read_text())["messages"][0]
 m.update(account="Local",id="local:"+str(source),hasAttachments=True,html=html,body="Color study")
 (home/"mail.json").write_text(json.dumps({"messages":[m]}))
 PY
+        if [[ $DATA == mixed-gallery ]]; then
+            export BLOODMAIL_ROOT="$tmp/mock"
+            mkdir -p "$BLOODMAIL_ROOT/providers"
+            ln -s "$PWD/preview-worker" "$PWD/imap" "$BLOODMAIL_ROOT/"
+            mock_gallery_worker
+        fi
         ;;
     ms-login)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
@@ -155,18 +180,7 @@ FIXTURE
     remote-picture)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT/providers" "$BLOODMAIL_DIR"
-        cat >"$BLOODMAIL_ROOT/providers/public-image-worker" <<'MOCK'
-#!/usr/bin/env python3
-import os, json, sys
-from pathlib import Path
-base = Path(os.environ["BLOODMAIL_DIR"]) / ("remote-" + sys.argv[1])
-assert json.loads(base.with_suffix(".request").read_text()) == {"urls":["https://example.test/approved"]}
-(Path.home() / "requested").touch(exist_ok=False)
-base.with_suffix(".0.rgba").write_bytes(bytes([75,177,145,255]) * 200 * 72)
-base.with_suffix(".0.json").write_text('{"width":200,"height":72}')
-base.with_suffix(".ready").touch()
-MOCK
-        chmod +x "$BLOODMAIL_ROOT/providers/public-image-worker"
+        mock_gallery_worker
         jq '.messages[0].html="<p>Before approval sample</p><img src=\"https://example.test/approved\"><img width=\"1\" src=\"https://example.test/pixel\"><p>After approval sample</p>"' tests/demo.json >"$tmp/mail.json" ;;
     email-link)
         jq '.messages[0].html="<a href=\"mailto:studio@example.org?subject=Review&amp;body=Hello&amp;cc=team@example.org\">Write to us</a>"' tests/demo.json >"$tmp/mail.json" ;;
@@ -463,6 +477,9 @@ for k in "${@:2}"; do
             wtype -s 250 -k c -s 1200 -d 55 "reader@example.test" -s 250 -M ctrl -k Return -m ctrl -s 1800
             [[ $(cat "$tmp/calendar-grant") == reader@example.test ]] ;;
         actions) wtype -s 180 -M shift -k F10 -m shift -s 300 ;;
+        hey-review)
+            [[ $DATA == hey-reply ]]
+            wtype -s 220 -k r -s 450 -d 65 "Tuesday works" -s 220 -M ctrl -k Return -m ctrl -s 450 ;;
         empty-review) wtype -s 180 -k c -s 300 -d 65 "mail@example.test" -k Tab -s 160 "Empty" -k Tab -s 150 -M ctrl -k Return -m ctrl -s 350 -M ctrl -k s -m ctrl -s 450 ;;
         all-refresh)
             [[ $DATA == profiles ]]
@@ -490,7 +507,7 @@ for k in "${@:2}"; do
         tenth-account)
             wtype -s 250 -M alt -k 0 -m alt -s 500
             jq -e '.selectedAccount=="gmail:user10@example.test"' "$tmp/mail.json.settings"
-            wtype -M ctrl -M alt -k 0 -m alt -m ctrl -s 450
+            wtype -s 250 -M ctrl -M alt -k 0 -m alt -m ctrl -s 450
             jq -e '.selectedAccount==""' "$tmp/mail.json.settings" ;;
         agenda-period)
             wtype -s 350 -M alt -k c -m alt -s 850 -k Right -s 850 -k h -s 850
@@ -509,9 +526,9 @@ DATES
         hour-zoom)
             wtype -s 270 -M ctrl -k equal -m ctrl -s 500
             before=$(jq -er ".hourHeight | select(. >= 30)" "$tmp/mail.json.settings")
-            wtype -M ctrl -k minus -m ctrl -s 450
+            wtype -s 250 -M ctrl -k minus -m ctrl -s 450
             jq -e --argjson before "$before" ".hourHeight == \$before - 5" "$tmp/mail.json.settings"
-            wtype -M ctrl -k 0 -m ctrl -s 450
+            wtype -s 250 -M ctrl -k 0 -m ctrl -s 450
             jq -e ".hourHeight == 0" "$tmp/mail.json.settings" ;;
         agenda-day) wtype -s 250 -M alt -k c -m alt -s 400 -k d -s 900 ;;
         second-profile) wtype -s 200 -M alt -k 2 -m alt -s 400 ;;
@@ -553,10 +570,10 @@ DATES
         help-scroll)
             wtype -s 300 -k Home -s 650
             grim "$tmp/help-top.png"
-            wtype -k End -s 650
+            wtype -s 250 -k End -s 650
             grim "$tmp/help-bottom.png"
             ! cmp -s "$tmp/help-top.png" "$tmp/help-bottom.png"
-            wtype -k Home -s 650
+            wtype -s 250 -k Home -s 650
             grim "$tmp/help-return.png"
             ! cmp -s "$tmp/help-return.png" "$tmp/help-bottom.png"
             ;;
@@ -625,6 +642,16 @@ DATES
             wtype -s 200 -k b -s 450
             grep -Fxq 'https://mail.google.com/mail/u/0/#all/a1' "$tmp/opened-url" ;;
         quote-off) wtype -s 150 -M alt -k q -m alt -s 200 ;;
+        gallery-file)
+            [[ $DATA == mixed-gallery && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 250 -M alt -k i -m alt -s 600 -k Right -s 700
+            test ! -e "$HOME/requested" ;;
+        gallery-consent)
+            [[ $DATA == mixed-gallery && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 250 -k Left -s 600
+            test ! -e "$HOME/requested"
+            wtype -s 250 -M ctrl -k Return -m ctrl -s 1800 -k equal -s 280 -k 0 -s 400
+            test -e "$HOME/requested" ;;
         picture-ready) wtype -s 250 -k Return -s 3500 ;;
         ms-cancel)
             [[ $DATA == ms-login && $BLOODMAIL_ROOT == "$tmp/mock" ]]
@@ -771,7 +798,7 @@ SIGNATURE
             test -e "$HOME/created" || { grim "$1"; exit 1; } ;;
         disconnect)
             cp "$tmp/mail.json" "$tmp/before-disconnect.json"
-            wtype -M alt -k 1 -m alt -s 240 -k d -s 240 -M ctrl -k Return -m ctrl -s 1500
+            wtype -s 250 -M alt -k 1 -m alt -s 240 -k d -s 240 -M ctrl -k Return -m ctrl -s 1500
             test -e "$HOME/forgot"
             kill -TERM "$pid"
             wait "$pid" || true
@@ -779,7 +806,7 @@ SIGNATURE
             pid=$!
             sleep 1
             kill -0 "$pid"
-            wtype -k e -s 500
+            wtype -s 250 -k e -s 500
             test ! -e "$HOME/actions"
             cmp "$tmp/before-disconnect.json" "$tmp/mail.json" ;;
         scan-message)
@@ -894,7 +921,7 @@ MOCK
             [[ ${CONTACT_LOCAL_TEST:-0} == 1 && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 250 -M alt -k p -m alt -s 400 -M alt -k l -m alt -s 400
             [[ ! -e $BLOODMAIL_DIR/local-contacts.json ]]
-            wtype -M ctrl -k Return -m ctrl -s 600
+            wtype -s 250 -M ctrl -k Return -m ctrl -s 600
             for attempt in {1..36}; do
                 jq -e '.accounts.imap.enabled and .accounts.imap.contacts[0].email=="local@example.test" and (.accounts|keys==["imap"])' "$BLOODMAIL_DIR/local-contacts.json" >/dev/null 2>&1 && break
                 sleep .1
@@ -906,13 +933,13 @@ from pathlib import Path
 with sqlite3.connect(Path.home()/".thunderbird/Profiles/fixture/abook.sqlite") as db:
     db.execute("INSERT INTO properties VALUES ('2','PrimaryEmail','second@example.test')")
 PY
-            wtype -M alt -k l -m alt -s 600
+            wtype -s 250 -M alt -k l -m alt -s 600
             for attempt in {1..36}; do
                 jq -e '.accounts.imap.contacts|length==2' "$BLOODMAIL_DIR/local-contacts.json" >/dev/null 2>&1 && break
                 sleep .1
             done
             jq -e '.accounts.imap.contacts|length==2' "$BLOODMAIL_DIR/local-contacts.json"
-            wtype -M alt -M shift -k l -m shift -m alt -s 600
+            wtype -s 250 -M alt -M shift -k l -m shift -m alt -s 600
             for attempt in {1..36}; do
                 jq -e '(.accounts|has("imap")|not)' "$BLOODMAIL_DIR/local-contacts.json" >/dev/null 2>&1 && break
                 sleep .1
@@ -1027,8 +1054,8 @@ PY
             wtype -s 180 -k c -s 220 -d 35 "mail@example.test" -k Tab -s 120 "News" -k Tab -s 160 -d 25 "$text" -s 500
             keys=()
             for _ in {1..70}; do keys+=(-k Left -s 30); done
-            wtype -M shift "${keys[@]}" -m shift -s 500
-            wtype -M ctrl -k c -m ctrl -s 600 -d 50 x -s 1000
+            wtype -s 250 -M shift "${keys[@]}" -m shift -s 500
+            wtype -s 250 -M ctrl -k c -m ctrl -s 600 -d 50 x -s 1000
             wl-paste -n >"$tmp/selected"
             printf '%s' "${text: -70}" >"$tmp/expected"
             cmp "$tmp/selected" "$tmp/expected"

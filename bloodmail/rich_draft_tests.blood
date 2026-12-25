@@ -28,3 +28,58 @@ test "A quote styled paragraph after a blank line remains editable body text" {
     assert draft.styles==["Normal","Normal","Quote"]
     assert draft.quote.is_empty()
 }
+
+test "External simple paragraphs and whole-block styles restore through native editing" {
+    assert rich_foreign_canonical("<HTML><BODY><h2>Review</h2></BODY></HTML>",true).is_some()
+    assert rich_foreign_canonical("<p><b>Bold &quot;text&quot;</b></p>",true).is_some()
+    assert rich_foreign_canonical("<p>One<br />Two &lt; three&nbsp;items</p>",true).is_some()
+    assert rich_foreign_canonical("<blockquote>Quoted</blockquote><pre>x &gt; y</pre>",true).is_some()
+    let html="<HTML><BODY><h2>Review &amp; notes</h2><p><b>Bold &quot;text&quot;</b></p><p>One<br />Two &lt; three&nbsp;items</p><blockquote>Quoted</blockquote><pre>x &gt; y</pre></BODY></HTML>"
+    let plain="Review & notes\nBold \"text\"\n\nOne\nTwo < three items\nQuoted\nx > y"
+    let .Some(canonical)=rich_foreign_canonical(html,true) else {assert false;return}
+    assert canonical=="<div><h2>Review &amp; notes</h2><div><strong>Bold \"text\"</strong></div><br><div>One</div><div>Two &lt; three items</div><blockquote>Quoted</blockquote><pre>x &gt; y</pre></div>"
+    let .Some(draft)=rich_draft(html,plain,false) else {assert false;return}
+    assert draft.body==plain
+    assert draft.styles==["Heading","Bold","Normal","Normal","Normal","Quote","Code"]
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    body_set(mut s,draft.body)
+    s.styles=draft.styles.clone()
+    assert message_html(s).contains("<div><strong>Bold \"text\"</strong></div>")
+    assert rich_draft(message_html(s),message_text(s),false).is_some()
+    assert rich_draft(html,"Different text",false).is_none()
+}
+
+test "Foreign markup is rejected whenever the editor cannot preserve it" {
+    for html in ["<p>Text <b>only bold</b> tail</p>","<p style='display:none'>Hidden</p>",
+                 "<p><a href='https://example.test'>Link</a></p>","<p><img src='cid:one'></p>",
+                 "<p>One &unknown; two</p>","<p>One<script>bad</script></p>",
+                 "<table><tr><td>Cell</td></tr></table>","<p>One</p><!-- hidden --><p>Two</p>",
+                 "<html><head><style>p{color:red}</style></head><body><p>x</p></body></html>"] {
+        assert rich_draft(html,"",true).is_none()
+    }
+    let .Some(draft)=rich_draft("<p>First</p><p>Second</p>","First\nSecond",false) else {assert false;return}
+    assert draft.body=="First\nSecond"
+    let .Some(spaced)=rich_draft("<p>First</p><p>Second</p>","First\n\nSecond",false) else {assert false;return}
+    assert spaced.body=="First\n\nSecond"
+    assert rich_draft("<p>HTML-only</p>","derived",true).is_some()
+    let .Some(wrapped)=rich_draft("<blockquote><p>Quoted</p></blockquote><pre><code>x &lt; y</code></pre>",
+                                 "Quoted\nx < y",false) else {assert false;return}
+    assert wrapped.styles==["Quote","Code"] && wrapped.body=="Quoted\nx < y"
+    assert rich_draft("<blockquote><p>One</p><p>Two</p></blockquote>","",true).is_none()
+}
+
+test "Reopening a supported external draft keeps styles through a subsequent edit" {
+    let m=Letter {id:"draft-message",account:"imap",folder:"Drafts",draftId:"draft-copy",draftUnsafe:true,
+        draftRichCandidate:true,sender:"Me",subject:"Review",body:"First\n\nSecond",
+        html:"<p><strong>First</strong></p><p>Second</p>"}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},accounts:["imap"]}
+    compose_from(mut s,"Edit",.Some(m.clone()))
+    assert s.panel=="Compose" && s.provider_draft=="draft-copy"
+    assert message_text(s)==m.body
+    let styles=s.styles.clone()
+    body_set(mut s,"First\n\nChanged")
+    s.styles=styles
+    assert message_text(s)=="First\n\nChanged"
+    assert message_html(s)=="<div><div><strong>First</strong></div><br><div>Changed</div></div>"
+    assert rich_draft(message_html(s),message_text(s),false).is_some()
+}

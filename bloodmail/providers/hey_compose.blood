@@ -49,6 +49,19 @@ fn hey_compose(is_draft:bool) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.S
         if n==0 {break}
     }
     let input=try {std.json.decode<HeyComposeInput>(bytes.to_str()?)?} catch {_=>return 2}
+    // The official CLI can edit a draft or send a new message, but cannot
+    // send an existing draft in place. Never silently create a second copy.
+    if !is_draft && !input.draftId.is_empty() {
+        std.sys.Stdio.eprintln("HEY cannot send an existing draft through this command.")
+        return 2
+    }
+    // Replies take the topic and body. Header edits cannot be represented by
+    // `hey reply`; reject them before invoking the CLI rather than discard them.
+    if !input.threadId.is_empty() && input.draftId.is_empty() &&
+        (!input.recipient.is_empty() || !input.cc.is_empty() || !input.bcc.is_empty() || !input.subject.is_empty()) {
+        std.sys.Stdio.eprintln("HEY replies cannot change recipients or subject.")
+        return 2
+    }
     if !input.htmlBody.is_empty() || !input.replyTo.is_empty() || !input.inlineImages.is_empty() {
         std.sys.Stdio.eprintln("HEY does not support HTML or a Reply-To header here.")
         return 2
@@ -58,7 +71,7 @@ fn hey_compose(is_draft:bool) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.S
     }
     if graph_recipients(input.recipient).is_none() || graph_recipients(input.cc).is_none() ||
        graph_recipients(input.bcc).is_none() {return 2}
-    if !is_draft && input.recipient.is_empty() && input.cc.is_empty() && input.bcc.is_empty() {return 2}
+    if !is_draft && input.threadId.is_empty() && input.recipient.is_empty() && input.cc.is_empty() && input.bcc.is_empty() {return 2}
     if input.body.contains("\0") || input.attachments.len()>32 {return 2}
     let remaining=20971520u64
     for path in input.attachments {

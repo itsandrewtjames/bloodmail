@@ -3,6 +3,9 @@ namespace bloodmail
 struct ReaderThumbnail {
     part: AttachmentPart
     cache: str = ""
+    full_cache: str = ""
+    full_width: u64 = 0
+    full_height: u64 = 0
     width: u64 = 0
     height: u64 = 0
     image: ui.ImageId = ui.ImageId.none()
@@ -62,10 +65,30 @@ fn reader_preview_matches(s: State, m: Letter) -> bool {
     s.reader_preview.account==m.account && s.reader_preview.identity==reader_preview_id(m)
 }
 
+fn reader_same_part(a:AttachmentPart,b:AttachmentPart) -> bool {
+    a.part==b.part && a.name==b.name && a.size==b.size && a.contentType==b.contentType && a.contentId==b.contentId
+}
+
+fn reader_preview_cached(s:State, part:AttachmentPart) -> PreviewEntry {
+    let out=PreviewEntry {part:part.clone()}
+    if s.reader_preview.account!=s.attachments.account || s.reader_preview.identity!=s.attachments.identity {return out}
+    for entry in s.reader_preview.entries {
+        if reader_same_part(entry.part,part) && !entry.full_cache.is_empty() {
+            out.cache=entry.full_cache.clone()
+            out.width=entry.full_width
+            out.height=entry.full_height
+            out.retained=true
+            break
+        }
+    }
+    out
+}
+
 fn reader_preview_release(mut s: State) needs {std.sys.Fs,ui.WindowHost} {
     for entry in s.reader_preview.entries {
         if !entry.image.is_none() && s.image_host!=0 {let _=ui.WindowHost.release_image(s.image_host,entry.image.raw.to_u64())}
         if !entry.cache.is_empty() {preview_remove(entry.cache)}
+        if !entry.full_cache.is_empty() {preview_remove(entry.full_cache)}
     }
     s.reader_preview=ReaderPreviewState {}
 }
@@ -233,18 +256,35 @@ fn reader_preview_open(mut s: State, index: u64) {
     s.attachments=AttachmentState {account:m.account.clone(),identity:reader_preview_id(m),items,selected:index}
     if preview_kind(s.reader_preview.entries[index].part).is_empty() {s.panel="Attachments";return}
     preview_open(mut s,index)
-    if s.panel=="Image preview" {s.preview.from_reader=true}
+    if s.panel=="Image preview" {s.preview.from_reader=true;s.preview.body_count=remote_image_sources(s.mail.messages[reader_index(s)]).len()}
 }
 
 fn reader_preview_accept(mut s: State) needs {std.sys.Fs,ui.WindowHost} {
     if s.reader_preview.account!=s.attachments.account || s.reader_preview.identity!=s.attachments.identity {return}
     if s.reader_preview.entries.is_empty() {reader_preview_record(mut s,s.attachments.items)}
-    for image in s.preview.entries {
+    let retained=0u64
+    for item in s.reader_preview.entries {if !item.full_cache.is_empty() {retained+=1}}
+    for p in 0..s.preview.entries.len() {
+        let image=s.preview.entries[p].clone()
         if image.cache.is_empty() {continue}
         for i in 0..s.reader_preview.entries.len() {
             let part=s.reader_preview.entries[i].part
-            if part.part==image.part.part && part.name==image.part.name && part.size==image.part.size && part.contentType==image.part.contentType {
+            if reader_same_part(part,image.part) {
+                // Keep a bounded number of explicitly viewed images for this
+                // reader session. The reader owns their temporary files.
+                if s.reader_preview.entries[i].full_cache==image.cache {
+                    s.preview.entries[p].retained=true
+                    break
+                }
+                if retained<8 && s.reader_preview.entries[i].full_cache.is_empty() {
+                    s.reader_preview.entries[i].full_cache=image.cache.clone()
+                    s.reader_preview.entries[i].full_width=image.width
+                    s.reader_preview.entries[i].full_height=image.height
+                    s.preview.entries[p].retained=true
+                    retained+=1
+                }
                 reader_thumbnail_upload(mut s,i,image.cache,image.width,image.height)
+                break
             }
         }
     }
@@ -328,5 +368,27 @@ test "reader thumbnails retain gallery metadata beyond the strip and isolate ide
         assert !reader_preview_matches(s,Letter {account:"other",..m.clone()})
         assert !reader_preview_launch(mut s,m)
         assert s.reader_preview.job.is_empty()
+    }
+}
+
+test "viewed previews are retained only for the same account, message and part" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+        let part=AttachmentPart {part:"1",name:"photo.png",contentType:"image/png",size:10}
+        s.attachments=AttachmentState {account:"graph:one",identity:"msg",items:[part.clone()]}
+        s.reader_preview.account="graph:one"
+        s.reader_preview.identity="msg"
+        reader_preview_record(mut s,s.attachments.items)
+        s.preview=PreviewState {active:true,entries:[PreviewEntry {part:part.clone(),cache:"/synthetic/preview.rgba",width:2,height:3}]}
+        reader_preview_accept(mut s)
+        assert s.preview.entries[0].retained
+        let cached=reader_preview_cached(s,part)
+        assert cached.retained && cached.cache=="/synthetic/preview.rgba" && cached.width==2 && cached.height==3
+        assert !reader_preview_cached(s,AttachmentPart {name:"other.png",..part.clone()}).retained
+        s.attachments.identity="other"
+        assert !reader_preview_cached(s,part).retained
+        s.attachments.identity="msg"
+        s.attachments.account="graph:two"
+        assert !reader_preview_cached(s,part).retained
     }
 }

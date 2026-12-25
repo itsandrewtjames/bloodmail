@@ -55,8 +55,11 @@ for target in imap outlook hey; do
     esac
 done
 echo '{"body":"Reviewed","draftId":"draft:77"}' >"$dir/job-807.request"
-"$tmp/worker" 807 send hey
-jq -e '.messages==[]' "$dir/job-807.ready"
+if "$tmp/worker" 807 send hey; then exit 1; fi
+[[ -e "$dir/job-807.failed" && ! -e "$dir/job-807.ready" ]]
+echo '{"body":"Reviewed","threadId":"123"}' >"$dir/job-808.request"
+"$tmp/worker" 808 send hey
+jq -e '.messages==[]' "$dir/job-808.ready"
 echo '{"body":"Reviewed"}' >"$dir/job-805.request"
 "$tmp/worker" 805 send imap
 jq -e '.warning=="sent-copy-failed" and .messages==[]' "$dir/job-805.ready"

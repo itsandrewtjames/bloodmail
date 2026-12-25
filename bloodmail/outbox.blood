@@ -20,6 +20,8 @@ fn outbox_token(value:str) -> bool {
 }
 
 fn queue_delivery(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    let issue=hey_delivery_problem(s,false)
+    if !issue.is_empty() {s.notice=issue;s.panel="Compose";return}
     if !draft_files_ready(s) || !check_attached_files(mut s) {s.panel="Compose";return}
     let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {s.notice="Launcher required.";return}
     let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {s.notice="Missing data directory.";return}
@@ -107,8 +109,7 @@ fn poll_outbox(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env} {
         if ready {receipts.push("${path}.ready")}
         if failed {receipts.push("${path}.failed")}
         if receipt is .Some(ack) {
-            let separate= !m.draftId.is_empty() && (m.account=="hey" || is_imap(m.account) || is_outlook(m.account))
-            let hey_draft=m.account=="hey" && separate
+            let separate= !m.draftId.is_empty() && (is_imap(m.account) || is_outlook(m.account))
             if separate {s.mail.messages[i].id="local-sent-${m.sendToken}"}
             s.mail.messages[i].deliveryUncertain=false
             s.mail.messages[i].draftId=""
@@ -117,7 +118,7 @@ fn poll_outbox(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env} {
             s.mail.messages[i].localEdits=false
             s.mail.messages[i].folder="Sent"
             s.mail.messages[i].date="Sent"
-            s.notice=sent_notice(ack.warning,hey_draft)
+            s.notice=sent_notice(ack.warning)
         } else {
             s.mail.messages[i].deliveryUncertain= !cancelled || m.deliveryUncertain
             s.notice=if cancelled {"Queued delivery expired. Draft saved."} else {"Delivery unconfirmed. Check Sent before retrying. Draft saved."}
@@ -153,17 +154,17 @@ test "a missing or malformed delivery result cannot count as a sent message" {
     assert delivery_receipt("{\"messages\":[],\"warning\":\"sent-copy-failed\"}") is .Some(_)
 }
 
-fn sent_notice(warning:str,hey_draft:bool) -> str {
+fn sent_notice(warning:str) -> str {
     if warning=="sent-copy-and-older-copy" {return "Sent. The Sent copy failed and the old draft may remain. Do not resend."}
     if warning=="sent-copy-failed" {return "Sent. The server copy could not be saved. Do not resend."}
-    if warning=="older-copy" || hey_draft {return "Sent. The online draft may still be in Drafts."}
+    if warning=="older-copy" {return "Sent. The online draft may still be in Drafts."}
     "Sent"
 }
 
 test "a combined cleanup warning is a successful delivery, never a retry" {
     let raw=std.json.encode(DeliveryReceipt {messages:[],warning:"sent-copy-and-older-copy"})
     let .Some(ack)=delivery_receipt(raw) else {assert false;return}
-    assert sent_notice(ack.warning,false).contains("Do not resend")
-    assert sent_notice("",false)=="Sent"
-    assert sent_notice("",true).contains("Drafts")
+    assert sent_notice(ack.warning).contains("Do not resend")
+    assert sent_notice("")=="Sent"
+    assert sent_notice("older-copy").contains("Drafts")
 }

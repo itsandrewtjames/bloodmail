@@ -1,0 +1,33 @@
+namespace bloodmail
+
+test "gallery crosses both boundaries without network access and refuses mismatched mail" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s=keyboard_fixture()
+        s.mail.messages[0].html="<img src='https://news.example.org/1'><img src='https://news.example.org/2'>"
+        let photo=AttachmentPart {part:"2",name:"photo.png",contentType:"image/png",size:3}
+        s.reader_preview=ReaderPreviewState {account:"imap",identity:"1",entries:[ReaderThumbnail {part:photo}]}
+        remote_images_open(mut s,0)
+        assert gallery_files(s).len()==1
+        gallery_to_file(mut s,false)
+        assert s.panel=="Image preview" && s.preview.job.is_empty() && gallery_remote_count(s)==2
+        gallery_to_remote(mut s,true)
+        assert s.panel=="Remote images" && s.remote_images.selected==1 && !s.remote_images.requested
+        s.mail.messages[0].account="other"
+        gallery_to_file(mut s,true)
+        assert s.panel=="Remote images" && gallery_files(s).is_empty()
+    }
+}
+
+test "gallery fit and zoom keys work for remote and attached pictures" {
+    let s=keyboard_fixture()
+    s.panel="Image preview"
+    let files=shortcut_map(s)
+    assert bound_letter(files,"+",ui.Mods {shift:true}) is .Some(.Preview(.Zoom(1)))
+    assert bound_letter(files,"-",ui.Mods {}) is .Some(.Preview(.Zoom(-1)))
+    assert bound_letter(files,"0",ui.Mods {}) is .Some(.Preview(.Zoom(0)))
+    s.panel="Remote images"
+    let body=shortcut_map(s)
+    assert bound_letter(body,"=",ui.Mods {}) is .Some(.RemoteImages(.Zoom(1)))
+    assert bound_letter(body,"-",ui.Mods {}) is .Some(.RemoteImages(.Zoom(-1)))
+    assert bound_letter(body,"0",ui.Mods {}) is .Some(.RemoteImages(.Zoom(0)))
+}

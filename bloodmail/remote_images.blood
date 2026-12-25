@@ -29,7 +29,7 @@ struct RemoteImageRequest { urls: Vec<str> }
 @derive(std.Json)
 struct RemoteImageDimensions { width: u64 = 0, height: u64 = 0 }
 
-enum RemoteImageMsg { Inline(u64), Select(u64), Load, Zoom(i64), Close }
+enum RemoteImageMsg { Attachment(bool), Inline(u64), Select(u64), Load, Zoom(i64), Close }
 
 fn remote_image_attr(tag: str, wanted: str) -> Option<str> {
     let i = 0u64
@@ -252,6 +252,7 @@ fn remote_images_clear(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
 
 fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
     match move msg {
+        .Attachment(last) => gallery_to_file(mut s,last)
         .Inline(i) => {
             if !s.panel.is_empty() || !remote_images_current(s) || i>=s.remote_images.entries.len() {return}
             s.panel="Remote images"
@@ -275,6 +276,7 @@ fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.
             }
         }
         .Zoom(delta) => {
+            if delta==0 {s.remote_images.zoom=100;return}
             let n = if delta > 0 { s.remote_images.zoom * 5 / 4 } else { s.remote_images.zoom * 4 / 5 }
             s.remote_images.zoom = std.num.clamp(n.to_i64(), 10i64, 800i64).to_u64()
         }
@@ -335,8 +337,17 @@ fn remote_images_view(s: State, mut v: ui.View<Msg>) {
     let active = control(mut v, p, true)
     let state = s.remote_images
     if state.entries.is_empty() { return }
+    let files=gallery_files(s)
+    if !files.is_empty() && state.job.is_empty() {
+        v.row("gallery",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+            v.button_box("previous","Previous",.Hug,.Hug,btn,if state.selected==0 {Msg.RemoteImages(.Attachment(true))} else {Msg.RemoteImages(.Select(state.selected-1))})
+            v.text_box("position","${state.selected+1} / ${state.entries.len()+files.len()}",.Fill,.Hug,label)
+            v.button_box("next","Next",.Hug,.Hug,btn,if state.selected+1==state.entries.len() {Msg.RemoteImages(.Attachment(false))} else {Msg.RemoteImages(.Select(state.selected+1))})
+        }
+    }
     v.text_box("privacy", "Remote images can tell senders when you read this message. Load only if you trust these destinations.", .Fill, .Hug, hint)
-    v.scroll("destinations", ui.Box {w:.Fill,h:.Fixed {pt:120.0},gap:4.0}) { mut v =>
+    let rows=std.num.min(3u64,state.entries.len()).to_f32()
+    v.scroll("destinations", ui.Box {w:.Fill,h:.Fixed {pt:rows*38.0},gap:4.0}) { mut v =>
         for i in 0..state.entries.len() {
             let entry = state.entries[i]
             let status = if !entry.cache.is_empty() || !entry.inline.is_none() { "Loaded" } else if entry.done { "Unavailable" } else { "" }
@@ -353,18 +364,14 @@ fn remote_images_view(s: State, mut v: ui.View<Msg>) {
     }
     let image=if entry.inline.is_none() {state.image} else {entry.inline}
     if !image.is_none() && entry.width > 0 && entry.height > 0 {
-        let scale = if entry.width * 260 > entry.height * 420 { 420.0 / entry.width.to_f32() }
-            else { 260.0 / entry.height.to_f32() }
-        let zoom = state.zoom.to_f32() / 100.0
-        v.scroll("remote-picture", ui.Box {w:.Fill,h:.Fixed {pt:300.0}}) { mut v =>
-            v.image("image", ui.Size {w:entry.width.to_f32()*scale*zoom,h:entry.height.to_f32()*scale*zoom}, image)
-        }
+        gallery_canvas(mut v,entry.width,entry.height,state.zoom,image,256.0)
         v.row("zoom", ui.Box {w:.Fill,gap:6.0}) { mut v =>
             v.button_box("out", "−", .Hug, .Hug, btn, .RemoteImages(.Zoom(-1)))
+            v.button_box("fit", "Fit", .Hug, .Hug, btn, .RemoteImages(.Zoom(0)))
             v.button_box("in", "+", .Hug, .Hug, btn, .RemoteImages(.Zoom(1)))
         }
     }
-    v.button_box("close", "Back to message", .Hug, .Hug, btn, .RemoteImages(.Close))
+    v.button_box("back-gallery", "Back to message", .Fill, .Hug, btn, .RemoteImages(.Close))
 }
 
 test "Remote images exclude active content, trackers and unsafe destinations" {

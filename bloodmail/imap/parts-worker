@@ -202,6 +202,15 @@ def desktop_name(raw):
 
 def desktop_openable(name, data):
     ext = os.path.splitext(name)[1].lower()
+    # Check active content even when the extension and leading magic agree.
+    # NUL removal also catches common UTF-16/32 encodings of these markers.
+    sample = data[:65536].replace(b"\0", b"").lower()
+    markers = (b"<!doctype", b"<html", b"<head", b"<body", b"<script", b"<iframe", b"<meta", b"<svg",
+               b"<?xml", b"[desktop entry]")
+    executable = (b"MZ", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe",
+                  b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"L\0\0\0\x01\x14\x02\0")
+    if data.startswith(executable) or any(marker in sample for marker in markers):
+        return False
     signatures = {
         ".png": (b"\x89PNG\r\n\x1a\n",), ".jpg": (b"\xff\xd8\xff",),
         ".jpeg": (b"\xff\xd8\xff",), ".gif": (b"GIF87a", b"GIF89a"),
@@ -217,8 +226,7 @@ def desktop_openable(name, data):
         text = data.decode("utf-8-sig").lstrip().lower()
     except UnicodeError:
         return False
-    markers = ("<!doctype", "<html", "<head", "<body", "<script", "<iframe", "<meta", "<svg", "<?xml", "[desktop entry]")
-    return "\0" not in text and not text.startswith("#!") and not any(marker in text for marker in markers)
+    return "\0" not in text and not text.startswith("#!") and not any(marker.decode() in text for marker in markers)
 
 
 def desktop_downloads(env):

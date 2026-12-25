@@ -1,12 +1,13 @@
 namespace bloodmail
 
 struct CalendarDavSetupState {
-    open:bool=false,url:ui.TextField=ui.TextField {},username:ui.TextField=ui.TextField {},
+    open:bool=false,url:ui.TextField=ui.TextField {},username:ui.TextField=ui.TextField {},name:ui.TextField=ui.TextField {},
+    operation:str="connect",sourceId:str="",
     token:str="",started:i64=0,status:str="",colorSource:Option<u64>=.None
 }
 
 @derive(std.Json)
-struct CalendarDavSetupRequest {url:str,username:str}
+struct CalendarDavSetupRequest {url:str,username:str,operation:str,name:str,id:str}
 
 @derive(std.Json)
 struct CalendarDavSetupResult {ok:bool=false,message:str=""}
@@ -38,17 +39,20 @@ fn calendar_dav_setup_path(token: str, suffix: str) -> Option<str> needs {std.sy
 }
 
 fn calendar_dav_setup_edit(mut s: State, index: u64, change: ui.FieldChange) {
-    if !s.calendarDav.open || !s.calendarDav.token.is_empty() {return}
+    if !s.calendarDav.open || !s.calendarDav.token.is_empty() || s.calendarDav.operation!="connect" {return}
     if index==0 {let _=s.calendarDav.url.apply_change(change)}
     else if index==1 {let _=s.calendarDav.username.apply_change(change)}
+    else if index==2 {let _=s.calendarDav.name.apply_change(change)}
 }
 
 fn calendar_dav_setup_start(mut s: State) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
     if !s.calendarDav.open || !s.calendarDav.token.is_empty() || s.detached || s.accounts.contains("Demo") {return false}
-    let url=s.calendarDav.url.value.trim().clone()
+    let rawUrl=s.calendarDav.url.value.trim().clone()
+    let url=if rawUrl.ends_with("/") {rawUrl} else {"${rawUrl}/"}
     let username=s.calendarDav.username.value.trim().clone()
-    if !calendar_dav_valid_url(url) || !calendar_dav_valid_user(username) {
-        s.calendarDav.status="Enter an HTTPS CalDAV URL and a valid username."
+    let name=s.calendarDav.name.value.trim().clone()
+    if s.calendarDav.operation!="remove" && (!calendar_dav_valid_url(url) || !calendar_dav_valid_user(username) || name.is_empty()) {
+        s.calendarDav.status="Enter a calendar name, HTTPS CalDAV URL, and valid username."
         return false
     }
     let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
@@ -56,7 +60,8 @@ fn calendar_dav_setup_start(mut s: State) -> bool needs {std.sys.Env,std.sys.Fs,
     let token="${std.time.wall_ns()}"
     let .Some(path)=calendar_dav_setup_path(token,"request") else {return false}
     let file=try {std.sys.AtomicFile.create(path,384)?} catch { _ => return false }
-    let request=CalendarDavSetupRequest {url,username}
+    let id=if s.calendarDav.operation=="connect" {"cd${std.time.wall_ns()}"} else {s.calendarDav.sourceId.clone()}
+    let request=CalendarDavSetupRequest {url,username,operation:s.calendarDav.operation.clone(),name,id}
     try {file.write_all(std.bytes.of_str(std.json.encode(request)))?} catch { _ => {file.abort();return false} }
     if !(try {file.commit()?;true} catch { _ => false }) {return false}
     let cmd=std.sys.command("setsid")
@@ -67,17 +72,39 @@ fn calendar_dav_setup_start(mut s: State) -> bool needs {std.sys.Env,std.sys.Fs,
     if !started {google_calendar_remove(path);return false}
     s.calendarDav.token=token
     s.calendarDav.started=std.time.wall_ns()/1000000000
-    s.calendarDav.status="Enter the password in the secure prompt. Calendar discovery may take a moment."
+    s.calendarDav.status=if s.calendarDav.operation=="remove" {"Removing the local source and keyring entry."} else {"Enter the password in the secure prompt. Calendar verification may take a moment."}
     true
 }
 
 fn calendar_dav_setup_option(mut s: State, option: str) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
     if option=="calendar-dav-open" {
-        if s.panel=="Calendar settings" && s.calendarDav.token.is_empty() {s.calendarDav.open=true;s.calendarDav.status=""}
+        if s.panel=="Calendar settings" && s.calendarDav.token.is_empty() {s.calendarDav=CalendarDavSetupState {open:true}}
         return true
     }
     if option=="calendar-dav-cancel" {
-        if s.calendarDav.token.is_empty() {s.calendarDav.open=false;s.calendarDav.url.set("");s.calendarDav.username.set("");s.calendarDav.status=""}
+        if s.calendarDav.token.is_empty() {s.calendarDav.open=false;s.calendarDav.url.set("");s.calendarDav.username.set("");s.calendarDav.name.set("");s.calendarDav.status=""}
+        return true
+    }
+    if option.starts_with("calendar-dav-rotate|") || option.starts_with("calendar-dav-remove|") {
+        if s.panel!="Calendar settings" || !s.calendarDav.token.is_empty() {return true}
+        let p=option.split("|")
+        if p.len()!=2 || native_dav_id("ncd:${p[1]}") is .None {return true}
+        let store=native_dav_store()
+        for source in store.sources {
+            if source.id!=p[1] {continue}
+            s.calendarDav=CalendarDavSetupState {open:true,operation:if p[0]=="calendar-dav-rotate" {"rotate"} else {"remove"},sourceId:source.id.clone()}
+            s.calendarDav.url.set(source.url.clone())
+            s.calendarDav.username.set(source.username.clone())
+            s.calendarDav.name.set(source.name.clone())
+            return true
+        }
+        return true
+    }
+    if option.starts_with("calendar-dav-cleanup|") {
+        if s.panel!="Calendar settings" || !s.calendarDav.token.is_empty() {return true}
+        let p=option.split("|")
+        if p.len()!=2 || native_dav_id("ncd:${p[1]}") is .None || !native_dav_store().cleanup.contains(p[1]) {return true}
+        s.calendarDav=CalendarDavSetupState {open:true,operation:"remove",sourceId:p[1].clone()}
         return true
     }
     if option=="calendar-dav-save" {
@@ -89,21 +116,47 @@ fn calendar_dav_setup_option(mut s: State, option: str) -> bool needs {std.sys.E
     false
 }
 
+fn calendar_dav_forget_preferences(mut s:State,id:str) needs {std.sys.Fs,std.sys.Env} {
+    let target="ncd:${id}"
+    let next=s.month.prefs.clone()
+    let hidden=Vec.new<CalendarSource>()
+    for entry in next.hidden {if entry.id!=target {hidden.push(entry.clone())}}
+    next.hidden=move hidden
+    let colors=Vec.new<CalendarSourceColor>()
+    for entry in next.colors {if entry.id!=target {colors.push(entry.clone())}}
+    next.colors=move colors
+    let defaults=Vec.new<CalendarDefault>()
+    for entry in next.defaults {if entry.id!=target {defaults.push(entry.clone())}}
+    next.defaults=move defaults
+    let disabled=Vec.new<str>()
+    for entry in next.reminderDisabled {if entry!=target {disabled.push(entry.clone())}}
+    next.reminderDisabled=move disabled
+    let overrides=Vec.new<CalendarGoogleReminderOverride>()
+    for entry in next.reminderOverrides {if entry.id!=target {overrides.push(entry.clone())}}
+    next.reminderOverrides=move overrides
+    if calendar_preferences_write(next) {s.month.prefs=next}
+}
+
 fn calendar_dav_setup_tick(mut s: State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
     if s.calendarDav.token.is_empty() {return}
     let .Some(path)=calendar_dav_setup_path(s.calendarDav.token,"result") else {s.calendarDav.token="";return}
     let raw=try {std.sys.Fs.read_regular_bounded_nofollow(path,16384)?.to_str()?} catch { _ => "" }
     if raw.is_empty() && std.time.wall_ns()/1000000000-s.calendarDav.started<810 {return}
     let result=try {std.json.decode<CalendarDavSetupResult>(raw)?} catch { _ =>
-        CalendarDavSetupResult {message:"CalDAV setup is unconfirmed. Check BloodCal before retrying."} }
+        CalendarDavSetupResult {message:"CalDAV setup is unconfirmed. Check the source before retrying."} }
     if !raw.is_empty() {google_calendar_remove(path)}
     s.calendarDav.token=""
     s.calendarDav.status=result.message.clone()
-    if result.ok {
+    if result.ok || s.calendarDav.operation=="remove" {
         s.calendarDav.open=false
         s.calendarDav.url.set("")
         s.calendarDav.username.set("")
+        s.calendarDav.name.set("")
+        if s.calendarDav.operation=="remove" {calendar_dav_forget_preferences(mut s,s.calendarDav.sourceId.clone())}
         if s.panel=="Calendar settings" {
+            let native=native_dav_store()
+            s.month.nativeSources=native.sources.clone()
+            s.month.nativeCleanup=native.cleanup.clone()
             s.month.sources=calendar_sources(s)
             s.month.destinations=calendar_destinations()
         }
@@ -114,14 +167,34 @@ fn calendar_dav_setup_tick(mut s: State) needs {std.sys.Env,std.sys.Fs,std.sys.P
 fn calendar_dav_setup_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, field: ui.StyleId, hint: ui.StyleId) {
     if !s.calendarDav.status.is_empty() {v.text_box("dav-status",s.calendarDav.status,.Fill,.Hug,hint)}
     if !s.calendarDav.open {
+        for i in 0..s.month.nativeSources.len() {
+            let source=s.month.nativeSources[i]
+            v.text_box("dav-source-${i}","${source.name} · ${source.url}",.Fill,.Hug,hint)
+            v.row("dav-actions-${i}",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+                v.button_box("rotate","Change password",.Hug,.Hug,button,.CalendarOption("calendar-dav-rotate|${source.id}"))
+                v.button_box("remove","Remove source...",.Hug,.Hug,button,.CalendarOption("calendar-dav-remove|${source.id}"))
+            }
+        }
+        for id in s.month.nativeCleanup {
+            v.button_box("cleanup-${id}","Retry keyring cleanup · ${id}",.Fill,.Hug,button,.CalendarOption("calendar-dav-cleanup|${id}"))
+        }
         v.button_box("dav-open","Connect a CalDAV calendar",.Fill,.Hug,button,.CalendarOption("calendar-dav-open"))
         return
     }
-    v.text_box("dav-intro","Connect to your calendar server over HTTPS. BloodCal stores the password in the keyring or its private data directory.",.Fill,.Hug,hint)
-    v.text_field("dav-url","HTTPS CalDAV URL",s.calendarDav.url,ui.FieldSpec {style:field},{move c => Msg.CalendarDavEdit(0,move c)})
-    v.text_field("dav-user","CalDAV username",s.calendarDav.username,ui.FieldSpec {style:field},{move c => Msg.CalendarDavEdit(1,move c)})
+    if s.calendarDav.operation=="remove" {
+        v.text_box("dav-remove-warning","Remove this calendar and its saved password from BloodMail? The server calendar will remain unchanged.",.Fill,.Hug,hint)
+        if !s.calendarDav.name.value.is_empty() {v.text_box("dav-remove-name",s.calendarDav.name.value,.Fill,.Hug,hint)}
+    } else if s.calendarDav.operation=="rotate" {
+        v.text_box("dav-rotate-help","Verify and replace the saved password for ${s.calendarDav.name.value}.",.Fill,.Hug,hint)
+    } else {
+        v.text_box("dav-intro","Connect to an HTTPS CalDAV calendar collection. The password is stored in the system keyring.",.Fill,.Hug,hint)
+        v.text_field("dav-name","Calendar name",s.calendarDav.name,ui.FieldSpec {style:field},{move c => Msg.CalendarDavEdit(2,move c)})
+        v.text_field("dav-url","HTTPS CalDAV collection URL",s.calendarDav.url,ui.FieldSpec {style:field},{move c => Msg.CalendarDavEdit(0,move c)})
+        v.text_field("dav-user","CalDAV username",s.calendarDav.username,ui.FieldSpec {style:field},{move c => Msg.CalendarDavEdit(1,move c)})
+    }
     if s.calendarDav.token.is_empty() {
-        v.button_box("dav-save","Choose password and connect",.Fill,.Hug,button,.CalendarOption("calendar-dav-save"))
+        let action=match s.calendarDav.operation {"remove"=>"Confirm local removal","rotate"=>"Choose new password",_=>"Choose password and connect"}
+        v.button_box("dav-save",action,.Fill,.Hug,button,.CalendarOption("calendar-dav-save"))
         v.button_box("dav-cancel","Cancel",.Fill,.Hug,button,.CalendarOption("calendar-dav-cancel"))
     }
 }

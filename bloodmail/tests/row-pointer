@@ -48,6 +48,29 @@ WORKER
                        (.messages[2] | .account="imap" | .id="42.9:INBOX" | .folder="Inbox" | .thread="" | .unread=false)] |
             .indexes=[{account:"imap",boxes:[{id:"INBOX",name:"Inbox",folder:"Inbox",kind:"inbox"},
                                              {id:"Projects/Plans",name:"Plans",folder:"IMAP folder Projects/Plans",kind:"folder"}]}]' tests/demo.json >"$tmp/mail.json" ;;
+    rowgmail|rowgmail-multi)
+        export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
+        mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
+        cat >"$BLOODMAIL_ROOT/worker" <<'WORKER'
+#!/bin/sh
+set -eu
+case "$2" in
+    labels) printf '%s\n' '{"labels":[{"id":"Label_2","name":"Plans"}]}' >"$BLOODMAIL_DIR/job-$1.tmp" ;;
+    move)
+        request="$BLOODMAIL_DIR/job-$1.request"
+        id=$(jq -er .id "$request")
+        jq -e '.target=="Label_2" and .source==""' "$request" >/dev/null
+        printf '%s\n' "$id" >>"$HOME/move-requests"
+        jq -cn --arg id "$id" '{ok:true,id:$id}' >"$BLOODMAIL_DIR/job-$1.tmp" ;;
+    *) exit 2 ;;
+esac
+mv "$BLOODMAIL_DIR/job-$1.tmp" "$BLOODMAIL_DIR/job-$1.ready"
+WORKER
+        chmod +x "$BLOODMAIL_ROOT/worker"
+        jq --arg data "$DATA" '.messages as $m |
+            .messages=[($m[0] | .account="gmail:reader@example.test" | .id="g1" | .thread="t" | .folder="Inbox" | .labelIds=["INBOX"]),
+                       ($m[1] | .account="gmail:reader@example.test" | .id="g2" | .thread="t" | .folder="Inbox" | .labelIds=["INBOX"])] |
+            if $data=="rowgmail-multi" then .messages += [($m[2] | .account="gmail:reader@example.test" | .id="g3" | .thread="u" | .folder="Inbox" | .labelIds=["INBOX"])] else . end' tests/demo.json >"$tmp/mail.json" ;;
 '''
 s = s.replace('    many) jq ', setup + '    many) jq ')
 actions = '''
@@ -67,6 +90,25 @@ actions = '''
         row-batch-pick)
             [[ $DATA == rowbatch && ! -e $HOME/move-requests ]]
             "$POINTER" 420 238 ;;
+        row-gmail-pick)
+            [[ $DATA == rowgmail || $DATA == rowgmail-multi ]]
+            [[ ! -e $HOME/move-requests ]]
+            count=2
+            if [[ $DATA == rowgmail-multi ]]; then count=3; fi
+            for _ in {1..80}; do
+                if ! compgen -G "$BLOODMAIL_DIR/job-*.ready" >/dev/null; then break; fi
+                sleep .1
+            done
+            sleep 1
+            "$POINTER" 420 238
+            wtype -s 200 -M ctrl -k Return -m ctrl -s 200
+            for _ in {1..100}; do
+                if [[ -f $HOME/move-requests ]] && [[ $(wc -l <"$HOME/move-requests") == "$count" ]] &&
+                    ! compgen -G "$BLOODMAIL_DIR/job-*.ready" >/dev/null; then break; fi
+                sleep .1
+            done
+            [[ $(wc -l <"$HOME/move-requests") == "$count" ]]
+            jq -e 'all(.messages[]; (.labelIds | index("Label_2"))!=null)' "$tmp/mail.json" >/dev/null ;;
         row-batch-confirm)
             [[ $DATA == rowbatch || $DATA == rowbatch-fail ]]
             [[ ! -e $HOME/move-requests ]]
@@ -117,4 +159,7 @@ run_screen folder-batch-fail rowbatch-fail 'any(.messages[]; .id=="42.9:INBOX" a
     'ctrl-click:350 150' 'ctrl-click:350 230' 'ctrl-click:350 315' 'drag:350 150 60 502' row-batch-confirm
 run_screen folder-batch-keyboard rowbatch '[.messages[] | select(.folder=="IMAP folder Projects/Plans")] | length==3' \
     'ctrl-click:350 150' 'ctrl-click:350 230' 'ctrl-click:350 315' v row-batch-pick row-batch-confirm
+run_screen folder-conversation rowgmail 'all(.messages[]; (.labelIds | index("Label_2"))!=null)' v row-gmail-pick
+run_screen folder-gmail-multi rowgmail-multi 'all(.messages[]; (.labelIds | index("Label_2"))!=null)' \
+    'ctrl-click:350 230' 'ctrl-click:350 150' v row-gmail-pick
 echo 'Row pointer tests passed.'

@@ -18,7 +18,8 @@ The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../
 | `E`, `D`, `S` | Archive or restore, trash or restore, star or unstar |
 | `Ctrl+Backspace`, `Shift+I`, `Shift+U` | Trash or restore, mark read, mark unread |
 | `V`, `B`, `M`, `I`, `L` | Move, open web message, server actions, attachments, review links |
-| `Alt+I`, `Left` / `Right`, `Ctrl+Enter` | Review remote images, step between destinations, approve loading |
+| `Alt+I`, `Left` / `Right`, `Ctrl+Enter` | Review remote images, step between pictures, approve loading |
+| `+` / `-`, `0` | Zoom or fit the current picture |
 | `Alt+U`, `Shift+B` | Review unsubscribe options, open the current Gmail search in the browser |
 | `R`, `A`, `F`, `C`, `Alt+G` | Reply, reply all, forward, compose, ask assistant |
 | `/`, `Ctrl+Enter` | Search cached mail, submit a server search |
@@ -69,17 +70,17 @@ In the assistant question field, `Enter` sends or chooses a command. `Shift+Ente
 | `G`, arrow keys, `Enter` | Open the date picker, move by days or weeks, go to the selected date |
 | `Page Up` / `Page Down` in the picker | Move by month. Hold Shift to move by year |
 | `T`, `C`, `U` | Today, create event, undo an eligible local change |
-| `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Adjust or reset hour height in day and week |
+| `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Adjust hour height in five-point steps or reset to automatic sizing |
 | `Alt+C`, `Ctrl+Shift+M` | Return to mail |
 
-The agenda shows today through the next six days. Its day, week, month, create, and undo shortcuts are available. Period navigation is available in the grids. Undo can return to the month grid after a change. Event and guest editor shortcuts depend on the focused field and available suggestions.
+The agenda shows today through the next six days. Its day, week, month, create, and undo shortcuts are available. Use H and L to move by seven days, or G to jump to a date. Undo can return to the month grid after a change. Event and guest editor shortcuts depend on the focused field and available suggestions.
 
 ## Native differences and remaining gaps
 
 | Area | Status |
 | --- | --- |
 | Account navigation | Searchable picker and numbered jumps are available. `Ctrl+Alt+0` selects all accounts. |
-| Settings | `Ctrl+,` opens preferences. Use `Ctrl+1` through `Ctrl+4` for Reading, Mail, Assistant and About. Use `Ctrl+Shift+,` opens account management. |
+| Settings | `Ctrl+,` opens preferences. Use `Ctrl+1` through `Ctrl+4` for Reading, Mail, Assistant and About. `Ctrl+Shift+,` opens account management. |
 | Shortcut sheet | The native guide is maintained separately from the key handlers. Upstream generates its sheet and status hints from one binding table. |
 | Calendar agenda | Move through seven-day periods with H and L. T returns to today. |
 | Overlay navigation | Native dialogs close one layer at a time. Upstream maintains a broader navigation history and gives the shortcut sheet its own scrolling bindings. |

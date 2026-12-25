@@ -126,6 +126,7 @@ fn calendar_source_tone(prefs: CalendarPreferences, id: str, theme: ui.Theme) ->
 
 fn calendar_source_id(e: MonthEvent) -> str {
     if e.eventId!=0 && e.calendar=="Local" {return "local"}
+    if native_dav_source_id(e.sourceId)!="" {return native_dav_source_id(e.sourceId)}
     if google_calendar_id(e.sourceId) is .Some(id) {return google_calendar_source_id(id.account,id.calendarId)}
     if ms_calendar_event_id(e.sourceId) is .Some(id) {return ms_calendar_source_id(id.account,id.calendar)}
     let parts=e.sourceId.split(":")
@@ -170,7 +171,12 @@ fn calendar_add_source(mut sources: Vec<CalendarSource>, id: str, name: str) {
 }
 
 @derive(std.Json)
-struct CalendarChoice { id: str, name: str, supports_events: bool, canCreateMeet:bool=false,timeZone:str="" }
+struct CalendarChoice { id: str, name: str, supports_events: bool, canCreateMeet:bool=false,timeZone:str="",owner:str="" }
+
+fn calendar_choice_group(choice:CalendarChoice) -> str {
+    if !choice.owner.is_empty() && choice.id.starts_with("ncd:") {return choice.owner.clone()}
+    calendar_choice_owner(choice.id)
+}
 
 fn calendar_choice_owner(id: str) -> str {
     if id=="local" {return "local"}
@@ -195,7 +201,7 @@ fn calendar_choice_default(choices: Vec<CalendarChoice>, prefs: CalendarPreferen
     for preferred in prefs.defaults {
         if preferred.owner!=owner {continue}
         for i in 0..choices.len() {
-            if choices[i].supports_events && choices[i].id==preferred.id && calendar_choice_owner(choices[i].id)==owner {
+            if choices[i].supports_events && choices[i].id==preferred.id && calendar_choice_group(choices[i])==owner {
                 return .Some(i)
             }
         }
@@ -220,7 +226,7 @@ fn calendar_preferred_destination(choices: Vec<CalendarChoice>, prefs: CalendarP
 fn calendar_default_set(prefs: CalendarPreferences, choices: Vec<CalendarChoice>, index: u64) -> Option<CalendarPreferences> {
     if index>=choices.len() || !choices[index].supports_events {return .None}
     let choice=choices[index]
-    let owner=calendar_choice_owner(choice.id)
+    let owner=calendar_choice_group(choice)
     if owner.is_empty() || owner=="local" {return .None}
     let next=prefs.clone()
     let keep=Vec.new<CalendarDefault>()
@@ -233,7 +239,7 @@ fn calendar_default_set(prefs: CalendarPreferences, choices: Vec<CalendarChoice>
 fn calendar_choice_group_size(choices: Vec<CalendarChoice>, owner: str) -> u64 {
     if owner.is_empty() {return 0}
     let count=0u64
-    for choice in choices {if choice.supports_events && calendar_choice_owner(choice.id)==owner {count+=1}}
+    for choice in choices {if choice.supports_events && calendar_choice_group(choice)==owner {count+=1}}
     count
 }
 
@@ -272,6 +278,9 @@ fn calendar_invitation_target_set(prefs: CalendarPreferences, mailbox: str, targ
 
 fn calendar_sources(s: State) -> Vec<CalendarSource> needs { std.sys.Process,std.sys.Env,std.sys.Fs } {
     let sources=Vec.new<CalendarSource>()
+    for source in native_dav_store().sources {
+        calendar_add_source(mut sources,"ncd:${source.id}",if source.writable {source.name.clone()} else {"${source.name} · Read-only"})
+    }
     let accounts=google_calendar_accounts()
     let catalog=google_calendar_catalog(accounts)
     let result=calendar_call(["calendars"])
@@ -350,6 +359,9 @@ fn calendar_settings_option(mut s: State, option: str) -> bool needs { std.sys.P
     if calendar_google_reminder_option(mut s,option) {return true}
     if option=="settings" {
         s.calendarDav.colorSource=.None
+        let native=native_dav_store()
+        s.month.nativeSources=native.sources.clone()
+        s.month.nativeCleanup=native.cleanup.clone()
         s.month.sources=calendar_sources(s)
         s.month.destinations=calendar_destinations()
         s.month.error=""
@@ -531,18 +543,18 @@ fn calendar_settings_view(s: State, mut v: ui.View<Msg>, button: ui.StyleId, act
         let has_defaults=false
         for i in 0..s.month.destinations.len() {
             let choice=s.month.destinations[i]
-            let owner=calendar_choice_owner(choice.id)
+            let owner=calendar_choice_group(choice)
             if owner.is_empty() || calendar_choice_group_size(s.month.destinations,owner)<2 {continue}
             let first=true
             let current=i
-            for j in 0..i {if calendar_choice_owner(s.month.destinations[j].id)==owner {first=false}}
+            for j in 0..i {if calendar_choice_group(s.month.destinations[j])==owner {first=false}}
             if !first {continue}
             has_defaults=true
             if calendar_choice_default(s.month.destinations,s.month.prefs,owner) is .Some(j) {current=j}
             v.text_box("default-group-${i}","Default for new events · ${owner}",.Fill,.Hug,hint)
             for j in i..s.month.destinations.len() {
                 let candidate=s.month.destinations[j]
-                if !candidate.supports_events || calendar_choice_owner(candidate.id)!=owner {continue}
+                if !candidate.supports_events || calendar_choice_group(candidate)!=owner {continue}
                 v.button_box("default-${j}",calendar_destination_label(candidate),.Fill,.Hug,if j==current {active} else {button},.CalendarOption("calendar-default|${j}"))
             }
         }

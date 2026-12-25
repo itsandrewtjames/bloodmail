@@ -141,6 +141,41 @@ sys.exit(1 if os.environ.get("FAIL") else 0)
         self.assertFalse(self.result()["ok"])
         self.assertFalse(self.log.exists())
 
+    def test_native_source_lifecycle_keeps_password_off_arguments_and_results(self):
+        companion = self.root / "caldav" / "bloodmail-caldav"
+        companion.parent.mkdir()
+        companion.write_text(f"#!{sys.executable}\n" + """
+import json, os, sys
+password = sys.stdin.buffer.read()
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps([sys.argv[1:], password == b"synthetic%password\\n"]) + "\\n")
+print(json.dumps({"ok": True, "message": "Source updated."}))
+""")
+        companion.chmod(0o700)
+        for token, operation in enumerate(("connect", "rotate", "remove"), 1):
+            self.request({"operation": operation, "id": "cd1234", "name": "Work",
+                          "url": "https://calendar.example.test/dav/", "username": "reader"}, str(token))
+            self.assertEqual(self.run_worker(str(token), BLOODMAIL_ROOT=str(self.root)).returncode, 0)
+            self.assertTrue(self.result(str(token))["ok"])
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual(calls[0], "pinentry")
+        self.assertEqual(calls[1], [["connect", "cd1234", "Work", "https://calendar.example.test/dav/", "reader"], True])
+        self.assertEqual(calls[2], "pinentry")
+        self.assertEqual(calls[3], [["rotate", "cd1234"], True])
+        self.assertEqual(calls[4], [["remove", "cd1234"], False])
+        for path in [*self.data.iterdir(), self.log]:
+            if path.is_file():
+                self.assertNotIn(b"synthetic%password", path.read_bytes())
+
+    def test_native_invalid_source_never_prompts(self):
+        for token, url in enumerate(("http://example.test/", "https://user:pass@example.test/",
+                                     "https://example.test/a/%2e%2e/", "https://example.test/a/%0a/"), 1):
+            self.request({"operation": "connect", "id": "cd1234", "name": "Work",
+                          "url": url, "username": "reader"}, str(token))
+            self.assertEqual(self.run_worker(str(token), BLOODMAIL_ROOT=str(self.root)).returncode, 0)
+            self.assertFalse(self.result(str(token))["ok"])
+        self.assertFalse(self.log.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
