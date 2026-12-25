@@ -1,0 +1,45 @@
+namespace bloodmail
+
+fn calendar_shape_toggle(mut s:State) {
+    if s.panel!="New event" && s.panel!="Event" {return}
+    if s.panel=="Event" {
+        if s.month.selected>=s.month.rows.len() || s.month.deleting || s.month.googleDragReview {return}
+        let event=s.month.rows[s.month.selected]
+        if !event.canEdit || (google_calendar_id(event.sourceId) is .None && ms_calendar_event_id(event.sourceId) is .None) {return}
+    }
+    s.month.allDay= !s.month.allDay
+    if !s.month.allDay && s.month.fields.len()>3 {
+        if calendar_minute(s.month.fields[2].value)<0 {month_field(mut s,2,"09:00")}
+        if calendar_minute(s.month.fields[3].value)<0 {month_field(mut s,3,"10:00")}
+    }
+}
+
+test "Calendar event type changes require an editable cloud event" {
+    let event=MonthEvent {eventId:0,sourceId:"gcal:reader%40example.test:event_1:%22rev1%22",title:"Review",
+        date:"2026-12-25",time:"",endTime:"",endDate:"",allDay:true,location:"",description:"",
+        calendar:"Google",recurring:false,startMs:.None,canEdit:true}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},panel:"Event"}
+    s.month.rows=[event.clone()]
+    s.month.fields=[ui.TextField {},ui.TextField {},ui.TextField {},ui.TextField {}]
+    s.month.allDay=true
+    calendar_shape_toggle(mut s)
+    assert !s.month.allDay && s.month.fields[2].value=="09:00" && s.month.fields[3].value=="10:00"
+    calendar_shape_toggle(mut s)
+    assert s.month.allDay
+    s.month.googleDragReview=true
+    calendar_shape_toggle(mut s)
+    assert s.month.allDay
+    s.month.googleDragReview=false
+    s.month.rows=[MonthEvent {canEdit:false,..event.clone()}]
+    calendar_shape_toggle(mut s)
+    assert s.month.allDay
+    s.month.rows=[MonthEvent {sourceId:"mscal:graph%3A0123456789abcdef:cal:evt:rev",..event.clone()}]
+    calendar_shape_toggle(mut s)
+    assert !s.month.allDay
+    s.month.rows=[MonthEvent {eventId:1,sourceId:"",calendar:"Local",..event.clone()}]
+    calendar_shape_toggle(mut s)
+    assert !s.month.allDay
+    s.panel="New event"
+    calendar_shape_toggle(mut s)
+    assert s.month.allDay
+}

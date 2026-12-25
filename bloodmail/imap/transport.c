@@ -221,3 +221,14 @@ int64_t mb_load(const unsigned char *path, size_t n, unsigned char *data, size_t
     close(fd);
     return (int64_t)used;
 }
+
+// Wait for new bytes without losing data buffered by the line reader or TLS.
+int64_t mb_ready(int64_t handle) {
+    mb_conn *c = (mb_conn *)(intptr_t)handle;
+    if (!c) return -1;
+    if (c->pos != c->end || (c->ssl && SSL_pending(c->ssl) > 0)) return 1;
+    struct pollfd p = { .fd = c->fd, .events = POLLIN };
+    int rc = poll(&p, 1, 2000);
+    if (rc == 0 || (rc < 0 && errno == EINTR)) return 0;
+    return rc > 0 && (p.revents & POLLIN) ? 1 : -1;
+}

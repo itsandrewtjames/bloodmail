@@ -343,8 +343,16 @@ test "merging snapshots preserves drafts and isolates equal provider ids" {
 }
 
 fn background_sync(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    if !s.auto_sync || now<s.next_check || !s.job.is_empty() || s.pending.is_some() ||
+    idle_tick(mut s,now)
+    if !s.auto_sync || !s.job.is_empty() || s.pending.is_some() ||
         !s.panel.is_empty() || !s.checked.is_empty() || s.accounts.contains("Demo") { return }
+    for i in 0..s.inbox_idle.len() {
+        if !s.inbox_idle[i].changed {continue}
+        let source=s.inbox_idle[i].account.clone()
+        let operation=if notification_watch_enabled(s) {"watch-inbox"} else {"sync"}
+        if launch(mut s,operation,source) {s.inbox_idle[i].changed=false;return}
+    }
+    if now<s.next_check {return}
     s.next_check=now+s.interval
     let eligible=Vec.new<str>()
     for name in s.accounts { if can_send(name) && !s.offline.contains(name) { eligible.push(name.clone()) } }

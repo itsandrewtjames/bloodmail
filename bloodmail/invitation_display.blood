@@ -1,5 +1,76 @@
 namespace bloodmail
 
+fn invitation_call_host(host:str) -> bool {
+    for domain in ["zoom.us","teams.microsoft.com","teams.live.com","meet.google.com","whereby.com","webex.com","chime.aws"] {
+        if host==domain || host.ends_with(".${domain}") {return true}
+    }
+    false
+}
+
+fn invitation_call_in_text(text:str,meetOnly:bool) -> str {
+    let limit=text.floor_char_boundary(std.num.min(text.len(),65536u64))
+    let i=0u64
+    while i+8<limit {
+        if text.byte(i)!=104 && text.byte(i)!=72 {i+=1;continue}
+        if !text.is_char_boundary(i+8) || lower(text[i..i+8])!="https://" {i+=1;continue}
+        let end=i+8
+        while end<limit && end-i<=4096 {
+            let c=text.byte(end)
+            if c<=32 || c>=127 || c==60 || c==62 || c==34 {break}
+            end+=1
+        }
+        if end-i>4096 {i+=8;continue}
+        if end==limit && limit<text.len() {return ""}
+        while end>i+8 && (text.byte(end-1)==46 || text.byte(end-1)==44 || text.byte(end-1)==59 ||
+              text.byte(end-1)==41 || text.byte(end-1)==93 || text.byte(end-1)==125) {end-=1}
+        let url="https://${text[i+8..end]}"
+        let host=link_host(url)
+        if host=="meet.google.com" && url.len()>24 && url.byte(23)==47 {
+            let last=24u64
+            while last<url.len() {
+                let c=url.byte(last)
+                if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==45) {break}
+                last+=1
+            }
+            if last>24 {return url[0..last].clone()}
+        }
+        let path=8u64+host.len()
+        if !meetOnly && !host.is_empty() && invitation_call_host(host) &&
+            url.len()>path+1 && url.byte(path)==47 {return url}
+        i+=8
+    }
+    ""
+}
+
+test "Invitation conference links follow Google priority and reject unsafe authorities" {
+    let event=AttachmentEvent {conference:"Join HTTPS://meet.google.com/abc-defg-hij?authuser=0",
+        location:"https://zoom.us/j/123",description:"https://teams.microsoft.com/l/meet/123"}
+    assert invitation_conference_link(event)=="https://meet.google.com/abc-defg-hij"
+    assert invitation_conference_link(AttachmentEvent {conference:"",location:"https://zoom.us/j/123",
+        description:"Join https://meet.google.com/xyz-abcd-efg."})=="https://meet.google.com/xyz-abcd-efg"
+    assert invitation_conference_link(AttachmentEvent {location:"Join https://us02web.zoom.us/j/123.",description:""})==
+        "https://us02web.zoom.us/j/123"
+    for raw in ["https://zoom.us.evil.example/j/1","https://zoom.us@evil.example/j/1",
+                "http://meet.google.com/abc","https://meet.google.com\\@evil.example/abc",
+                "https://localhost/zoom.us","https://zoom.us:443/j/1","https://zoom.us?j=1"] {
+        assert invitation_conference_link(AttachmentEvent {description:raw.clone()}).is_empty()
+    }
+}
+
+fn invitation_conference_link(event:AttachmentEvent) -> str {
+    let declared=invitation_call_in_text(event.conference,true)
+    if !declared.is_empty() {return declared}
+    for field in [event.location.clone(),event.description.clone()] {
+        let meet=invitation_call_in_text(field,true)
+        if !meet.is_empty() {return meet}
+    }
+    for field in [event.location.clone(),event.description.clone()] {
+        let call=invitation_call_in_text(field,false)
+        if !call.is_empty() {return call}
+    }
+    ""
+}
+
 fn invitation_plain(value: str) -> str {
     value.replace("\r"," ").replace("\n"," ").trim()
 }

@@ -34,6 +34,22 @@ class DraftPartsTest(unittest.TestCase):
         self.assertEqual(Path(result["paths"][0]).read_bytes(), b"hi")
         self.assertEqual(result["sizes"], [2])
 
+    def test_preserves_safe_unicode_and_generated_names(self):
+        for token, name in (("42", "résumé.txt"), ("43", "attachment-2.pdf")):
+            self.item["name"] = name
+            result = worker.draft_fetch(self.base, token, "fake", {})
+            self.assertEqual(result["attachments"][0]["name"], name)
+            self.assertEqual(Path(result["paths"][0]).name, name)
+            self.assertEqual(Path(result["paths"][0]).read_bytes(), b"hi")
+
+    def test_rejects_ambiguous_or_unsafe_unicode_names(self):
+        for name in ("../notes.txt", "a\\b.txt", "a\u202eb.txt", "a\u200bb.txt", "a／b.txt", "a\x00b.txt"):
+            with self.subTest(name=name):
+                self.item["name"] = name
+                with self.assertRaises(ValueError):
+                    worker.draft_fetch(self.base, "42", "fake", {})
+                self.assertFalse((self.base.parent / "draftfiles-42").exists())
+
     def test_reject_changed_size_and_clean_stage(self):
         self.data = b"changed"
         with self.assertRaises(ValueError):

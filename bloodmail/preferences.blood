@@ -221,15 +221,21 @@ fn preferences_view(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,primary:ui.StyleId
         } else {
             v.text_box("agent","Assistant",.Fill,.Hug,heading)
             v.text_box("agent-note","Changing agent or model starts a new chat. Your earlier chats stay in History.",.Fill,.Hug,hint)
+            if !s.assistant.settings_loaded {
+                v.text_box("unavailable","Assistant settings are unavailable. Check the private BloodMail data directory and reopen Preferences.",.Fill,.Hug,hint)
+                return
+            }
             agent_settings(s,mut v,field,btn)
             v.text_box("events","Calendar suggestions",.Fill,.Hug,heading)
             if s.scans.agent.is_empty() {
                 v.text_box("scope","When you open a recent personal message that mentions a date or time, share its sender, subject and body once with the selected assistant. This may cost tokens. You review events before saving.",.Fill,.Hug,hint)
-                if s.assistant.settings_loaded && s.assistant.agent!="system" {
-                    v.button_box("enable","Allow sharing with ${s.assistant.agent}",.Fill,.Hug,field,.EventScan("enable"))
-                } else {v.text_box("choose","Choose a specific agent in the assistant first.",.Fill,.Hug,hint)}
+                if s.assistant.agent!="system" {
+                    let agent=agent_title(s.assistant.agent,false)
+                    v.button_box("enable","Allow sharing with ${agent}",.Fill,.Hug,field,.EventScan("enable"))
+                } else {v.text_box("choose","Choose OpenCode, Codex or Claude above to enable suggestions.",.Fill,.Hug,hint)}
             } else {
-                v.button_box("disable","Stop sharing with ${s.scans.agent}",.Fill,.Hug,field,.EventScan("disable"))
+                let agent=agent_title(s.scans.agent,false)
+                v.button_box("disable","Stop sharing with ${agent}",.Fill,.Hug,field,.EventScan("disable"))
             }
             v.text_box("privacy","BloodMail collects no usage analytics. External images require approval.",.Fill,.Hug,hint)
         }

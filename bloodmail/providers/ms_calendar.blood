@@ -23,7 +23,7 @@ struct MsCalendarDetails {title:str,date:str,time:str,endTime:str,endDate:str,lo
 @derive(std.Json)
 struct MsCalendarRequest {
     operation:str,calendarId:str="",eventId:str="",etag:str="",from:str="",to:str="",
-    details:Option<MsCalendarDetails>=.None,allDay:bool=false,transactionId:str=""
+    details:Option<MsCalendarDetails>=.None,allDay:bool=false,changeShape:bool=false,transactionId:str=""
 }
 @derive(std.Json)
 struct MsCalendarRow {
@@ -219,11 +219,13 @@ fn ms_calendar_details(d:MsCalendarDetails,all:bool,original:Option<MsCalendarRo
     let location=true
     let description=true
     let times=true
+    let shape= false
     if original is .Some(row) {
         title=d.title.trim()!=row.title
         location=d.location!=row.location
         description=d.description!=row.description
-        times=d.date!=row.date || d.time!=row.time || d.endTime!=row.endTime || d.endDate!=row.endDate
+        shape=all!=row.allDay
+        times=shape || d.date!=row.date || d.time!=row.time || d.endTime!=row.endTime || d.endDate!=row.endDate
     }
     if title {fields.push("\"subject\":${std.json.encode(d.title.trim())}")}
     if location {fields.push("\"location\":{\"displayName\":${std.json.encode(d.location)}}")}
@@ -240,7 +242,7 @@ fn ms_calendar_details(d:MsCalendarDetails,all:bool,original:Option<MsCalendarRo
             end=ms_calendar_local_stamp(last,d.endTime) ?? ""
             if start.is_empty() || end.is_empty() || (ms_calendar_utc(end) ?? 0)<=(ms_calendar_utc(start) ?? 0) {return .None}
         }
-        if original is .None {fields.push(if all {"\"isAllDay\":true"} else {"\"isAllDay\":false"})}
+        if original is .None || shape {fields.push(if all {"\"isAllDay\":true"} else {"\"isAllDay\":false"})}
         fields.push("\"start\":{\"dateTime\":${std.json.encode(start)},\"timeZone\":\"UTC\"}")
         fields.push("\"end\":{\"dateTime\":${std.json.encode(end)},\"timeZone\":\"UTC\"}")
     }
@@ -250,6 +252,7 @@ fn ms_calendar_execute(token:str,account:str,req:MsCalendarRequest) -> MsCalenda
     let .Some(sources)=ms_calendar_catalog(token,account) else {return MsCalendarResult {error:"Calendar discovery failed."}}
     if req.operation=="sync" {return ms_calendar_sync(token,req,sources)}
     if req.operation!="create" && req.operation!="update" && req.operation!="delete" {return MsCalendarResult {error:"Unsupported calendar operation."}}
+    if req.changeShape && req.operation!="update" {return MsCalendarResult {error:"Invalid event type change."}}
     let selected:Option<MsCalendarSource> = .None
     for source in sources {if source.id==req.calendarId && source.writable {selected=.Some(source.clone())}}
     let .Some(calendar)=selected else {return MsCalendarResult {error:"This calendar is read-only or unavailable."}}
@@ -278,7 +281,9 @@ fn ms_calendar_execute(token:str,account:str,req:MsCalendarRequest) -> MsCalenda
         if req.operation=="delete" {method="DELETE"}
         else {
             method="PATCH"
-            let all=(try {current.opt_bool("isAllDay")?} catch {_=>.None}) ?? false
+            let originalAll=(try {current.opt_bool("isAllDay")?} catch {_=>.None}) ?? false
+            let all=if req.changeShape {req.allDay} else {originalAll}
+            if req.changeShape && all==originalAll {return MsCalendarResult {error:"The event type changed. Refresh before editing."}}
             let .Some(details)=req.details else {return MsCalendarResult {error:"Enter event details."}}
             let .Some(row)=ms_calendar_row(current,calendar) else {return MsCalendarResult {error:"Cannot verify the current event."}}
             let .Some(payload)=ms_calendar_details(details,all,.Some(row)) else {return MsCalendarResult {error:"Enter valid event details."}}

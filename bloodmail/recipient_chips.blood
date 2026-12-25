@@ -7,7 +7,7 @@ struct RecipientEditors {
 
 enum RecipientMsg {
     Text(u64,str,u64), Edit(u64,ui.FieldChange), Commit(u64), Remove(u64,u64),
-    Backspace(u64), Focus(u64,i64), Choose(u64,u64), Step(u64,i64), Dismiss(u64)
+    Backspace(u64), Focus(u64,i64), Choose(u64,u64), Step(u64,i64), Dismiss(u64), Traverse(u64,bool)
 }
 
 fn recipient_slot(field: u64) -> Option<u64> {
@@ -41,10 +41,20 @@ fn recipient_chips_load(mut s: State) {
 fn recipient_chips_store(mut s: State, field: u64, slot: u64) {
     let pieces=Vec.new<str>()
     for token in s.recipient_editors.done[slot] {pieces.push(token.text.clone())}
-    let pending=s.recipient_editors.inputs[slot].value.clone()
+    let pending=s.recipient_editors.inputs[slot].value.trim_start().clone()
     if !pending.is_empty() {pieces.push(pending)}
     let value=std.text.join(pieces,", ")
     if value!=s.fields[field].value {s.fields[field].set(value);s.dirty=true}
+}
+
+test "recipient serialization removes separator whitespace from pending input" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {}}
+    compose(mut s,"Compose")
+    recipient_chips_load(mut s)
+    s.recipient_editors.done[0].push(recipient_token("ada@example.test"))
+    s.recipient_editors.inputs[0].set("  bob@example.test")
+    recipient_chips_store(mut s,0,0)
+    assert s.fields[0].value=="ada@example.test, bob@example.test"
 }
 
 fn recipient_chips_after_completion(mut s: State) {
@@ -100,6 +110,26 @@ fn recipient_chips_handle(mut s: State, move action: RecipientMsg, move cmds: ui
                 else {cmds.focus(dialog.child("body").child("line-0"))}
             }
             s.suggestions=[]
+        }
+        .Traverse(field,reverse) => {
+            if s.panel!="Compose" {return move cmds}
+            let .Some(slot)=recipient_slot(field) else {return move cmds}
+            if s.destination==field && s.suggestion<s.suggestions.len() {
+                complete_recipient(mut s,s.suggestion)
+                recipient_chips_after_completion(mut s)
+            } else {
+                let pending=s.recipient_editors.inputs[slot].value.trim().clone()
+                if !pending.is_empty() {
+                    s.recipient_editors.done[slot].push(recipient_token(pending))
+                    s.recipient_editors.inputs[slot].set("")
+                    recipient_chips_store(mut s,field,slot)
+                }
+            }
+            s.suggestions=[]
+            let target=if field==0 {1u64} else if field==3 {if reverse {5+s.line} else {4}} else if reverse {3} else {2}
+            if target==2 {s.compose_control="people"}
+            keyboard_compose_remember(mut s,target)
+            keyboard_compose_restore(s,mut cmds)
         }
         .Remove(field,index) => {
             let .Some(slot)=recipient_slot(field) else {return move cmds}
@@ -182,6 +212,7 @@ fn recipient_chips_view(s: State, mut v: ui.View<Msg>, field: u64, style: ui.Sty
     v.text_field("field-${field}",title,input,ui.FieldSpec {style},{move change => Msg.Recipient(.Edit(field,move change))})
     v.on_input({move ev => match move ev.kind {
         .Text {text} => if ev.mods.opt || ev.mods.cmd || ev.mods.ctrl {.Pass} else {.Send(Msg.Recipient(.Text(field,move text,ev.time_ns)))}
+        .Focus => .Send(Msg.ComposeFocus(field))
         _ => .Pass
     }})
     if input.value.is_empty() {

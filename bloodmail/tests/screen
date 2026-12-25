@@ -53,6 +53,9 @@ MOCK
         chmod +x "$BLOODMAIL_ROOT/providers/public-image-worker"
 }
 case ${DATA:-demo} in
+    packaged-demo)
+        [[ $PACKAGE_RUNTIME == /* && -x $PACKAGE_RUNTIME/run-linux ]]
+        ln -s "$XDG_DATA_HOME/bloodmail/demo.json" "$tmp/mail.json" ;;
     detach)
         export BLOODMAIL_ROOT="$PWD" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_DIR"
@@ -223,7 +226,7 @@ set -eu
 jq -e '.url=="https://example.test/session" and .identity=="reader@example.test" and .port=="" and .smtpPort=="" and (has("disabled")|not) and (.password|not) and (.token|not)' > "$HOME/verified"
 MOCK
         chmod +x "$BLOODMAIL_ROOT/account-helper" ;;
-    mock|cloud|profiles|hydrate|forward)
+    mock|cloud|profiles|hydrate|forward|plain-copy)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT" "$BLOODMAIL_DIR"
         if [[ ${CONTACT_FIXTURE:-0} == 1 ]]; then
@@ -315,6 +318,13 @@ case "$*" in
   'imap move a1 Projects/Plans') touch "$HOME/moved"; echo '{"ok":true,"id":"33.44:Projects/Plans"}' ;;
   'imap:1111111111111111 sync') echo '{"messages":[{"id":"a1","sender":"First","subject":"Only mailbox one","body":"First","folder":"Inbox","date":"2026-12-24"}]}' ;;
   'imap:2222222222222222 sync') echo '{"messages":[{"id":"a1","sender":"Second","subject":"Only mailbox two","body":"Second","folder":"Inbox","date":"2026-12-24"}]}' ;;
+  'imap idle-inbox '*)
+    [[ ${WATCH_CASE:-} == idle* && -f $3 && $3 == "$BLOODMAIL_DIR"/job-*.idle ]] || exit 2
+    marker=watched
+    if [[ $WATCH_CASE == idle-quiet ]];then marker=full-sync;fi
+    for i in {1..70};do [[ -f $HOME/$marker ]] && break;sleep .1;done
+    test -e "$HOME/$marker"
+    if [[ -e $HOME/idle-done ]];then echo unsupported;else touch "$HOME/idle-done";echo changed;fi ;;
   'imap watch-inbox')
     [[ -f $HOME/watch-fixture ]] || exit 2
     if [[ -f $HOME/watched ]]; then
@@ -349,6 +359,8 @@ MOCK
             touch "$HOME/hold-files"
             jq '.messages=[.messages[0]+{account:"graph",folder:"Drafts",id:"draft-files",draftId:"draft-files",draftNeedsFiles:true,hasAttachments:true,body:"Review",recipient:"reader@example.test"}]' tests/demo.json >"$tmp/mail.json"
             if [[ $DATA == forward ]]; then jq '.messages[0] |= (.folder="Inbox" | del(.draftNeedsFiles,.draftId))' "$tmp/mail.json" >"$tmp/forward"; mv "$tmp/forward" "$tmp/mail.json"; fi
+        elif [[ $DATA == plain-copy ]]; then
+            jq '.messages=[.messages[0]+{account:"graph",folder:"Drafts",id:"mixed",draftId:"provider-copy",draftRichCandidate:true,draftUnsafe:true,recipient:"ada@example.test",subject:"Design notes",body:"See notes.",html:"<p>See <a href=\"https://example.org/proofs\"><b>notes</b></a>.</p>"}]' tests/demo.json >"$tmp/mail.json"
         elif [[ $DATA == profiles ]]; then
             for key in 1111111111111111 2222222222222222; do
                 printf '{"fromAddress":"inbox%s@example.test","smtpHost":"smtp.example.test"}\n' "${key:0:1}" >"$BLOODMAIL_DIR/imap:$key.profile"
@@ -412,11 +424,13 @@ if [[ $RSVP_CASE == confirmed ]]; then echo '{"confirmed":true}' >"$path.ready";
 MOCK
     chmod +x "$BLOODMAIL_ROOT/imap/parts-worker" "$BLOODMAIL_ROOT/worker"
 fi
-if [[ ${WATCH_CASE:-} == oversized ]]; then
+if [[ ${WATCH_CASE:-} == oversized || ${WATCH_CASE:-} == idle* ]]; then
     [[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
     export BLOODMAIL_NOTIFICATIONS=1 BLOODMAIL_AUTO_SYNC=1
     touch "$tmp/watch-fixture"
     echo '{"autoSync":true,"refreshIntervalSec":15}' >"$tmp/mail.json.settings"
+    if [[ $WATCH_CASE == idle-quiet ]]; then export BLOODMAIL_NOTIFICATIONS=0;fi
+    if [[ $WATCH_CASE == idle* ]]; then echo '{"autoSync":true,"refreshIntervalSec":3600}' >"$tmp/mail.json.settings"; fi
     mkdir -p "$BLOODMAIL_ROOT/desktop"
     cat >"$BLOODMAIL_ROOT/desktop/notify-worker" <<'MOCK'
 #!/bin/bash
@@ -445,6 +459,8 @@ PY
 fi
 if [[ ${DATA:-} == mailto ]]; then
     "$PREFIX/bin/bloodmail" 'mailto:reader@example.test?subject=Review&body=First%0ASecond' &
+elif [[ ${DATA:-} == packaged-demo ]]; then
+    "$PACKAGE_RUNTIME/run-linux" --demo &
 elif [[ ${DATA:-} == hey-missing ]]; then
     PATH="$tmp/bin" ./bloodmail "$tmp/mail.json" &
 else
@@ -456,6 +472,43 @@ kill -0 "$pid"
 export SWAYSOCK=$(find "$tmp" -name 'sway-ipc*' -print -quit)
 for k in "${@:2}"; do
     case "$k" in
+        phone-bars|phone-search|phone-dock|phone-undock|desktop-bars)
+            [[ $DATA == mock && $SWAYSOCK == "$tmp"/sway-ipc* && $WAYLAND_DISPLAY == wayland-1 ]]
+            case "${k}" in
+              phone-dock)
+                swaymsg create_output >/dev/null
+                swaymsg output HEADLESS-2 mode 1280x800 pos 375 0 >/dev/null
+                sleep 1 ;;
+              phone-undock)
+                swaymsg output HEADLESS-2 disable >/dev/null
+                sleep 1 ;;
+              phone-search)
+                wtype -s 200 'Lakefront' -s 250
+                "$POINTER" 875 34
+                wtype -s 250 'Studio' -s 250 -M ctrl -k a -k c -m ctrl -s 350
+                [[ $(timeout 2 wl-paste -n) == Studio ]]
+                "$POINTER" 1110 34
+                sleep .5 ;;
+            esac
+            grim -o HEADLESS-1 -t ppm "$tmp/bars.ppm"
+            python3 - "$tmp/bars.ppm" "$k" <<'CHECK_BARS'
+from pathlib import Path
+import sys
+magic, width, height, depth, pixels = Path(sys.argv[1]).read_bytes().split(None, 4)
+assert magic==b"P6" and depth==b"255"
+w,h=int(width),int(height)
+def pixel(x,y):
+    start=(y*w+x)*3
+    return pixels[start:start+3]
+def solid(x,y):
+    return pixel(x,y-1)!=pixel(x,y) and pixel(x,y+44)!=pixel(x,y) and all(pixel(x,i)==pixel(x,y) for i in range(y,y+44))
+bars = [solid(x,y) for x in (28,w-30) for y in (12,h-51)]
+if sys.argv[2] in ("phone-dock","desktop-bars"):
+    assert not any(bars), (sys.argv[2],bars)
+else:
+    assert all(bars) and pixel(28,h-35)!=pixel(w-30,h-35), (sys.argv[2],bars)
+CHECK_BARS
+            ;;
         ime-search|ime-compose)
             [[ $DATA == mock && $tmp == /tmp/bm-ime-* ]]
             cc -O2 -Wall -Wextra tests/ime-client.c -lwayland-client -o "$tmp/ime"
@@ -501,12 +554,21 @@ for k in "${@:2}"; do
             [[ $(cat "$BLOODMAIL_DIR"/rsvp-*.response) == "$expected" ]]
             wtype -s 320 -M alt -k r -m alt -s 350 -M alt -k 2 -m alt -s 300 -M ctrl -k Return -m ctrl -s 500
             [[ $(cat "$HOME/rsvps") == true ]] ;;
+        idle-quiet)
+            [[ $WATCH_CASE == idle-quiet ]]
+            for i in {1..75}; do
+                if [[ -f $tmp/full-sync && $(wc -l <"$tmp/full-sync") -ge 2 ]]; then break; fi
+                sleep .2
+            done
+            [[ -f $tmp/idle-done && ! -e $tmp/watched && ! -e $tmp/notices ]]
+            [[ $(wc -l <"$tmp/full-sync") -ge 2 ]] ;;
         watch-inbox)
-            [[ ${WATCH_CASE:-} == oversized ]]
+            [[ ${WATCH_CASE:-} == oversized || ${WATCH_CASE:-} == idle ]]
             for i in {1..125}; do
                 if [[ -f $tmp/notices && -f $tmp/full-sync && $(wc -l <"$tmp/full-sync") -ge 2 ]]; then break; fi
                 sleep .2
             done
+            if [[ $WATCH_CASE == idle ]]; then test -e "$tmp/idle-done";fi
             [[ $(wc -l <"$tmp/notices") == 1 ]]
             grep -Eq '^imap\|42\.2:Inbox\|' "$tmp/notices"
             ! grep -Fq 'Private content' "$tmp/notices"
@@ -595,7 +657,9 @@ DATES
             jq -e ".bodyPercent == 120" "$tmp/mail.json.settings" ;;
         preferences) wtype -s 200 -M ctrl -k comma -m ctrl -s 300 ;;
         prefs-mail) wtype -s 200 -M ctrl -k 2 -m ctrl -s 450 ;;
-        prefs-agent) wtype -s 200 -M ctrl -k 3 -m ctrl -s 450 ;;
+        prefs-agent)
+            wtype -s 200 -M ctrl -k 3 -m ctrl -s 450
+            [[ $DATA == mock && $(stat -c %a "$BLOODMAIL_DIR/assistant") == 700 ]] ;;
         prefs-about) wtype -s 200 -M ctrl -k 4 -m ctrl -s 450 ;;
         scale:*)
             [[ $XDG_CONFIG_HOME == "$tmp/config" ]]
@@ -646,6 +710,7 @@ CHECK_SCALE
             [[ $DATA == setup ]]
             wtype -s 180 -M ctrl -k Return -m ctrl -s 1900
             grep -Fxq true "$tmp/verified" ;;
+        phone-select-two) wtype -s 250 -M shift -k Down -m shift -s 250 ;;
         range-archive)
             wtype -s 200 -M shift -k Down -s 150 -k Down -s 150 -k Up -m shift -s 180 -k e -s 300 ;;
         shift-click:*) wtype -M shift -s 150 -s 1000 -m shift & modifier=$!
@@ -766,6 +831,15 @@ MOCK
             test ! -e "$HOME/sent-question"
             wtype -s 180 -k Return -s 2400
             grep -Fxq true "$HOME/sent-question" || { grim "$1";exit 1; } ;;
+        review-plain)
+            [[ $DATA == plain-copy ]]
+            wtype -s 320 -M ctrl -k 5 -m ctrl -s 400 -k Return -s 500
+            jq -e '(.messages|length)==1 and .messages[0].draftId=="provider-copy"' "$tmp/mail.json" ;;
+        save-plain)
+            [[ $DATA == plain-copy ]]
+            wtype -s 250 -M ctrl -k Return -m ctrl -s 450 -M ctrl -k s -m ctrl -s 550
+            jq -e '(.messages|length)==2 and any(.messages[]; .draftId=="provider-copy" and (.html|contains("<a href"))) and
+                    any(.messages[]; (.draftId//"")=="" and .body=="See notes <https://example.org/proofs>.")' "$tmp/mail.json" ;;
         hydrate-fail)
             [[ $DATA == hydrate ]]
             wtype -s 260 -M ctrl -k 5 -m ctrl -s 320 -k Return -s 1650 -M ctrl -k s -m ctrl -s 300

@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+import time
+
+
+home = Path(os.environ["HOME"])
+data = Path(os.environ["BLOODMAIL_DIR"])
+assert Path(os.environ["BLOODMAIL_ROOT"]) == home / "mock"
+assert data.is_relative_to(home) and (home / "calendar-grant").is_file()
+path = data / "google-reminder-ledger.json"
+
+
+def write(value):
+    temp = path.with_suffix(".fixture")
+    with os.fdopen(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as file:
+        json.dump(value, file)
+    temp.replace(path)
+
+
+action = sys.argv[1]
+if action == "seed":
+    start = datetime.now(timezone.utc) + timedelta(hours=3)
+    ms = int(start.timestamp() * 1000)
+    records = []
+    for index, title in enumerate(("First reminder", "Second reminder")):
+        key = json.dumps({"uid": f"notice{index}@example.test", "organizer": "reader@example.test",
+                          "startMs": ms, "lead": 5}, separators=(",", ":"))
+        records.append({"key": key, "sourceId": f"gcal:reader%40example.test:notice_{index}:%22rev1%22",
+                        "account": "reader@example.test", "title": title,
+                        "date": start.date().isoformat(), "time": start.strftime("%H:%M"),
+                        "startMs": ms, "endMs": ms + 3600000, "due": ms - 300000,
+                        "delivered": int(time.time() * 1000), "snoozeUntil": 0, "dismissed": False})
+    write({"records": records})
+else:
+    records = json.loads(path.read_text())["records"]
+    assert len(records) == 2
+    if action == "snoozed":
+        assert records[0]["snoozeUntil"] > int(time.time() * 1000) and not records[0]["dismissed"]
+        assert records[1]["snoozeUntil"] == 0 and not records[1]["dismissed"]
+    elif action == "dismissed":
+        assert records[0]["snoozeUntil"] > 0 and not records[0]["dismissed"]
+        assert records[1]["dismissed"] and records[1]["snoozeUntil"] == 0
+    else:
+        raise ValueError(action)

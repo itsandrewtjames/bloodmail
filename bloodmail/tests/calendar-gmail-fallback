@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+: "${BLOODMAIL_CALENDAR_TEST_BINARY:?Set this to an isolated BloodMail test build}"
+imap=${BLOODMAIL_CALENDAR_TEST_IMAP:-"${BLOODMAIL_CALENDAR_TEST_BINARY%/*}/imap/bloodmail-imap"}
+[[ $BLOODMAIL_CALENDAR_TEST_BINARY == /* && -x $BLOODMAIL_CALENDAR_TEST_BINARY && $imap == /* && -x $imap ]]
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bm-calendar-screen-XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/tests"
+cp tests/screen tests/demo.json "$scratch/tests/"
+cp worker "$scratch/"
+ln -s "$BLOODMAIL_CALENDAR_TEST_BINARY" "$scratch/bloodmail"
+cc -Wall -Wextra -O2 tests/calendar-pointer.c -lwayland-client -o "$scratch/pointer"
+export CALENDAR_TEST_IMAP="$imap" DATA=cloud MODE=1280x800 SCALE=1 TZ=UTC
+export POINTER="$scratch/pointer" BLOODMAIL_CALENDAR_TEST_POINTER=1
+unset CLOUD_ACCOUNT
+python3 - "$scratch/tests/screen" <<'PY'
+from pathlib import Path
+import sys
+
+p = Path(sys.argv[1])
+s = p.read_text()
+launch = 'if [[ ${DATA:-} == mailto ]]; then'
+cases = '    case "$k" in\n'
+assert s.count(launch) == 1 and s.count(cases) == 1
+setup = '''
+[[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+mkdir -p "$BLOODMAIL_ROOT/imap"
+cp "$CALENDAR_TEST_IMAP" "$BLOODMAIL_ROOT/imap/bloodmail-imap"
+jq '.messages[0] += {thread:"thread1",messageId:"<invitation@example.test>"}' "$tmp/mail.json" >"$tmp/updated"
+mv "$tmp/updated" "$tmp/mail.json"
+cat >"$BLOODMAIL_ROOT/imap/parts-worker" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $2 == gmail:reader@example.test && $3 == inspect ]]
+echo '{"events":[{"summary":"Studio review","organizer":"mailto:host@example.test","method":"REQUEST","start":"20261228T140000Z","end":"20261228T150000Z","uid":"fixture","attendees":["mailto:reader@example.test"]}]}' > "$BLOODMAIL_DIR/parts-$1.ready"
+MOCK
+cat >"$BLOODMAIL_ROOT/run-linux" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $# == 4 && $1 == gmail && $2 == --account && $3 == reader@example.test && $4 == send ]] || exit 2
+jq -ce 'select(.fromAddress=="reader@example.test" and .recipient=="host@example.test" and
+    .threadId=="thread1" and .inReplyTo=="<invitation@example.test>" and
+    .calendar.method=="REPLY" and (.calendar.text|contains("PARTSTAT=TENTATIVE")))' >"$HOME/sent-reply"
+echo '{"id":"sent1"}'
+MOCK
+chmod +x "$BLOODMAIL_ROOT/imap/parts-worker" "$BLOODMAIL_ROOT/run-linux"
+'''
+workflow = '''
+        calendar-gmail-fallback)
+            wtype -s 150 -k i -s 2400
+            test ! -e "$HOME/sent-reply"
+            if [[ -n ${CALENDAR_ACTION_CAPTURE:-} ]]; then grim "$CALENDAR_ACTION_CAPTURE/gmail-invite.png"; fi
+            "$POINTER" 450 340
+            sleep 1
+            if [[ -n ${CALENDAR_ACTION_CAPTURE:-} ]]; then grim "$CALENDAR_ACTION_CAPTURE/gmail-fallback.png"; fi
+            wtype -s 200 -M alt -k r -m alt -s 300 -M alt -k 2 -m alt -s 300
+            test ! -e "$HOME/sent-reply"
+            if [[ -n ${CALENDAR_ACTION_CAPTURE:-} ]]; then grim "$CALENDAR_ACTION_CAPTURE/gmail-confirm.png"; fi
+            wtype -s 200 -M ctrl -k Return -m ctrl
+            for _ in {1..100}; do [[ -s $HOME/sent-reply ]] && break; sleep .1; done
+            test -s "$HOME/sent-reply"
+            jq -e '.calendar.method=="REPLY"' "$HOME/sent-reply" >/dev/null ;;
+'''
+s = s.replace(launch, setup + '\n' + launch)
+s = s.replace(cases, cases + workflow)
+p.write_text(s)
+PY
+cd "$scratch"
+export TMPDIR="$scratch"
+./tests/screen "$scratch/final.png" calendar-gmail-fallback

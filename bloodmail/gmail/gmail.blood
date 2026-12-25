@@ -912,11 +912,15 @@ fn sync(store: Store, folder: str, search: str) -> Option<Inbox> needs { std.sys
 }
 
 @derive(std.Json)
+struct CalendarReplyPart {method:str="",text:str=""}
+
+@derive(std.Json)
 struct Compose {
     recipient: str = "", subject: str = "", body: str = "", htmlBody: str = "", cc: str = "", bcc: str = "",
     threadId: str = "", inReplyTo: str = "", references: str = "", attachments: Vec<str> = [], draftId: str = "",
     fromAddress: str = "", replyTo: str = "", inlineImages: Vec<InlineImage> = [],
     draftRevision: str = "", draftOriginalFiles: Vec<str> = []
+    calendar:Option<CalendarReplyPart>=.None
 }
 
 @derive(std.Json)
@@ -997,7 +1001,8 @@ fn folded64(bytes: [u8]) -> str {
 
 fn compose_body(c: Compose, images: Vec<InlinePart>) -> str {
     let body = ""
-    if !c.htmlBody.is_empty() {
+    let calendar=c.calendar.clone()
+    if !c.htmlBody.is_empty() || calendar.is_some() {
         body.push("Content-Type: multipart/alternative; boundary=bloodmail-alternative-1\r\n\r\n")
         body.push("--bloodmail-alternative-1\r\n")
     }
@@ -1016,9 +1021,21 @@ fn compose_body(c: Compose, images: Vec<InlinePart>) -> str {
             body.push(folded64(image.bytes.view_of()))
         }
         if !c.inlineImages.is_empty() { body.push("--bloodmail-related-1--\r\n") }
-        body.push("--bloodmail-alternative-1--\r\n")
     }
+    if calendar is .Some(part) {
+        body.push("--bloodmail-alternative-1\r\nContent-Type: text/calendar; charset=UTF-8; method=REPLY\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+        body.push(folded64(std.bytes.of_str(part.text)))
+    }
+    if !c.htmlBody.is_empty() || calendar.is_some() {body.push("--bloodmail-alternative-1--\r\n")}
     body
+}
+
+fn calendar_reply_safe(c:Compose) -> bool {
+    let .Some(part)=c.calendar.clone() else {return true}
+    part.method=="REPLY" && part.text.len()<=131072 && part.text.starts_with("BEGIN:VCALENDAR\r\n") &&
+        part.text.ends_with("END:VCALENDAR\r\n") && part.text.contains("\r\nMETHOD:REPLY\r\n") &&
+        safe_email(c.recipient) && c.cc.is_empty() && c.bcc.is_empty() && c.replyTo.is_empty() &&
+        c.htmlBody.is_empty() && c.attachments.is_empty() && c.inlineImages.is_empty()
 }
 
 fn reply_addresses_safe(s: str) -> bool {
@@ -1032,7 +1049,7 @@ fn reply_addresses_safe(s: str) -> bool {
 
 fn compose_raw(c: Compose, sender: str, display_name: str, files: Vec<OutgoingFile>) -> Option<str> {
     let .Some(images) = inline_parts(c.inlineImages.clone(), c.htmlBody.clone()) else { return .None }
-    if !safe_email(sender) || !reply_addresses_safe(c.replyTo) || !header_safe(c.inReplyTo) || !header_safe(c.references) || (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
+    if !calendar_reply_safe(c) || !safe_email(sender) || !reply_addresses_safe(c.replyTo) || !header_safe(c.inReplyTo) || !header_safe(c.references) || (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
        !header_safe(c.recipient) || !header_safe(c.cc) ||
        !header_safe(c.bcc) || !header_safe(c.subject) || c.body.len() + c.htmlBody.len() > 8388608 { return .None }
     let raw = "From: "
@@ -2087,4 +2104,18 @@ test "legacy MIME labels use raw sizes before transcoding mail bodies and header
     assert html_body(part,0)==.Some("“€”")
     assert plain_body(Part {mimeType:"text/plain",..part.clone()},0)==.Some("“€”")
     assert decoded_subject("=?windows-1252?Q?=93Hello=94?=")=="“Hello”"
+}
+
+test "Gmail calendar replies use a bounded MIME alternative" {
+    let calendar=CalendarReplyPart {method:"REPLY",text:"BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nEND:VCALENDAR\r\n"}
+    let reply=Compose {recipient:"host@example.org",subject:"Accepted: Review",body:"Accepted",calendar:.Some(calendar.clone())}
+    assert calendar_reply_safe(reply)
+    let body=compose_body(reply,[])
+    assert body.contains("Content-Type: text/plain")
+    assert body.contains("Content-Type: text/calendar; charset=UTF-8; method=REPLY")
+    assert body.contains(folded64(std.bytes.of_str(calendar.text.clone())))
+    assert body.contains("--bloodmail-alternative-1--")
+    assert !calendar_reply_safe(Compose {calendar:.Some(CalendarReplyPart {method:"REQUEST",..calendar.clone()})})
+    assert !calendar_reply_safe(Compose {calendar:.Some(CalendarReplyPart {text:"untrusted",..calendar})})
+    assert !compose_body(Compose {body:"ordinary"},[]).contains("text/calendar")
 }

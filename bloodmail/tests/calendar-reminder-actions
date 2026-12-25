@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+: "${BLOODMAIL_CALENDAR_TEST_BINARY:?Set this to an isolated BloodMail test build}"
+[[ $BLOODMAIL_CALENDAR_TEST_BINARY == /* && -x $BLOODMAIL_CALENDAR_TEST_BINARY ]]
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bm-calendar-screen-XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/tests"
+cp tests/screen tests/demo.json "$scratch/tests/"
+ln -s "$BLOODMAIL_CALENDAR_TEST_BINARY" "$scratch/bloodmail"
+printf '#!/bin/sh\nexit 2\n' >"$scratch/worker"
+chmod +x "$scratch/worker"
+cc -Wall -Wextra -O2 tests/calendar-pointer.c -lwayland-client -o "$scratch/pointer"
+export CALENDAR_FIXTURE="$root/tests/calendar-fixture"
+export CALENDAR_ACTION_FIXTURE="$root/tests/calendar-reminder-actions-fixture"
+export POINTER="$scratch/pointer" BLOODMAIL_CALENDAR_TEST_POINTER=1
+export DATA=mock MODE=1280x800 SCALE=1 TZ=UTC
+python3 - "$scratch/tests/screen" <<'PY'
+from pathlib import Path
+import sys
+
+p = Path(sys.argv[1])
+s = p.read_text()
+launch = 'if [[ ${DATA:-} == mailto ]]; then'
+cases = '    case "$k" in\n'
+assert s.count(launch) == 1 and s.count(cases) == 1
+setup = '''
+[[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+mkdir -p "$BLOODMAIL_ROOT/gcal"
+cp "$CALENDAR_FIXTURE" "$BLOODMAIL_ROOT/gcal/bloodmail-gcal"
+chmod +x "$BLOODMAIL_ROOT/gcal/bloodmail-gcal"
+printf '%s' reader@example.test >"$HOME/calendar-grant"
+printf '%s' '{"sources":[{"account":"reader@example.test","id":"primary","name":"Primary","writable":true,"primary":true,"selected":true,"canCreateMeet":true,"timeZone":"UTC"}]}' >"$BLOODMAIL_DIR/gcal-calendars.json"
+"$CALENDAR_ACTION_FIXTURE" seed
+'''
+workflow = '''
+        calendar-reminder-actions)
+            wtype -s 180 -M alt -k m -m alt -s 800
+            if [[ -n ${CALENDAR_ACTION_CAPTURE:-} ]]; then grim "$CALENDAR_ACTION_CAPTURE/calendar.png"; fi
+            "$POINTER" 430 184
+            sleep .6
+            if [[ -n ${CALENDAR_ACTION_CAPTURE:-} ]]; then grim "$CALENDAR_ACTION_CAPTURE/inbox.png"; fi
+            "$POINTER" 510 276
+            sleep .4
+            "$CALENDAR_ACTION_FIXTURE" snoozed
+            kill "$pid"; wait "$pid" || true
+            ./bloodmail "$tmp/mail.json" & pid=$!
+            sleep 1
+            wtype -s 180 -M alt -k m -m alt -s 800
+            "$POINTER" 430 184
+            sleep .6
+            if [[ -n ${CALENDAR_ACTION_CAPTURE:-} ]]; then grim "$CALENDAR_ACTION_CAPTURE/restarted.png"; fi
+            "$POINTER" 600 276
+            sleep .4
+            "$CALENDAR_ACTION_FIXTURE" dismissed
+            kill "$pid"; wait "$pid" || true
+            ./bloodmail "$tmp/mail.json" & pid=$!
+            sleep 1
+            wtype -s 180 -M alt -k m -m alt -s 800
+            "$POINTER" 430 184
+            sleep .6
+            if [[ -n ${CALENDAR_ACTION_CAPTURE:-} ]]; then grim "$CALENDAR_ACTION_CAPTURE/final-inbox.png"; fi
+            "$CALENDAR_ACTION_FIXTURE" dismissed ;;
+'''
+s = s.replace(launch, setup + '\n' + launch)
+s = s.replace(cases, cases + workflow)
+p.write_text(s)
+PY
+cd "$scratch"
+export TMPDIR="$scratch"
+./tests/screen "$scratch/final.png" calendar-reminder-actions

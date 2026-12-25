@@ -22,6 +22,10 @@ Configure sync with `BLOODMAIL_IMAP_HOST`, `BLOODMAIL_IMAP_PORT`, `BLOODMAIL_IMA
 
 Sync reads the selected folder without marking messages read. Each remote ID contains the mailbox UIDVALIDITY, UID, and folder. The provider checks UIDVALIDITY on the connection used for each later operation. Messages larger than 16 MiB cause sync to fail without returning a partial mailbox.
 
+## Inbox changes
+
+The app runs `idle-inbox` with a private job lease. The provider checks CAPABILITY, examines INBOX read-only and listens for up to 100 seconds. Numeric EXISTS, EXPUNGE and FETCH responses wake an ordinary refresh. They never replace cached data. Removing the lease cancels the listener. The app retries connection failures with backoff and checks unsupported servers again after an hour. Run `python3 test-watch-inbox` after building to exercise the local TLS fixture.
+
 ## Mailbox changes
 
 ```sh

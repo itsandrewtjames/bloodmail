@@ -49,9 +49,11 @@ if "/calendarView?" in url:
       "end":{"dateTime":"2026-12-25T00:00:00.0000000","timeZone":"UTC"},
       "body":{"content":"Notes"},"location":{"displayName":"Room"},"organizer":{"emailAddress":{"address":"reader@example.test"}}}]})
 if "/events/" in url and method == "GET":
+    timed = (root / "timed").exists()
     respond({"id":"evt+/=","@odata.etag":'W/"rev2"' if (root / "conflict").exists() else 'W/"rev1"',
-       "type":"singleInstance","subject":"Planning","isAllDay":True,
-       "start":{"dateTime":"2026-12-24T00:00:00"},"end":{"dateTime":"2026-12-25T00:00:00"},
+       "type":"singleInstance","subject":"Planning","isAllDay":not timed,
+       "start":{"dateTime":"2026-12-24T09:00:00" if timed else "2026-12-24T00:00:00"},
+       "end":{"dateTime":"2026-12-24T10:00:00" if timed else "2026-12-25T00:00:00"},
        "body":{"content":"Notes"},"location":{"displayName":"Room"}})
 if method in ("POST", "PATCH", "DELETE") and "/events" in url:
     if (root / "server-failure").exists(): respond({}, 503)
@@ -104,7 +106,7 @@ class MicrosoftCalendarTest(unittest.TestCase):
     def setUp(self):
         for path in self.root.glob("secret-[0-9a-f]*"):
             path.unlink()
-        for name in ("deny", "conflict", "server-failure", "bad-next", "calls"):
+        for name in ("deny", "conflict", "server-failure", "bad-next", "calls", "timed"):
             (self.root / name).unlink(missing_ok=True)
 
     def invoke(self, action, request=None, provider="graph"):
@@ -171,6 +173,27 @@ class MicrosoftCalendarTest(unittest.TestCase):
         self.assertEqual(body["end"], {"dateTime":"2026-12-24T10:15:00","timeZone":"UTC"})
         self.assertEqual(body["transactionId"], "txn-timed")
         self.assertFalse(self.invoke("request", dict(request, details=dict(details, endTime="09:00")))[1]["ok"])
+
+    def test_event_type_conversion_requires_explicit_choice(self):
+        self.assertEqual(self.invoke("login")[0].returncode, 0)
+        details = {"title":"Planning","date":"2026-12-24","time":"09:30","endTime":"10:30",
+                   "endDate":"","location":"Room","description":"Notes"}
+        request = {"operation":"update","calendarId":"cal+/=","eventId":"evt+/=",
+                   "etag":'W/"rev1"',"changeShape":True,"allDay":False,"details":details}
+        self.assertTrue(self.invoke("request", request)[1]["ok"])
+        calls = [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
+        body = json.loads([call for call in calls if call["method"] == "PATCH"][-1]["body"])
+        self.assertEqual(body["isAllDay"], False)
+        self.assertEqual(body["start"]["dateTime"], "2026-12-24T09:30:00")
+        self.assertFalse(self.invoke("request", dict(request, allDay=True))[1]["ok"])
+        (self.root / "timed").touch()
+        request.update(allDay=True, details=dict(details, time="", endTime=""))
+        self.assertTrue(self.invoke("request", request)[1]["ok"])
+        calls = [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
+        body = json.loads([call for call in calls if call["method"] == "PATCH"][-1]["body"])
+        self.assertEqual(body["isAllDay"], True)
+        self.assertEqual(body["end"]["dateTime"], "2026-12-25T00:00:00")
+        self.assertFalse(self.invoke("request", dict(request, operation="create"))[1]["ok"])
 
     def test_missing_calendar_scope_is_not_stored(self):
         (self.root / "deny").touch()

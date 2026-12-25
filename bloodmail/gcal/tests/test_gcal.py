@@ -178,6 +178,9 @@ def fake_curl():
                             from zoneinfo import ZoneInfo
                             value["dateTime"] = datetime.fromisoformat(value["dateTime"]).replace(
                                 tzinfo=ZoneInfo(value["timeZone"])).isoformat()
+                        if boundary in payload:
+                            merged = dict(event.get(boundary, {}), **value)
+                            payload[boundary] = {key: item for key, item in merged.items() if item is not None}
                     event.update(payload)
                 event["etag"] = '"next"'
                 event_path.write_text(json.dumps(event))
@@ -430,6 +433,7 @@ class CalendarTests(unittest.TestCase):
         named = dict(self.event, start={"dateTime": "2026-03-07T01:30:00-05:00", "timeZone": "America/New_York"},
                      end={"dateTime": "2026-03-07T03:30:00-05:00", "timeZone": "America/New_York"})
         (self.root / "event").write_text(json.dumps(named))
+        self.env["TZ"] = "America/New_York"
         dst = dict(request, details=dict(request["details"], date="2026-03-08", time="02:30", endTime="04:30"))
         self.assertFalse(self.job(dst, 4)["ok"])
         dst = dict(request, details=dict(request["details"], date="2026-11-01", time="01:30", endTime="03:30"))
@@ -800,6 +804,31 @@ class CalendarTests(unittest.TestCase):
         self.assertFalse(self.job(patch, 5)["ok"])
         self.assertEqual(len([entry for entry in self.log() if entry["method"] == "PATCH"]), 1)
 
+    def test_grid_and_edits_use_computer_zone_without_changing_event_zone(self):
+        self.env["TZ"] = "America/New_York"
+        self.login()
+        original = dict(self.event,
+            start={"dateTime": "2026-12-25T00:30:00+02:00", "timeZone": "Europe/Athens"},
+            end={"dateTime": "2026-12-25T01:30:00+02:00", "timeZone": "Europe/Athens"})
+        (self.root / "event").write_text(json.dumps(original))
+        listing = self.job({"operation": "sync", "from": "2026-12-24", "to": "2026-12-25"}, 1)
+        self.assertTrue(listing["ok"], listing)
+        row = listing["rows"][0]
+        self.assertEqual((row["date"], row["time"], row["endTime"], row.get("endDate", "")),
+                         ("2026-12-24", "17:30", "18:30", ""))
+        identity = {"operation": "patch", "account": "reader@example.test", "eventId": "event_1",
+                    "etag": '"rev1"', "uid": "uid@example.test", "organizer": "reader@example.test",
+                    "updateGuests": False, "notify": False}
+        details = {"title": "Renamed", "date": "2026-12-24", "time": "17:30", "endTime": "18:30",
+                   "endDate": "", "location": "Room", "description": ""}
+        self.assertTrue(self.job(dict(identity, details=details), 2)["ok"])
+        saved = json.loads((self.root / "event").read_text())
+        self.assertEqual(saved["start"], original["start"])
+        self.assertTrue(self.job(dict(identity, etag='"next"', details=dict(details, time="18:00", endTime="19:00")), 3)["ok"])
+        saved = json.loads((self.root / "event").read_text())
+        self.assertEqual(saved["start"], {"dateTime": "2026-12-24T18:00:00-05:00", "timeZone": "Europe/Athens"})
+        self.assertEqual(saved["end"], {"dateTime": "2026-12-24T19:00:00-05:00", "timeZone": "Europe/Athens"})
+
     def test_undo_restores_confirmed_private_edit_with_revision_guard(self):
         self.login()
         original = dict(self.event, attendees=[self.event["attendees"][0]])
@@ -851,6 +880,61 @@ class CalendarTests(unittest.TestCase):
                          "attendees": [{"email": "reader@example.test", "responseStatus": "tentative"}]})
         self.assertEqual(json.loads((self.root / "event").read_text())["attendees"][1], self.event["attendees"][1])
 
+    def test_recurring_rsvp_requires_exact_original_occurrence(self):
+        self.login()
+        event = dict(self.event, organizer={"email": "host@example.test"}, recurringEventId="series_1",
+                     originalStartTime={"dateTime": "2026-12-18T09:00:00Z"})
+        (self.root / "event").write_text(json.dumps(event))
+        original_ms = int(datetime(2026, 12, 18, 9, tzinfo=timezone.utc).timestamp() * 1000)
+        request = {"operation": "respond", "account": "reader@example.test", "eventId": "event_1",
+                   "etag": '"rev1"', "uid": "uid@example.test", "organizer": "host@example.test",
+                   "answer": "maybe", "expectedOriginalMs": original_ms}
+        self.assertFalse(self.job(dict(request, expectedOriginalMs=original_ms + 60000), 1)["ok"])
+        self.assertFalse(any(entry["method"] == "PATCH" for entry in self.log()))
+        self.assertTrue(self.job(request, 2)["ok"])
+        writes = [entry for entry in self.log() if entry["method"] == "PATCH"]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(json.loads(writes[0]["body"])["attendees"][0]["email"], "reader@example.test")
+        saved = json.loads((self.root / "event").read_text())
+        self.assertEqual(saved["originalStartTime"], event["originalStartTime"])
+
+    def test_all_day_recurring_rsvp_checks_original_date(self):
+        self.login()
+        event = dict(self.event, organizer={"email": "host@example.test"}, recurringEventId="series_1",
+                     originalStartTime={"date": "2026-12-18"}, start={"date": "2026-12-25"}, end={"date": "2026-12-26"})
+        (self.root / "event").write_text(json.dumps(event))
+        request = {"operation": "respond", "account": "reader@example.test", "eventId": "event_1",
+                   "etag": '"rev1"', "uid": "uid@example.test", "organizer": "host@example.test",
+                   "answer": "yes", "expectedOriginalDate": "2026-12-18"}
+        self.assertFalse(self.job(dict(request, expectedOriginalDate="2026-12-25"), 1)["ok"])
+        self.assertFalse(any(entry["method"] == "PATCH" for entry in self.log()))
+        self.assertTrue(self.job(request, 2)["ok"])
+
+    def test_invitation_lookup_is_read_only_and_targets_exact_original(self):
+        self.login()
+        master = dict(self.event, id="invite_1", organizer={"email": "host@example.test"},
+                      recurrence=["RRULE:FREQ=WEEKLY;COUNT=4"])
+        (self.root / "invites").write_text(json.dumps([master]))
+        request = {"operation": "lookup-invite", "account": "reader@example.test", "calendarId": "primary",
+                   "uid": "uid@example.test", "organizer": "host@example.test",
+                   "lookupOriginal": "2026-12-18T09:00:00Z"}
+        result = self.job(request, 1)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["rows"][0]["originalStartMs"], 1797584400000)
+        self.assertTrue(result["rows"][0]["canReply"])
+        self.env["MOCK_INVITE_BAD_INSTANCE"] = "1"
+        self.assertFalse(self.job(request, 2)["ok"])
+        del self.env["MOCK_INVITE_BAD_INSTANCE"]
+        self.env["MOCK_INVITE_DUP_INSTANCE"] = "1"
+        self.assertFalse(self.job(request, 3)["ok"])
+        del self.env["MOCK_INVITE_DUP_INSTANCE"]
+        self.assertFalse(self.job(dict(request, organizer="other@example.test"), 4)["ok"])
+        self.assertFalse(self.job(dict(request, lookupOriginal=""), 5)["ok"])
+        self.env["MOCK_INVITE_PAGINATE"] = "1"
+        self.assertFalse(self.job(request, 6)["ok"])
+        self.assertFalse(any(entry["method"] in ("PATCH", "POST", "DELETE") and "/events" in entry["url"]
+                             for entry in self.log()))
+
     def test_details_edit_preserves_guests_and_guards_revision(self):
         self.login()
         request = {"operation": "patch", "account": "reader@example.test", "eventId": "event_1",
@@ -869,7 +953,38 @@ class CalendarTests(unittest.TestCase):
         self.assertFalse(self.job(request, 2)["ok"])
         self.assertEqual(len([entry for entry in self.log() if entry["method"] == "PATCH"]), 1)
 
-    def test_fixed_offset_without_timezone_rejects_date_change(self):
+    def test_event_type_conversion_and_undo_clear_old_time_fields(self):
+        self.login()
+        original = dict(self.event, attendees=[self.event["attendees"][0]])
+        (self.root / "event").write_text(json.dumps(original))
+        identity = {"operation":"patch", "account":"reader@example.test", "eventId":"event_1",
+                    "etag":'"rev1"', "uid":"uid@example.test", "organizer":"reader@example.test",
+                    "updateGuests":False, "notify":False}
+        details = {"title":"Review", "date":"2026-12-25", "time":"", "endTime":"",
+                   "endDate":"2026-12-26", "location":"Room", "description":""}
+        result = self.job(dict(identity, shape="allDay", details=details), 1)
+        self.assertTrue(result["ok"], result)
+        event = json.loads((self.root / "event").read_text())
+        self.assertEqual(event["start"], {"date":"2026-12-25"})
+        self.assertEqual(event["end"], {"date":"2026-12-27"})
+        undo = dict(identity, operation="undo", etag=result["undo"]["etag"], undo=result["undo"])
+        self.assertTrue(self.job(undo, 2)["ok"])
+        event = json.loads((self.root / "event").read_text())
+        self.assertEqual(event["start"], original["start"])
+        self.assertEqual(event["end"], original["end"])
+        event.update(start={"date":"2026-12-25"}, end={"date":"2026-12-26"})
+        (self.root / "event").write_text(json.dumps(event))
+        result = self.job(dict(identity, etag='"next"', shape="timed",
+                               details=dict(details, time="09:30", endTime="10:30", endDate="")), 3)
+        self.assertTrue(result["ok"], result)
+        event = json.loads((self.root / "event").read_text())
+        self.assertNotIn("date", event["start"])
+        self.assertTrue(event["start"]["dateTime"].startswith("2026-12-25T09:30:00"))
+        event.update(etag='"rev1"', recurrence=["RRULE:FREQ=WEEKLY", "EXDATE:20261225T093000Z"])
+        (self.root / "event").write_text(json.dumps(event))
+        self.assertFalse(self.job(dict(identity, shape="allDay", details=details), 4)["ok"])
+
+    def test_fixed_offset_without_timezone_edits_in_computer_zone(self):
         self.login()
         event = dict(self.event, start={"dateTime": "2026-12-25T09:00:00-05:00"},
                      end={"dateTime": "2026-12-25T10:00:00-05:00"})
@@ -879,8 +994,10 @@ class CalendarTests(unittest.TestCase):
                    "updateGuests": False, "notify": False, "details": {
                        "title": "Review", "date": "2026-12-26", "time": "09:00", "endTime": "10:00",
                        "endDate": "", "location": "Room", "description": ""}}
-        self.assertFalse(self.job(request, 1)["ok"])
-        self.assertFalse([entry for entry in self.log() if entry["method"] == "PATCH"])
+        self.assertTrue(self.job(request, 1)["ok"])
+        saved = json.loads((self.root / "event").read_text())
+        self.assertEqual(saved["start"], {"dateTime": "2026-12-26T09:00:00+00:00"})
+        self.assertEqual(saved["end"], {"dateTime": "2026-12-26T10:00:00+00:00"})
 
     def test_guest_list_requires_organizer_even_with_edit_permission(self):
         self.login()
@@ -1171,6 +1288,25 @@ class CalendarTests(unittest.TestCase):
         row = cache["rows"][0]
         self.assertEqual(row["startMs"], int(datetime.combine(today, datetime.min.time(), timezone.utc).timestamp() * 1000))
         self.assertEqual(row["endMs"] - row["startMs"], 86400000)
+
+    def test_point_event_reminds_without_inventing_an_editable_duration(self):
+        self.login()
+        start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+        stamp = start.isoformat().replace("+00:00", "Z")
+        event = dict(self.event, start={"dateTime": stamp}, end={"dateTime": stamp},
+                     reminders={"useDefault": False, "overrides": [{"method": "popup", "minutes": 5}]})
+        (self.root / "event").write_text(json.dumps(event))
+        self.assertTrue(self.job({"operation": "remind"}, 1)["ok"])
+        row = json.loads((self.root / "app" / "google-reminder-events.json").read_text())["rows"][0]
+        self.assertEqual(row["endMs"] - row["startMs"], 60000)
+        self.assertFalse(row["canDrag"])
+        self.assertEqual(row["endTime"], row["time"])
+        self.assertEqual(len((self.root / "notify").read_text().splitlines()), 1)
+        event["end"] = {"dateTime": (start - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")}
+        (self.root / "event").write_text(json.dumps(event))
+        (self.root / "app" / "google-reminder-events.json").unlink()
+        self.assertTrue(self.job({"operation": "remind"}, 2)["ok"])
+        self.assertEqual(len((self.root / "notify").read_text().splitlines()), 1)
 
     def test_one_unavailable_account_does_not_block_other_reminders(self):
         self.login()

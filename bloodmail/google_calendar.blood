@@ -98,10 +98,10 @@ struct GoogleUndoData {
 @derive(std.Json)
 struct GoogleCalendarJob {
     operation:str,account:str="",eventId:str="",etag:str="",uid:str="",organizer:str="",
-    calendarId:str="",destination:str="",
+    calendarId:str="",destination:str="",expectedOriginalMs:Option<i64>=.None,expectedOriginalDate:str="",lookupOriginal:str="",
     guests:Vec<str>=[],notify:Option<bool>=.None,answer:str="",from:str="",to:str="",
     details:Option<GoogleCalendarDetails>=.None,updateGuests:bool=true,reminder:Option<GoogleCalendarReminderSetting>=.None,recurrence:Option<GoogleCalendarRepeat>=.None,clearRecurrence:bool=false,
-    transparency:str="",visibility:str="",meetRequest:str="",timeZone:str="",undo:Option<GoogleUndoData>=.None
+    transparency:str="",visibility:str="",meetRequest:str="",timeZone:str="",shape:str="",undo:Option<GoogleUndoData>=.None
 }
 
 @derive(std.Json)
@@ -487,6 +487,11 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
         if pending.origin=="invite" && "${s.attachments.account}\n${s.attachments.identity}"==pending.identity {
             s.attachments.uncertain=true
             s.attachments.responseNote="Response unconfirmed. Check Google Calendar before retrying."
+        } else if pending.origin=="invite-find" && "${s.attachments.account}\n${s.attachments.identity}"==pending.identity {
+            s.attachments.uncertain=false
+            s.attachments.googleMailFallback=.Some(pending.index)
+            s.attachments.responseIndex=.Some(pending.index)
+            s.attachments.responseNote="Calendar lookup timed out. An email reply will not confirm attendance."
         } else {s.month.error="Google Calendar operation unconfirmed. Refresh before retrying."}
         if pending.job.operation=="move" || pending.job.operation=="patch-move" || pending.job.operation=="drag" {
             s.month.googleMoveDestination=""
@@ -499,6 +504,10 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
     google_calendar_remove(path)
     s.month.googlePending=.None
     let result=try {std.json.decode<GoogleCalendarResult>(raw)?} catch { _ => GoogleCalendarResult {error:"Invalid Google Calendar response."} }
+    if pending.origin=="invite-find" {
+        invite_lookup_finish(mut s,pending,result)
+        return
+    }
     if pending.origin=="reminder-read" {
         calendar_google_reminder_read_finish(mut s,pending.identity,result)
         return
@@ -508,6 +517,11 @@ fn google_calendar_tick(mut s: State) needs {std.sys.Env,std.sys.Process,std.sys
             s.attachments.responseIndex=.Some(pending.index)
             s.attachments.uncertain= !result.ok
             s.attachments.responseNote=if result.ok {"Google Calendar confirmed your response."} else {result.error.clone()}
+            if !result.ok && result.error=="The exact invitation occurrence changed. Refresh before responding." {
+                s.attachments.uncertain=false
+                s.attachments.googleMailFallback=.Some(pending.index)
+                s.attachments.responseNote="The exact occurrence changed. No response was sent. An email reply will not confirm Calendar attendance."
+            }
         }
         if result.ok {
             let suffix=if pending.job.calendarId.is_empty() || pending.job.calendarId=="primary" {""} else {":${invite_escape(pending.job.calendarId)}"}
@@ -745,7 +759,8 @@ fn calendar_event_edit(mut s: State, index: u64, change: ui.FieldChange) {
         return
     }
     if index>=s.month.fields.len() {return}
-    let _=s.month.fields[index].apply_change(change)
+    if index==5 {assistant_question_apply(mut s.month.fields[index],change)}
+    else {let _=s.month.fields[index].apply_change(change)}
     s.month.guestSuggestions=[]
     s.month.guestHighlight=0
     if index!=7 {return}
@@ -843,11 +858,12 @@ fn google_calendar_move_label(s:State,target:str) -> str {
 }
 
 fn google_calendar_form_changed(s:State,event:MonthEvent) -> bool {
-    if (s.month.repeat!="keep" && (!event.recurring || s.month.googleSeriesOriginal is .Some(_))) || s.month.googleAvailability!="keep" ||
+    if s.month.allDay!=event.allDay || (s.month.repeat!="keep" && (!event.recurring || s.month.googleSeriesOriginal is .Some(_))) || s.month.googleAvailability!="keep" ||
         s.month.googleVisibility!="keep" || !s.month.googleMeetRequest.is_empty() ||
         (google_calendar_zone_visible(s) && google_calendar_zone_changed(s)) || s.calendarReminders.formMode!="keep" ||
         (event.canManageGuests && s.month.fields.len()>7 && s.month.fields[7].value!=event.guests) {return true}
     for i in 0..7u64 {
+        if s.month.allDay && (i==2 || i==3) {continue}
         if i<s.month.fields.len() && i<s.month.baseline.len() && s.month.fields[i].value!=s.month.baseline[i] {return true}
     }
     false
@@ -997,8 +1013,9 @@ fn google_calendar_submit(mut s:State,moveTarget:str) needs {std.sys.Env,std.sys
             }
             job.guests=move guests
         }
-        let changed=false
+        let changed=s.month.allDay!=e.allDay
         for i in 0..7u64 {
+            if s.month.allDay && (i==2 || i==3) {continue}
             if s.month.fields[i].value!=s.month.baseline[i] {changed=true}
         }
         if changed {
@@ -1012,6 +1029,7 @@ fn google_calendar_submit(mut s:State,moveTarget:str) needs {std.sys.Env,std.sys
                 endTime:if s.month.allDay {""} else {f[3].value.trim()},
                 endDate:if last==date {""} else {last},location:f[4].value.trim(),description:f[5].value.clone()})
         }
+        if s.month.allDay!=e.allDay {job.shape=if s.month.allDay {"allDay"} else {"timed"}}
         if !calendar_google_reminder_validate(mut s) {return}
         job.reminder=calendar_google_reminder_setting(s)
         if s.month.googleAvailability!="keep" {job.transparency=s.month.googleAvailability.clone()}
@@ -1029,6 +1047,9 @@ fn google_calendar_submit(mut s:State,moveTarget:str) needs {std.sys.Env,std.sys
                 job.recurrence=.Some(GoogleCalendarRepeat {frequency:s.month.repeat.clone(),interval:s.month.fields[8].value.trim(),
                     count:s.month.fields[10].value.trim()})
             }
+        }
+        if !job.shape.is_empty() && (job.clearRecurrence || job.recurrence is .Some(_)) {
+            s.month.error="Save the event type and repeat changes separately.";return
         }
         if !changed && !job.updateGuests && job.reminder is .None && !job.clearRecurrence && job.recurrence is .None &&
             job.transparency.is_empty() && job.visibility.is_empty() && job.meetRequest.is_empty() && job.timeZone.is_empty() {

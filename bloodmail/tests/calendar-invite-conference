@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+: "${BLOODMAIL_CALENDAR_TEST_BINARY:?Set this to an isolated BloodMail test build}"
+[[ $BLOODMAIL_CALENDAR_TEST_BINARY == /* && -x $BLOODMAIL_CALENDAR_TEST_BINARY ]]
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bm-calendar-screen-XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/tests"
+cp tests/screen tests/demo.json "$scratch/tests/"
+ln -s "$BLOODMAIL_CALENDAR_TEST_BINARY" "$scratch/bloodmail"
+printf '#!/bin/sh\nexit 2\n' >"$scratch/worker"
+chmod +x "$scratch/worker"
+cc -Wall -Wextra -O2 tests/calendar-pointer.c -lwayland-client -o "$scratch/pointer"
+export POINTER="$scratch/pointer" BLOODMAIL_CALENDAR_TEST_POINTER=1
+export DATA=profiles RSVP_CASE=confirmed MODE=1280x800 SCALE=1 TZ=UTC
+python3 - "$scratch/tests/screen" <<'PY'
+from pathlib import Path
+import sys
+
+p = Path(sys.argv[1])
+s = p.read_text()
+launch = 'if [[ ${DATA:-} == mailto ]]; then'
+cases = '    case "$k" in\n'
+assert s.count(launch) == 1 and s.count(cases) == 1
+setup = '''
+[[ $DATA == profiles && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+cat >"$BLOODMAIL_ROOT/imap/parts-worker" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $2 == imap:1111111111111111 && $3 == inspect ]]
+echo '{"events":[{"summary":"Studio review","organizer":"mailto:other@example.test","method":"REQUEST","start":"20261228T140000Z","end":"20261228T150000Z","uid":"fixture","conference":"https://meet.google.com/abc-defg-hij","attendees":["mailto:inbox1@example.test"]}]}' >"$BLOODMAIL_DIR/parts-$1.ready"
+MOCK
+chmod +x "$BLOODMAIL_ROOT/imap/parts-worker"
+'''
+workflow = '''
+        calendar-invite-conference)
+            wtype -s 150 -k i -s 2400
+            test ! -e "$HOME/opened-url"
+            if [[ -n ${CALENDAR_ACTION_CAPTURE:-} ]]; then grim "$CALENDAR_ACTION_CAPTURE/invite.png"; fi
+            "$POINTER" 450 340
+            sleep .5
+            test ! -e "$HOME/opened-url"
+            if [[ -n ${CALENDAR_ACTION_CAPTURE:-} ]]; then grim "$CALENDAR_ACTION_CAPTURE/join-review.png"; fi
+            "$POINTER" 410 453
+            sleep .4
+            test ! -e "$HOME/opened-url"
+            "$POINTER" 450 340
+            sleep .4
+            "$POINTER" 450 412
+            for _ in {1..40}; do [[ -s $HOME/opened-url ]] && break; sleep .1; done
+            grep -Fxq 'https://meet.google.com/abc-defg-hij' "$HOME/opened-url" ;;
+'''
+s = s.replace(launch, setup + '\n' + launch)
+s = s.replace(cases, cases + workflow)
+p.write_text(s)
+PY
+cd "$scratch"
+export TMPDIR="$scratch"
+./tests/screen "$scratch/final.png" calendar-invite-conference

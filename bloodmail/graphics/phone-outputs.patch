@@ -1,0 +1,62 @@
+--- linux/shell_linux.h
++++ linux/shell_linux.h
+@@ -133,2 +133,3 @@
+     struct wl_output     *wl_out[MAX_OUTPUTS];
++    uint32_t              output_names[MAX_OUTPUTS];
+     int32_t               out_x[MAX_OUTPUTS];
+--- linux/wayland_linux.c
++++ linux/wayland_linux.c
+@@ -743,2 +743,4 @@
+             s->wl_out[i] = out;
++            s->output_names[i] = name;
++            s->out_w_px[i] = s->out_h_px[i] = 0;
+             wl_output_add_listener(out, &out_l, s);
+--- linux/wayland_linux.c
++++ linux/wayland_linux.c
+@@ -747,3 +747,24 @@
+ }
+-static void reg_remove(void *d, struct wl_registry *r, uint32_t name) { (void)d; (void)r; (void)name; }
++static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {
++    (void)r;
++    LinuxShell *s = d;
++    for (uint32_t i = 0; i < s->out_n; ++i) {
++        if (s->output_names[i] != name) continue;
++        wl_output_destroy(s->wl_out[i]);
++        uint32_t last = --s->out_n;
++        if (s->active_out == i) {
++            s->active_out = 0;
++            s->has_active_out = false;
++        } else if (s->active_out == last) s->active_out = i;
++        s->wl_out[i] = s->wl_out[last];
++        s->output_names[i] = s->output_names[last];
++        s->out_x[i] = s->out_x[last];
++        s->out_y[i] = s->out_y[last];
++        s->out_w_px[i] = s->out_w_px[last];
++        s->out_h_px[i] = s->out_h_px[last];
++        s->out_scale[i] = s->out_scale[last];
++        s->wl_out[last] = NULL;
++        return;
++    }
++}
+ static const struct wl_registry_listener reg_l = { .global = reg_global, .global_remove = reg_remove };
+--- linux/shell_linux.c
++++ linux/shell_linux.c
+@@ -1455,2 +1455,12 @@
+
++uint64_t blood_ui_phone_outputs(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s || s->dead || !s->out_n) return 0;
++    for (uint32_t i = 0; i < s->out_n; ++i) {
++        int32_t w = s->out_w_px[i], h = s->out_h_px[i];
++        int64_t threshold = 600LL * s->out_scale[i];
++        if (w <= 0 || h <= 0 || (w >= threshold && h >= threshold)) return 0;
++    }
++    return 1;
++}
+ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
+--- host/abi.blood
++++ host/abi.blood
+@@ -476,2 +476,3 @@
+     fn set_ui_scale(host: u64, scale_milli: u64) -> u64 = "blood_ui_set_ui_scale"
++    fn phone_outputs(host: u64) -> u64 = "blood_ui_phone_outputs"
+     fn ui_scale(host: u64) -> f32 = "blood_ui_ui_scale"

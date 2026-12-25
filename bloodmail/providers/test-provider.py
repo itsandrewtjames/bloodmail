@@ -1500,6 +1500,10 @@ if sys.argv[1]=="verify-outlook":
     sys.exit()
 if sys.argv[1]=="send":
     assert json.load(sys.stdin)["body"]=="synthetic"
+if sys.argv[1]=="idle-inbox":
+    assert sys.argv[2:]==["/private/job-1.idle"]
+    print("changed")
+    sys.exit()
 if sys.argv[1]=="search":
     assert sys.argv[2:]==["synthetic query"]
 if sys.argv[1]=="search-page":
@@ -1534,6 +1538,8 @@ print('{"messages":[]}')
                 result = self.run_cli(["outlook",op], env, '{"body":"synthetic"}' if op=="send" else None)
                 self.assertEqual(result.returncode, 0, (op, result.stderr))
                 self.assertNotIn("access-", result.stdout + result.stderr)
+            idle = self.run_cli(["outlook", "idle-inbox", "/private/job-1.idle"], env)
+            self.assertEqual((idle.returncode,idle.stdout.strip()),(0,"changed"))
             result = self.run_cli(["outlook", "search", "synthetic query"], env)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {"messages":[]})

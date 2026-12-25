@@ -128,6 +128,12 @@ fn google_invite_import(event: AttachmentEvent, mailbox: str, address: str, answ
     }
     if answer=="no" || answer=="cancel" {return .Some(payload)}
     if event.summary.trim().is_empty() || event.summary.len()>1024 || event.description.len()>65536 || event.location.len()>2048 {return .None}
+    let conference=invitation_conference_link(event)
+    if !conference.is_empty() && !payload.description.contains(conference) {
+        payload.description.push("\n")
+        payload.description.push(conference)
+        if payload.description.len()>65536 {return .None}
+    }
     let endzone=if event.endTimezone.is_empty() && !event.end.ends_with("Z") {event.timezone.clone()} else {event.endTimezone.clone()}
     let .Some(start)=google_invite_time(event.start,event.timezone) else {return .None}
     let .Some(end)=google_invite_time(event.end,endzone) else {return .None}

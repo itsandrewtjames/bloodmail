@@ -32,6 +32,7 @@ struct AttachmentEvent {
     endTimezone: str = ""
     location: str = ""
     description: str = ""
+    conference: str = ""
     organizer: str = ""
     organizerName: str = ""
     attendees: Vec<str> = []
@@ -73,9 +74,12 @@ struct AttachmentState {
     uncertain: bool = false
     responseIndex: Option<u64> = .None
     responseNote: str = ""
+    conferenceReview:Option<u64>=.None
+    googleMailFallback:Option<u64>=.None
 }
 
 enum AttachmentMsg {
+    ConferenceReview(u64), ConferenceOpen(u64), ConferenceCancel,
     MailReview(u64), MailReply(str), MailConfirm(bool), Open, InlineImages, Close, Select(u64), Destination(ui.FieldChange), Save, Download, OpenDesktop, ReviewInvite(u64), InviteAnswer(str), ConfirmInvite, CancelInvite
 }
 
@@ -100,6 +104,7 @@ fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.s
     let started = try { let r = std.sys.Process.run(cmd)?; !r.timed_out && (r.status is .Code { code: 0 }) } catch { _ => false }
     if !started { return false }
     s.attachments.job = job
+    s.remote_images.export_index=.None
     s.attachments.operation = operation.clone()
     s.attachments.started = std.time.wall_ns() / 1000000000
     s.attachments.notice = if operation == "inspect" || operation == "reader-list" { "Loading attachments..." }
@@ -109,6 +114,19 @@ fn parts_launch(mut s: State, operation: str) -> bool needs { std.sys.Env, std.s
 
 fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.sys.Process, std.sys.Clock,std.sys.Fs,ui.WindowHost } {
     match move msg {
+        .ConferenceReview(i) => {
+            if i<s.attachments.events.len() && !invitation_conference_link(s.attachments.events[i]).is_empty() {
+                s.attachments.conferenceReview=.Some(i)
+            }
+        }
+        .ConferenceCancel => {s.attachments.conferenceReview=.None}
+        .ConferenceOpen(i) => {
+            if s.attachments.conferenceReview!=.Some(i) || i>=s.attachments.events.len() {return}
+            let url=invitation_conference_link(s.attachments.events[i])
+            s.attachments.conferenceReview=.None
+            if !url.is_empty() && open_suite(url) {s.panel=""}
+            else {s.attachments.notice="Could not open this conference link."}
+        }
         .InlineImages => {
             if preview_open_inline(mut s) {preview_start_selected(mut s)}
             else {s.attachments.notice="Inline images unavailable."}
@@ -154,13 +172,17 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
             s.attachments.review=.None
             s.attachments.responseIndex=.None
             s.attachments.responseNote=""
+            if s.attachments.account.starts_with("gmail:") && invite_lookup_start(mut s,i) {return}
             let found=invite_find(s.attachments.events[i],s.attachments.account)
             if found is .Some(event) {
                 s.attachments.review=.Some(InviteReview {index:i,event})
                 s.attachments.notice=""
             } else {
+                if s.attachments.account.starts_with("gmail:") {s.attachments.googleMailFallback=.Some(i)}
                 s.attachments.responseIndex=.Some(i)
-                s.attachments.responseNote="No unique supported Google event was found. Review this invitation in your calendar."
+                s.attachments.responseNote=if s.attachments.account.starts_with("gmail:") {
+                    "No unique Google event was found. An email reply will not confirm Calendar attendance."
+                } else {"No unique supported Google event was found. Review this invitation in your calendar."}
             }
         }
         .InviteAnswer(answer) => {
@@ -184,6 +206,14 @@ fn handle_parts(mut s: State, move msg: AttachmentMsg) needs { std.sys.Env, std.
                 let .Some(job)=google_calendar_event_job(review.event,"respond") else {
                     s.attachments.notice="Cannot identify this Google event."
                     return
+                }
+                if !event.recurrenceId.is_empty() {
+                    job.expectedOriginalMs=review.event.originalStartMs
+                    job.expectedOriginalDate=review.event.originalStartDate.clone()
+                    if job.expectedOriginalMs is .None && job.expectedOriginalDate.is_empty() {
+                        s.attachments.notice="Cannot identify the exact Google occurrence."
+                        return
+                    }
                 }
                 job.answer=review.answer.clone()
                 let identity="${s.attachments.account}\n${s.attachments.identity}"
@@ -324,15 +354,31 @@ fn render_attachments(s: State, mut v: ui.View<Msg>) {
                 }
             }
             if !event.description.is_empty() { v.text_box("description-${i}",event.description,.Fill,.Hug,text) }
-            if mail_invited_address(s,event).is_some() {
+            let conference=invitation_conference_link(event)
+            if !conference.is_empty() && lower(event.method)!="cancel" && lower(event.status)!="cancelled" {
+                if s.attachments.conferenceReview==.Some(i) {
+                    v.text_box("conference-host-${i}",link_host(conference),.Fill,.Hug,hint)
+                    v.text_box("conference-url-${i}",conference,.Fill,.Hug,text)
+                    v.text_box("conference-warning-${i}","Opening this link lets the site know you visited it.",.Fill,.Hug,hint)
+                    v.button_box("conference-open-${i}","Open in browser",.Hug,.Hug,active,.Parts(.ConferenceOpen(i)))
+                    v.button_box("conference-cancel-${i}","Cancel",.Hug,.Hug,button,.Parts(.ConferenceCancel))
+                } else {
+                    v.button_box("conference-review-${i}",if link_host(conference)=="meet.google.com" {"Join with Google Meet…"} else {"Join the call…"},
+                        .Hug,.Hug,button,.Parts(.ConferenceReview(i)))
+                }
+            }
+            let gmail=s.attachments.account.starts_with("gmail:")
+            let emailFallback=gmail && (s.attachments.googleMailFallback==.Some(i) || !invite_eligible(event,s.attachments.account))
+            if mail_invited_address(s,event).is_some() && (!gmail || emailFallback) {
                 if s.attachments.mailReview is .Some(reply) {
                     if reply.index==i {mail_rsvp_view(reply,mut v,text,hint,button,active)}
                 } else if s.rsvp.is_none() && s.inviteSave.token.is_empty() {
                     let cancelled=lower(event.method)=="cancel" || lower(event.status)=="cancelled"
+                    if gmail {v.text_box("email-fallback-${i}","Calendar attendance cannot be confirmed here. An email reply does not confirm Calendar attendance.",.Fill,.Hug,hint)}
                     v.button_box("mail-invite-${i}",if cancelled {"Review cancellation"} else {"Respond by email…"},.Hug,.Hug,button,.Parts(.MailReview(i)))
                 }
             } else if invite_eligible(event,s.attachments.account) && !s.attachments.uncertain && !(s.attachments.review is .Some(_)) {
-                v.button_box("find-invite-${i}","Find event in BloodCal",.Hug,.Hug,button,.Parts(.ReviewInvite(i)))
+                v.button_box("find-invite-${i}",if gmail {"Find event in Google Calendar"} else {"Find event in BloodCal"},.Hug,.Hug,button,.Parts(.ReviewInvite(i)))
             } else if !invite_eligible(event,s.attachments.account) && lower(event.method)=="request" &&
                 lower(event.status)!="cancelled" && !(s.attachments.review is .Some(_)) {
                 v.text_box("invite-fallback-${i}","Calendar response unavailable here. Review this invitation in your calendar.",.Fill,.Hug,hint)
@@ -350,6 +396,9 @@ fn render_attachments(s: State, mut v: ui.View<Msg>) {
             v.text_box("review-time","${review.event.date}  ${review.event.time} – ${review.event.endTime}  ${review.event.endDate}",.Fill,.Hug,text)
             v.text_box("review-location","Location    ${review.event.location}",.Fill,.Hug,text)
             v.text_box("review-warning",invite_identity_note(review.event),.Fill,.Hug,hint)
+            if !s.attachments.events[review.index].recurrenceId.is_empty() {
+                v.text_box("review-occurrence","This occurrence only",.Fill,.Hug,hint)
+            }
             for answer in ["yes","maybe","no"] {
                 v.button_box("answer-${answer}",answer,.Hug,.Hug,if review.answer==answer {active} else {button},.Parts(.InviteAnswer(answer.clone())))
             }

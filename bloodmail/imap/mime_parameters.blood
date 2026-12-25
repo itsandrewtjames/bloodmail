@@ -1,5 +1,100 @@
 namespace bloodmail_imap
 
+struct StrictMimeParameter { key:str, value:str, quoted:bool }
+
+fn strict_mime_parameters(value:str) -> Option<Vec<StrictMimeParameter>> {
+    if value.len()>8192 {return .None}
+    let params=Vec.new<StrictMimeParameter>()
+    let seen=Set.new<str>()
+    let i=position(value,";")
+    while i<value.len() {
+        if value.byte(i)!=59 || params.len()>=64 {return .None}
+        i+=1
+        while i<value.len() && (value.byte(i)==32 || value.byte(i)==9) {i+=1}
+        let first=i
+        while i<value.len() {
+            let c=value.byte(i)
+            if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==45 || c==95 || c==42) {break}
+            i+=1
+        }
+        if first==i {return .None}
+        let key=lower(value[first..i].clone())
+        if !seen.insert(key.clone()) {return .None}
+        while i<value.len() && (value.byte(i)==32 || value.byte(i)==9) {i+=1}
+        if i>=value.len() || value.byte(i)!=61 {return .None}
+        i+=1
+        while i<value.len() && (value.byte(i)==32 || value.byte(i)==9) {i+=1}
+        if i>=value.len() {return .None}
+        let quoted=value.byte(i)==34
+        let data=std.bytes.Bytes.new()
+        if quoted {
+            i+=1
+            while i<value.len() && value.byte(i)!=34 {
+                let c=value.byte(i)
+                if c<32 || c==127 {return .None}
+                if c==92 {
+                    i+=1
+                    if i>=value.len() || (value.byte(i)!=34 && value.byte(i)!=92) {return .None}
+                }
+                data.push_byte(value.byte(i))
+                i+=1
+            }
+            if i>=value.len() {return .None}
+            i+=1
+        } else {
+            while i<value.len() && value.byte(i)!=59 && value.byte(i)!=32 && value.byte(i)!=9 {
+                let c=value.byte(i)
+                if c<33 || c>=127 || c==40 || c==41 || c==60 || c==62 || c==64 || c==44 || c==58 ||
+                    c==92 || c==34 || c==47 || c==91 || c==93 || c==63 || c==61 {return .None}
+                data.push_byte(c)
+                i+=1
+            }
+        }
+        let parsed=try {data.to_str()?.clone()} catch {_=>return .None}
+        if parsed.is_empty() {return .None}
+        params.push(StrictMimeParameter {key,value:parsed,quoted})
+        while i<value.len() && (value.byte(i)==32 || value.byte(i)==9) {i+=1}
+        if i<value.len() && value.byte(i)!=59 {return .None}
+    }
+    .Some(params)
+}
+
+fn strict_mime_name(params:Vec<StrictMimeParameter>, key:str) -> Option<(bool,str)> {
+    let plain=""
+    let extended=""
+    for param in params {
+        if param.key==key {
+            if decode_words(param.value)!=param.value {return .None}
+            plain=param.value.clone()
+        } else if param.key=="${key}*" {
+            if param.quoted {return .None}
+            let .Some(start)=mime_extended_start(param.value) else {return .None}
+            let first=position(param.value,"'")
+            let second=from_position(param.value,"'",first+1)
+            for i in first+1..second {
+                let c=param.value.byte(i)
+                if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==45) {return .None}
+            }
+            let charset=lower(start.0)
+            if charset!="utf-8" && charset!="us-ascii" && charset!="iso-8859-1" {return .None}
+            for i in 0..start.1.len() {
+                let c=start.1.byte(i)
+                if c>=127 || c<33 || c==39 || c==42 {return .None}
+            }
+            let .Some(bytes)=mime_percent_bytes(start.1) else {return .None}
+            if charset=="us-ascii" {
+                for c in bytes {if c>=128 {return .None}}
+            }
+            if charset=="utf-8" {
+                extended=try {std.bytes.to_str(bytes)?.clone()} catch {_=>return .None}
+            } else {extended=decoded_text(bytes,charset)}
+            if extended.is_empty() {return .None}
+        } else if param.key.starts_with("${key}*") {return .None}
+    }
+    if !plain.is_empty() && !extended.is_empty() && plain!=extended {return .None}
+    .Some((!plain.is_empty() || !extended.is_empty(),if extended.is_empty() {plain} else {extended}))
+}
+
 // RFC 2231 permits a parameter to be split across numbered segments.
 fn mime_percent_bytes(value: str) -> Option<Vec<u8>> {
     if value.len() > 8192 { return .None }

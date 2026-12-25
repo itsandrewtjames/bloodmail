@@ -1,7 +1,18 @@
 namespace bloodmail_imap
 
 @derive(std.Json)
-struct RsvpRequest { accountAddress: str, answer: str, invite: Invitation }
+struct RsvpRequest {
+    accountAddress: str, answer: str, invite: Invitation,
+    threadId:str="",inReplyTo:str="",references:str=""
+}
+
+fn rsvp_header(value:str) -> bool {
+    if value.len()>8192 {return false}
+    for i in 0..value.len() {
+        if value.byte(i)<32 || value.byte(i)>=127 {return false}
+    }
+    true
+}
 
 fn rsvp_address(value: str) -> Option<str> {
     let trimmed = value.trim()
@@ -136,7 +147,8 @@ fn rsvp_build(req: RsvpRequest, stamp: str) -> Option<Outgoing> {
     let .Some(me) = rsvp_address(req.accountAddress) else { return .None }
     let invite = req.invite
     let .Some(organizer) = rsvp_address(invite.organizer) else { return .None }
-    if lower(me) == lower(organizer) || lower(invite.method) != "request" || lower(invite.status) == "cancelled" ||
+    if !rsvp_header(req.threadId) || !rsvp_header(req.inReplyTo) || !rsvp_header(req.references) ||
+        lower(me) == lower(organizer) || lower(invite.method) != "request" || lower(invite.status) == "cancelled" ||
         invite.uid.is_empty() || !rsvp_text(invite.uid, 1024) || !rsvp_text(invite.summary, 4096) ||
         invite.timezones.len() > 32 || (invite.exclusionsInvalid && !invite.recurrenceId.is_empty()) { return .None }
     let state = ""
@@ -183,6 +195,7 @@ fn rsvp_build(req: RsvpRequest, stamp: str) -> Option<Outgoing> {
     for line in lines { calendar.push(rsvp_fold(line)); calendar.push("\r\n") }
     let title = if summary.is_empty() { "(no subject)" } else { summary.replace("\r", " ").replace("\n", " ").replace("\t", " ") }
     .Some(Outgoing { fromAddress: me.clone(), recipient: organizer, subject: "${word}: ${title}",
+        threadId:req.threadId.clone(),inReplyTo:req.inReplyTo.clone(),references:req.references.clone(),
         body: "${me} has ${verb} this invitation.", calendar: .Some(CalendarReplyPart { method: "REPLY", text: calendar }) })
 }
 
@@ -193,4 +206,15 @@ fn rsvp_format_command() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     let .Some(outgoing) = rsvp_build(req, stamp) else { return 2 }
     output("${std.json.encode(outgoing)}\n")
     0
+}
+
+test "RSVP preserves safe threading headers and rejects header injection" {
+    let invite=Invitation {uid:"event@example.test",method:"REQUEST",summary:"Review",
+        organizer:"mailto:host@example.test",start:"20261225T140000Z",end:"20261225T150000Z"}
+    let req=RsvpRequest {accountAddress:"reader@example.test",answer:"maybe",invite,
+        threadId:"thread1",inReplyTo:"<invite@example.test>",references:"<earlier@example.test> <invite@example.test>"}
+    let .Some(out)=rsvp_build(req,"20261225T120000Z") else {assert false;return}
+    assert out.threadId=="thread1" && out.inReplyTo=="<invite@example.test>"
+    assert out.references=="<earlier@example.test> <invite@example.test>"
+    assert rsvp_build(RsvpRequest {inReplyTo:"<x>\r\nBcc: evil@example.test",..req},"20261225T120000Z").is_none()
 }

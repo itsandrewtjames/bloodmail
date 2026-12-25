@@ -49,6 +49,19 @@ fn attachment_name(disposition: str, content: str) -> str {
     result
 }
 
+// A disposition may mark a file without supplying a filename. Give common
+// types a usable extension for saving; opening still verifies the bytes.
+fn unnamed_attachment(kind:str, section:str) -> str {
+    let ext=match kind {
+        "application/pdf"=>"pdf", "text/plain"=>"txt", "text/calendar"=>"ics",
+        "application/ics"=>"ics", "application/icalendar"=>"ics", "message/rfc822"=>"eml",
+        "image/png"=>"png", "image/jpeg"=>"jpg", "image/gif"=>"gif", "image/webp"=>"webp",
+        "image/tiff"=>"tiff", "image/heic"=>"heic", "image/heif"=>"heif", "image/avif"=>"avif",
+        "application/octet-stream"=>"bin", _=>""
+    }
+    if ext.is_empty() {"attachment-${section}"} else {"attachment-${section}.${ext}"}
+}
+
 fn cid_in_html(cid: str, html: str) -> bool {
     if cid.is_empty() { return false }
     let needle = "cid:${cid}"
@@ -127,7 +140,9 @@ fn collect_attachments(raw: [u8], prefix: str, depth: u64, mut out: Vec<Attachme
     let content_id = if !lower(disposition).starts_with("attachment") && kind.starts_with("image/") {
         mime_content_id(header_value(headers, "content-id"))
     } else { "" }
-    let info = AttachmentInfo { part: section, name: attachment_name(disposition, content),
+    let name=if mime_filename(disposition,content).is_empty() {unnamed_attachment(kind,section)}
+        else {attachment_name(disposition, content)}
+    let info = AttachmentInfo { part: section, name,
         contentType: if kind.is_empty() { "application/octet-stream" } else { kind }, size: data.len(), contentId: content_id }
     out.push(Attachment { info, data })
 }

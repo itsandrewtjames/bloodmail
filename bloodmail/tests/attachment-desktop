@@ -2,20 +2,38 @@
 import importlib.machinery
 import importlib.util
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
 import unittest
+import wave
+import zipfile
 from unittest.mock import patch
 
 loader = importlib.machinery.SourceFileLoader("parts_worker", str(Path(__file__).resolve().parents[1] / "imap" / "parts-worker"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 worker = importlib.util.module_from_spec(spec)
 loader.exec_module(worker)
+
+
+def office_fixture(extra=None, target="document.xml"):
+    entries = {
+        "[Content_Types].xml": b'<?xml version="1.0"?><Types><Override ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+        "_rels/.rels": ('<Relationships><Relationship Target="' + target + '"/></Relationships>').encode(),
+        "word/document.xml": b'<w:document xmlns:w="urn:word"><w:body><w:p>Hello</w:p></w:body></w:document>',
+    }
+    entries.update(extra or {})
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return out.getvalue()
 
 
 class DesktopTests(unittest.TestCase):
@@ -93,6 +111,113 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(worker.desktop_openable("invoice.txt", b"\x7fELFexecutable"))
         self.assertEqual(worker.desktop_name("．．／victim.txt"), "victim.txt")
 
+    def test_common_documents_and_media_are_checked_by_content(self):
+        fixtures = {
+            "notes.md": b"# Meeting\nNotes\n",
+            "table.csv": b"Name,Count\nApples,12\n",
+            "data.json": b'{"count":12}',
+            "audio.wav": b"RIFF" + b"\x00" * 4 + b"WAVEdata",
+            "audio.flac": b"fLaCdata",
+            "audio.ogg": b"OggSdata",
+            "audio.mp3": b"ID3\x04\x00\x00\x00\x00\x00\x00",
+            "video.mp4": b"\x00\x00\x00\x0cftypisom",
+            "video.webm": b"\x1a\x45\xdf\xa3webm",
+        }
+        for name, data in fixtures.items():
+            with self.subTest(name=name):
+                self.assertTrue(worker.desktop_openable(name, data))
+                self.assertFalse(worker.desktop_openable(name, b"#!/bin/sh\necho bad"))
+                self.assertFalse(worker.desktop_openable(name, b"<html>bad</html>"))
+        for name, data in (("table.csv", b'Name,Value\nA,"=1+1"\n'),
+                           ("data.json", b"not JSON"),
+                           ("notes.md", b"<script>bad</script>"),
+                           ("audio.mp3", b"MZexecutable"),
+                           ("video.mp4", b"not a video"),
+                           ("run.desktop", b"[Desktop Entry]\nExec=bad")):
+            with self.subTest(name=name, data=data):
+                self.assertFalse(worker.desktop_openable(name, data))
+
+    def test_camera_images_require_self_contained_valid_containers(self):
+        def tiff(order):
+            endian = "<" if order == "little" else ">"
+            pack = lambda fmt, *values: struct.pack(endian + fmt, *values)
+            fields = [(256, 1), (257, 1), (273, 62), (279, 1)]
+            return ((b"II" if order == "little" else b"MM") + pack("HIH", 42, 8, len(fields)) +
+                    b"".join(pack("HHII", tag, 4, 1, value) for tag, value in fields) + pack("I", 0) + b"x")
+
+        def heif(brand=b"heic", codec=b"hvc1", reference=0, bad_offset=False):
+            box = lambda kind, body: struct.pack(">I", 8 + len(body)) + kind + body
+            full = b"\0" * 4
+            ftyp = box(b"ftyp", brand + b"\0" * 4 + brand)
+            info = box(b"iinf", full + b"\0\1" + box(b"infe", b"\2\0\0\0\0\1\0\0" + codec + b"\0"))
+            def meta(offset):
+                loc = full + b"\x44\0\0\1\0\1" + struct.pack(">HHII", reference, 1, offset, 4)
+                return box(b"meta", full + box(b"hdlr", full + b"\0" * 4 + b"pict") +
+                           box(b"pitm", full + b"\0\1") + box(b"iloc", loc) + info + box(b"iprp", b""))
+            offset = len(ftyp) + len(meta(0)) + 8
+            return ftyp + meta(offset + (50 if bad_offset else 0)) + box(b"mdat", b"data")
+
+        for order in ("little", "big"):
+            data = tiff(order)
+            self.assertTrue(worker.desktop_openable("scan.tiff", data))
+            self.assertFalse(worker.desktop_openable("scan.tif", data[:-1]))
+            self.assertFalse(worker.desktop_openable("scan.tif", data + b"<script>bad</script>"))
+        self.assertTrue(worker.desktop_openable("photo.heic", heif()))
+        self.assertTrue(worker.desktop_openable("photo.heif", heif()))
+        self.assertTrue(worker.desktop_openable("photo.avif", heif(b"avif", b"av01")))
+        for data in (heif(reference=1), heif(bad_offset=True), heif(codec=b"uri "),
+                     heif(brand=b"isom"), heif()[:-1], heif() + b"<html>bad</html>"):
+            self.assertFalse(worker.desktop_openable("photo.heic", data))
+        self.assertFalse(worker.desktop_openable("photo.avif", heif()))
+
+    def test_office_packages_reject_active_content_and_external_relationships(self):
+        safe = office_fixture(target="word/document.xml")
+        self.assertTrue(worker.desktop_openable("report.docx", safe))
+        self.assertFalse(worker.desktop_openable("report.xlsx", safe))
+        for data in (office_fixture(target="https://example.test/data"),
+                     office_fixture(target="../../outside"),
+                     office_fixture({"word/vbaProject.bin": b"macro"}),
+                     office_fixture({"word/embeddings/object.bin": b"object"}),
+                     office_fixture({"../outside.xml": b"<x/>"}),
+                     office_fixture({"word/document.xml": b"<script>bad</script>"}),
+                     office_fixture({"word/document.xml": b'<!DOCTYPE x [<!ENTITY a "bad">]><x>&a;</x>'}),
+                     office_fixture({"word/document.xml": b'<?xml-stylesheet href="https://example.test"?><x/>'})):
+            self.assertFalse(worker.desktop_openable("report.docx", data))
+
+    def test_pdf_xml_exception_requires_verified_structure_and_no_active_content(self):
+        def document(xml, extra=b"", offset_delta=0, filtered=False):
+            prefix = b"%PDF-1.7\n"
+            options = b" /Filter /FlateDecode" if filtered else b""
+            obj = (b"1 0 obj\n<< /Type /Metadata /Subtype /XML /Length " +
+                   str(len(xml) + offset_delta).encode() + options + b" >>\nstream\n" +
+                   xml + b"\nendstream\nendobj\n" + extra)
+            offset = len(prefix + obj)
+            return (prefix + obj + b"xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \n"
+                    b"trailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n" + str(offset).encode() + b"\n%%EOF\n")
+
+        xml = b'<?xml version="1.0"?><x:xmpmeta xmlns:x="urn:test">safe</x:xmpmeta>'
+        valid = document(xml)
+        self.assertTrue(worker.desktop_openable("report.pdf", valid))
+        self.assertFalse(worker.desktop_openable("report.pdf", document(xml, offset_delta=5)))
+        self.assertFalse(worker.desktop_openable("report.pdf", document(xml, filtered=True)))
+        self.assertFalse(worker.desktop_openable("report.pdf", document(xml + b"<script>bad</script>")))
+        self.assertFalse(worker.desktop_openable("report.pdf", document(xml, extra=b"2 0 obj\n<< /S /Java#53cript >>\nendobj\n")))
+        self.assertFalse(worker.desktop_openable("report.pdf", valid + b"<html>bad</html>"))
+        self.assertFalse(worker.desktop_openable("report.pdf", b"%PDF-1.7\n" + xml + b"\n%%EOF"))
+        self.assertFalse(worker.desktop_openable("report.pdf", b"%PDF-1.7\n/Java#53cript\n%%EOF"))
+
+        def annotation(body, subtype=b"FreeText"):
+            prefix = (b"%PDF-1.7\n1 0 obj\n<< /Type /Annot /Subtype /" + subtype +
+                      b" /RC (" + body + b") >>\nendobj\n")
+            return (prefix + b"xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \n"
+                    b"trailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n" +
+                    str(len(prefix)).encode() + b"\n%%EOF\n")
+
+        rich = b'<?xml version="1.0"?><body><p>Note</p></body>'
+        self.assertTrue(worker.desktop_openable("report.pdf", annotation(rich)))
+        self.assertFalse(worker.desktop_openable("report.pdf", annotation(rich, b"Text")))
+        self.assertFalse(worker.desktop_openable("report.pdf", annotation(rich + b"<script>bad</script>")))
+
     def test_changed_or_missing_parts_and_failed_open(self):
         with patch.object(worker, "run", side_effect=self.provider), patch.object(worker.subprocess, "Popen", side_effect=FileNotFoundError):
             with self.assertRaises(ValueError):
@@ -144,9 +269,13 @@ with open(os.environ["FIXTURE_LOG"], "a") as log:
 ''')
         viewer.chmod(0o700)
         desktop = data / "applications" / "bloodmail-fixture.desktop"
+        word_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         desktop.write_text("[Desktop Entry]\nType=Application\nName=BloodMail fixture\n"
-                           "Exec=bloodmail-fixture-viewer %f\nMimeType=application/pdf;text/plain;\n")
-        associations = "[Default Applications]\napplication/pdf=bloodmail-fixture.desktop;\ntext/plain=bloodmail-fixture.desktop;\n"
+                           "Exec=bloodmail-fixture-viewer %f\n"
+                           f"MimeType=application/pdf;text/plain;audio/x-wav;{word_mime};\n")
+        associations = ("[Default Applications]\napplication/pdf=bloodmail-fixture.desktop;\n"
+                        "text/plain=bloodmail-fixture.desktop;\naudio/x-wav=bloodmail-fixture.desktop;\n"
+                        f"{word_mime}=bloodmail-fixture.desktop;\n")
         (config / "mimeapps.list").write_text(associations)
         log = self.root / "viewer.log"
         env = {"PATH": str(bindir), "HOME": str(self.root), "XDG_DATA_HOME": str(data),
@@ -154,8 +283,14 @@ with open(os.environ["FIXTURE_LOG"], "a") as log:
                "XDG_DATA_DIRS": str(self.root / "system-data"),
                "XDG_CONFIG_DIRS": str(self.root / "system-config"),
                "XDG_CURRENT_DESKTOP": "X-Generic", "DISPLAY": ":fixture", "FIXTURE_LOG": str(log)}
+        sound = io.BytesIO()
+        with wave.open(sound, "wb") as output:
+            output.setparams((1, 2, 8000, 4, "NONE", "not compressed"))
+            output.writeframes(b"\0" * 8)
         fixtures = (("Quarterly report.pdf", "application/pdf", b"%PDF-1.7\nSynthetic report\n%%EOF\n"),
-                    ("Notes for review.txt", "text/plain", b"Synthetic notes for review.\n"))
+                    ("Notes for review.txt", "text/plain", b"Synthetic notes for review.\n"),
+                    ("Sample sound.wav", "audio/x-wav", sound.getvalue()),
+                    ("Report.docx", word_mime, office_fixture(target="word/document.xml")))
         for index, (name, mime, content) in enumerate(fixtures):
             with self.subTest(name=name):
                 source = self.root / name

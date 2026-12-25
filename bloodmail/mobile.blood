@@ -1,0 +1,115 @@
+namespace bloodmail
+
+// The staged Linux host reports all connected outputs, independently of window size.
+fn phone_outputs(host:u64) -> bool needs {ui.WindowHost} {
+    false // staged phone outputs
+}
+
+fn phone_header(s:State,mut v:ui.View<Msg>,btn:ui.StyleId,field:ui.StyleId) {
+    let target=ui.Sizing.Fixed {pt:44.0}
+    let folder=clipped(folder_title(s,s.folder),if v.width()<360.0 {9u64} else {15u64})
+    if !s.reading && !s.checked.is_empty() {
+        let label=ink(mut v,s.theme.text,15.0,true)
+        v.text_box("count","${s.checked.len()} selected",.Fill,.Hug,label)
+        v.button_box("all","Select all",.Hug,target,btn,.Mark(true))
+        v.button_box("done","Done",.Hug,target,btn,.Act("Clear selection"))
+    } else if s.searching {
+        v.text_field("search","Search mail",s.query,ui.FieldSpec {style:field},{move c => Msg.Filter(move c)})
+        if !s.query.value.is_empty() {v.button_box("clear","Clear",.Hug,target,btn,.Act("Clear search"))}
+        v.button_box("done","Cancel",.Hug,target,btn,.Close)
+    } else if s.reading {
+        v.button_box("back","‹  ${folder}",.Fill,target,field,.Act("Back to list"))
+    } else {
+        v.button_box("boxes","${folder}  ›",.Fill,target,field,.Act("Mailboxes"))
+        v.button_box("find","Search",.Hug,target,btn,.Search)
+        v.button_box("menu","Menu",.Hug,target,btn,.Act("Mail menu"))
+    }
+}
+
+fn phone_toolbar(s:State,mut v:ui.View<Msg>,btn:ui.StyleId) {
+    if !s.checked.is_empty() {phone_selection_toolbar(s,mut v,btn);return}
+    let primary=control(mut v,s.theme,true)
+    let target=ui.Sizing.Fixed {pt:44.0}
+    if s.searching {
+        if !search_accounts(s).is_empty() {
+            v.button_box("online",if can_page(s) {"Load more"} else {"Search server"},.Fill,target,btn,.OnlineSearch)
+        }
+    } else {
+        v.button_box("refresh","Refresh",.Fill,target,btn,.Sync(""))
+        v.button_box("calendar","Calendar",.Fill,target,btn,.Calendar)
+        v.button_box("new","Compose",.Fill,target,primary,.Act("Compose"))
+    }
+}
+
+fn phone_menu(mut v:ui.View<Msg>,field:ui.StyleId) {
+    let target=ui.Sizing.Fixed {pt:46.0}
+    v.scroll("nav",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+        v.button_box("switch","Switch account",.Fill,target,field,.AccountPicker(.Open))
+        v.button_box("accounts","Manage accounts",.Fill,target,field,.Act("Accounts"))
+        v.button_box("calendar","Calendar",.Fill,target,field,.Calendar)
+        v.button_box("preferences","Preferences",.Fill,target,field,.Act("Preferences"))
+    }
+}
+
+fn phone_mailboxes(s:State,mut v:ui.View<Msg>,field:ui.StyleId) {
+    let target=ui.Sizing.Fixed {pt:44.0}
+    let source=search_source(s)
+    let gmail=source.starts_with("gmail:")
+    v.scroll("nav",ui.Box {w:.Fill,h:.Fill,gap:5.0}) {mut v =>
+        if s.panel=="Labels" || s.panel=="Folders" {
+            v.button_box("refresh",if gmail {"Refresh labels"} else {"Refresh folders"},.Fill,target,field,.RefreshFolders)
+            folder_branches(s,mut v,true)
+        } else {
+            for box in mailbox_rail_roots(s) {
+                v.button_box(box,clipped(folder_title(s,box),24),.Fill,target,field,.Box(box.clone()))
+            }
+            if gmail || supports_folders(source) || !mailbox_rail_tree(s).is_empty() {
+                v.button_box("folders",if gmail {"Labels  ›"} else {"Folders  ›"},.Fill,target,field,.Act("Browse folders"))
+            }
+            v.button_box("calendar","Calendar",.Fill,target,field,.Calendar)
+        }
+    }
+}
+
+fn mail_viewport(s:State,height:f32) -> f32 {
+    if s.phone && !s.searching {return std.num.max(82.0f32,height-154.0)}
+    list_viewport(height)
+}
+
+// Keep the same checks and provider actions as the row menu. The focus may
+// have moved to an unchecked row while the selection was still active.
+fn phone_selection_toolbar(s:State,mut v:ui.View<Msg>,btn:ui.StyleId) {
+    let target=ui.Sizing.Fixed {pt:44.0}
+    let selection=menu_selection(s)
+    if selection.count==0 || selection.offline || selection.drafts {
+        v.button_box("details","Selection actions",.Fill,target,btn,.Act("Selection actions"))
+        return
+    }
+    let p=s.theme
+    let style=v.style(ui.Style {bg:.Some(p.surface),color:.Some(p.text),radius:7.0,
+        font:ui.Font {size_pt:13.0},text_align:.Some(.Center),pad:ui.Insets.xy(4.0,8.0)})
+    if selection.archive && !selection.allTrash {
+        v.button_box("archive",if selection.allArchive {"Inbox"} else {"Archive"},.Fill,target,style,.Act("Archive"))
+    }
+    v.button_box("trash",if selection.allTrash {"Restore"} else {"Trash"},.Fill,target,style,.Act("Trash"))
+    v.button_box("read","Read",.Fill,target,style,.Act("Read"))
+    v.button_box("unread","Unread",.Fill,target,style,.Act("Unread"))
+    if selection.star {
+        v.button_box("star",if selection.allStarred {"Unstar"} else {"Star"},.Fill,target,style,.Act("Star"))
+    }
+}
+
+fn phone_selection_menu(mut s:State) {
+    if !s.panel.is_empty() || s.checked.is_empty() {return}
+    for i in 0..s.rows.len() {
+        if s.checked.contains(s.rows[i]) {
+            row_action(mut s,i,"menu")
+            return
+        }
+    }
+}
+
+fn edge_back(dx:f32,dy:f32,width:f32,elapsed:u64) -> bool {
+    if width<=0.0 || dx<=0.0 || dx<=row_swipe_abs(dy) {return false}
+    dx>width/3.0 || (dx>24.0 && elapsed>0 && dx*1000000000.0/elapsed.to_f32()>500.0)
+}

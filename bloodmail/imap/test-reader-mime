@@ -16,6 +16,50 @@ BINARY = HERE / "bloodmail-imap"
 
 
 class ReaderMimeTests(unittest.TestCase):
+    def test_draft_hydration_uses_the_same_names_as_listing(self):
+        raw = (b"From: a@example.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n"
+               b"--x\r\nContent-Type: text/plain\r\n\r\nHello\r\n"
+               b"--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\r\nPDF\r\n"
+               b"--x\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; "
+               b"filename*=UTF-8''r%C3%A9sum%C3%A9.txt\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--x--\r\n")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            message = root / "message.eml"
+            message.write_bytes(raw)
+            identity = "local:" + str(message)
+            listed = subprocess.run([BINARY, "parts", identity], capture_output=True, check=True)
+            names = [part["name"] for part in json.loads(listed.stdout)["attachments"]]
+            self.assertEqual(names, ["attachment-2.pdf", "résumé.txt"])
+            env = dict(os.environ, BLOODMAIL_DIR=str(root), PYTHONDONTWRITEBYTECODE="1")
+            subprocess.run([HERE / "parts-worker", "42", "Local", "draft-fetch", identity, "", ""],
+                           env=env, capture_output=True, check=True, timeout=15)
+            receipt = json.loads((root / "parts-42.ready").read_text())
+            self.assertEqual([part["name"] for part in receipt["attachments"]], names)
+            self.assertEqual([Path(path).name for path in receipt["paths"]], names)
+            self.assertEqual([Path(path).read_bytes() for path in receipt["paths"]], [b"PDF", b"hi"])
+
+    def test_nested_unnamed_attachments_keep_usable_names_and_exact_bytes(self):
+        embedded = b"From: ada@example.test\r\nSubject: Forwarded\r\n\r\nHello\r\n"
+        raw = (b"From: a@example.test\r\nContent-Type: multipart/mixed; boundary=outer\r\n\r\n"
+               b"--outer\r\nContent-Type: text/plain\r\n\r\nVisible\r\n"
+               b"--outer\r\nContent-Type: multipart/mixed; boundary=inner\r\n\r\n"
+               b"--inner\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment\r\n"
+               b"Content-Transfer-Encoding: base64\r\n\r\n" + base64.b64encode(embedded) +
+               b"\r\n--inner\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\r\n"
+               b"%PDF-1.7\r\n--inner--\r\n--outer--\r\n")
+        with tempfile.TemporaryDirectory() as directory:
+            message = Path(directory) / "message.eml"
+            message.write_bytes(raw)
+            identity = "local:" + str(message)
+            result = subprocess.run([BINARY, "parts", identity], capture_output=True, check=True)
+            parts = json.loads(result.stdout)["attachments"]
+            self.assertEqual([(p["part"], p["name"]) for p in parts],
+                             [("2.1", "attachment-2.1.eml"), ("2.2", "attachment-2.2.pdf")])
+            for part, expected in zip(parts, (embedded, b"%PDF-1.7")):
+                target = Path(directory) / part["name"]
+                subprocess.run([BINARY, "attachment", identity, part["part"], target], capture_output=True, check=True)
+                self.assertEqual(target.read_bytes(), expected)
+
     def test_continued_filename_and_exact_download(self):
         raw = (b"From: a@example.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n"
                b"--x\r\nContent-Type: text/plain\r\n\r\nVisible\r\n"

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${BLOODMAIL_KEYBOARD_TEST_BINARY:?Set this to an isolated BloodMail test build}"
+[[ $BLOODMAIL_KEYBOARD_TEST_BINARY == /* && -x $BLOODMAIL_KEYBOARD_TEST_BINARY ]]
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bk-XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/tests"
+cp tests/screen tests/demo.json "$scratch/tests/"
+cc -O2 -Wall -Wextra tests/calendar-pointer.c -lwayland-client -o "$scratch/pointer"
+ln -s "$BLOODMAIL_KEYBOARD_TEST_BINARY" "$scratch/bloodmail"
+printf '#!/bin/sh\nexit 2\n' > "$scratch/worker"
+chmod +x "$scratch/worker"
+python3 - "$scratch/tests/screen" <<'PY'
+from pathlib import Path
+import re, sys
+p=Path(sys.argv[1])
+s=p.read_text()
+case='    case "$k" in\n'
+assert s.count(case)>=1
+s=s.replace('tmp=$(mktemp -d)\n','tmp=$(mktemp -d "$TMPDIR/bm-calendar-screen-XXXXXXXX")\n',1)
+launch=re.search(r'(?m)^if \[\[ \${DATA:-} == (?:mailto|packaged-demo) \]\]; then',s)
+assert launch
+fixture="""
+[[ $DATA == mock && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+cat > "$tmp/bin/bloodcal" <<'MOCK'
+#!/bin/bash
+if [[ $1 == events && $2 == create ]]; then
+    printf '%s\\0' "$@" > "$HOME/calendar-args"
+    echo '{}'
+else
+    echo '[]'
+fi
+MOCK
+chmod +x "$tmp/bin/bloodcal"
+"""
+workflow="""
+        keyboard-focus)
+            if [[ -n ${CAPTURE_DIR:-} ]]; then grim "$CAPTURE_DIR/start.png"; fi
+            wtype -s 900 -k c -s 1200 -d 60 'ada@example.test' -s 600
+            if [[ -n ${CAPTURE_DIR:-} ]]; then grim "$CAPTURE_DIR/compose.png"; fi
+            wtype -s 700 -M ctrl -k comma -m ctrl -s 1000 -k Escape -s 1100 -d 60 ', bob@example.test' -s 600
+            if [[ -n ${CAPTURE_DIR:-} ]]; then grim "$CAPTURE_DIR/to.png"; fi
+            wtype -s 700 -k Tab -s 1100 -d 60 'Subject' -s 600
+            if [[ -n ${CAPTURE_DIR:-} ]]; then grim "$CAPTURE_DIR/subject.png"; fi
+            wtype -s 700 -M shift -k Tab -m shift -s 1000 -k Tab -s 1100
+            if [[ -n ${CAPTURE_DIR:-} ]]; then grim "$CAPTURE_DIR/tab.png"; fi
+            wtype -s 700 -M ctrl -k comma -m ctrl -s 1000 -k Escape -s 1100 -d 60 ' continued' -s 600
+            if [[ -n ${CAPTURE_DIR:-} ]]; then grim "$CAPTURE_DIR/continued.png"; fi
+            wtype -s 700 -k Return -s 1100 -d 60 'First' -k Return -s 600 'Second' -s 700
+            wtype -s 700 -M ctrl -k s -m ctrl -s 1100
+            if [[ -n ${CAPTURE_DIR:-} ]]; then grim "$CAPTURE_DIR/save.png"; fi
+            jq -e '.messages[0] | .recipient=="ada@example.test, bob@example.test" and .subject=="Subject continued" and .body=="First\\nSecond"' "$tmp/mail.json" || { jq '.messages[0] | {recipient,subject,body,folder}' "$tmp/mail.json"; exit 1; }
+            wtype -s 700 -M alt -k m -m alt -s 1100 -k c -s 1100 -d 60 'Meeting' -s 600
+            "$POINTER" 500 445
+            sleep 1.2
+            wtype -s 700 -d 60 'First' -k Return -s 600 'Second' -s 700
+            wtype -s 700 -M ctrl -k Return -m ctrl -s 1100
+            python3 - <<'CHECK'
+from pathlib import Path
+args=(Path.home()/'calendar-args').read_bytes().split(b'\\0')
+assert b'--description' in args, args
+assert args[args.index(b'--description')+1]==b'First\\nSecond', args
+CHECK
+            echo 'Calendar description passed' >&2
+            wtype -s 700 -M alt -k c -m alt -s 1000 -k F1 -s 1000 -k Home -s 800
+            grim "$HOME/help-start.png"
+            if [[ -n ${CAPTURE_DIR:-} ]]; then cp "$HOME/help-start.png" "$CAPTURE_DIR/help-start.png"; fi
+            wtype -s 700 -k space -s 500
+            grim "$HOME/help-down.png"
+            if cmp -s "$HOME/help-start.png" "$HOME/help-down.png"; then echo 'Help did not scroll down' >&2; exit 1; fi
+            wtype -s 700 -M shift -k space -m shift -s 500
+            grim "$HOME/help-up.png"
+            if cmp -s "$HOME/help-down.png" "$HOME/help-up.png"; then echo 'Help did not scroll up' >&2; exit 1; fi
+            wtype -s 700 -k Escape -s 1000 -k slash -s 1000 'Ada' -s 600
+            if [[ -n ${CAPTURE_DIR:-} ]]; then grim "$CAPTURE_DIR/search-before.png"; fi
+            wtype -s 700 -M ctrl -k comma -m ctrl -s 1000 -k Escape -s 1100 -d 60 ' Lovelace' -s 600
+            if [[ -n ${CAPTURE_DIR:-} ]]; then grim "$CAPTURE_DIR/search-after.png"; fi
+            wtype -s 700 -M ctrl -k a -m ctrl -s 700 -M ctrl -k c -m ctrl -s 800
+            if [[ -n ${CAPTURE_DIR:-} ]]; then grim "$CAPTURE_DIR/search-copy.png"; fi
+            timeout 3 wl-paste -n > "$HOME/search-copy"
+            [[ $(cat "$HOME/search-copy") == 'Ada Lovelace' ]]
+            ;;
+"""
+s=s[:launch.start()]+fixture+'\n'+s[launch.start():]
+s=s.replace(case,case+workflow,1)
+p.write_text(s)
+PY
+cd "$scratch"
+env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" DATA=mock TMPDIR="$scratch" CAPTURE_DIR="${CAPTURE_DIR:-}" \
+    POINTER="$scratch/pointer" BLOODMAIL_CALENDAR_TEST_POINTER=1 MODE=1280x800 SCALE=1 \
+    ./tests/screen "$scratch/final.png" keyboard-focus

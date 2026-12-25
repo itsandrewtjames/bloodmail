@@ -225,7 +225,12 @@ fn handle_preview(mut s: State, move msg: PreviewMsg) needs { std.sys.Env, std.s
             let next=(s.preview.selected.to_i64()+delta%count.to_i64()+count.to_i64())%count.to_i64()
             s.preview.selected=next.to_u64()
             s.preview.zoom=100
-            s.preview.notice=if s.preview.job.is_empty() {""} else {"Loading image…"}
+            // A pending read belongs to its original attachment. A cached
+            // sibling can be displayed immediately, even if that read fails.
+            s.preview.notice=""
+            if !s.preview.job.is_empty() && s.preview.entries[s.preview.selected].cache.is_empty() {
+                s.preview.notice=if s.preview.selected==s.preview.job_index {"Loading image…"} else {"Waiting for the previous image…"}
+            }
             preview_show(mut s)
             if s.preview.entries[s.preview.selected].cache.is_empty() {let _=preview_load(mut s)}
         }
@@ -270,8 +275,7 @@ fn poll_preview(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
         s.preview.entries[index].cache=cache
         s.preview.entries[index].width=dims.width
         s.preview.entries[index].height=dims.height
-        s.preview.notice=""
-        if s.preview.selected==index {preview_show(mut s)}
+        if s.preview.selected==index {s.preview.notice="";preview_show(mut s)}
     } else {
         preview_remove(cache)
         if s.preview.active && s.preview.selected==index {s.preview.notice="Image could not be loaded or is unsupported."}
@@ -283,8 +287,10 @@ fn poll_preview(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
     s.preview.job=""
     if !s.preview.active {s.preview=PreviewState {}}
     else if s.preview.selected!=index && s.preview.selected<s.preview.entries.len() {
-        preview_show(mut s)
-        if s.preview.entries[s.preview.selected].cache.is_empty() {let _=preview_load(mut s)}
+        if s.preview.entries[s.preview.selected].cache.is_empty() {
+            s.preview.notice=""
+            let _=preview_load(mut s)
+        }
     }
 }
 

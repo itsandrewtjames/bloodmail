@@ -893,7 +893,19 @@ fn conference_matches(e:Event,request:str) -> bool {
     created.requestId==request && created.status.statusCode!="failure"
 }
 
-fn event_row(e: Event, email: str) -> Option<CalendarRow> {
+// The calendar grid and editor use the computer's local clock, even when the
+// event's recurrence zone differs. Keep the original EventTime for writes.
+fn display_minute(ms:i64) -> Option<(str,str)> needs {std.sys.Clock} {
+    let stamp=std.time.Timestamp {ns:ms*1000000}
+    let local=try {std.time.local(stamp)?} catch {_=>return .None}
+    let h=local.time.hour.to_i64()
+    let m=local.time.minute.to_i64()
+    let hour=if h<10 {"0${h}"} else {"${h}"}
+    let minute=if m<10 {"0${m}"} else {"${m}"}
+    .Some((std.time.format_date(local.date),"${hour}:${minute}"))
+}
+
+fn event_row(e: Event, email: str) -> Option<CalendarRow> needs {std.sys.Clock} {
     if !safe_id(e.id) || !safe_uid(e.iCalUID) || !safe_etag(e.etag) || e.status=="cancelled" {return .None}
     let all=!e.start.date.is_empty()
     let date=""
@@ -901,6 +913,8 @@ fn event_row(e: Event, email: str) -> Option<CalendarRow> {
     let endtime=""
     let enddate=""
     let ms:Option<i64> = .None
+    let endMs:Option<i64> = .None
+    let point=false
     if all {
         let first=try {std.time.parse_date(e.start.date)?} catch { _ => return .None }
         let exclusive=try {std.time.parse_date(e.end.date)?} catch { _ => return .None }
@@ -912,11 +926,14 @@ fn event_row(e: Event, email: str) -> Option<CalendarRow> {
         if e.start.dateTime.len()<16 || e.end.dateTime.len()<16 {return .None}
         ms=stamp(e.start.dateTime)
         let finish=stamp(e.end.dateTime)
-        if ms is .None || finish is .None || (finish ?? 0)<=(ms ?? 0) {return .None}
-        date=e.start.dateTime[0..10].clone()
-        time=e.start.dateTime[11..16].clone()
-        endtime=e.end.dateTime[11..16].clone()
-        let last=e.end.dateTime[0..10].clone()
+        if ms is .None || finish is .None || (finish ?? 0)<(ms ?? 0) {return .None}
+        point=finish==ms
+        endMs=if point {.Some((ms ?? 0)+60000)} else {finish}
+        let .Some((first,firstTime))=display_minute(ms ?? 0) else {return .None}
+        let .Some((last,lastTime))=display_minute(finish ?? 0) else {return .None}
+        date=first
+        time=firstTime
+        endtime=lastTime
         if last!=date {enddate=last}
     }
     let guests=Vec.new<str>()
@@ -937,13 +954,14 @@ fn event_row(e: Event, email: str) -> Option<CalendarRow> {
         canEdit:can_edit(e,email),canReply:can_reply(e,email),canManageGuests:can_manage_guests(e,email),guestRows,
         canDelete:can_delete(e),hasOtherGuests:has_other_guests(e,email),
         canTransfer:!e.locked && e.status!="cancelled" && (e.eventType.is_empty() || e.eventType=="default") && e.organizer.r#self,
-        canDrag:can_edit(e,email) && (e.recurrence.is_empty() || !e.recurringEventId.is_empty()) && drag_precision(e),
-        endMs:if all {.None} else {stamp(e.end.dateTime)},reminderMode,reminderMinutes,simpleRepeat:simple_recurrence(e.recurrence),
+        canDrag:!point && can_edit(e,email) && (e.recurrence.is_empty() || !e.recurringEventId.is_empty()) && drag_precision(e),
+        endMs,originalStartMs:stamp(e.originalStartTime.dateTime),originalStartDate:e.originalStartTime.date.clone(),
+        reminderMode,reminderMinutes,simpleRepeat:simple_recurrence(e.recurrence),
         transparency:e.transparency.clone(),visibility:e.visibility.clone(),timeZone:e.start.timeZone.clone(),hasConference:e.conferenceData is .Some(_),
         conferenceUrl:conference_url(e.conferenceData)})
 }
 
-fn calendar_row(e: Event, source: CalendarSourceInfo) -> Option<CalendarRow> {
+fn calendar_row(e: Event, source: CalendarSourceInfo) -> Option<CalendarRow> needs {std.sys.Clock} {
     let .Some(row)=event_row(e,source.account) else {return .None}
     row.canCreateMeet=source.writable && source.canCreateMeet
     if !source.writable {row.canTransfer=false;row.canDrag=false}
@@ -965,7 +983,7 @@ fn get_event(store: Store, id: str, calendar: str="") -> Option<Event> needs {st
     .Some(e)
 }
 
-fn list_events(store: Store, first: str, last: str, source: CalendarSourceInfo) -> Option<Vec<CalendarRow>> needs {std.sys.Process} {
+fn list_events(store: Store, first: str, last: str, source: CalendarSourceInfo) -> Option<Vec<CalendarRow>> needs {std.sys.Process,std.sys.Clock} {
     let a=try {std.time.parse_date(first)?} catch { _ => return .None }
     let b=try {std.time.parse_date(last)?} catch { _ => return .None }
     let span=std.time.days_from_civil(b)-std.time.days_from_civil(a)
@@ -1012,11 +1030,11 @@ struct ReminderSetting {mode:str,minutes:i64=0}
 @derive(std.Json)
 struct Job {
     operation:str, account:str="", eventId:str="", etag:str="", uid:str="", organizer:str="",
-    calendarId:str="",destination:str="",
+    calendarId:str="",destination:str="",expectedOriginalMs:Option<i64>=.None,expectedOriginalDate:str="",lookupOriginal:str="",
     guests:Vec<str>=[], notify:Option<bool>=.None, answer:str="", from:str="", to:str="",
     details:Option<EventDetails>=.None,updateGuests:bool=true,recurrence:Option<Recurrence>=.None,
     reminder:Option<ReminderSetting>=.None,invitation:Option<InviteImport>=.None,clearRecurrence:bool=false,
-    transparency:str="",visibility:str="",meetRequest:str="",timeZone:str="",undo:Option<UndoSnapshot>=.None
+    transparency:str="",visibility:str="",meetRequest:str="",timeZone:str="",shape:str="",undo:Option<UndoSnapshot>=.None
 }
 
 @derive(std.Json)
@@ -1135,7 +1153,19 @@ fn changed_time(original: EventTime, date: str, minute: str) -> Option<str> {
     .Some("{\"dateTime\":${std.json.encode("${date}T${minute}${tail}${offset}")}}")
 }
 
-fn details_payload(e: Event, d: EventDetails, email: str) -> Option<Vec<str>> {
+fn display_time_patch(original:EventTime,oldDate:str,oldTime:str,date:str,minute:str) -> Option<str> needs {std.sys.Fs,std.sys.Process} {
+    // Preserve the exact instant and fractional seconds of an untouched endpoint.
+    if oldDate==date && oldTime==minute {return undo_time(original)}
+    let .Some((raw,_))=local_event_time(date,minute) else {return .None}
+    if !original.timeZone.is_empty() && !valid_zone(original.timeZone) {return .None}
+    let zone=if original.timeZone.is_empty() {""} else {",\"timeZone\":${std.json.encode(original.timeZone)}"}
+    let value=if original.dateTime.ends_with("Z") && raw.ends_with("+00:00") {
+        "${raw[0..raw.len()-6]}Z"
+    } else {raw}
+    .Some("{\"dateTime\":${std.json.encode(value)}${zone}}")
+}
+
+fn details_payload(e: Event, d: EventDetails, email: str) -> Option<Vec<str>> needs {std.sys.Clock,std.sys.Fs,std.sys.Process} {
     let .Some(row)=event_row(e,email) else {return .None}
     if d.title.trim().is_empty() || d.title.len()>1024 || d.location.len()>2048 || d.description.len()>65536 {return .None}
     let fields=Vec.new<str>()
@@ -1155,8 +1185,12 @@ fn details_payload(e: Event, d: EventDetails, email: str) -> Option<Vec<str>> {
         } else {
             if !valid_minute(d.time) || !valid_minute(d.endTime) ||
                 (lastdate==d.date && d.endTime<=d.time) {return .None}
-            let .Some(start)=changed_time(e.start,d.date,d.time) else {return .None}
-            let .Some(end)=changed_time(e.end,lastdate,d.endTime) else {return .None}
+            let oldLast=if row.endDate.is_empty() {row.date.clone()} else {row.endDate.clone()}
+            let .Some(start)=display_time_patch(e.start,row.date,row.time,d.date,d.time) else {return .None}
+            let .Some(end)=display_time_patch(e.end,oldLast,row.endTime,lastdate,d.endTime) else {return .None}
+            let .Some((_,a))=local_event_time(d.date,d.time) else {return .None}
+            let .Some((_,b))=local_event_time(lastdate,d.endTime) else {return .None}
+            if b<=a {return .None}
             fields.push("\"start\":${start}")
             fields.push("\"end\":${end}")
         }
@@ -1235,19 +1269,22 @@ fn drag_time(original:EventTime,date:str,minute:str) -> Option<(str,i64)> needs 
     .Some((payload,epoch))
 }
 
-fn drag_payload(e:Event,d:EventDetails,email:str) -> Option<Vec<str>> needs {std.sys.Fs,std.sys.Process} {
+fn drag_payload(e:Event,d:EventDetails,email:str) -> Option<Vec<str>> needs {std.sys.Clock,std.sys.Fs,std.sys.Process} {
     let .Some(row)=event_row(e,email) else {return .None}
     if !row.canDrag || d.title!=row.title || d.location!=row.location || d.description!=row.description {return .None}
     if d.date==row.date && d.time==row.time && d.endTime==row.endTime && d.endDate==row.endDate {return .None}
     if row.allDay {return details_payload(e,d,email)}
     let last=if d.endDate.is_empty() {d.date.clone()} else {d.endDate.clone()}
-    let .Some((start,a))=drag_time(e.start,d.date,d.time) else {return .None}
-    let .Some((end,b))=drag_time(e.end,last,d.endTime) else {return .None}
+    let .Some((_,a))=local_event_time(d.date,d.time) else {return .None}
+    let .Some((_,b))=local_event_time(last,d.endTime) else {return .None}
     if b<=a {return .None}
+    let oldLast=if row.endDate.is_empty() {row.date.clone()} else {row.endDate.clone()}
+    let .Some(start)=display_time_patch(e.start,row.date,row.time,d.date,d.time) else {return .None}
+    let .Some(end)=display_time_patch(e.end,oldLast,row.endTime,last,d.endTime) else {return .None}
     .Some(["\"start\":${start}","\"end\":${end}"])
 }
 
-fn calendar_zone_patch(e:Event,details:Option<EventDetails>,zone:str,email:str) -> Option<(Vec<str>,i64,i64)> needs {std.sys.Fs,std.sys.Process} {
+fn calendar_zone_patch(e:Event,details:Option<EventDetails>,zone:str,email:str) -> Option<(Vec<str>,i64,i64)> needs {std.sys.Clock,std.sys.Fs,std.sys.Process} {
     if !valid_zone(zone) || !e.start.date.is_empty() {return .None}
     let .Some(row)=event_row(e,email) else {return .None}
     let start=e.start.dateTime.clone()
@@ -1256,8 +1293,8 @@ fn calendar_zone_patch(e:Event,details:Option<EventDetails>,zone:str,email:str) 
     let endMs=stamp(end)
     if details is .Some(d) && (d.date!=row.date || d.time!=row.time || d.endTime!=row.endTime || d.endDate!=row.endDate) {
         let last=if d.endDate.is_empty() {d.date.clone()} else {d.endDate.clone()}
-        let .Some((_,a))=drag_time(e.start,d.date,d.time) else {return .None}
-        let .Some((_,b))=drag_time(e.end,last,d.endTime) else {return .None}
+        let .Some((_,a))=local_event_time(d.date,d.time) else {return .None}
+        let .Some((_,b))=local_event_time(last,d.endTime) else {return .None}
         if b<=a {return .None}
         let .Some(first)=drag_zone_command("UTC","@${a}","+%Y-%m-%dT%H:%M:%SZ") else {return .None}
         let .Some(last)=drag_zone_command("UTC","@${b}","+%Y-%m-%dT%H:%M:%SZ") else {return .None}
@@ -1300,6 +1337,37 @@ fn local_event_time(date: str, minute: str) -> Option<(str,i64)> needs {std.sys.
         if other=="${date}T${minute}" {return .None}
     }
     .Some((parts[1].clone(),epoch))
+}
+
+fn shape_payload(e:Event,d:EventDetails,shape:str,zone:str,email:str) -> Option<(Vec<str>,Option<(i64,i64)>)> needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs} {
+    let .Some(row)=event_row(e,email) else {return .None}
+    if (shape!="allDay" && shape!="timed") || (shape=="allDay")==row.allDay ||
+        d.title.trim().is_empty() || d.title.len()>1024 || d.location.len()>2048 || d.description.len()>65536 {
+        return .None
+    }
+    if !e.recurrence.is_empty() && (e.recurrence.len()!=1 || simple_recurrence(e.recurrence) is .None) {return .None}
+    let .Some(first)=valid_day(d.date) else {return .None}
+    let lastdate=if d.endDate.is_empty() {d.date.clone()} else {d.endDate.clone()}
+    let .Some(last)=valid_day(lastdate) else {return .None}
+    if std.time.days_from_civil(last)<std.time.days_from_civil(first) {return .None}
+    let fields=Vec.new<str>()
+    if d.title!=row.title {fields.push("\"summary\":${std.json.encode(d.title)}")}
+    if d.location!=row.location {fields.push("\"location\":${std.json.encode(d.location)}")}
+    if d.description!=row.description {fields.push("\"description\":${std.json.encode(d.description)}")}
+    if shape=="allDay" {
+        if !d.time.is_empty() || !d.endTime.is_empty() || !zone.is_empty() {return .None}
+        fields.push("\"start\":{\"date\":${std.json.encode(d.date)},\"dateTime\":null,\"timeZone\":null}")
+        fields.push("\"end\":{\"date\":${std.json.encode(std.time.format_date(std.time.add_days(last,1)))},\"dateTime\":null,\"timeZone\":null}")
+        return .Some((fields,.None))
+    }
+    let .Some((start,a))=local_event_time(d.date,d.time) else {return .None}
+    let .Some((end,b))=local_event_time(lastdate,d.endTime) else {return .None}
+    if b<=a {return .None}
+    let tz=if !zone.is_empty() {zone.clone()} else {local_zone() ?? ""}
+    if !valid_zone(tz) {return .None}
+    fields.push("\"start\":{\"date\":null,\"dateTime\":${std.json.encode(start)},\"timeZone\":${std.json.encode(tz)}}")
+    fields.push("\"end\":{\"date\":null,\"dateTime\":${std.json.encode(end)},\"timeZone\":${std.json.encode(tz)}}")
+    .Some((fields,.Some((a*1000,b*1000))))
 }
 
 fn local_zone() -> Option<str> needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
@@ -1446,7 +1514,7 @@ fn create_payload(job: Job) -> Option<str> needs {std.sys.Process,std.sys.Env,st
     .Some("{${std.text.join(fields,",")}}")
 }
 
-fn create_event(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
+fn create_event(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs} {
     let .Some(notify)=job.notify else {return JobResult {error:"Choose whether to notify guests."}}
     if !job.meetRequest.is_empty() && !conference_allowed(store,source) {return JobResult {error:"This calendar cannot create Google Meet meetings."}}
     let .Some(body)=create_payload(job) else {
@@ -1530,11 +1598,11 @@ fn undo_has_other_guests(e:Event,email:str) -> bool {
 fn undo_time(t:EventTime) -> Option<str> needs {std.sys.Fs} {
     if !t.date.is_empty() {
         if !t.dateTime.is_empty() || valid_day(t.date) is .None {return .None}
-        return .Some("{\"date\":${std.json.encode(t.date)}}")
+        return .Some("{\"date\":${std.json.encode(t.date)},\"dateTime\":null,\"timeZone\":null}")
     }
     if stamp(t.dateTime) is .None || (!t.timeZone.is_empty() && !valid_zone(t.timeZone)) {return .None}
     let zone=if t.timeZone.is_empty() {""} else {",\"timeZone\":${std.json.encode(t.timeZone)}"}
-    .Some("{\"dateTime\":${std.json.encode(t.dateTime)}${zone}}")
+    .Some("{\"date\":null,\"dateTime\":${std.json.encode(t.dateTime)}${zone}}")
 }
 
 fn undo_payload(snapshot:UndoSnapshot) -> Option<str> needs {std.sys.Fs} {
@@ -1617,12 +1685,66 @@ fn undo_matches(saved:Event,snapshot:UndoSnapshot) -> bool {
     true
 }
 
-fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult needs {std.sys.Fs,std.sys.Process,std.sys.Env} {
+fn response_occurrence_matches(e:Event,job:Job) -> bool {
+    if job.expectedOriginalMs is .None && job.expectedOriginalDate.is_empty() {return true}
+    if job.operation!="respond" || e.recurringEventId.is_empty() || !safe_id(e.recurringEventId) {return false}
+    if job.expectedOriginalMs is .Some(ms) {
+        return job.expectedOriginalDate.is_empty() && e.originalStartTime.date.is_empty() && stamp(e.originalStartTime.dateTime)==.Some(ms)
+    }
+    e.originalStartTime.date==job.expectedOriginalDate && e.originalStartTime.dateTime.is_empty()
+}
+
+// Read-only lookup for an incoming invitation. Resolve a series occurrence by
+// its original start, including moved exceptions, before presenting a review.
+fn lookup_invitation(store:Store,job:Job) -> JobResult needs {std.sys.Process,std.sys.Clock} {
+    if !safe_uid(job.uid) || !safe_email(job.organizer) || !job.calendarId.is_empty() && job.calendarId!="primary" {
+        return JobResult {error:"Invalid invitation identity."}}
+    if !job.lookupOriginal.is_empty() && invite_time_value(job.lookupOriginal) is .None {
+        return JobResult {error:"Invalid invitation occurrence."}}
+    let .Some(base)=calendar_base("primary") else {return JobResult {error:"Calendar unavailable."}}
+    let .Some(raw)=http_ok("GET","${base}?iCalUID=${escape(job.uid)}&showDeleted=true&maxResults=2500",store.access_token,"",false,"") else {
+        return JobResult {error:"Cannot find the invitation in Google Calendar."}}
+    let page=try {std.json.decode<Page>(raw)?} catch {_=>return JobResult {error:"Invalid calendar lookup."}}
+    if !page.nextPageToken.is_empty() {return JobResult {error:"The calendar invitation is ambiguous."}}
+    let master=Option<Event>.None
+    for item in page.items {
+        if item.iCalUID!=job.uid || lower(item.organizer.email)!=lower(job.organizer) {
+            return JobResult {error:"The calendar invitation is ambiguous."}}
+        if !item.recurringEventId.is_empty() {continue}
+        if master is .Some(_) {return JobResult {error:"The calendar invitation is ambiguous."}}
+        master=.Some(item.clone())
+    }
+    let .Some(root)=master else {return JobResult {error:"No matching Google event was found."}}
+    let target=root.clone()
+    if !job.lookupOriginal.is_empty() {
+        if root.recurrence.is_empty() || !safe_id(root.id) {return JobResult {error:"The invitation series was not found."}}
+        let url="${base}/${escape(root.id)}/instances?showDeleted=true&maxResults=2500&originalStart=${escape(job.lookupOriginal)}"
+        let .Some(instances)=http_ok("GET",url,store.access_token,"",false,"") else {return JobResult {error:"Cannot find the exact occurrence."}}
+        let list=try {std.json.decode<Page>(instances)?} catch {_=>return JobResult {error:"Invalid occurrence lookup."}}
+        if !list.nextPageToken.is_empty() {return JobResult {error:"The calendar occurrence is ambiguous."}}
+        let found=Option<Event>.None
+        for item in list.items {
+            if !invite_time_matches(job.lookupOriginal,item.originalStartTime) {continue}
+            if found is .Some(_) || item.recurringEventId!=root.id || item.iCalUID!=job.uid ||
+                lower(item.organizer.email)!=lower(job.organizer) {return JobResult {error:"The calendar occurrence is ambiguous."}}
+            found=.Some(item.clone())
+        }
+        let .Some(instance)=found else {return JobResult {error:"No matching Google occurrence was found."}}
+        target=instance
+    } else if !root.recurrence.is_empty() {return JobResult {error:"Choose an exact invitation occurrence."}}
+    if !can_reply(target,store.email) {return JobResult {error:"This account cannot respond to the invitation."}}
+    let source=CalendarSourceInfo {account:store.email.clone(),id:"primary",name:store.email.clone(),writable:true,primary:true}
+    let .Some(row)=calendar_row(target,source) else {return JobResult {error:"The calendar invitation is unavailable."}}
+    JobResult {ok:true,rows:[row]}
+}
+
+fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env} {
     if !safe_id(job.eventId) || !safe_etag(job.etag) || !safe_uid(job.uid) || !safe_email(job.organizer) {
         return JobResult {error:"Invalid event identity."}
     }
     let .Some(base)=calendar_base(source.id) else {return JobResult {error:"Invalid calendar."}}
     let .Some(e)=get_event(store,job.eventId,source.id) else {return JobResult {error:"Event unavailable. Refresh the calendar."}}
+    if !response_occurrence_matches(e,job) {return JobResult {error:"The exact invitation occurrence changed. Refresh before responding."}}
     if e.etag!=job.etag || e.iCalUID!=job.uid || lower(e.organizer.email)!=lower(job.organizer) {
         return JobResult {error:"Event changed. Refresh before editing."}
     }
@@ -1688,13 +1810,24 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
         let .Some(choice)=job.notify else {return JobResult {error:"Choose whether to notify guests."}}
         if !can_edit(e,store.email) {return JobResult {error:"Guest editing is not permitted."}}
         let fields=Vec.new<str>()
-        if zoneName.is_empty() && job.recurrence is .Some(_) && e.recurrence.is_empty() && e.start.date.is_empty() {
+        if !job.shape.is_empty() {
+            if job.operation!="patch" || job.clearRecurrence || job.recurrence is .Some(_) {
+                return JobResult {error:"Save the event type and repeat changes separately."}
+            }
+            let .Some(details)=job.details else {return JobResult {error:"Missing event details."}}
+            let .Some((changes,times))=shape_payload(e,details,job.shape,zoneName,store.email) else {
+                return JobResult {error:"Cannot change this event type safely. Check the dates and repeat settings."}
+            }
+            for change in changes {fields.push(change.clone())}
+            if !zoneName.is_empty() {zoneTimes=times}
+        }
+        if job.shape.is_empty() && zoneName.is_empty() && job.recurrence is .Some(_) && e.recurrence.is_empty() && e.start.date.is_empty() {
             zoneName=if valid_zone(e.start.timeZone) {e.start.timeZone.clone()} else {
                 let .Some(local)=local_zone() else {return JobResult {error:"Choose a valid series time zone."}}
                 local
             }
         }
-        if !zoneName.is_empty() {
+        if !zoneName.is_empty() && job.shape.is_empty() {
             if job.operation!="patch" {return JobResult {error:"The event time zone cannot be changed here."}}
             let .Some((times,a,b))=calendar_zone_patch(e,job.details,zoneName,store.email) else {
                 return JobResult {error:"Invalid series time zone or ambiguous event time."}
@@ -1744,7 +1877,7 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
             let .Some(payload)=guests_payload(e,job.guests) else {return JobResult {error:"Invalid or duplicate guest addresses."}}
             fields.push(payload[1..payload.len()-1].clone())
         }
-        if job.details is .Some(details) {
+        if job.shape.is_empty() && job.details is .Some(details) {
             let .Some(changes)=details_payload(e,details,store.email) else {
                 return JobResult {error:"Invalid event details or ambiguous timezone. Check the date and time."}
             }
@@ -1779,6 +1912,7 @@ fn mutation(store: Store, job: Job, source:CalendarSourceInfo) -> JobResult need
         return JobResult {error:"Change unconfirmed. Refresh before trying again."}
     }
     if job.operation=="respond" {
+        if !response_occurrence_matches(saved,job) {return JobResult {error:"Response unconfirmed. Check the exact occurrence before retrying."}}
         let expected=match job.answer {"yes"=>"accepted","maybe"=>"tentative",_=>"declined"}
         let .Some(guest)=self_guest(saved,store.email) else {return JobResult {error:"Response unconfirmed. Refresh before trying again."}}
         if guest.responseStatus!=expected {return JobResult {error:"Response unconfirmed. Refresh before trying again."}}
@@ -2108,6 +2242,10 @@ fn execute(dir: str, job: Job) -> JobResult needs {std.sys.Fs,std.sys.Process,st
         let .Some(invitation)=job.invitation else {return JobResult {error:"Invalid invitation."}}
         return import_invitation(store,invitation,source.id)
     }
+    if job.operation=="lookup-invite" {
+        let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
+        return lookup_invitation(store,job)
+    }
     if job.operation=="read" {
         if !safe_id(job.eventId) || !safe_uid(job.uid) || !safe_email(job.organizer) {return JobResult {error:"Invalid event identity."}}
         let .Some(store)=active_store(dir,job.account) else {return JobResult {error:"Google Calendar sign-in is unavailable."}}
@@ -2258,10 +2396,12 @@ test "Only organizers manage guests and attendee rows retain response and roles"
         organizer:Guest {email:"reader@example.test",r#self:true},
         attendees:[Guest {email:"reader@example.test",displayName:"Reader",r#self:true,responseStatus:"accepted"},
             Guest {email:"guest@example.test",optional:true,responseStatus:"declined"}]}
-    let .Some(row)=event_row(event,"reader@example.test") else {assert false;return}
-    assert row.canManageGuests && row.guestRows.len()==2
-    assert row.guestRows[0].isSelf && row.guestRows[0].isOrganizer && row.guestRows[0].status=="Accepted"
-    assert row.guestRows[1].optional && row.guestRows[1].status=="Declined"
+    provide {std.sys.Host} {
+        let .Some(row)=event_row(event,"reader@example.test") else {assert false;return}
+        assert row.canManageGuests && row.guestRows.len()==2
+        assert row.guestRows[0].isSelf && row.guestRows[0].isOrganizer && row.guestRows[0].status=="Accepted"
+        assert row.guestRows[1].optional && row.guestRows[1].status=="Declined"
+    }
     let delegated=Event {organizer:Guest {email:"host@example.test"},guestsCanModify:true,..event.clone()}
     assert can_edit(delegated,"reader@example.test") && !can_manage_guests(delegated,"reader@example.test")
     let fromMail=Event {eventType:"fromGmail",..event.clone()}

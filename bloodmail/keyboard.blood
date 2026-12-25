@@ -1,17 +1,60 @@
 namespace bloodmail
 
+fn keyboard_compose_remember(mut s:State,field:u64) {
+    if s.panel!="Compose" {return}
+    if field<=4 {
+        s.compose_focus=field
+    } else if field>=5 && field-5<s.lines.len() {
+        s.compose_focus=field
+        s.line=field-5
+    }
+}
+
+fn keyboard_compose_restore(s:State,mut cmds:ui.Cmds<Msg>) {
+    let dialog=ui.key("window").child("shade").child("center").child("dialog")
+    if s.compose_focus==2 {
+        let control=s.compose_control
+        let group=if control=="ask" || control=="detach" || control=="close" {"title"}
+            else if control=="people" || control=="format" || control=="files" {"tools"} else {"save"}
+        cmds.focus(dialog.child(group).child(control))
+    }
+    else if s.compose_focus==0 || s.compose_focus==1 || s.compose_focus==3 || s.compose_focus==4 {
+        cmds.focus(dialog.child("field-${s.compose_focus}"))
+    } else {
+        cmds.focus(dialog.child("body").child("line-${s.line}"))
+    }
+}
+
+fn keyboard_compose_control(mut v:ui.View<Msg>,control:str) {
+    v.on_input({move ev => match move ev.kind {
+        .Focus => .Send(Msg.ComposeControl(control.clone()))
+        _ => .Pass
+    }})
+}
+
+fn keyboard_compose_traverse(mut s:State,field:u64,reverse:bool,mut cmds:ui.Cmds<Msg>) {
+    if s.panel!="Compose" {return}
+    let target=if field==1 {if reverse {0u64} else {5}} else if field>=5 {
+        if reverse {1} else {3}
+    } else {return}
+    keyboard_compose_remember(mut s,target)
+    keyboard_compose_restore(s,mut cmds)
+}
+
 fn keyboard_surface_keys(panel:str,mut v:ui.View<Msg>) {
     if panel=="Help" {
         v.key(.Up,ui.Mods {},.ReadScroll(-80.0))
         v.key(.Down,ui.Mods {},.ReadScroll(80.0))
         v.key(.Home,ui.Mods {},.ReadScroll(-1000000.0))
         v.key(.End,ui.Mods {},.ReadScroll(1000000.0))
+        v.key(.Space,ui.Mods {},.ReadScroll(500.0))
+        v.key(.Space,ui.Mods {shift:true},.ReadScroll(-500.0))
         for ch in [107u32,75u32] {v.key(.Char {ch},ui.Mods {},.ReadScroll(-80.0))}
         for ch in [106u32,74u32] {v.key(.Char {ch},ui.Mods {},.ReadScroll(80.0))}
         for ch in [107u32,75u32] {v.key(.Char {ch},ui.Mods {shift:true},.ReadScroll(-80.0))}
         for ch in [106u32,74u32] {v.key(.Char {ch},ui.Mods {shift:true},.ReadScroll(80.0))}
     }
-    if panel=="Help" || panel=="Preferences" {
+    if panel=="Help" || panel=="Preferences" || panel=="About BloodMail" {
         v.key(.PageUp,ui.Mods {},.ReadScroll(-500.0))
         v.key(.PageDown,ui.Mods {},.ReadScroll(500.0))
     }

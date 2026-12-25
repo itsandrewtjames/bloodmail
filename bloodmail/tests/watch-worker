@@ -9,6 +9,15 @@ cp worker "$tmp/worker"
 cat >"$tmp/run-linux" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ ${2:-} == idle-inbox ]]; then
+    [[ -f $3 && $3 == "$XDG_DATA_HOME"/bloodmail/job-*.idle ]] || exit 2
+    case ${IDLE_TEST:-} in
+        cancel) rm "$3";echo changed ;;
+        invalid) echo unknown ;;
+        *) echo changed ;;
+    esac
+    exit
+fi
 [[ ${!#} == watch-inbox ]] || exit 2
 account=$1
 [[ $account == gmail ]] && account=gmail:reader@example.test
@@ -39,4 +48,17 @@ for bad in duplicate folder epoch; do
     if WATCH_BAD=$bad "$tmp/worker" "$index" watch-inbox imap; then exit 1; fi
     [[ -e $dir/job-$index.failed && ! -e $dir/job-$index.ready ]]
 done
+for account in imap outlook imap:1111111111111111 outlook:2222222222222222;do
+    ((index+=1))
+    touch "$dir/job-$index.idle"
+    "$tmp/worker" "$index" idle-inbox "$account"
+    [[ $(cat "$dir/job-$index.ready") == changed ]]
+done
+touch "$dir/job-221.idle" "$dir/job-222.idle" "$dir/job-223.idle"
+IDLE_TEST=cancel "$tmp/worker" 221 idle-inbox imap
+[[ ! -f $dir/job-221.ready && ! -f $dir/job-221.failed ]]
+if IDLE_TEST=invalid "$tmp/worker" 222 idle-inbox outlook;then exit 1;fi
+[[ -f $dir/job-222.failed && ! -e $dir/job-222.ready ]]
+if "$tmp/worker" 223 idle-inbox jmap;then exit 1;fi
+[[ ! -e $dir/job-223.ready ]]
 echo "Bounded inbox worker fixtures passed."

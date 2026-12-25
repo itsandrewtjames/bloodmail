@@ -23,6 +23,19 @@ class WatchServer(TLSFixture):
             self.commands.append(command)
             if command.startswith("B001 LOGIN "):
                 answer = ""
+            elif command == "B001 CAPABILITY":
+                answer = "* CAPABILITY IMAP4rev1 " + ("X-IDLE" if self.mode=="unsupported" else "IDLE") + "\r\n"
+            elif command == "B002 IDLE":
+                connection.sendall(b"+ idling\r\n")
+                if self.mode == "cancel":
+                    self.lease.unlink()
+                elif self.mode == "refuse":
+                    connection.sendall(b"* BYE closing\r\n")
+                else:
+                    connection.sendall(b"* OK still here\r\n* 3 EXISTS\r\n")
+                continue
+            elif command == "DONE":
+                return
             elif command == 'B001 EXAMINE "INBOX"':
                 answer = "* OK [UIDVALIDITY 42] stable\r\n"
                 if self.mode != "missing-next":
@@ -53,6 +66,23 @@ class WatchTests(unittest.TestCase):
             result = subprocess.run([BIN, "watch-inbox"], env=env, text=True, capture_output=True, timeout=20)
             server.finish()
             return result, server.commands
+
+    def test_readonly_idle_notification_and_cancellation(self):
+        for mode, expected in (("change","changed"), ("unsupported","unsupported"), ("cancel","renew"), ("refuse","")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                server = WatchServer(tmp,mode)
+                server.lease = Path(tmp) / "job-1.idle"
+                server.lease.touch()
+                env = {"PATH":"/usr/bin:/bin", "HOME":tmp, "SSL_CERT_FILE":server.cert,
+                       "BLOODMAIL_IMAP_HOST":"localhost", "BLOODMAIL_IMAP_PORT":str(server.port),
+                       "BLOODMAIL_IMAP_USER":"ada", "BLOODMAIL_IMAP_PASSWORD":"synthetic"}
+                result = subprocess.run([BIN,"idle-inbox",server.lease],env=env,text=True,capture_output=True,timeout=10)
+                server.finish()
+                self.assertEqual(result.stdout.strip(),expected)
+                self.assertEqual(result.returncode==0,mode!="refuse")
+                self.assertEqual("B002 IDLE" in server.commands,mode!="unsupported")
+                self.assertEqual("DONE" in server.commands,mode in ("change","cancel"))
+                self.assertFalse(any(" STORE " in c or " SELECT " in c or " FETCH " in c for c in server.commands))
 
     def test_reads_only_recent_uid_headers(self):
         result, commands = self.run_watch()

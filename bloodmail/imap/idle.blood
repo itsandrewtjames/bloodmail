@@ -1,0 +1,62 @@
+namespace bloodmail_imap
+
+fn idle_supported(lines:Vec<str>) -> bool {
+    for line in lines {
+        let text=lower(line)
+        if text.starts_with("* capability ") && text.split(" ").contains("idle") {return true}
+    }
+    false
+}
+
+fn idle_changed(line:str) -> bool {
+    let parts=lower(line).split(" ")
+    if parts.len()<3 || parts[0]!="*" || decimal(parts[1]).is_none() {return false}
+    parts[2]=="exists" || parts[2]=="expunge" || parts[2]=="fetch"
+}
+
+// Dedicated read-only connection. A notification is a hint to re-check over
+// the normal authenticated path. Never interpret unsolicited message content.
+fn idle_inbox(lease:str) -> u8 needs {Transport,std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock} {
+    if !lease.starts_with("/") || !lease.ends_with(".idle") || !no_controls(lease) {return 2}
+    let live=try {std.sys.Fs.exists(lease)?} catch {_=>false}
+    if !live {return 2}
+    let handle=imap_from_settings()
+    if handle==0 {return 1}
+    defer Transport.close(handle)
+    let .Some(caps)=imap_request(handle,"CAPABILITY") else {return 1}
+    if !idle_supported(caps) {output("unsupported");return 0}
+    let .Some(selected)=imap_request(handle,"EXAMINE \"INBOX\"") else {return 1}
+    if uid_validity(selected).is_none() || !write_wire(handle,"B002 IDLE\r\n") {return 1}
+    let changed=false
+    let accepted=false
+    for _ in 0..64 {
+        let .Some(line)=read_line(handle) else {return 1}
+        if line.starts_with("+") {accepted=true;break}
+        if !line.starts_with("* ") || literal_size(line).is_some() {return 1}
+        if idle_changed(line) {changed=true}
+    }
+    if !accepted {return 1}
+    let start=std.time.wall_ns()
+    for _ in 0..1024 {
+        let elapsed=std.time.wall_ns()-start
+        if changed || elapsed<0 || elapsed>=100000000000 {break}
+        let active=try {std.sys.Fs.exists(lease)?} catch {_=>false}
+        if !active {break}
+        let status=Transport.ready(handle)
+        if status<0 {return 1}
+        if status==0 {continue}
+        let .Some(line)=read_line(handle) else {return 1}
+        if idle_changed(line) {changed=true;break}
+        if !line.starts_with("* ") || lower(line).starts_with("* bye") || literal_size(line).is_some() {return 1}
+    }
+    let _=write_wire(handle,"DONE\r\n")
+    output(if changed {"changed"} else {"renew"})
+    0
+}
+
+test "IDLE matches capability tokens and only numeric mailbox changes" {
+    assert idle_supported(["* CAPABILITY IMAP4rev1 Idle LITERAL+"])
+    assert !idle_supported(["* CAPABILITY X-IDLE"])
+    for line in ["* 0 EXISTS","* 1 expunge","* 2 FETCH (FLAGS ())"] {assert idle_changed(line)}
+    for line in ["* OK nothing","A 5 EXISTS","* 1 RECENT","* no FETCH","* 1 EXISTSx"] {assert !idle_changed(line)}
+}

@@ -148,9 +148,9 @@ case "$2" in
         printf '%s' "$destination" | ./providers/bloodmail-provider unsubscribe | jq -ce 'select(.accepted==true)' >"$path.tmp"
         unset destination ;;
     rsvp)
-        [[ $kind == imap || $kind == outlook || $kind == graph || $kind == jmap ]] || exit 2
+        [[ $kind == gmail || $kind == imap || $kind == outlook || $kind == graph || $kind == jmap ]] || exit 2
         ./imap/bloodmail-imap rsvp-format <"$path.request" | "${provider[@]}" send |
-            jq -ce 'select(.accepted==true or .ok==true) | {confirmed:true}' >"$path.tmp"
+            jq -ce --arg kind "$kind" 'select(if $kind=="gmail" then (.id|strings|test("^[A-Za-z0-9_-]{1,256}$")) else .accepted==true or .ok==true end) | {confirmed:true}' >"$path.tmp"
         rm -f "$path.request" ;;
     setup)
         [[ $kind == imap || $kind == jmap ]] || exit 2
@@ -274,6 +274,14 @@ case "$2" in
     folders)
         [[ $account == hey || $kind == graph || $kind == jmap || $kind == imap || $kind == outlook ]] || exit 2
         "${provider[@]}" mailboxes >"$path.tmp" ;;
+    idle-inbox)
+        [[ $kind == imap || $kind == outlook ]] || exit 2
+        [[ -f $path.idle && ! -L $path.idle ]] || exit 2
+        trap 'rm -f "$path.tmp"; if [[ -f $path.idle ]]; then printf failed >"$path.failed"; fi' EXIT
+        change=$(timeout -k 3 160 "${provider[@]}" idle-inbox "$path.idle")
+        [[ $change == changed || $change == renew || $change == unsupported ]] || exit 1
+        if [[ ! -f $path.idle ]]; then trap - EXIT; exit 0; fi
+        printf %s "$change" >"$path.tmp" ;;
     watch-inbox)
         [[ $kind =~ ^(gmail|graph|jmap|imap|outlook|hey)$ ]] || exit 2
         "${provider[@]}" watch-inbox | jq -sce --arg account "$account" --arg kind "$kind" '

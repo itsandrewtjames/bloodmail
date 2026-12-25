@@ -1,0 +1,104 @@
+namespace bloodmail
+
+// IDLE only schedules ordinary checks. The push connection never owns mail.
+struct InboxIdle {
+    account:str
+    path:str=""
+    retry:i64=0
+    deadline:i64=0
+    changed:bool=false
+    failures:u64=0
+}
+
+fn idle_cancel(path:str) needs {std.sys.Fs} {
+    if path.is_empty() {return}
+    for suffix in [".idle",".ready",".failed"] {
+        try {std.sys.Fs.remove("${path}${suffix}")?} catch {_=>{}}
+    }
+}
+
+fn idle_stop(mut s:State) needs {std.sys.Fs} {
+    for item in s.inbox_idle {idle_cancel(item.path)}
+    s.inbox_idle=[]
+}
+
+fn idle_start(account:str) -> str needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return ""}
+    let .Some(dir)=std.sys.Env.var("BLOODMAIL_DIR") else {return ""}
+    if !root.starts_with("/") || !dir.starts_with("/") {return ""}
+    let token="${std.time.wall_ns()}"
+    let path="${dir}/job-${token}"
+    try {std.sys.Fs.write_atomic("${path}.idle",std.bytes.of_str("active"))?} catch {_=>return ""}
+    let cmd=std.sys.command("setsid")
+    for arg in ["-f","${root}/worker",token,"idle-inbox",account.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,2000000000)
+    let started=try {let result=std.sys.Process.run(cmd)?;!result.timed_out && (result.status is .Code {code:0})} catch {_=>false}
+    if !started {idle_cancel(path);return ""}
+    path
+}
+
+fn idle_result(mut item:InboxIdle,status:str,now:i64) {
+    item.path=""
+    item.deadline=0
+    if status=="changed" || status=="renew" {
+        if status=="changed" {item.changed=true}
+        item.retry=now+2
+        item.failures=0
+    } else {
+        item.failures=std.num.min(6u64,item.failures+1)
+        let delays=[5i64,15i64,30i64,60i64,120i64,300i64]
+        item.retry=now+if status=="unsupported" {3600} else {delays[item.failures-1]}
+    }
+}
+
+fn idle_tick(mut s:State,now:i64) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    if !s.auto_sync || s.detached || s.accounts.contains("Demo") {
+        if !s.inbox_idle.is_empty() {idle_stop(mut s)}
+        return
+    }
+    let retained=Vec.new<InboxIdle>()
+    for item in s.inbox_idle {
+        if !s.accounts.contains(item.account) || s.offline.contains(item.account) ||
+            (!s.job.is_empty() && s.job_account==item.account && (s.job_op=="logout" || s.job_op=="setup" || s.job_op=="login")) {
+            idle_cancel(item.path)
+        } else {retained.push(item.clone())}
+    }
+    for account in s.accounts {
+        if retained.len()>=16 {break}
+        if (!is_imap(account) && !is_outlook(account)) || s.offline.contains(account) ||
+            (!s.job.is_empty() && s.job_account==account) {continue}
+        let known=false
+        for item in retained {if item.account==account {known=true;break}}
+        if !known {retained.push(InboxIdle {account:account.clone()})}
+    }
+    let started=false
+    for i in 0..retained.len() {
+        let path=retained[i].path.clone()
+        if !path.is_empty() {
+            let status=try {std.sys.Fs.read_regular_bounded_nofollow("${path}.ready",32)?.to_str()?.clone()} catch {_=>""}
+            let failed=try {std.sys.Fs.exists("${path}.failed")?} catch {_=>true}
+            if !status.is_empty() || failed || now>=retained[i].deadline || retained[i].deadline-now>180 {
+                idle_cancel(path)
+                idle_result(mut retained[i],status,now)
+            }
+        } else if !started && !retained[i].changed && (now>=retained[i].retry || retained[i].retry-now>3600) {
+            started=true
+            let launched=idle_start(retained[i].account)
+            if launched.is_empty() {idle_result(mut retained[i],"",now)}
+            else {retained[i].path=launched;retained[i].deadline=now+175}
+        }
+    }
+    s.inbox_idle=move retained
+}
+
+test "idle hint survives renew and transport failure with bounded retry" {
+    let item=InboxIdle {account:"imap",path:"job"}
+    idle_result(mut item,"changed",100)
+    assert item.changed && item.path.is_empty() && item.retry==102
+    for _ in 0..12 {idle_result(mut item,"failure",100)}
+    assert item.changed && item.retry==400
+    idle_result(mut item,"unsupported",100)
+    assert item.retry==3700
+    idle_result(mut item,"renew",100)
+    assert item.failures==0 && item.retry==102
+}

@@ -108,40 +108,75 @@ fn load_agenda(first:std.time.Date,events:Vec<MonthEvent>) -> Agenda needs {std.
     Agenda {events:appointments,tasks}
 }
 
+fn agenda_empty(s:State) -> bool {
+    if s.agenda is .Some(feed) {return feed.events.is_empty() && feed.tasks.is_empty()}
+    true
+}
+
 fn draw_agenda(s: State, mut v: ui.View<Msg>, label: ui.StyleId, btn: ui.StyleId) {
-    let range=calendar_range_label(s.month.day,v.width()<500.0)
-    v.row("period",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
-        v.button_box("previous","‹",.Hug,.Hug,btn,.AgendaPeriod(-1))
-        v.button_box("range",range,.Fill,.Hug,btn,.PickDate(.Open))
-        v.button_box("today","Today",.Hug,.Hug,btn,.AgendaPeriod(0))
-        v.button_box("next","›",.Hug,.Hug,btn,.AgendaPeriod(1))
+    let p=s.theme
+    let narrow=v.width()<500.0
+    let range=calendar_range_label(s.month.day,narrow)
+    let surface=v.style(ui.Style {bg:.Some(p.bg),radius:8.0,pad:ui.Insets.xy(8.0,5.0)})
+    let action=control(mut v,p,true)
+    let target=ui.Sizing.Fixed {pt:if s.phone {44.0} else {36.0}}
+    v.row("period",ui.Box {w:.Fill,gap:4.0,align:.Center,style:surface}) {mut v =>
+        v.button_box("previous","‹",target,target,btn,.AgendaPeriod(-1))
+        v.button_box("range",range,.Fill,target,btn,.PickDate(.Open))
+        v.button_box("today","Today",.Hug,target,btn,.AgendaPeriod(0))
+        v.button_box("next","›",target,target,btn,.AgendaPeriod(1))
     }
-    if s.agenda is .Some(feed) {
-        v.scroll("week",ui.Box {w:.Fill,h:.Fill,gap:10.0}) { mut v =>
-            if feed.events.is_empty() && feed.tasks.is_empty() { v.text("empty","No events or tasks due this week",label) }
+    v.row("views",ui.Box {w:.Fill,gap:4.0,align:.Center}) {mut v =>
+        for mode in ["day","week","month"] {
+            let name=match mode {"day"=>"Day","week"=>"Week",_=>"Month"}
+            v.button_box(mode,name,.Fill,target,btn,calendar_view_action(mode,v.width(),v.height()))
+        }
+    }
+    let title=ink(mut v,p.text,16.0,true)
+    let text=ink(mut v,p.text,14.0,false)
+    let row=v.style(ui.Style {bg:.Some(p.bg),color:.Some(p.text),text_align:.Some(.Left),
+        hover_bg:.Some(blend(p.bg,p.text,0.1)),font:ui.Font {size_pt:14.0},radius:6.0,pad:ui.Insets.xy(10.0,9.0)})
+    let selected=v.style(ui.Style {bg:.Some(blend(p.bg,p.accent,0.18)),color:.Some(p.text),text_align:.Some(.Left),
+        hover_bg:.Some(blend(p.bg,p.accent,0.28)),font:ui.Font {size_pt:14.0,explicit_face:true,face:ui.FACE_SEMIBOLD},radius:6.0,pad:ui.Insets.xy(10.0,9.0)})
+    v.scroll("week",ui.Box {w:.Fill,h:.Fill,gap:9.0}) {mut v =>
+        if s.agenda is .Some(feed) {
+            if feed.events.is_empty() && feed.tasks.is_empty() {
+                v.text_box("empty","No events or tasks this week",.Fill,.Hug,title)
+                v.text_box("tip","Choose another date or add an event.",.Fill,.Hug,label)
+            }
             for kind in ["Events","Tasks"] {
                 let items = if kind=="Events" {feed.events.clone()} else {feed.tasks.clone()}
-                if !items.is_empty() {
-                    v.text(kind,kind,label)
-                    for i in 0..items.len() {
-                        let item = items[i]
-                        let when = if item.allDay {"All day"} else if item.inProgress {"Now"} else {item.time.clone()}
-                        v.row("${kind}-${i}",ui.Box {w:.Fill,gap:8.0,align:.Center}) { mut v =>
-                            v.text_box("date","${item.date}  ${when}",.Fixed {pt:168.0},.Hug,label)
+                if items.is_empty() {continue}
+                v.text(kind,kind,title)
+                for i in 0..items.len() {
+                    let item=items[i]
+                    let when=if item.allDay {"All day"} else if item.inProgress {"Now"} else {item.time.clone()}
+                    v.col("${kind}-${i}",ui.Box {w:.Fill,gap:3.0}) {mut v =>
+                        v.text_box("date","${item.date}    ${when}",.Fill,.Hug,label)
+                        v.row("item",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
                             if kind=="Events" {
-                                v.button_box("title",item.title,.Fill,.Hug,if i==s.agenda_index {ink(mut v,s.theme.accent,14.0,true)} else {btn},.AgendaEvent(i))
-                            } else {v.text_box("title",item.title,.Fill,.Hug,ink(mut v,s.theme.text,14.0,false))}
+                                v.button_box("title",item.title,.Fill,.Hug,if i==s.agenda_index {selected} else {row},.AgendaEvent(i))
+                            } else {v.text_box("title",item.title,.Fill,.Hug,text)}
                             if !item.finished && item.meeting.starts_with("https://") {
-                                v.button_box("join","Join",.Hug,.Hug,btn,.Join(item.meeting.clone()))
+                                v.button_box("join","Join",.Hug,target,btn,.Join(item.meeting.clone()))
                             }
                         }
                     }
                 }
             }
+        } else {
+            v.text_box("error","Calendar unavailable",.Fill,.Hug,title)
+            v.text_box("tip","Check your connected calendars in Settings.",.Fill,.Hug,label)
         }
-    } else { v.text_box("error","BloodCal agenda unavailable. Install BloodCal to connect your calendars.",.Fill,.Hug,label) }
-    v.button_box("month","Month view",.Fill,.Hug,btn,.CalendarOption("view|month"))
-    v.button_box("full","Open BloodCal",.Fill,.Hug,btn,.OpenCalendar)
+        v.row("tools",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+            v.button_box("settings","Settings",.Fill,target,btn,.CalendarOption("settings"))
+            v.button_box("reminders","Reminders",.Fill,target,btn,.CalendarOption("reminders"))
+        }
+    }
+    v.row("actions",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+        v.button_box("full",if narrow {"BloodCal"} else {"Open BloodCal"},.Fill,target,btn,.OpenCalendar)
+        v.button_box("new","New event",.Fill,target,action,.Event(s.month.rows.len()))
+    }
 }
 
 fn open_suite(target: str) -> bool needs { std.sys.Process } {

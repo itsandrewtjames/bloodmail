@@ -11,7 +11,7 @@ struct MsCalendarDetails {title:str,date:str,time:str,endTime:str,endDate:str,lo
 @derive(std.Json)
 struct MsCalendarRequest {
     operation:str,calendarId:str="",eventId:str="",etag:str="",from:str="",to:str="",
-    details:Option<MsCalendarDetails>=.None,allDay:bool=false,transactionId:str=""
+    details:Option<MsCalendarDetails>=.None,allDay:bool=false,changeShape:bool=false,transactionId:str=""
 }
 @derive(std.Json)
 struct MsCalendarJob {
@@ -231,7 +231,8 @@ fn ms_calendar_save(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,s
         let .Some(id)=ms_calendar_event_id(event.sourceId) else {return}
         if (s.month.deleting && !event.canDelete) || (!s.month.deleting && !event.canEdit) {return}
         account=id.account.clone()
-        req=MsCalendarRequest {operation:if s.month.deleting {"delete"} else {"update"},calendarId:id.calendar,eventId:id.event,etag:id.etag}
+        req=MsCalendarRequest {operation:if s.month.deleting {"delete"} else {"update"},calendarId:id.calendar,eventId:id.event,etag:id.etag,
+            allDay:s.month.allDay,changeShape: !s.month.deleting && s.month.allDay!=event.allDay}
     } else {
         let .Some((owner,calendar))=ms_calendar_new_target(s) else {return}
         account=owner
@@ -244,8 +245,8 @@ fn ms_calendar_save(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Process,s
         if s.month.fields.len()<7 {return}
         let f=s.month.fields
         let d=MsCalendarDetails {title:f[0].value.trim().clone(),date:f[1].value.trim().clone(),
-            time:if editing && s.month.rows[s.month.selected].allDay {""} else if s.month.allDay {""} else {f[2].value.trim().clone()},
-            endTime:if editing && s.month.rows[s.month.selected].allDay {""} else if s.month.allDay {""} else {f[3].value.trim().clone()},
+            time:if s.month.allDay {""} else {f[2].value.trim().clone()},
+            endTime:if s.month.allDay {""} else {f[3].value.trim().clone()},
             location:f[4].value.clone(),description:f[5].value.clone(),endDate:f[6].value.trim().clone()}
         if d.title.is_empty() || d.date.is_empty() {s.month.error="Enter a title and date.";return}
         req.details=.Some(d)

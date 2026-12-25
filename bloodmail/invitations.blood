@@ -47,8 +47,10 @@ fn invite_eligible(event: AttachmentEvent, account: str) -> bool {
     if address.is_empty() || organizer.is_empty() || organizer==address || lower(event.method)!="request" ||
         lower(event.status)=="cancelled" || event.uid.is_empty() || event.uid.len()>1024 ||
         event.uid.trim()!=event.uid || event.uid.contains("\r") || event.uid.contains("\n") || event.uid.contains("\0") ||
-        event.summary.trim().is_empty() ||
-        !event.recurrence.is_empty() || !event.recurrenceId.is_empty() { return false }
+        event.summary.trim().is_empty() || !event.recurrence.is_empty() { return false }
+    if !event.recurrenceId.is_empty() && (invite_wall(event.recurrenceId) is .None ||
+        (event.recurrenceId.len()==8 && !event.recurrenceIdZone.is_empty()) ||
+        (event.recurrenceId.len()==15 && event.recurrenceIdZone.is_empty())) {return false}
     for attendee in event.attendees {
         if invite_address(attendee)==address { return true }
     }
@@ -113,11 +115,13 @@ fn invite_instant(raw: str, zone: str) -> Option<i64> needs { std.sys.Process } 
 
 fn invite_matches(event: AttachmentEvent, account: str, row: MonthEvent, instant: Option<i64>) -> bool {
     if !invite_eligible(event,account) || row.title!=event.summary || row.location!=event.location ||
-        row.description!=event.description || row.recurring || (!row.uid.is_empty() && row.uid!=event.uid) {return false}
+        row.description!=event.description || row.recurring!=(!event.recurrenceId.is_empty()) ||
+        (!row.uid.is_empty() && row.uid!=event.uid) {return false}
     if google_calendar_id(row.sourceId) is .Some(id) {
-        if lower(id.account)!=invite_account(account) || row.uid!=event.uid ||
+        if lower(id.account)!=invite_account(account) || id.calendarId!="primary" || row.uid!=event.uid ||
             lower(row.organizer)!=invite_address(event.organizer) || !row.canReply {return false}
     } else {
+        if !event.recurrenceId.is_empty() {return false}
         let parts=row.sourceId.split(":")
         if parts.len()!=5 || parts[0]!="google" || lower(parts[1])!=lower(invite_escape(invite_account(account))) ||
             parts[2].is_empty() || parts[3].is_empty() || parts[4].is_empty() {return false}
@@ -143,8 +147,26 @@ fn invite_matches(event: AttachmentEvent, account: str, row: MonthEvent, instant
         let .Some(rowms)=row.startMs else {return false}
         if ms!=rowms {return false}
     }
+    // Occurrences are additionally checked against the original start and the
+    // exact end instant by invite_occurrence_matches.
+    if !event.recurrenceId.is_empty() {return true}
     let .Some(rend)=invite_row_wall(if row.endDate.is_empty() {row.date} else {row.endDate},row.endTime) else {return false}
     rend-rstart==end-start
+}
+
+fn invite_occurrence_matches(event:AttachmentEvent,row:MonthEvent) -> bool needs {std.sys.Process} {
+    if event.recurrenceId.is_empty() {return !row.recurring}
+    if !row.recurring || google_calendar_id(row.sourceId) is .None || row.uid!=event.uid {return false}
+    let raw=event.recurrenceId
+    if raw.len()==8 {
+        return event.recurrenceIdZone.is_empty() && row.originalStartMs is .None &&
+            row.originalStartDate=="${raw[0..4]}-${raw[4..6]}-${raw[6..8]}" && row.allDay
+    }
+    let .Some(original)=invite_instant(raw,event.recurrenceIdZone) else {return false}
+    if row.originalStartMs!=.Some(original) || !row.originalStartDate.is_empty() || row.allDay {return false}
+    let endzone=if event.endTimezone.is_empty() && !event.end.ends_with("Z") {event.timezone.clone()} else {event.endTimezone.clone()}
+    let .Some(end)=invite_instant(event.end,endzone) else {return false}
+    row.endMs==.Some(end)
 }
 
 fn invite_unique(rows: Vec<MonthEvent>, event: AttachmentEvent, account: str, instant: Option<i64>) -> Option<MonthEvent> {
@@ -160,6 +182,58 @@ fn invite_unique(rows: Vec<MonthEvent>, event: AttachmentEvent, account: str, in
 fn invite_identity_note(row: MonthEvent) -> str {
     if row.uid.is_empty() {"The calendar does not expose the invitation UID. Matched by account, title, description, location and time."}
     else {"The invitation UID matches the calendar event."}
+}
+
+fn invite_event_instant(event:AttachmentEvent) -> Option<i64> needs {std.sys.Process} {
+    if event.start.len()==8 || (event.timezone.is_empty() && event.start.len()==15) {.None}
+    else {invite_instant(event.start,event.timezone)}
+}
+
+fn invite_lookup_start(mut s:State,index:u64) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if index>=s.attachments.events.len() {return false}
+    let event=s.attachments.events[index]
+    let account=invite_account(s.attachments.account)
+    if !invite_eligible(event,s.attachments.account) || !google_calendar_accounts().contains(account) {return false}
+    if s.month.googlePending is .Some(_) {s.attachments.notice="Google Calendar is busy. Try again shortly.";return true}
+    let original=""
+    if !event.recurrenceId.is_empty() {
+        let .Some(value)=google_invite_time(event.recurrenceId,event.recurrenceIdZone) else {
+            s.attachments.notice="The exact invitation occurrence cannot be resolved."
+            return false
+        }
+        original=value
+    }
+    let job=GoogleCalendarJob {operation:"lookup-invite",account,calendarId:"primary",uid:event.uid.clone(),
+        organizer:invite_address(event.organizer),lookupOriginal:original}
+    let identity="${s.attachments.account}\n${s.attachments.identity}"
+    if google_calendar_start(mut s,job,"invite-find",index,identity) {
+        s.attachments.uncertain=true
+        s.attachments.responseIndex=.Some(index)
+        s.attachments.responseNote="Finding the invitation in Google Calendar…"
+        true
+    } else {s.attachments.notice="Cannot start the Google Calendar lookup.";true}
+}
+
+fn invite_lookup_finish(mut s:State,pending:GoogleCalendarPending,result:GoogleCalendarResult) needs {std.sys.Process} {
+    if "${s.attachments.account}\n${s.attachments.identity}"!=pending.identity {return}
+    s.attachments.uncertain=false
+    let index=pending.index
+    if index>=s.attachments.events.len() {return}
+    let event=s.attachments.events[index]
+    if result.ok && result.rows.len()==1 {
+        let row=result.rows[0]
+        let instant=invite_event_instant(event)
+        if invite_occurrence_matches(event,row) && invite_matches(event,s.attachments.account,row,instant) {
+            s.attachments.review=.Some(InviteReview {index,event:row.clone()})
+            s.attachments.responseIndex=.None
+            s.attachments.responseNote=""
+            s.attachments.notice=""
+            return
+        }
+    }
+    s.attachments.googleMailFallback=.Some(index)
+    s.attachments.responseIndex=.Some(index)
+    s.attachments.responseNote="No unique matching Google event was found. An email reply will not confirm Calendar attendance."
 }
 
 fn invite_find(event: AttachmentEvent, account: str) -> Option<MonthEvent> needs { std.sys.Process,std.sys.Fs,std.sys.Env } {
@@ -184,10 +258,18 @@ fn invite_find(event: AttachmentEvent, account: str) -> Option<MonthEvent> needs
             for connected in accounts {if lower(connected)==lower(id.account) {rows.push(row.clone());break}}
         }
     }
-    invite_unique(rows,event,account,instant)
+    let matching=Vec.new<MonthEvent>()
+    for row in rows {if invite_occurrence_matches(event,row) {matching.push(row.clone())}}
+    invite_unique(matching,event,account,instant)
 }
 
 fn invite_current(review: InviteReview, event: AttachmentEvent, account: str) -> bool needs { std.sys.Process,std.sys.Fs,std.sys.Env } {
+    // Google rechecks the event identity, revision and original occurrence at
+    // write time. A freshly looked-up event may be outside the displayed range.
+    if google_calendar_id(review.event.sourceId) is .Some(_) {
+        return invite_occurrence_matches(event,review.event) &&
+            invite_matches(event,account,review.event,invite_event_instant(event))
+    }
     let .Some(found)=invite_find(event,account) else {return false}
     if !calendar_same_row(found,review.event) {return false}
     if google_calendar_id(found.sourceId).is_some() {return true}
@@ -228,7 +310,8 @@ test "Invitation matches only the invited Google account and exact event details
     assert !invite_matches(event,"gmail:reader@example.test",row,Option<i64>.Some(1798466460000))
     assert !invite_eligible(AttachmentEvent {method:"CANCEL",..event.clone()},"gmail:reader@example.test")
     assert !invite_eligible(AttachmentEvent {organizer:"mailto:reader@example.test",..event.clone()},"gmail:reader@example.test")
-    assert !invite_eligible(AttachmentEvent {recurrenceId:"20261228T140000Z",..event.clone()},"gmail:reader@example.test")
+    assert invite_eligible(AttachmentEvent {recurrenceId:"20261228T140000Z",..event.clone()},"gmail:reader@example.test")
+    assert !invite_eligible(AttachmentEvent {recurrenceId:"20261228T140000",..event.clone()},"gmail:reader@example.test")
     assert !invite_eligible(AttachmentEvent {attendees:["mailto:other@example.test"],..event.clone()},"gmail:reader@example.test")
 }
 
@@ -279,4 +362,28 @@ test "Invitation UID and unique revision matching reject ambiguous calendar rows
     let revision=MonthEvent {sourceId:"google:reader%40example.test:primary:event:new-etag",..row.clone()}
     assert !calendar_same_row(row,revision)
     assert !calendar_same_row(row,MonthEvent {uid:"",..row.clone()})
+}
+
+test "Recurring invitation responses require an exact original occurrence and end" {
+    provide {std.sys.Host} {
+        let event=AttachmentEvent {uid:"series@example.test",method:"REQUEST",summary:"Review",
+            start:"20261228T140000Z",end:"20261228T150000Z",recurrenceId:"20261221T140000Z",
+            organizer:"mailto:host@example.test",attendees:["mailto:reader@example.test"]}
+        let row=MonthEvent {eventId:0,sourceId:"gcal:reader%40example.test:instance:rev",title:"Review",
+            date:"2026-12-28",time:"14:00",endTime:"15:00",endDate:"",allDay:false,location:"",description:"",
+            calendar:"Work",recurring:true,startMs:.Some(1798466400000),endMs:.Some(1798470000000),
+            originalStartMs:.Some(1797861600000),uid:"series@example.test",organizer:"host@example.test",canReply:true}
+        assert invite_eligible(event,"gmail:reader@example.test")
+        assert invite_matches(event,"gmail:reader@example.test",row,.Some(1798466400000))
+        assert invite_occurrence_matches(event,row)
+        assert !invite_occurrence_matches(event,MonthEvent {originalStartMs:.Some(1798466400000),..row.clone()})
+        assert !invite_occurrence_matches(event,MonthEvent {endMs:.Some(1798470060000),..row.clone()})
+        assert !invite_occurrence_matches(event,MonthEvent {uid:"other",..row.clone()})
+        assert !invite_matches(event,"gmail:reader@example.test",MonthEvent {canReply:false,..row.clone()},.Some(1798466400000))
+        assert !invite_eligible(AttachmentEvent {recurrence:"FREQ=WEEKLY",..event.clone()},"gmail:reader@example.test")
+        let day=AttachmentEvent {start:"20261228",end:"20261229",recurrenceId:"20261221",..event.clone()}
+        let dayRow=MonthEvent {allDay:true,originalStartMs:.None,originalStartDate:"2026-12-21",..row.clone()}
+        assert invite_occurrence_matches(day,dayRow)
+        assert !invite_occurrence_matches(day,MonthEvent {originalStartDate:"2026-12-28",..dayRow.clone()})
+    }
 }

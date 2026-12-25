@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 import json
+import csv
+import io
 import os
+import posixpath
 from pathlib import Path
 import re
 import shutil
 import stat
 import struct
+import zipfile
+import xml.etree.ElementTree as ET
 import zlib
 import subprocess
 import tempfile
@@ -134,8 +139,12 @@ def draft_fetch(base, token, identity, env):
     if not 1 <= len(selected) <= MAX_FORWARD_FILES or sum(p["size"] for p in selected) > MAX_FORWARD_BYTES:
         raise ValueError("Draft attachments exceed the limit.")
     for original, item in zip(raw["attachments"], selected):
-        if item.get("contentId") or original["name"] != item["name"]:
+        name = original["name"]
+        if (item.get("contentId") or not isinstance(name, str) or not 1 <= len(name.encode("utf-8")) <= 120 or
+                unicodedata.normalize("NFKC", name) != name or name[0] in ".- " or name[-1] in ".- " or
+                any(not (c.isalnum() or c in "._- ") for c in name)):
             raise ValueError("Draft attachment cannot be preserved.")
+        item["name"] = name
     return hydrate_parts(base.parent / ("draftfiles-" + token), identity, env, selected)
 
 
@@ -202,17 +211,537 @@ def desktop_name(raw):
     return (stem or "attachment") + suffix
 
 
+DESKTOP_ACTIVE = (b"<!doctype", b"<html", b"<head", b"<body", b"<script", b"<iframe", b"<meta",
+                  b"<svg", b"<?xml", b"[desktop entry]")
+PDF_REFUSED = {b"OpenAction", b"AA", b"JavaScript", b"JS", b"Launch", b"XFA", b"RichMedia",
+               b"Rendition", b"Movie", b"Sound", b"3D", b"ObjStm", b"Encrypt", b"XRef", b"XRefStm"}
+PDF_SPACE = b"\0\t\n\f\r "
+PDF_DELIMITERS = PDF_SPACE + b"()<>[]{}/%"
+PDF_XML = re.compile(
+    rb"""\A<\?xml[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(?:"1\.[01]"|'1\.[01]')"""
+    rb"""(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?"""
+    rb"""(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*(?:"(?:yes|no)"|'(?:yes|no)'))?[ \t\r\n]*\?>""")
+
+
+def pdf_name(raw):
+    if len(raw) > 3072 or re.search(rb"#(?![0-9a-fA-F]{2})", raw):
+        raise ValueError("Invalid PDF name.")
+    result = re.sub(rb"#([0-9a-fA-F]{2})", lambda match: bytes([int(match[1], 16)]), raw)
+    if len(result) > 1024 or b"\0" in result:
+        raise ValueError("Invalid PDF name.")
+    return result
+
+
+class DesktopPdfReader:
+    """Recognize the limited PDF syntax needed to identify inert XML declarations."""
+    def __init__(self, data, end):
+        self.data, self.end, self.at = data, end, 8
+        self.steps = 0
+
+    def whitespace(self):
+        while self.at < self.end:
+            if self.data[self.at] in PDF_SPACE:
+                self.at += 1
+            elif self.data[self.at] == 37:
+                while self.at < self.end and self.data[self.at] not in b"\r\n":
+                    self.at += 1
+            else:
+                break
+
+    def word(self):
+        self.whitespace()
+        start = self.at
+        while self.at < self.end and self.data[self.at] not in PDF_DELIMITERS:
+            self.at += 1
+            if self.at - start > 128:
+                raise ValueError("Invalid PDF token.")
+        if self.at == start:
+            raise ValueError("Missing PDF token.")
+        return self.data[start:self.at]
+
+    def expect(self, word):
+        if self.word() != word:
+            raise ValueError("Invalid PDF structure.")
+
+    def integer(self):
+        word = self.word()
+        if not word.isdigit() or len(word) > 18:
+            raise ValueError("Invalid PDF integer.")
+        return int(word)
+
+    def name(self):
+        self.whitespace()
+        if self.at >= self.end or self.data[self.at] != 47:
+            raise ValueError("Invalid PDF name.")
+        self.at += 1
+        start = self.at
+        while self.at < self.end and self.data[self.at] not in PDF_DELIMITERS:
+            self.at += 1
+            if self.at - start > 3072:
+                raise ValueError("Invalid PDF name.")
+        return pdf_name(self.data[start:self.at])
+
+    def value(self, depth=0):
+        self.steps += 1
+        if depth > 32 or self.steps > 200000:
+            raise ValueError("PDF is too complex.")
+        self.whitespace()
+        if self.at >= self.end:
+            raise ValueError("Incomplete PDF.")
+        byte = self.data[self.at]
+        if byte == 47:
+            return "name", self.name()
+        if byte == 40:
+            self.at += 1
+            start, nesting = self.at, 1
+            while nesting:
+                if self.at >= self.end:
+                    raise ValueError("Incomplete PDF string.")
+                byte = self.data[self.at]
+                self.at += 1
+                if byte == 92:
+                    self.at += 1
+                elif byte == 40:
+                    nesting += 1
+                elif byte == 41:
+                    nesting -= 1
+                if nesting > 32 or self.at > self.end:
+                    raise ValueError("Invalid PDF string.")
+            return "string", (start, self.at - 1)
+        if byte == 91:
+            self.at += 1
+            while True:
+                self.whitespace()
+                if self.at < self.end and self.data[self.at] == 93:
+                    self.at += 1
+                    return "other", None
+                self.value(depth + 1)
+        if self.data[self.at:self.at+2] == b"<<":
+            self.at += 2
+            values = {}
+            while True:
+                self.whitespace()
+                if self.data[self.at:self.at+2] == b">>":
+                    self.at += 2
+                    return "dict", values
+                key = self.name()
+                if key in values or len(values) >= 4096:
+                    raise ValueError("Invalid PDF dictionary.")
+                values[key] = self.value(depth + 1)
+        if byte == 60:
+            self.at += 1
+            end = self.data.find(b">", self.at, self.end)
+            if end < 0 or not re.fullmatch(rb"[0-9a-fA-F\x00\t\n\f\r ]*", self.data[self.at:end]):
+                raise ValueError("Invalid PDF hex string.")
+            self.at = end + 1
+            return "other", None
+        word = self.word()
+        if word in (b"true", b"false", b"null"):
+            return "other", None
+        if not re.fullmatch(rb"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", word):
+            raise ValueError("Invalid PDF value.")
+        if not word.isdigit() or len(word) > 18:
+            return "other", None
+        end = self.at
+        try:
+            self.integer()
+            self.expect(b"R")
+            return "other", None
+        except ValueError:
+            self.at = end
+        return "integer", int(word)
+
+
+def desktop_pdf_xml(data):
+    if (len(data) > 20 * 1024 * 1024 or
+            not re.match(rb"%PDF-(?:1\.[0-7]|2\.0)[\r\n]", data)):
+        return None
+    for match in re.finditer(rb"/([^\x00\t\n\f\r ()<>\[\]{}/%]*)", data):
+        try:
+            if pdf_name(match[1]) in PDF_REFUSED:
+                return None
+        except ValueError:
+            continue
+    end = len(data.rstrip(PDF_SPACE))
+    if end < 5 or data[end-5:end] != b"%%EOF":
+        return None
+    reader = DesktopPdfReader(data, end - 5)
+    masks, previous_xref = [], None
+    try:
+        while True:
+            reader.whitespace()
+            start = reader.at
+            word = reader.word()
+            if word == b"xref":
+                while True:
+                    word = reader.word()
+                    if word == b"trailer":
+                        break
+                    if word not in (b"n", b"f") and not word.isdigit():
+                        return None
+                kind, trailer = reader.value()
+                if kind != "dict" or trailer.get(b"Prev") != (
+                        ("integer", previous_xref) if previous_xref is not None else None):
+                    return None
+                reader.expect(b"startxref")
+                if reader.integer() != start:
+                    return None
+                previous_xref = start
+                reader.whitespace()
+                if reader.at == reader.end:
+                    break
+                continue
+            reader.at = start
+            reader.integer()
+            reader.integer()
+            reader.expect(b"obj")
+            kind, value = reader.value()
+            dictionary = value if kind == "dict" else {}
+            if (dictionary.get(b"Type") == ("name", b"Annot") and
+                    dictionary.get(b"Subtype") == ("name", b"FreeText") and
+                    dictionary.get(b"RC", (None,))[0] == "string"):
+                left, right = dictionary[b"RC"][1]
+                text = data[left:right]
+                if PDF_XML.match(text[:1024]):
+                    masks.append((left, left + 5))
+                    body = text.find(b"<body")
+                    if body >= 0 and text[body+5:body+6] in (b" ", b"\t", b"\r", b"\n", b">"):
+                        masks.append((left + body, left + body + 5))
+            reader.whitespace()
+            after_value = reader.at
+            try:
+                stream = reader.word() == b"stream"
+            except ValueError:
+                stream = False
+            if stream:
+                length = dictionary.get(b"Length", (None, None))
+                if length[0] != "integer":
+                    return None
+                if data[reader.at:reader.at+2] == b"\r\n":
+                    reader.at += 2
+                elif data[reader.at:reader.at+1] == b"\n":
+                    reader.at += 1
+                else:
+                    return None
+                left, right = reader.at, reader.at + length[1]
+                if right > reader.end:
+                    return None
+                payload = data[left:right]
+                if (not any(k in dictionary for k in (b"Filter", b"F", b"FFilter", b"FDecodeParms")) and
+                        (dictionary.get(b"Type") == ("name", b"Metadata") and
+                         dictionary.get(b"Subtype") == ("name", b"XML") or
+                         dictionary.get(b"Type") == ("name", b"EmbeddedFile") and
+                         dictionary.get(b"Subtype") in (("name", b"text/xml"), ("name", b"application/xml")))):
+                    bom = 3 if payload.startswith(b"\xef\xbb\xbf") else 0
+                    if PDF_XML.match(payload[bom:bom+1024]):
+                        masks.append((left + bom, left + bom + 5))
+                reader.at = right
+                if data[reader.at:reader.at+2] == b"\r\n":
+                    reader.at += 2
+                elif data[reader.at:reader.at+1] in (b"\r", b"\n"):
+                    reader.at += 1
+                if data[reader.at:reader.at+9] != b"endstream":
+                    return None
+                reader.expect(b"endstream")
+            else:
+                reader.at = after_value
+            reader.expect(b"endobj")
+    except (ValueError, IndexError, OverflowError):
+        return None
+    if not masks or reader.at != reader.end:
+        return None
+    clean = bytearray(data)
+    for left, right in masks:
+        clean[left:right] = b" " * (right - left)
+    return bytes(clean)
+
+
+def desktop_office(ext, data):
+    required = {".docx": "word/document.xml", ".xlsx": "xl/workbook.xml", ".pptx": "ppt/presentation.xml"}
+    if ext not in required:
+        return False
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+            if not 1 <= len(entries) <= 2048:
+                return False
+            names, total = set(), 0
+            for entry in entries:
+                name = entry.filename
+                parts = name.rstrip("/").split("/")
+                key = name.casefold()
+                if (key in names or entry.orig_filename != name or not name or "\\" in name or name.startswith("/") or
+                        any(part in ("", ".", "..") for part in parts) or
+                        stat.S_ISLNK(entry.external_attr >> 16) or entry.flag_bits & 1 or
+                        any(term in key for term in ("vbaproject", "activex", "embeddings/", "externallinks/", "macros/"))):
+                    return False
+                names.add(key)
+                total += entry.file_size
+                if total > 64 * 1024 * 1024 or entry.file_size > max(1, entry.compress_size) * 200:
+                    return False
+                if entry.is_dir():
+                    continue
+                suffix = ".rels" if key.endswith(".rels") else os.path.splitext(key)[1]
+                if suffix not in (".xml", ".rels", ".png", ".jpg", ".jpeg", ".gif", ".webp"):
+                    return False
+                if suffix not in (".xml", ".rels"):
+                    raw = archive.read(entry)
+                    signatures = {".png": (b"\x89PNG\r\n\x1a\n",), ".jpg": (b"\xff\xd8\xff",),
+                                  ".jpeg": (b"\xff\xd8\xff",), ".gif": (b"GIF87a", b"GIF89a"),
+                                  ".webp": (b"RIFF",)}
+                    if not raw.startswith(signatures[suffix]) or (suffix == ".webp" and raw[8:12] != b"WEBP"):
+                        return False
+                    continue
+                if entry.file_size > 8 * 1024 * 1024:
+                    return False
+                raw = archive.read(entry)
+                folded = raw.replace(b"\0", b"").lower()
+                if any(marker in folded for marker in (b"<!doctype", b"<!entity", b"macroenabled", b"vbaproject",
+                        b"activex", b"oleobject", b"externallink", b"dde", b"instrtext")):
+                    return False
+                text = raw.decode("utf-8-sig")
+                text = re.sub(r"\A<\?xml\s[^?]*\?>", "", text, count=1, flags=re.IGNORECASE)
+                if "\0" in text or "<?" in text or any(marker.decode() in text.lower() for marker in DESKTOP_ACTIVE):
+                    return False
+                root = ET.fromstring(raw)
+                for element in root.iter():
+                    tag = element.tag.rsplit("}", 1)[-1].casefold()
+                    if tag in ("oleobject", "activex", "script", "iframe", "object", "embed", "svg", "html") or (tag == "f" and ext == ".xlsx"):
+                        return False
+                    for attr, value in element.attrib.items():
+                        attr = attr.rsplit("}", 1)[-1].casefold()
+                        if attr == "targetmode" and value.casefold() != "internal":
+                            return False
+                        if attr == "href" and (value.startswith(("/", "\\")) or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value)):
+                            return False
+                        if tag == "relationship" and attr == "target":
+                            base = name.split("/_rels/", 1)[0] if "/_rels/" in name else ""
+                            target = posixpath.normpath(posixpath.join(base, value))
+                            if ("\\" in value or value.startswith("/") or target == ".." or target.startswith("../") or
+                                    re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value)):
+                                return False
+            if "[content_types].xml" not in names or required[ext] not in names:
+                return False
+            manifest = archive.read("[Content_Types].xml").lower()
+            expected = {".docx": b"wordprocessingml.document.main+xml",
+                        ".xlsx": b"spreadsheetml.sheet.main+xml",
+                        ".pptx": b"presentationml.presentation.main+xml"}[ext]
+            return expected in manifest
+    except (ValueError, OSError, KeyError, RuntimeError, NotImplementedError, zipfile.BadZipFile, ET.ParseError, zlib.error):
+        return False
+
+
+def desktop_tiff(data):
+    # Classic TIFF only. Check every IFD and its referenced values before
+    # handing the file to an image application. BigTIFF and sub-IFDs stay save-only.
+    if len(data) < 8 or data[:4] not in (b"II*\0", b"MM\0*"):
+        return False
+    order = "little" if data[:2] == b"II" else "big"
+    def number(at, size):
+        if at < 0 or at + size > len(data):
+            raise ValueError("Invalid TIFF offset.")
+        return int.from_bytes(data[at:at + size], order)
+    sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8}
+    try:
+        offset, seen = number(4, 4), set()
+        while offset:
+            if offset < 8 or offset in seen or len(seen) >= 16:
+                return False
+            seen.add(offset)
+            count = number(offset, 2)
+            if not 1 <= count <= 4096 or offset + 2 + count * 12 + 4 > len(data):
+                return False
+            fields = {}
+            for i in range(count):
+                entry = offset + 2 + 12 * i
+                tag, kind, length = number(entry, 2), number(entry + 2, 2), number(entry + 4, 4)
+                if tag in fields or tag == 330 or kind not in sizes or not 1 <= length <= len(data):
+                    return False
+                size = sizes[kind] * length
+                start = entry + 8 if size <= 4 else number(entry + 8, 4)
+                if start < 8 or start + size > len(data):
+                    return False
+                fields[tag] = (kind, length, start)
+            def integers(tag):
+                kind, length, start = fields[tag]
+                if kind not in (3, 4) or length > 65536:
+                    raise ValueError("Invalid TIFF field.")
+                width = sizes[kind]
+                return [number(start + n * width, width) for n in range(length)]
+            if not all(tag in fields and len(integers(tag)) == 1 and 0 < integers(tag)[0] <= 100000 for tag in (256, 257)):
+                return False
+            if integers(256)[0] * integers(257)[0] > 100000000:
+                return False
+            pairs = [(a, b) for a, b in ((273, 279), (324, 325), (513, 514)) if a in fields or b in fields]
+            if not pairs:
+                return False
+            for a, b in pairs:
+                if a not in fields or b not in fields:
+                    return False
+                offsets, lengths = integers(a), integers(b)
+                if len(offsets) != len(lengths) or any(x < 8 or y <= 0 or x + y > len(data)
+                                                       for x, y in zip(offsets, lengths)):
+                    return False
+            offset = number(offset + 2 + count * 12, 4)
+        return bool(seen)
+    except (KeyError, ValueError):
+        return False
+
+
+def desktop_heif(ext, data):
+    # HEIF/AVIF still images use ISO BMFF boxes. Accept only self-contained
+    # image containers with a bounded item-location table and image brands.
+    def boxes(start, end):
+        count = 0
+        while start < end:
+            if start + 8 > end or count >= 4096:
+                raise ValueError("Invalid image box.")
+            size = int.from_bytes(data[start:start + 4], "big")
+            kind = data[start + 4:start + 8]
+            header = 8
+            if size == 1:
+                if start + 16 > end:
+                    raise ValueError("Invalid image box.")
+                size, header = int.from_bytes(data[start + 8:start + 16], "big"), 16
+            if size < header or start + size > end:
+                raise ValueError("Invalid image box.")
+            yield kind, start + header, start + size
+            start += size
+            count += 1
+    try:
+        outer = list(boxes(0, len(data)))
+        if not outer or outer[0][0] != b"ftyp" or any(k not in (b"ftyp", b"meta", b"mdat", b"free", b"skip") for k, _, _ in outer):
+            return False
+        if sum(k == b"ftyp" for k, _, _ in outer) != 1 or sum(k == b"meta" for k, _, _ in outer) != 1:
+            return False
+        _, first, last = outer[0]
+        if not 8 <= last - first <= 4096 or (last - first) % 4:
+            return False
+        brands = {data[first:first + 4]} | {data[i:i + 4] for i in range(first + 8, last, 4)}
+        heic = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs"}
+        if data[first:first + 4] not in heic | {b"mif1", b"msf1", b"avif", b"avis"}:
+            return False
+        if (ext == ".avif" and b"avif" not in brands and b"avis" not in brands or
+                ext == ".heic" and not brands & heic or
+                ext == ".heif" and not brands & (heic | {b"mif1", b"msf1"})):
+            return False
+        _, first, last = next(box for box in outer if box[0] == b"meta")
+        if data[first:first + 4] != b"\0\0\0\0":
+            return False
+        inner = list(boxes(first + 4, last))
+        allowed = (b"hdlr", b"pitm", b"iloc", b"iinf", b"iprp", b"iref", b"idat", b"grpl", b"free", b"skip")
+        if any(kind not in allowed for kind, _, _ in inner):
+            return False
+        if any(sum(k == required for k, _, _ in inner) != 1 for required in (b"hdlr", b"pitm", b"iloc", b"iinf", b"iprp")):
+            return False
+        _, h, end = next(box for box in inner if box[0] == b"hdlr")
+        if end - h < 12 or data[h + 8:h + 12] != b"pict":
+            return False
+        _, at, end = next(box for box in inner if box[0] == b"iinf")
+        if at + 6 > end or data[at:at + 4] not in (b"\0\0\0\0", b"\1\0\0\0"):
+            return False
+        width = 4 if data[at] == 1 else 2
+        if at + 4 + width > end:
+            return False
+        count = int.from_bytes(data[at + 4:at + 4 + width], "big")
+        entries = list(boxes(at + 4 + width, end))
+        if not 1 <= count <= 4096 or count != len(entries):
+            return False
+        types = set()
+        for kind, start, stop in entries:
+            version = data[start] if start < stop else 0
+            item_id_size = 2 if version == 2 else 4 if version == 3 else 0
+            if kind != b"infe" or not item_id_size or start + 4 + item_id_size + 6 > stop:
+                return False
+            protection = start + 4 + item_id_size
+            item_type = data[protection + 2:protection + 6]
+            if data[protection:protection + 2] != b"\0\0" or item_type not in (b"hvc1", b"hev1", b"av01", b"grid", b"iden", b"Exif"):
+                return False
+            types.add(item_type)
+        if not types & {b"hvc1", b"hev1", b"av01"}:
+            return False
+        if ext == ".avif" and b"av01" not in types or ext == ".heic" and not types & {b"hvc1", b"hev1"}:
+            return False
+        media = [(a, b) for k, a, b in outer if k == b"mdat"]
+        inline = [(a, b) for k, a, b in inner if k == b"idat"]
+        _, at, end = next(box for box in inner if box[0] == b"iloc")
+        def read(size):
+            nonlocal at
+            if size > 8 or at + size > end:
+                raise ValueError("Invalid image location.")
+            value = int.from_bytes(data[at:at + size], "big")
+            at += size
+            return value
+        version = read(1)
+        if version > 2 or read(3) != 0:
+            return False
+        widths, more = read(1), read(1)
+        offset_size, length_size = widths >> 4, widths & 15
+        base_size, index_size = more >> 4, more & 15
+        if any(n not in (0, 4, 8) for n in (offset_size, length_size, base_size, index_size)) or not length_size:
+            return False
+        if version == 0 and index_size:
+            return False
+        count = read(4 if version == 2 else 2)
+        if not 1 <= count <= 4096:
+            return False
+        total_extents = 0
+        for _ in range(count):
+            read(4 if version == 2 else 2)
+            method = read(2) if version else 0
+            if method not in (0, 1) or read(2) != 0:
+                return False
+            base = read(base_size)
+            extents = read(2)
+            total_extents += extents
+            if not 1 <= extents <= 4096 or total_extents > 65536:
+                return False
+            for _ in range(extents):
+                if version and index_size and read(index_size) != 0:
+                    return False
+                offset, length = base + read(offset_size), read(length_size)
+                ranges = inline if method == 1 else media
+                if method == 1:
+                    if len(ranges) != 1:
+                        return False
+                    offset += ranges[0][0]
+                if length <= 0 or not any(a <= offset and offset + length <= b for a, b in ranges):
+                    return False
+        return at == end
+    except (ValueError, StopIteration):
+        return False
+
+
 def desktop_openable(name, data):
+    if len(data) > 20 * 1024 * 1024 or desktop_name(name) != name:
+        return False
     ext = os.path.splitext(name)[1].lower()
-    # Check active content even when the extension and leading magic agree.
-    # NUL removal also catches common UTF-16/32 encodings of these markers.
+    if ext in (".docx", ".xlsx", ".pptx"):
+        return data.startswith(b"PK\x03\x04") and desktop_office(ext, data)
     sample = data[:65536].replace(b"\0", b"").lower()
-    markers = (b"<!doctype", b"<html", b"<head", b"<body", b"<script", b"<iframe", b"<meta", b"<svg",
-               b"<?xml", b"[desktop entry]")
+    if ext == ".pdf" and b"<?xml" in data:
+        cleaned = desktop_pdf_xml(data)
+        if cleaned is None:
+            return False
+        sample = cleaned.replace(b"\0", b"").lower()
+    # PDF actions and XML exceptions are checked across the entire container.
+    if ext == ".pdf":
+        for match in re.finditer(rb"/([^\x00\t\n\f\r ()<>\[\]{}/%]*)", data):
+            try:
+                if pdf_name(match[1]) in PDF_REFUSED:
+                    return False
+            except ValueError:
+                continue
+        sample = (cleaned if b"<?xml" in data else data).replace(b"\0", b"").lower()
     executable = (b"MZ", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe",
                   b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"L\0\0\0\x01\x14\x02\0")
-    if data.startswith(executable) or any(marker in sample for marker in markers):
+    if data.startswith(executable) or any(marker in sample for marker in DESKTOP_ACTIVE):
         return False
+    if ext in (".tif", ".tiff", ".heic", ".heif", ".avif"):
+        folded = data.replace(b"\0", b"").lower()
+        if any(marker in folded for marker in DESKTOP_ACTIVE):
+            return False
+        return desktop_tiff(data) if ext in (".tif", ".tiff") else desktop_heif(ext, data)
     signatures = {
         ".png": (b"\x89PNG\r\n\x1a\n",), ".jpg": (b"\xff\xd8\xff",),
         ".jpeg": (b"\xff\xd8\xff",), ".gif": (b"GIF87a", b"GIF89a"),
@@ -222,13 +751,40 @@ def desktop_openable(name, data):
         return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
     if ext in signatures:
         return data.startswith(signatures[ext])
-    if ext != ".txt":
+    if ext == ".wav":
+        return data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+    if ext == ".flac":
+        return data.startswith(b"fLaC")
+    if ext in (".ogg", ".oga", ".opus"):
+        return data.startswith(b"OggS")
+    if ext == ".mp3":
+        return (len(data) >= 10 and data.startswith(b"ID3") and data[3] in (2, 3, 4) and
+                all(byte < 128 for byte in data[6:10])) or (
+                len(data) >= 4 and data[0] == 255 and data[1] & 0xE0 == 0xE0 and
+                data[1] & 0x06 != 0 and data[2] & 0xF0 not in (0, 0xF0))
+    if ext in (".mp4", ".m4a", ".mov"):
+        return len(data) >= 12 and data[4:8] == b"ftyp" and 8 <= int.from_bytes(data[:4], "big") <= len(data)
+    if ext == ".webm":
+        return data.startswith(b"\x1a\x45\xdf\xa3") and b"webm" in data[:4096].lower()
+    if ext not in (".txt", ".md", ".csv", ".json"):
         return False
     try:
-        text = data.decode("utf-8-sig").lstrip().lower()
+        text = data.decode("utf-8-sig")
     except UnicodeError:
         return False
-    return "\0" not in text and not text.startswith("#!") and not any(marker.decode() in text for marker in markers)
+    folded = text.lstrip().lower()
+    if "\0" in text or folded.startswith("#!") or any(marker.decode() in folded for marker in DESKTOP_ACTIVE):
+        return False
+    try:
+        if ext == ".json":
+            json.loads(text)
+        if ext == ".csv":
+            for row in csv.reader(io.StringIO(text)):
+                if any(cell.lstrip().startswith(("=", "+", "-", "@")) for cell in row):
+                    return False
+    except (ValueError, csv.Error, RecursionError):
+        return False
+    return True
 
 
 def desktop_downloads(env):

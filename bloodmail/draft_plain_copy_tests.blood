@@ -1,0 +1,65 @@
+namespace bloodmail
+
+test "Mixed formatting and quoted replies can be reviewed as plain text" {
+    let html="<div>Intro <b>bold</b> and <span style='font-style: italic'>italic</span></div><div>On Tuesday, Ada wrote:</div><blockquote type='cite'><p>Old <em>message</em></p></blockquote>"
+    let plain="Intro bold and italic\n\nOn Tuesday, Ada wrote:\n> Old message"
+    let .Some(copy)=plain_draft_copy(html,plain,false) else {assert false;return}
+    assert copy==plain
+    let .Some(derived)=plain_draft_copy(html,"",true) else {assert false;return}
+    assert derived=="Intro bold and italic\nOn Tuesday, Ada wrote:\n> Old message"
+    assert plain_draft_copy(html,"A different alternative",false).is_none()
+    for unsafe in ["<p>Text<script>bad</script></p>","<p><img src='cid:one'></p>",
+        "<p><a href='https://example.test'>Link</a></p>","<p style='display:none'>Hidden</p>",
+        "<p onclick='bad'>Text</p>","<p><b>Unclosed</p>","<table><tr><td colspan=2>Cell</td></tr></table>"] {
+        assert plain_draft_copy(unsafe,"Text",true).is_none()
+    }
+}
+
+test "Reviewed plain copies never replace the provider draft" {
+    let original=Letter {id:"remote-message",draftId:"remote-draft",account:"imap",folder:"Drafts",
+        draftUnsafe:true,draftRichCandidate:true,sender:"Me",recipient:"ada@example.test",subject:"Review",
+        body:"Text with bold words",html:"<p>Text with <b>bold</b> words</p>"}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[original.clone()]},accounts:["imap"]}
+    compose_from(mut s,"Edit",.Some(original.clone()))
+    assert s.panel=="Review draft copy"
+    assert s.draft_copy is .Some && s.provider_draft.is_empty()
+    draft_plain_confirm(mut s)
+    assert s.panel=="Compose" && s.dirty
+    assert s.provider_draft.is_empty() && s.draft.is_empty()
+    assert message_text(s)==original.body && message_html(s).is_empty()
+    assert s.fields[0].value==original.recipient && s.fields[1].value==original.subject
+    assert s.mail.messages[0].draftId==original.draftId && s.mail.messages[0].html==original.html
+    assert s.draft.is_empty() && s.provider_draft.is_empty()
+}
+
+test "Changed drafts and attachments cannot bypass plain copy review" {
+    let original=Letter {id:"message",draftId:"draft",account:"imap",folder:"Drafts",draftUnsafe:true,
+        draftRichCandidate:true,sender:"Me",subject:"Review",body:"Text bold",html:"<p>Text <b>bold</b></p>"}
+    assert draft_plain_review(Letter {hasAttachments:true,..original.clone()}).is_none()
+    assert draft_plain_review(Letter {draftNeedsFiles:true,..original.clone()}).is_none()
+    assert draft_plain_review(Letter {localEdits:true,..original.clone()}).is_none()
+    assert draft_plain_review(Letter {id:"",..original.clone()}).is_none()
+    assert draft_plain_review(Letter {draftId:"",..original.clone()}).is_none()
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[original.clone()]},accounts:["imap"]}
+    compose_from(mut s,"Edit",.Some(original.clone()))
+    assert s.panel=="Review draft copy"
+    s.mail.messages[0].body="Changed"
+    draft_plain_confirm(mut s)
+    assert s.panel.is_empty() && s.provider_draft.is_empty()
+    assert s.notice.contains("changed")
+}
+
+test "Reviewed copies expose link targets and keep simple table columns" {
+    let html="<p>See <a href='https://example.org/Path?a=1&amp;b=2' target='_blank'><b>notes</b></a>.</p>"
+    let .Some(expanded)=plain_draft_copy(html,"See notes.",false) else {assert false;return}
+    assert expanded=="See notes <https://example.org/Path?a=1&b=2>."
+    assert plain_draft_copy(html,"See something else.",false).is_none()
+    let table="<table><thead><tr><th>Item</th><th>Cost</th></tr></thead><tbody><tr><td>Desk</td><td>40</td></tr></tbody></table>"
+    let .Some(rows)=plain_draft_copy(table,"",true) else {assert false;return}
+    assert rows=="Item\tCost\nDesk\t40"
+    for bad in ["<a href='file:///tmp/a'>x</a>","<a href='https://example.org' href='https://example.com'>x</a>",
+        "<a href='https://example.org'><br>ok</a>","<tr><td>Cell</td></tr>",
+        "<table><tr><td>a</td><td>b</td></tr><tr><td>x</td></tr></table>"] {
+        assert plain_draft_copy(bad,"",true).is_none()
+    }
+}

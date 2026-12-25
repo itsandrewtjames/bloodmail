@@ -3,10 +3,13 @@ namespace bloodmail_imap
 // Reopening currently restores plain text. Refuse MIME that would lose a
 // separate HTML alternative, inline content, or an unknown transfer encoding.
 fn editable_mime_headers(raw:[u8]) -> bool {
+    let valid_utf8=try {std.bytes.to_str(raw)?.len()>=0} catch {_=>false}
+    if !valid_utf8 {return false}
     let .Some(headers)=mime_headers(raw) else {return false}
     let seen=Set.new<str>()
     for header in headers {
         let name=lower(header.name)
+        if name=="content-id" || name=="content-location" || name=="content-base" {return false}
         if (name=="content-type" || name=="content-disposition" || name=="content-id" || name=="content-transfer-encoding") &&
             !seen.insert(name) {return false}
     }
@@ -18,6 +21,7 @@ fn editable_text_draft(raw: [u8], expected:str) -> bool {
     if !editable_mime_headers(raw[0..sep.0]) {return false}
     let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
     let content=header_value(headers,"content-type")
+    if strict_mime_parameters(content).is_none() {return false}
     let kind=lower(content.split(";")[0].trim())
     let disposition=header_value(headers,"content-disposition")
     if (kind!=expected && !(kind.is_empty() && expected=="text/plain")) || !disposition.is_empty() ||
@@ -26,18 +30,36 @@ fn editable_text_draft(raw: [u8], expected:str) -> bool {
     if !charset.is_empty() && charset!="utf-8" && charset!="us-ascii" && charset!="iso-8859-1" && charset!="latin1" {return false}
     let encoding=lower(header_value(headers,"content-transfer-encoding"))
     if encoding!="" && encoding!="base64" && encoding!="quoted-printable" && encoding!="7bit" && encoding!="8bit" {return false}
-    let .Some(data)=decode_part(raw[sep.1..],encoding) else {return false}
+    let .Some(data)=draft_decode_part(raw[sep.1..],encoding) else {return false}
     if charset=="iso-8859-1" || charset=="latin1" {return true}
     try {std.bytes.to_str(data)?.len()>=0} catch {_=>false}
 }
 
 fn editable_plain_draft(raw: [u8]) -> bool {editable_text_draft(raw,"text/plain")}
 
+fn draft_decode_part(raw:[u8], encoding:str) -> Option<Vec<u8>> {
+    if encoding=="quoted-printable" {
+        let i=0u64
+        while i<raw.len() {
+            if raw[i]!=61 {i+=1;continue}
+            if i+1<raw.len() && raw[i+1]==10 {i+=2;continue}
+            if i+2<raw.len() && raw[i+1]==13 && raw[i+2]==10 {i+=3;continue}
+            if i+2>=raw.len() || hex_byte(raw[i+1])>=16 || hex_byte(raw[i+2])>=16 {return .None}
+            i+=3
+        }
+    }
+    if encoding=="7bit" {
+        for c in raw {if c>=128 || c==0 {return .None}}
+    }
+    decode_part(raw,encoding)
+}
+
 fn editable_rich_draft(raw:[u8]) -> bool {
     let .Some(sep)=mime_separator(raw) else {return false}
     if !editable_mime_headers(raw[0..sep.0]) {return false}
     let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
     let content=header_value(headers,"content-type")
+    if strict_mime_parameters(content).is_none() {return false}
     if lower(content.split(";")[0].trim())!="multipart/alternative" ||
         !header_value(headers,"content-disposition").is_empty() || !header_value(headers,"content-id").is_empty() ||
         mime_named_part("",content) {return false}
@@ -54,11 +76,51 @@ fn editable_rich_draft(raw:[u8]) -> bool {
 fn draft_safe_filename(name: str) -> bool {
     if name.is_empty() || name.len()>120 || name.starts_with(".") || name.starts_with("-") ||
         name.starts_with(" ") || name.ends_with(".") || name.ends_with("-") || name.ends_with(" ") {return false}
-    for i in 0..name.len() {
+    let i=0u64
+    while i<name.len() {
         let c=name.byte(i)
-        if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==46 || c==95 || c==32 || c==45) {return false}
+        if c<128 {
+            if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==46 || c==95 || c==32 || c==45) {return false}
+            i+=1
+            continue
+        }
+        let width=if c>=240 {4u64} else if c>=224 {3u64} else {2u64}
+        if i+width>name.len() {return false}
+        let scalar=if width==4 {(c-240).to_u64()} else if width==3 {(c-224).to_u64()} else {(c-192).to_u64()}
+        for j in 1..width {
+            let next=name.byte(i+j)
+            if next<128 || next>191 {return false}
+            scalar=scalar*64+(next-128).to_u64()
+        }
+        // The worker also checks Unicode normalization and character classes.
+        if !((scalar>=0xc0 && scalar<=0x2af && scalar!=0xd7 && scalar!=0xf7) ||
+            (scalar>=0x370 && scalar<=0x52f) || (scalar>=0x5d0 && scalar<=0x5ea) ||
+            (scalar>=0x620 && scalar<=0x6d3) || (scalar>=0x660 && scalar<=0x669) ||
+            (scalar>=0x900 && scalar<=0x1fff) || (scalar>=0x3040 && scalar<=0x30ff) ||
+            (scalar>=0x3400 && scalar<=0x9fff) || (scalar>=0xac00 && scalar<=0xd7af) ||
+            (scalar>=0x20000 && scalar<=0x2fa1f)) {return false}
+        i+=width
     }
     true
+}
+
+fn draft_file_name(kind:str, disposition:str, content:str, section:str) -> Option<str> {
+    if lower(disposition.split(";")[0].trim())!="attachment" {return .None}
+    let .Some(disp_params)=strict_mime_parameters(disposition) else {return .None}
+    let .Some(type_params)=strict_mime_parameters(content) else {return .None}
+    for param in disp_params {
+        if param.key!="filename" && param.key!="filename*" {return .None}
+    }
+    for param in type_params {
+        if param.key!="name" && param.key!="name*" {return .None}
+    }
+    let .Some(disp)=strict_mime_name(disp_params,"filename") else {return .None}
+    let .Some(typed)=strict_mime_name(type_params,"name") else {return .None}
+    if disp.0 && typed.0 && disp.1!=typed.1 {return .None}
+    let name=if disp.0 {disp.1.clone()} else if typed.0 {typed.1.clone()} else {unnamed_attachment(kind,section)}
+    if !draft_safe_filename(name) || kind!=file_content_type(name) {return .None}
+    if (disp.0 || typed.0) && (mime_filename(disposition,content)!=name || attachment_name(disposition,content)!=name) {return .None}
+    .Some(name)
 }
 
 fn editable_draft_files(raw: [u8]) -> bool {
@@ -66,6 +128,7 @@ fn editable_draft_files(raw: [u8]) -> bool {
     if !editable_mime_headers(raw[0..sep.0]) {return false}
     let headers=std.text.from_utf8_lossy(raw[0..sep.0]).replace("\r\n","\n")
     let content=header_value(headers,"content-type")
+    if strict_mime_parameters(content).is_none() {return false}
     if lower(content.split(";")[0].trim())!="multipart/mixed" ||
         !header_value(headers,"content-disposition").is_empty() || !header_value(headers,"content-id").is_empty() {return false}
     let boundary=parameter(content,"boundary")
@@ -80,20 +143,18 @@ fn editable_draft_files(raw: [u8]) -> bool {
         let .Some(psep)=mime_separator(part) else {return false}
         if !editable_mime_headers(part[0..psep.0]) {return false}
         let h=std.text.from_utf8_lossy(part[0..psep.0]).replace("\r\n","\n")
-        let kind=lower(header_value(h,"content-type").split(";")[0].trim())
+        let part_content=header_value(h,"content-type")
+        let kind=lower(part_content.split(";")[0].trim())
         let disposition=header_value(h,"content-disposition")
         if !header_value(h,"content-id").is_empty() {return false}
         let encoding=lower(header_value(h,"content-transfer-encoding"))
         if encoding!="" && encoding!="base64" && encoding!="quoted-printable" && encoding!="7bit" && encoding!="8bit" {return false}
-        let .Some(data)=decode_part(part[psep.1..],encoding) else {return false}
+        let .Some(data)=draft_decode_part(part[psep.1..],encoding) else {return false}
         if i==0 {
             if !editable_plain_draft(part) && !editable_rich_draft(part) {return false}
             continue
         }
-        let name=parameter(disposition,"filename")
-        if lower(disposition.split(";")[0].trim())!="attachment" || !draft_safe_filename(name) ||
-            !parameter(disposition,"filename*").is_empty() || attachment_name(disposition,header_value(h,"content-type"))!=name ||
-            kind!=file_content_type(name) {return false}
+        if draft_file_name(kind,disposition,part_content,"${i+1}").is_none() {return false}
         total+=data.len()
         if total>20971520 {return false}
     }

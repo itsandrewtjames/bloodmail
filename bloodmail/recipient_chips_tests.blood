@@ -68,3 +68,27 @@ test "recipient chips preserve invalid unfinished headers and ignore empty separ
     cmds=recipient_chips_handle(mut s,.Text(0,"valid@example.test",0),move cmds)
     assert s.fields[0].value=="valid@example.test" && compose_recipients(s) is .Some(_)
 }
+
+test "recipient Tab commits input or the active suggestion before moving focus" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},source:"work",panel:"Compose",contacts:ContactsState {entries:[
+        ContactEntry {account:"work",name:"Ada",email:"ada@example.test"},
+        ContactEntry {account:"personal",name:"Adam",email:"adam@private.test"}
+    ]}}
+    for _ in 0..5u64 {s.fields.push(ui.TextField {})}
+    body_set(mut s,"")
+    recipient_chips_load(mut s)
+    let cmds=ui.Cmds.new<Msg>()
+    cmds=recipient_chips_handle(mut s,.Text(0,"ad",0),move cmds)
+    assert s.suggestions.len()==1
+    cmds=recipient_chips_handle(mut s,.Traverse(0,false),move cmds)
+    assert s.fields[0].value=="ada@example.test" && s.compose_focus==1
+    cmds=recipient_chips_handle(mut s,.Text(3,"copy@example.test",0),move cmds)
+    cmds=recipient_chips_handle(mut s,.Traverse(3,true),move cmds)
+    assert s.fields[3].value=="copy@example.test" && s.compose_focus==5
+    keyboard_compose_traverse(mut s,5,true,mut cmds)
+    assert s.compose_focus==1
+    keyboard_compose_traverse(mut s,1,true,mut cmds)
+    assert s.compose_focus==0
+    keyboard_compose_traverse(mut s,1,false,mut cmds)
+    assert s.compose_focus==5
+}

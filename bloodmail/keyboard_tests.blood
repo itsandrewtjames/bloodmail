@@ -62,6 +62,8 @@ test "inbox and reader dispatch navigation, triage and account chords" {
     assert bound_letter(list,"c",alt) is .Some(.Calendar)
     assert bound_letter(list,"c",ui.Mods {cmd:true,shift:true}) is .Some(.Calendar)
     assert bound_letter(list,"[",plain) is .Some(.Sidebar)
+    assert bound_letter(list,"c",ui.Mods {cmd:true,shift:true}) is .Some(.Calendar)
+    assert bound_letter(list,"m",ui.Mods {cmd:true,shift:true}) is .None
     assert bound_letter(list,",",ctrl) is .Some(.Act("Preferences"))
     assert bound_letter(list,"?",shift) is .Some(.Act("Help"))
     assert bound_letter(list,"r",ctrl) is .Some(.Sync(_))
@@ -88,6 +90,7 @@ test "editor and search surfaces suppress inbox shortcuts" {
     state.searching=true
     let search=shortcut_map(state)
     assert bound_key(search,.Enter,ctrl) is .Some(.OnlineSearch)
+    assert bound_letter(search,",",ctrl) is .Some(.Act("Preferences"))
     assert bound_letter(search,"d",plain).is_none()
     state.searching=false
     compose_from(mut state,"Compose",.None)
@@ -96,6 +99,19 @@ test "editor and search surfaces suppress inbox shortcuts" {
     assert bound_letter(composer,"s",ctrl) is .Some(.Save)
     assert bound_letter(composer,"d",plain).is_none()
     assert bound_letter(composer,"z",ui.Mods {opt:true}) is .Some(.UndoSend)
+    keyboard_compose_remember(mut state,1)
+    let subject=shortcut_map(state)
+    assert bound_key(subject,.Enter,plain).is_none()
+    assert bound_key(subject,.Enter,ctrl) is .Some(.Send)
+    assert bound_letter(subject,"j",ctrl).is_none()
+    keyboard_compose_remember(mut state,3)
+    assert state.compose_focus==3
+    state.panel="Preferences"
+    keyboard_compose_remember(mut state,1)
+    assert state.compose_focus==3
+    state.panel="Compose"
+    keyboard_compose_remember(mut state,5)
+    assert state.compose_focus==5 && state.line==0
     state.panel="Assistant"
     let chat=shortcut_map(state)
     assert bound_key(chat,.Enter,ctrl) is .Some(.AssistantAsk)
@@ -103,6 +119,10 @@ test "editor and search surfaces suppress inbox shortcuts" {
     state.panel="Help"
     let help=shortcut_map(state)
     assert bound_letter(help,"j",plain) is .Some(.ReadScroll(_))
+    assert bound_key(help,.Space,plain) is .Some(.ReadScroll(delta)) && delta>0.0
+    assert bound_key(help,.Space,ui.Mods {shift:true}) is .Some(.ReadScroll(delta)) && delta<0.0
+    assert bound_key(help,.PageDown,plain) is .Some(.ReadScroll(delta)) && delta>0.0
+    assert bound_key(help,.Home,plain) is .Some(.ReadScroll(_))
     assert bound_key(help,.Escape,plain) is .Some(.Close)
     assert bound_letter(help,"e",plain).is_none()
 }
@@ -114,6 +134,14 @@ test "calendar keys target events and periods without dispatching mail actions" 
     let grid=shortcut_map(state)
     let plain=ui.Mods {}
     let ctrl=ui.Mods {cmd:true}
+    assert bound_letter(grid,"m",ui.Mods {cmd:true,shift:true}) is .Some(.Close)
+    assert bound_letter(grid,"c",ui.Mods {cmd:true,shift:true}) is .None
+    state.date_cursor=.Some(std.time.Date {year:2026,month:12,day:25})
+    let picker=shortcut_map(state)
+    assert bound_letter(picker,",",ctrl) is .Some(.Act("Preferences"))
+    assert bound_letter(picker,"r",ctrl) is .Some(.Sync(_))
+    assert bound_key(picker,.Right,plain) is .Some(.PickDate(.Days(1)))
+    state.date_cursor=.None
     for (key,action) in [("t","today"),("h","prev"),("l","next"),("u","undo"),("m","view|month")] {
         assert bound_letter(grid,key,plain) is .Some(.CalendarOption(op)) && op==action
     }

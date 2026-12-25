@@ -71,6 +71,7 @@ In the assistant question field, `Enter` sends or chooses a command. `Shift+Ente
 | `G`, arrow keys, `Enter` | Open the date picker, move by days or weeks, go to the selected date |
 | `Page Up` / `Page Down` in the picker | Move by month. Hold Shift to move by year |
 | `T`, `C`, `U` | Today, create event, undo an eligible local change |
+| `Enter`, `Ctrl+Enter` in the description | Insert a newline, save the event |
 | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Adjust hour height in five-point steps or reset to automatic sizing |
 | `Alt+C`, `Ctrl+Shift+M` | Return to mail |
 
@@ -84,7 +85,7 @@ The agenda shows today through the next six days. Its day, week, month, create, 
 | Settings | `Ctrl+,` opens preferences. Use `Ctrl+1` through `Ctrl+4` for Reading, Mail, Assistant and About. `Ctrl+Shift+,` opens account management. |
 | Shortcut sheet | The native guide is maintained separately from the key handlers. Upstream generates its sheet and status hints from one binding table. |
 | Calendar agenda | Move through seven-day periods with H and L. T returns to today. |
-| Overlay navigation | Native dialogs close one layer at a time. Upstream maintains a broader navigation history and gives the shortcut sheet its own scrolling bindings. |
+| Overlay navigation | Native dialogs close one layer at a time. Help supports arrows, J/K, Page Up/Down, Space, Shift+Space and Home/End. Compose returns to the previously focused field after Preferences. Broader upstream navigation history remains open. |
 | Reader selection | Upstream selects text directly in the formatted body. Native selection uses a separate plain-text view. |
 | Platform input | Linux Alt chords and IME composition use the Blood UI input patch. Automated input tests cover routing and composition suppression. Physical IME behavior depends on the desktop input method. |
 

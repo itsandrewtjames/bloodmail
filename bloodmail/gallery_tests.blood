@@ -52,3 +52,18 @@ test "only bounded raster data pictures can use the local decoder" {
     assert picture_origin(urls[0])=="Embedded picture"
     assert !embedded_picture("data:image/png;base64,")
 }
+
+test "a cached gallery sibling never inherits an outstanding preview spinner" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s=keyboard_fixture()
+        let first=AttachmentPart {part:"1",name:"waiting.png",contentType:"image/png",size:3}
+        let next=AttachmentPart {part:"2",name:"cached.png",contentType:"image/png",size:3}
+        s.panel="Image preview"
+        s.preview=PreviewState {active:true,job:"pending",job_index:0,notice:"Loading image…",
+            entries:[PreviewEntry {part:first},PreviewEntry {part:next,cache:"cached",width:1,height:1}]}
+        handle_preview(mut s,.Step(1))
+        assert s.preview.selected==1 && s.preview.job=="pending" && s.preview.notice.is_empty()
+        handle_preview(mut s,.Step(-1))
+        assert s.preview.selected==0 && s.preview.notice=="Loading image…"
+    }
+}

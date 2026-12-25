@@ -11,7 +11,8 @@ struct MonthEvent {
     endDate: str, allDay: bool, location: str, description: str, calendar: str,
     recurring: bool, startMs: Option<i64>, uid: str = "", guests:str="", organizer:str="", canEdit:bool=false, canReply:bool=false,
     canManageGuests:bool=false,canTransfer:bool=false,canDrag:bool=false,guestRows:Vec<CalendarGuest>=[],canDelete:bool=false,hasOtherGuests:bool=false,reminderMode:str="default",reminderMinutes:str="",simpleRepeat:Option<GoogleCalendarRepeat>=.None,
-    transparency:str="",visibility:str="",canCreateMeet:bool=false,hasConference:bool=false,conferenceUrl:str="",timeZone:str="",authAccount:str=""
+    transparency:str="",visibility:str="",canCreateMeet:bool=false,hasConference:bool=false,conferenceUrl:str="",timeZone:str="",authAccount:str="",
+    originalStartMs:Option<i64>=.None,originalStartDate:str="",endMs:Option<i64>=.None
 }
 
 struct MonthState {
@@ -120,7 +121,8 @@ fn connected_event(e: MonthEvent) -> bool {
 }
 
 fn month_field(mut s: State, index: u64, value: str) {
-    s.month.fields[index].set(value.clone())
+    if index==5 {assistant_question_set(mut s.month.fields[index],value)}
+    else {s.month.fields[index].set(value.clone())}
 }
 
 fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.sys.Fs } {
@@ -171,6 +173,7 @@ fn event_form(mut s: State, index: u64) needs { std.sys.Process,std.sys.Env,std.
         s.month.fields.push(move f)
         s.month.baseline.push(value.clone())
     }
+    assistant_question_set(mut s.month.fields[5],values[5])
     if index<s.month.rows.len() && s.month.rows[index].canTransfer && google_calendar_id(s.month.rows[index].sourceId).is_some() {
         s.month.destinations=calendar_destinations()
     }
@@ -227,7 +230,7 @@ fn month_option(mut s: State, option: str) needs { std.sys.Process, std.sys.Cloc
     } else if option=="clear-reminder" {
         if editing && local_event(s.month.rows[s.month.selected]) {s.month.clearReminder= !s.month.clearReminder}
     } else if option=="all-day" {
-        if !editing {s.month.allDay= !s.month.allDay}
+        calendar_shape_toggle(mut s)
     } else if option=="delete" {
         if editing {
             s.month.deleting=true;s.month.error=""
@@ -332,7 +335,7 @@ fn calendar_save(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.F
             let options=["--title","--date","--start","--end","--location","--description","--end-date"]
             for i in 0..7u64 {
                 if s.month.allDay && (i==2 || i==3) {continue}
-                let value=s.month.fields[i].value.trim()
+                let value=if i==5 {s.month.fields[i].value.clone()} else {s.month.fields[i].value.trim()}
                 if ((i==0 || i==1 || (!editing && (i==2 || i==3))) && value.is_empty()) || value.starts_with("--") {
                     s.month.error="Check the event details.";return
                 }
@@ -563,10 +566,14 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                         v.button_box("edit-series","Edit entire series...",.Hug,.Hug,btn,.CalendarOption("google-edit-series"))
                     }
                 }
+                if !s.month.googleDragReview {
+                    v.button_box("all-day",if s.month.allDay {"Switch to timed event"} else {"Switch to all-day event"},.Hug,.Hug,btn,.CalendarOption("all-day"))
+                }
                 let labels=["Title","Date (YYYY-MM-DD)","Start (HH:MM)","End (HH:MM)","Location","Description","Last date (YYYY-MM-DD, optional)"]
                 for i in 0..7u64 {
                     if s.month.allDay && (i==2 || i==3) {continue}
                     if s.month.googleDragReview && (i==0 || i==4 || i==5) {continue}
+                    if i==5 {calendar_description_view(s,mut v,field,hint);continue}
                     v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
                     if !s.month.deleting && i!=5 {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
                 }
@@ -647,6 +654,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 let labels=["Title","Date (YYYY-MM-DD)","Start (HH:MM)","End (HH:MM)","Location","Description","Last date (YYYY-MM-DD, optional)"]
                 for i in 0..7u64 {
                     if e.allDay && (i==2 || i==3) {continue}
+                    if i==5 {calendar_description_view(s,mut v,field,hint);continue}
                     v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
                 }
                 v.button_box("save-native-dav","Save event",.Hug,.Hug,active,.CalendarSave)
@@ -669,9 +677,11 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
                 v.button_box("delete-cancel","Cancel",.Hug,.Hug,btn,.CalendarOption("cancel-delete"))
             } else if e.canEdit && s.month.fields.len()>6 {
                 if e.recurring {v.text_box("instance-help","Changes apply to this occurrence.",.Fill,.Hug,hint)}
+                v.button_box("all-day",if s.month.allDay {"Switch to timed event"} else {"Switch to all-day event"},.Hug,.Hug,btn,.CalendarOption("all-day"))
                 let labels=["Title","Date (YYYY-MM-DD)","Start (HH:MM)","End (HH:MM)","Location","Description","Last date (YYYY-MM-DD, optional)"]
                 for i in 0..7u64 {
                     if s.month.allDay && (i==2 || i==3) {continue}
+                    if i==5 {calendar_description_view(s,mut v,field,hint);continue}
                     v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
                     if i!=5 {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
                 }
@@ -723,6 +733,7 @@ fn month_view(s: State,mut v: ui.View<Msg>,btn: ui.StyleId,active: ui.StyleId,fi
             let labels=["Title","Date (YYYY-MM-DD)","Start (HH:MM)","End (HH:MM)","Location","Description","Last date (YYYY-MM-DD, optional)"]
             for i in 0..7u64 {
                 if s.month.allDay && (i==2 || i==3) {continue}
+                if i==5 {calendar_description_view(s,mut v,field,hint);continue}
                 v.text_field("event-${i}",labels[i],s.month.fields[i],ui.FieldSpec {style:field},{move c => Msg.EventEdit(i,move c)})
                 if !s.month.deleting && i!=5 {v.on_key(.Enter,ui.Mods {},.CalendarSave)}
             }
