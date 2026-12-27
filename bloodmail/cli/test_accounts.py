@@ -89,7 +89,7 @@ class AccountRegistryTest(unittest.TestCase):
                          "account_missing_or_ambiguous")
         self.assertEqual(self.cli("list", "--account", "jmap", "--json", ok=False)["error"]["code"],
                          "account_missing_or_ambiguous")
-        public = self.cli("--omamail", "accounts", "list", "--json")
+        public = self.cli("--structured", "accounts", "list", "--json")
         self.assertEqual(public["activeId"], "imap:same@example.org")
         self.assertEqual({row["id"] for row in public["accounts"]},
                          {"imap:same@example.org", "m365:same@example.org", "me@example.org"})
@@ -100,7 +100,7 @@ class AccountRegistryTest(unittest.TestCase):
         self.assertEqual(self.cli("read", "--account=" + self.imap, "--json", "--", "m1")["message"]["id"], "m1")
         self.assertEqual(self.cli("list", "--limit=1", "--limit=2", "--json", ok=False)["error"]["code"],
                          "invalid_arguments")
-        self.assertEqual(self.cli("--omamail", "accounts", "list", "--account", self.imap, "--json", ok=False)["error"]["code"],
+        self.assertEqual(self.cli("--structured", "accounts", "list", "--account", self.imap, "--json", ok=False)["error"]["code"],
                          "invalid_arguments")
 
     def test_untrusted_profiles_fail_closed(self):

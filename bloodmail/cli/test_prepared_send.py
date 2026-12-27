@@ -175,7 +175,7 @@ class PreparedSendTest(unittest.TestCase):
                               capture_output=True, env=env or self.env, timeout=15)
 
     def test_one_shot_preview_and_completion(self):
-        preview = self.once(["send", "--omamail", "--json", "--account", self.account,
+        preview = self.once(["send", "--structured", "--json", "--account", self.account,
                              "--to", "reader@example.invalid"], "Private body")
         self.assertEqual(preview.returncode, 0, preview.stderr)
         self.assertFalse(json.loads(preview.stdout)["result"]["executed"])
@@ -193,7 +193,7 @@ class PreparedSendTest(unittest.TestCase):
                                            "body":"Private body", "execute":True,
                                            "sendId":"unknown" if unknown else "confirmed"})
                     else:
-                        args = ["send", "--omamail", "--json", "--account", self.account,
+                        args = ["send", "--structured", "--json", "--account", self.account,
                                 "--to", "reader@example.invalid", "--execute"]
                         data = "Private body"
                     child = subprocess.Popen([self.root / "cli/bloodmail-cli", *args], stdin=subprocess.PIPE,

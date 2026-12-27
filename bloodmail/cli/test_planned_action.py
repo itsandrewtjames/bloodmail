@@ -156,7 +156,7 @@ class PlannedActionTest(unittest.TestCase):
         p.write_text(json.dumps(data)); p.chmod(0o600)
 
     def cli(self, *args, ok=True):
-        run = subprocess.run([self.binary, "--json", "--omamail", *args], env=self.env,
+        run = subprocess.run([self.binary, "--json", "--structured", *args], env=self.env,
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(run.returncode == 0, ok, (run.stdout, run.stderr))
         return json.loads(run.stdout)

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = json.loads((ROOT.parent / "core/backend-api.json").read_text())["contractCases"]
+CASES = json.loads((ROOT / "tests/fixtures/backend-api.json").read_text())["contractCases"]
 
 
 def at(result, path):
@@ -29,7 +29,7 @@ def private(path, data):
 
 class BackendContract(unittest.TestCase):
     def test_method_inventory(self):
-        upstream=json.loads((ROOT.parent / "core/backend-api.json").read_text())
+        upstream=json.loads((ROOT / "tests/fixtures/backend-api.json").read_text())
         info=self.request("system.info",{})["result"]
         self.assertEqual(info["apiVersion"],upstream["apiVersion"])
         self.assertCountEqual(info["methods"],upstream["methods"])

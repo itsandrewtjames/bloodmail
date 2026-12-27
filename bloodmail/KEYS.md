@@ -1,6 +1,6 @@
 # Keyboard shortcuts
 
-The upstream reference is `../src/keys/keymap.ts` and its explanation is in `../docs/KEYS.md`. Native bindings live in `view.blood`, `keyboard.blood`, `account_picker.blood`, and the individual editors. Press `?` or `F1` in mail for the in-app guide.
+The upstream reference is [the original keymap](https://github.com/huacnlee/omamail/blob/bb6168bae6a335cb9389d51bd98c960c2b1cce81/src/keys/keymap.ts) and its explanation is in [the keyboard guide](https://github.com/huacnlee/omamail/blob/bb6168bae6a335cb9389d51bd98c960c2b1cce81/docs/KEYS.md). Native bindings live in `view.blood`, `keyboard.blood`, `account_picker.blood`, and the individual editors. Press `?` or `F1` in mail for the in-app guide.
 
 ## Mail
 

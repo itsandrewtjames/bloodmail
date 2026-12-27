@@ -68,7 +68,7 @@ print(json.dumps({"id":"reader-fixture","sender":"Ada","subject":"Reader","body"
         return data["result"]
 
     def test_upstream_contract_cases_44_45_47_48_93_94_95(self):
-        # Synthetic cases copied from core/backend-api.json, contractCases 44, 45,
+        # Synthetic cases copied from tests/fixtures/backend-api.json, contractCases 44, 45,
         # 47, 48, 93, 94 and 95. No account or network is accessed.
         message = {"id":"fixture", "payload":{"mimeType":"text/plain", "headers":[
             {"name":"Subject","value":"API fixture"}, {"name":"From","value":"Sender <sender@example.org>"}],
@@ -208,14 +208,14 @@ print(json.dumps({"id":"reader-fixture","sender":"Ada","subject":"Reader","body"
         self.assertNotIn("script",imported["html"])
         self.assertNotIn("https://",imported["html"])
         inline = self.call("signatureInline", {"html":image["html"],"prefix":"logo"})
-        self.assertEqual(inline["parts"][0]["cid"],"logo1@omamail")
-        self.assertIn('src="cid:logo1@omamail"',inline["html"])
+        self.assertEqual(inline["parts"][0]["cid"],"logo1@bloodmail")
+        self.assertIn('src="cid:logo1@bloodmail"',inline["html"])
         composed = self.call("compose", {"fields":{"to":"a@example.org","body":"Hi\n\nJane", "signature":"Jane",
                                                    "signatureHtml":image["html"],"boundary":"test", "messageId":"<x@example.org>"}})
         raw = base64.urlsafe_b64decode(composed["raw"]+"="*(-len(composed["raw"])%4))
         msg = BytesParser(policy=policy.default).parsebytes(raw)
         self.assertEqual(msg.get_content_type(),"multipart/related")
-        self.assertIn("<sig1@omamail>",[p.get("Content-ID") for p in msg.walk()])
+        self.assertIn("<sig1@bloodmail>",[p.get("Content-ID") for p in msg.walk()])
         self.assertIsNotNone(msg["Date"].datetime)
 
     def test_summary_headers_dates_and_flags(self):

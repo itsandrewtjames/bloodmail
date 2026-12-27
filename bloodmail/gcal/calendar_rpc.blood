@@ -269,8 +269,8 @@ fn cr_google_invite(store:Store,method:str,p:std.json.Value) -> u8 needs {std.sy
         if !root_problem.is_empty() {return cr_fail(if root_problem=="calendar_invitation_not_found" {"calendar_invitation_series_required"} else {root_problem},"request")}
         let root=cr_parse(root_raw)
         let private=cr_get(cr_get(root,"extendedProperties"),"private")
-        if cr_str(private,"omamailMailbox")!=cr_str(p,"mailbox") {return cr_ok("{\"status\":\"existing\"}")}
-        let prior=try {std.num.parse_u64(cr_str(private,"omamailSequence"))?} catch {_=>0}
+        if cr_str(private,"bloodmailMailbox")!=cr_str(p,"mailbox") {return cr_ok("{\"status\":\"existing\"}")}
+        let prior=try {std.num.parse_u64(cr_str(private,"bloodmailSequence"))?} catch {_=>0}
         if prior>(cr_get(p,"sequence").as_u64() ?? 0) {return cr_ok("{\"status\":\"newer\"}")}
     }
     let (problem,raw)=cr_find_invite(store,source,uid,organizer,original)
@@ -324,8 +324,8 @@ fn cr_google_invite(store:Store,method:str,p:std.json.Value) -> u8 needs {std.sy
     if event is .Some(e) {
         let doc=cr_parse(raw)
         let private=cr_get(cr_get(doc,"extendedProperties"),"private")
-        if cr_str(private,"omamailMailbox")!=mailbox {return cr_ok("{\"status\":\"existing\"}")}
-        let prior=try {std.num.parse_u64(cr_str(private,"omamailSequence"))?} catch {_=>0}
+        if cr_str(private,"bloodmailMailbox")!=mailbox {return cr_ok("{\"status\":\"existing\"}")}
+        let prior=try {std.num.parse_u64(cr_str(private,"bloodmailSequence"))?} catch {_=>0}
         if prior>sequence {return cr_ok("{\"status\":\"newer\"}")}
         if !safe_etag(e.etag) || !cr_id(e.id) {return cr_fail("calendar_invalid_response","response")}
     }
@@ -333,7 +333,7 @@ fn cr_google_invite(store:Store,method:str,p:std.json.Value) -> u8 needs {std.sy
     if remove && event is .None {return cr_ok("{\"status\":\"absent\"}")}
     let body=if remove {cr_parse("{\"status\":\"cancelled\"}")} else {cr_get(p,"event")}
     if !body.is_object() {return cr_fail("invalid_params","validation")}
-    let marker=cr_parse("{\"private\":{\"omamailMailbox\":${std.json.encode(mailbox)},\"omamailSequence\":${std.json.encode("${sequence}")}}}")
+    let marker=cr_parse("{\"private\":{\"bloodmailMailbox\":${std.json.encode(mailbox)},\"bloodmailSequence\":${std.json.encode("${sequence}")}}}")
     body=cr_put(body,"extendedProperties",marker)
     if !remove {
         body=cr_put(body,"status",cr_parse(std.json.encode(if answer=="tentative" {"tentative"} else {"confirmed"})))
@@ -354,7 +354,7 @@ fn cr_google_invite(store:Store,method:str,p:std.json.Value) -> u8 needs {std.sy
     let doc=cr_parse(saved.body)
     let private=cr_get(cr_get(doc,"extendedProperties"),"private")
     if cr_str(doc,"iCalUID")!=uid || lower(cr_str(cr_get(doc,"organizer"),"email"))!=lower(organizer) ||
-        cr_str(private,"omamailMailbox")!=mailbox || cr_str(private,"omamailSequence")!="${sequence}" {
+        cr_str(private,"bloodmailMailbox")!=mailbox || cr_str(private,"bloodmailSequence")!="${sequence}" {
         return cr_fail("calendar_invalid_response","response")
     }
     cr_ok(if remove {"{\"status\":\"removed\"}"} else {"{\"status\":\"saved\"}"})

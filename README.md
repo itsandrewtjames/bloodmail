@@ -1,88 +1,35 @@
-# Omamail
+<p align="center"><img src="bloodmail/desktop/bloodmail.svg" width="104" alt=""></p>
 
-Omamail is a native email and calendar app with multiple accounts and keyboard navigation, for macOS, Linux and Windows.
+# BloodMail
 
-It is built with [NSH (Native Shell)](https://nsh.dev): the interface is TSX drawn with native views, and the Rust mail library runs in the same process. One small package per platform, no web view, no bundled UI toolkit and no separate backend to install.
+BloodMail is a keyboard-driven email client for Linux and Wayland, written in [Blood](https://github.com/anomalyco/blood). Read conversations, search across accounts, manage folders and labels, and handle invitations alongside [BloodCal](https://github.com/itsandrewtjames/bloodcal).
 
-<img width="800" alt="Omamail — reading demo mail in the dark theme" src="docs/images/full-mail.webp" />
+BloodMail is an independent fork of **[Omamail](https://github.com/huacnlee/omamail)** by **Jason Lee (huacnlee)** and contributors. It runs without Omamail installed.
 
-Screenshots show the native Linux app in its dark theme, using fictional demo mailboxes and messages.
+![BloodMail showing a conversation in the demo inbox](docs/inbox.png)
 
-**If this helps you, please [sponsor me](https://github.com/sponsors/huacnlee).**
+## Try the demo
 
-## Install
-
-macOS (Apple silicon) and Linux (x86_64 and aarch64):
+Install Blood 0.0.19 and the [Linux build dependencies](bloodmail/README.md#try-the-demo), then run
 
 ```sh
-curl -fsSL https://huacnlee.github.io/omamail/install.sh | sh
+git clone https://github.com/itsandrewtjames/bloodmail.git
+cd bloodmail/bloodmail
+blood pkg fetch
+./build-all
+./run-linux --demo
 ```
 
-Windows (x86_64), in PowerShell:
+The demo uses sample messages in a separate mailbox. Press **J** or **K** to move, **Enter** to read, **C** to compose, **/** to search and **F1** for [keyboard shortcuts](bloodmail/KEYS.md).
 
-```powershell
-irm https://huacnlee.github.io/omamail/install.ps1 | iex
-```
+## Install and connect
 
-The installer picks the latest release for your system and checks it against the release's `SHA256SUMS` before installing. It needs no administrator access, and it replaces Omamail 0.12 or earlier while keeping your accounts and settings. From then on Omamail updates itself. For a specific version, another location, removal or a manual install, see the [installation guide](docs/install.md).
+From the same directory, run `./install-linux` to install under `~/.local`. For Omarchy’s Papercraft icon and optional inbox widget, use `./install-linux --omarchy-theme --omarchy-widget`. Launch **BloodMail** from your application menu or run `bloodmail`. Installation leaves your default mail app unchanged.
 
-### Omarchy bar entry (optional)
+Choose Gmail, Microsoft 365, Outlook, HEY, JMAP or IMAP/SMTP. The [setup guide](bloodmail/README.md#open-real-mail) covers provider credentials, local mail and optional calendar connections. This is a development build. Review the [tested workflows and limitations](bloodmail/PARITY.md) before connecting a live mailbox.
 
-On [Omarchy](https://omarchy.org), the plugin puts an envelope in the bar that opens Omamail, or this page when the app is not installed yet:
+## Source and credits
 
-```sh
-omarchy plugin add https://github.com/huacnlee/omamail.git --enable
-```
+The [app](bloodmail) and [CLI](bloodmail/cli/README.md) are written in Blood. The Wayland graphics host uses C and EGL. Shell and Python helpers handle desktop and provider integrations. The optional Omarchy widget uses QML.
 
-## Features
-
-- **Multiple mailboxes:** Gmail, Outlook, Microsoft 365, HEY, JMAP and IMAP/SMTP, including Fastmail, iCloud and self-hosted servers.
-- **Mail and calendar:** read, search, compose, manage attachments and respond to meeting invitations. Available actions depend on your provider.
-- **Keyboard navigation:** `j`/`k` to move, `r` to reply, `c` to compose, `/` to search and `?` for all shortcuts. See the [keyboard guide](docs/KEYS.md).
-- **AI assistance:** ask about selected messages and review suggested drafts with Claude, OpenCode V2 or Codex. On Omarchy it follows your default agent; anywhere, you can select an agent and optional model in Settings. An unsupported system default disables the AI action with a setup explanation. Conversations retain follow-ups and draft proposals; `/clear`, `/history` and `/diagnose` manage the chat.
-- **Desktop integration:** native notifications and a compact layout for smaller windows; on Linux, Omamail can also be the default `mailto:` handler.
-- **Privacy controls:** credentials stored in the system keyring and remote images blocked until you choose to load them through a checked public-network path.
-
-<img width="265" alt="Omamail calendar" src="docs/images/full-calendar.webp" /> <img width="265" alt="Writing a message" src="docs/images/full-compose.webp" /> <img width="265" alt="Compact message list" src="docs/images/mini-list.webp" />
-
-## Add your mailbox
-
-Choose a provider in Settings. Released builds of Gmail sign in with an included Google OAuth client, and you can use your own instead; Outlook and Microsoft 365 need a Microsoft app registration. HEY uses the official [HEY CLI](https://github.com/basecamp/hey-cli). JMAP and IMAP usually use an app password or API token.
-
-See [mailbox setup](docs/MAILBOXES.md) for provider instructions and limitations, including Microsoft 365 and Proton Mail Bridge.
-
-## Make Omamail the default mail client
-
-Omarchy opens HEY's web app on `SUPER+SHIFT+E`. On Omarchy (Linux), choose **Settings → Default mail client → Set as default** to make Omamail open `mailto:` links, `SUPER+SHIFT+E`, and `SUPER+SHIFT+ALT+E` for a new message.
-
-The key bindings go in a clearly marked block in `~/.config/hypr/bindings.lua`; Omarchy's own files are never changed. **Undo** removes the block and leaves the file as it was. Setting Omamail as the default mail client is Linux-only for now.
-
-## Text size
-
-On Omarchy, Omamail follows the Omarchy font settings, so the whole window (text, icons and spacing) scales with `base-size` in `~/.config/omarchy/shell.toml`:
-
-```toml
-[font]
-base-size = 14
-```
-
-The change applies without a restart. Elsewhere the base size is 14. To enlarge only the message body, use `Ctrl+=` / `Ctrl+-` / `Ctrl+0` in the reader; the zoom is remembered.
-
-## Help and contributing
-
-- [How the app links its mail library, the standalone CLI and releases](docs/BACKEND-RUNTIME.md)
-- [Contributing](CONTRIBUTING.md): run from source, the repository layout, tests and pull request rules
-
-Omamail is an independent project and is not affiliated with Google, Microsoft or 37signals. Gmail, Outlook and HEY belong to their respective trademark owners.
-
-Licensed under the [MIT License](LICENSE).
-
-## More projects
-
-- [NSH](https://nsh.dev) — The cross-platform native GUI framework Omamail is built with: TSX or Rust, native views, small binaries and fast start-up.
-- [Disktree](https://huacnlee.github.io/disktree/) — A native disk-space explorer for macOS and Linux. See what fills your disk as a nested treemap, and review every path before removing anything.
-- [Omasend](https://huacnlee.github.io/omasend/) — A native LocalSend client. Share files, folders, screenshots, and text over your local network, with no account or cloud upload.
-- [Noop](https://huacnlee.github.io/noop/) — Your own AI team. Claude Code and Codex agents on your own computers do the daily work and only ask when something really needs you.
-- [huacnlee/cargo](https://huacnlee.github.io/cargo/) — A drop-in Cargo fork: every git worktree of a project shares one build directory, which stays under a size limit on its own.
-- [omarchy-mihoro](https://github.com/huacnlee/omarchy-mihoro) — An Omarchy bar panel for Mihoro. Monitor your proxy, switch between Rule, Global, and Direct modes, and manage subscriptions.
-- [omarchy-which-key](https://github.com/huacnlee/omarchy-which-key) — Which Key for the desktop. Hold Super to see a shortcut guide drawn from your active Omarchy and Hyprland keybindings.
+Thank you to **Jason Lee and the [Omamail contributors](https://github.com/huacnlee/omamail/graphs/contributors)** for the original application, keyboard workflows and [API contract](bloodmail/tests/fixtures/backend-api.json). The [MIT license](LICENSE) retains the original copyright notice. BloodMail also uses [BloodCal](bloodmail/LICENSE-BloodCal) and [Blood graphics code](bloodmail/graphics/LICENSE).

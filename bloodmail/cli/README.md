@@ -1,21 +1,21 @@
-# Mail CLI
+# BloodMail CLI
 
 Run the CLI through `run-linux cli`. The default commands read the local mailbox cache. A confirmed cache change or native send needs the cache lock. Close the app if it holds that lock.
 
-## Omamail-style commands
+## Structured commands
 
-Use `--omamail --json` to wrap mail command results in an `ok` and `result` envelope. Errors use `ok: false` and an error code. Account and provider listings retain their usual JSON shape.
+Use `--structured --json` to wrap mail command results in an `ok` and `result` envelope. Errors use `ok: false` and an error code. Account and provider listings retain their usual JSON shape.
 
 ```sh
-./run-linux cli --omamail list --account me@example.org --json
-./run-linux cli --omamail read MESSAGE_ID --account me@example.org --json
-./run-linux cli --omamail mark star MESSAGE_ID --account me@example.org --json
-./run-linux cli --omamail archive MESSAGE_ID --account me@example.org --execute --json
+./run-linux cli --structured list --account me@example.org --json
+./run-linux cli --structured read MESSAGE_ID --account me@example.org --json
+./run-linux cli --structured mark star MESSAGE_ID --account me@example.org --json
+./run-linux cli --structured archive MESSAGE_ID --account me@example.org --execute --json
 ```
 
-Omit `--execute` to preview mutations. The native `--confirm` flag remains available. If the cache contains several accounts, select one with `--account`. List queries stay within the selected mailbox in Omamail-style mode. The native `search` command searches across cached folders.
+Omit `--execute` to preview mutations. The native `--confirm` flag remains available. If the cache contains several accounts, select one with `--account`. List queries stay within the selected mailbox in Structured mode. The native `search` command searches across cached folders.
 
-With a registered profile, `--omamail` lists and reads mail through the provider. An explicit cache uses a local snapshot. A preview can query sender identities and read the selected files.
+With a registered profile, `--structured` lists and reads mail through the provider. An explicit cache uses a local snapshot. A preview can query sender identities and read the selected files.
 
 ## Reviewing mailbox changes
 
@@ -24,7 +24,7 @@ With a registered account, preview a change before applying it. `requestedIds` r
 For IDs beginning with a dash, put the options before the message IDs and use `--` to end option parsing.
 
 ```sh
-./run-linux cli --omamail --json --account me@example.org mark star -- --example-id
+./run-linux cli --structured --json --account me@example.org mark star -- --example-id
 ```
 
 Check `succeededIds` and `failedIds` after execution. If any target lacks confirmation, the one-shot command returns a failure status with the receipt. The persistent server returns the per-message result. Review unconfirmed changes before retrying.
@@ -38,7 +38,7 @@ printf '{}\n' | ./run-linux cli call system.info --json
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"system.info","params":{}}' | ./run-linux cli serve
 ```
 
-The persistent server accepts one JSON-RPC frame per line. Match replies by ID and handle notifications separately. For an executed `mail.send`, use the returned send ID to follow the outbox. Acceptance alone does not confirm delivery. A one-shot `call mail.send` waits for a terminal outbox state. Both `call mail.send` and `--omamail send --execute` exit with an error if delivery is uncertain. The JSON response keeps the outbox receipt. Check Sent before retrying.
+The persistent server accepts one JSON-RPC frame per line. Match replies by ID and handle notifications separately. For an executed `mail.send`, use the returned send ID to follow the outbox. Acceptance alone does not confirm delivery. A one-shot `call mail.send` waits for a terminal outbox state. Both `call mail.send` and `--structured send --execute` exit with an error if delivery is uncertain. The JSON response keeps the outbox receipt. Check Sent before retrying.
 
 See [the CLI comparison](PARITY.md) for supported behavior and remaining differences.
 
@@ -47,7 +47,7 @@ Lists and searches order cached messages by their received instant across provid
 ## Parse a message
 
 ```sh
-./run-linux cli --omamail message parse --json < message.eml
+./run-linux cli --structured message parse --json < message.eml
 ```
 
 This command reads up to 16 MiB of RFC 822 bytes from standard input and returns the MIME tree directly. Leaf bodies contain URL-safe, unpadded base64 data. Headers remain encoded and folded lines are unfolded. The parser uses the local IMAP executable without accessing an account or mailbox cache. HTML in the result remains untrusted.
@@ -61,7 +61,7 @@ printf 'Hello.\n' | ./run-linux cli send --account me@example.org \
   --to recipient@example.org --subject 'Example' --json
 ```
 
-Repeat the command with `--execute` or `--confirm` to send. Each invocation takes its own input, so provide the same body and options again. The preview is not a saved authorization or a frozen attachment snapshot. Repeat `--to`, `--cc`, `--bcc`, and `--attach` as needed. Native mode requires at least one bare To address. Registered Omamail-style sends accept display names and deduplicate recipients across To, Cc and Bcc. `--from` accepts a Gmail or JMAP sender address, with non-primary aliases verified by the provider when sending. Other providers use their configured sender.
+Repeat the command with `--execute` or `--confirm` to send. Each invocation takes its own input, so provide the same body and options again. The preview is not a saved authorization or a frozen attachment snapshot. Repeat `--to`, `--cc`, `--bcc`, and `--attach` as needed. Native mode requires at least one bare To address. Registered Structured sends accept display names and deduplicate recipients across To, Cc and Bcc. `--from` accepts a Gmail or JMAP sender address, with non-primary aliases verified by the provider when sending. Other providers use their configured sender.
 
 Attachments must be absolute paths to regular files without symbolic links in the path. The CLI checks up to 32 files totaling 20 MiB. Provider limits on encoded message size can be lower. A registered RPC send verifies the supplied name and byte count, then stores the attachment bytes inside the queued MIME message. HEY sending requires an enabled local HEY profile. The preview shows its address. The HEY CLI receives recipients and the subject in process arguments, which local processes may be able to inspect. The body stays on standard input. HEY uploads require support from the installed HEY CLI.
 

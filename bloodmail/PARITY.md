@@ -1,6 +1,6 @@
-# Omamail workflow audit
+# BloodMail workflow audit
 
-Reference revision `bb6168b` of [Omamail](../README.md), with its [keyboard guide](../docs/KEYS.md) and [mailbox guide](../docs/MAILBOXES.md). This audit covers the Linux Blood app in this directory. All 73 rows in the [Linux workflow matrix](WORKFLOWS.md) have a native implementation and focused test evidence. The [CLI audit](cli/PARITY.md) separately covers the 207 backend methods. The provider tests use synthetic profiles and local peers. Production service behavior, other operating systems, and the edge cases listed below remain unverified.
+Reference revision `bb6168b` of [Omamail](https://github.com/huacnlee/omamail/blob/bb6168bae6a335cb9389d51bd98c960c2b1cce81/README.md), with its [keyboard guide](https://github.com/huacnlee/omamail/blob/bb6168bae6a335cb9389d51bd98c960c2b1cce81/docs/KEYS.md) and [mailbox guide](https://github.com/huacnlee/omamail/blob/bb6168bae6a335cb9389d51bd98c960c2b1cce81/docs/MAILBOXES.md). This audit covers the Linux Blood app in this directory. All 73 rows in the [Linux workflow matrix](WORKFLOWS.md) have a native implementation and focused test evidence. The [CLI audit](cli/PARITY.md) separately covers the 207 backend methods. The provider tests use synthetic profiles and local peers. Production service behavior, other operating systems, and the edge cases listed below remain unverified.
 
 | Area | Working in this build | Remaining work |
 | --- | --- | --- |

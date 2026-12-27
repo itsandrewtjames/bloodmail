@@ -211,7 +211,7 @@ class RemoteCliTest(unittest.TestCase):
                     "BLOODMAIL_JMAP_TOKEN":"synthetic", "LD_LIBRARY_PATH":os.environ.get("LD_LIBRARY_PATH", "")}
 
     def cli(self, *args, success=True):
-        proc = subprocess.run([self.cli_bin, "--omamail", "--json", *args], env=self.env,
+        proc = subprocess.run([self.cli_bin, "--structured", "--json", *args], env=self.env,
                               text=True, capture_output=True, timeout=60)
         self.assertEqual(proc.returncode == 0, success, (proc.stdout, proc.stderr))
         result = json.loads(proc.stdout)

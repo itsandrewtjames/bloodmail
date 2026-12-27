@@ -117,10 +117,10 @@ class AssistantTest(unittest.TestCase):
         result = self.ask(dict(self.request, agent="system", model="fixture/model#fast"))
         self.assertEqual(result.returncode, 0, result.stderr)
         call = self.calls()[-1]
-        self.assertEqual(call["args"][1:], ["run", "--format", "json", "--agent", "omamail-events", "--model", "fixture/model#fast"])
+        self.assertEqual(call["args"][1:], ["run", "--format", "json", "--agent", "bloodmail-events", "--model", "fixture/model#fast"])
         self.assertEqual(call["mode"], 0o700)
         config = json.loads(call["config"])
-        self.assertEqual(config["agents"]["omamail-events"]["permissions"][0]["effect"], "deny")
+        self.assertEqual(config["agents"]["bloodmail-events"]["permissions"][0]["effect"], "deny")
         self.assertEqual(config["mcp"], {})
         self.assertNotIn(self.request["body"], " ".join(call["args"]))
         self.assertIn(self.request["body"], call["input"])

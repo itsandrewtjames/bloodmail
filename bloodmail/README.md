@@ -1,6 +1,6 @@
 # BloodMail for Linux
 
-BloodMail is a native Wayland mail reader and composer built with Blood 0.0.19. It shares BloodCal’s Omarchy palette and EGL renderer. It runs independently of the upstream Omamail app at the repository root. This is a development build. See [supported workflows and gaps](PARITY.md) before connecting an account.
+BloodMail is a native Wayland mail reader and composer built with Blood 0.0.19. It shares BloodCal’s Omarchy palette and EGL renderer. It runs independently of Omamail. This is a development build. See [supported workflows and gaps](PARITY.md) before connecting an account.
 
 ## Try the demo
 
@@ -173,10 +173,10 @@ Run `bloodmail cli serve` for a persistent JSON-RPC connection or `printf '{}\n'
 
 ## Validate
 
-Run `./tests/regression /tmp/bloodmail-screens`. Tests require a working headless Sway EGL backend, grim, wtype, OpenSSL and Python. The suite uses synthetic messages, mock programs and loopback peers. It runs native tests in the staged renderer build. Running the root package tests directly skips the required native compiler flags.
+Set `TMPDIR` to a private, disk-backed directory and run `./tests/regression "$TMPDIR/bloodmail-screens"`. Tests require a working headless Sway EGL backend, grim, wtype, OpenSSL and Python. The suite uses synthetic messages, mock programs and loopback peers. It runs native tests in the staged renderer build. Running the root package tests directly skips the required native compiler flags.
 
-The [screen harness](tests/screen) accepts `DATA=demo`, `empty`, `extreme`, `invite`, `rich`, `detach`, `cloud`, `mailto` and `mock`. For example, run `DATA=extreme MODE=375x650 ./tests/screen /tmp/reader.png Return` to check a narrow reader.
+The [screen harness](tests/screen) accepts `DATA=demo`, `empty`, `extreme`, `invite`, `rich`, `detach`, `cloud`, `mailto` and `mock`. For example, run `DATA=extreme MODE=375x650 ./tests/screen "$TMPDIR/reader.png" Return` to check a narrow reader.
 
 ## Credits
 
-Based on the workflows of [Omamail](https://github.com/huacnlee/omamail) by huacnlee and contributors. The upstream MIT license is in [the repository root](../LICENSE). The [suite sync script](sync-suite) pins BloodCal theme and renderer sources. See [BloodCal license](LICENSE-BloodCal) and [renderer license](graphics/LICENSE).
+Based on the workflows of [Omamail](https://github.com/huacnlee/omamail) by Jason Lee (huacnlee) and contributors. The upstream MIT license is in [the repository root](../LICENSE). The [suite sync script](sync-suite) pins BloodCal theme and renderer sources. See [BloodCal license](LICENSE-BloodCal) and [renderer license](graphics/LICENSE).

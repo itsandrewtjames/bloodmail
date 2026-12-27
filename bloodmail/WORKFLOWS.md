@@ -1,6 +1,6 @@
-# Omamail workflow acceptance matrix
+# BloodMail workflow acceptance matrix
 
-The reference is the checked-out Omamail source at the repository root. The target is the Linux BloodMail app in `bloodmail/`. The upstream test paths below identify observable behavior to reproduce. They are not proof that BloodMail passes.
+The reference is [Omamail at bb6168b](https://github.com/huacnlee/omamail/tree/bb6168bae6a335cb9389d51bd98c960c2b1cce81). The target is the Linux BloodMail app in `bloodmail/`. The upstream test paths below identify observable behavior to reproduce. They are not proof that BloodMail passes.
 
 ## How to use this matrix
 
@@ -8,7 +8,7 @@ The reference is the checked-out Omamail source at the repository root. The targ
 - **P** means some implementation exists, with a material difference or missing proof.
 - **M** means the upstream behavior has no corresponding implementation found in the native app. A CLI, external application or local-only simulation does not by itself satisfy the user workflow.
 - **Run** means reproduce the scenario using synthetic accounts, fixtures and controlled peers. Record the command, platform and result before changing a row to runtime verified. Live provider and desktop compatibility require separate evidence.
-- Paths in the reference column are relative to the repository root. Native paths are relative to `bloodmail/`. Test names are abbreviated from the named upstream test file. Recheck this matrix when concurrent implementation changes land.
+- Paths in the reference column are relative to the pinned Omamail revision linked above. Native paths are relative to `bloodmail/`. Test names are abbreviated from the named upstream test file. Recheck this matrix when concurrent implementation changes land.
 
 ## Acceptance areas
 
@@ -152,7 +152,7 @@ The reference is the checked-out Omamail source at the repository root. The targ
 - Registered action tests in `cli/test_planned_action.py` compare previews and receipts using synthetic provider responses. `cli/test_prepared_send.py` verifies queued MIME, sender checks, duplicate send IDs and one-shot delivery status. `cli/test_remote.py` covers safe reader links, unsubscribe details and JMAP conversation scope.
 
 - `tests/regression` on Linux ARM64 stages the native UI using `BLOODMAIL_TEST_INPUT=1`. The integrated build passed 331 application tests. Two additional tests brought the total to 333 after the first-sync fix. The jmap-discovery case starts with no folder cache, uses F5, checks the saved read-only flag and confirms that E leaves the message in Inbox. A separate test rejects stale folder responses after disconnect. The provider build passed 28 native tests and 24 synthetic integration tests. The push checks used a local TLS server and a private Sway instance. They cover duplicate and wrong-account events, cancellation, fallback when push is unavailable and a change waking the inbox before its timer.
-- The upstream keymap at `bb6168b` declares 69 command IDs. Compare `../src/keys/keymap.ts` against `keyboard_tests.blood` for the native declarations in each context. The desktop cases in `tests/keyboard-focus` and `tests/screen` also exercise actual input. Holding Ctrl exposes visible mailbox slots. Releasing it in another workspace clears hints. During sender lookup, releasing Ctrl after Ctrl+Shift+S preserves a pending save. Typing cancels that save and the edited text remains available locally.
+- The upstream keymap at `bb6168b` declares 69 command IDs. Compare [the original keymap](https://github.com/huacnlee/omamail/blob/bb6168bae6a335cb9389d51bd98c960c2b1cce81/src/keys/keymap.ts) against `keyboard_tests.blood` for the native declarations in each context. The desktop cases in `tests/keyboard-focus` and `tests/screen` also exercise actual input. Holding Ctrl exposes visible mailbox slots. Releasing it in another workspace clears hints. During sender lookup, releasing Ctrl after Ctrl+Shift+S preserves a pending save. Typing cancels that save and the edited text remains available locally.
 
 - The ARM64 reader and composer integration passed 310 native app tests, four touch tests and two IME tests using the staged Linux build. The IMAP build passed 47 native tests and 31 TLS checks. Private Sway verified centered picture tiles before any worker request, a single selected preview, a two-column message with an inline icon, a signature and quoted history edit across save and reopen, and a forwarded original after the signature. Synthetic Gmail tests covered partial reads. Separate IMAP search cases accepted a 600-folder hierarchy and rejected more than 2,048 folders. These checks do not establish production provider behavior.
 

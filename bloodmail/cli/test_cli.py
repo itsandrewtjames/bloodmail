@@ -91,7 +91,7 @@ class MailCliTest(unittest.TestCase):
                "Content-Disposition: attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.bin\r\n"
                "Content-Transfer-Encoding: base64\r\n\r\nAP+A\r\n--x--\r\n")
         before = self.cache.read_bytes()
-        parsed = self.data("--omamail", "message", "parse", data=raw)
+        parsed = self.data("--structured", "message", "parse", data=raw)
         self.assertEqual(parsed, self.data("message", "parse", data=raw))
         self.assertEqual(parsed["mimeType"], "multipart/mixed")
         self.assertEqual(parsed["headers"][1], {"name": "Subject", "value": "=?UTF-8?Q?Hello?= world"})
@@ -242,8 +242,8 @@ class MailCliTest(unittest.TestCase):
         cli_parser = cli[cli.index("struct ChronoStamp"):cli.index("fn chronological_message_stamp")]
         self.assertEqual(cli_parser.strip(), ui_parser.strip(), "Keep the CLI and UI timestamp parsers in sync")
 
-    def test_omamail_provider_discovery_reports_capabilities(self):
-        providers = self.data("--omamail", "providers", "list")
+    def test_structured_provider_discovery_reports_capabilities(self):
+        providers = self.data("--structured", "providers", "list")
         self.assertEqual([row["id"] for row in providers], ["gmail", "outlook", "m365", "hey", "jmap", "imap"])
         by_id = {row["id"]: row for row in providers}
         flags = {"labels", "move", "threads", "conversations", "archive", "spam", "star", "batch",
@@ -678,24 +678,24 @@ Path(str(job) + ".ready").write_text(json.dumps(receipt))
         self.assertEqual(log["request"]["body"], "private body")
         self.assertNotIn("private body", " ".join(log["argv"]))
 
-    def test_omamail_envelopes_and_execute_preserve_native_mode(self):
+    def test_structured_envelopes_and_execute_preserve_native_mode(self):
         self.fake_worker()
         account = ("--account", "me@example.org")
         native = self.data("list", *account)
-        compat = self.data("--omamail", "list", *account)
+        compat = self.data("--structured", "list", *account)
         self.assertEqual(compat, {"ok": True, "result": native})
-        self.assertEqual(self.data("--omamail", "list", *account, "--query", "budget")["result"]["estimate"], 1)
-        self.assertEqual(self.data("--omamail", "read", "m1", *account)["result"]["message"]["id"], "m1")
-        preview = self.data("--omamail", "mark", "read", "m1", *account)
+        self.assertEqual(self.data("--structured", "list", *account, "--query", "budget")["result"]["estimate"], 1)
+        self.assertEqual(self.data("--structured", "read", "m1", *account)["result"]["message"]["id"], "m1")
+        preview = self.data("--structured", "mark", "read", "m1", *account)
         self.assertEqual(preview["result"], {"dryRun": True, "executed": False, "operation": "read",
                                             "accountId": "gmail:me@example.org", "requestedIds": ["m1"],
                                             "targetIds": ["m1"]})
         self.assertFalse((self.root / "worker-log").exists())
-        done = self.data("--omamail", "mark", "read", "m1", *account, "--execute")
+        done = self.data("--structured", "mark", "read", "m1", *account, "--execute")
         self.assertEqual(done["result"]["succeededIds"], ["m1"])
         self.assertFalse(done["result"]["dryRun"])
         self.extra_env["FAKE_MODE"] = "refused"
-        failed = json.loads(self.cli("--omamail", "trash", "m2", *account, "--execute", "--json", ok=False).stdout)
+        failed = json.loads(self.cli("--structured", "trash", "m2", *account, "--execute", "--json", ok=False).stdout)
         self.assertFalse(failed["ok"])
         self.assertEqual(failed["error"]["code"], "mail_action_failed")
         self.assertEqual(failed["result"]["failedIds"], ["m2"])
