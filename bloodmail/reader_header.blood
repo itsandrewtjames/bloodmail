@@ -3,6 +3,7 @@ namespace bloodmail
 fn header_value(item:Letter,kind:str) -> str {
     match kind {
         "Subject" => item.subject.clone()
+        "Date" => item.date.clone()
         "From" => item.sender.clone()
         "To" => item.recipient.clone()
         "Cc" => item.cc.clone()
@@ -56,9 +57,13 @@ fn message_header(s:State,mut v:ui.View<Msg>,item:Letter,label:ui.StyleId,detail
             }
         }
         v.col("author",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+            let name=contact_name_from_header(item.sender)
             let from_style=message_ink(mut v,item.sender,p.text,15.0,true,resolve_body_rtl(item.sender,s.direction),label)
-            v.text_box("from",item.sender,.Fill,.Hug,from_style)
-            v.text_box("date","${item.date}    ·    ${account_title(s,item.account)}",.Fill,.Hug,detail)
+            v.text_box("from",if width<380.0 && !s.header_details && !name.is_empty() {name.clone()} else {item.sender.clone()},.Fill,.Hug,from_style)
+            let date=mail_date(s.mail_dates,item,true)
+            let account=account_title(s,item.account)
+            let caption=if date.is_empty() {account.clone()} else if account.is_empty() {date.clone()} else {"${date}    ·    ${account}"}
+            if !caption.is_empty() {v.text_box("date",caption,.Fill,.Hug,detail)}
         }
         v.button_box("details",if s.header_details {"Hide details"} else {"Details"},.Hug,.Hug,btn,.HeaderDetails)
     }
@@ -67,7 +72,7 @@ fn message_header(s:State,mut v:ui.View<Msg>,item:Letter,label:ui.StyleId,detail
         if !summary.is_empty() {v.text_box("recipients",clipped(summary,if width<400.0 {40u64} else {76u64}),.Fill,.Hug,detail)}
         return
     }
-    for kind in ["Subject","From","To","Cc","Bcc","Reply-To","Message ID"] {
+    for kind in ["Subject","From","Date","To","Cc","Bcc","Reply-To","Message ID"] {
         let value=header_value(item,kind)
         if value.is_empty() {continue}
         v.row(kind,ui.Box {w:.Fill,align:.Center,gap:7.0}) {mut v =>

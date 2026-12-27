@@ -55,7 +55,7 @@ Drag across formatted text or paragraphs in the reader and press `Ctrl+C` to cop
 | `Ctrl+O`, `Ctrl+B` | Attach a file, toggle bold on the paragraph |
 | `Enter`, `Ctrl+J`, `Alt+Up` / `Alt+Down` | Split or join paragraphs, move between paragraphs |
 | `Alt+P`, `Alt+S`, `Alt+F` | Pick a contact, edit sender, open formatting |
-| `Alt+G`, `Alt+Q`, `Alt+D` | Ask about the draft, toggle quoted text, detach composer |
+| `Alt+G`, `Alt+Q`, `Alt+D` | Ask about the draft, include or exclude the original, detach composer |
 | `Up` / `Down`, `Enter` in a suggestion list | Navigate or accept a suggestion |
 | `Up` / `Down`, `Enter`, `Alt+1/2/3` in Contacts | Select contacts, add to the current field, choose To/Cc/Bcc |
 | `Alt+D` in a message chat | Review the latest reply when the last response contains a draft |

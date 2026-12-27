@@ -25,6 +25,12 @@ int main(void) {
     assert(t);
     SizedFont *f=get_font(t,0,14*16), *fb=get_font(t,FALLBACK_SLOT,14*16);
     assert(f && fb);
+    if (t->emoji.set) {
+        uint32_t count=shape_test(t,f,fb,"A📆",FRIBIDI_PAR_LTR);
+        Shaped cal=t->shaped[glyph_at(t,count,1)];
+        const GlyphEntry *entry=raster(t,cal.font,cal.gid,0);
+        assert(entry && entry->w && entry->h && entry->w<=20 && cal.adv<=20);
+    }
     const char *he="אבג Alex 123";
     uint32_t n=shape_test(t,f,fb,he,FRIBIDI_PAR_RTL);
     assert(glyph_at(t,n,7)<glyph_at(t,n,8) && glyph_at(t,n,8)<glyph_at(t,n,9));

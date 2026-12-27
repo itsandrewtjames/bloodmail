@@ -1,11 +1,13 @@
 namespace bloodmail
 
 struct RecipientEditors {
+    revealed:str=""
     inputs: Vec<ui.TextField> = []
     done: Vec<Vec<RecipientToken>> = []
 }
 
 enum RecipientMsg {
+    Reveal(str), Inspect(str),
     Edit(u64,ui.FieldChange), Commit(u64), Remove(u64,u64),
     Backspace(u64), Focus(u64,i64), Choose(u64,u64), Step(u64,i64), Dismiss(u64), Traverse(u64,bool)
 }
@@ -33,6 +35,7 @@ fn recipient_chips_field_load(mut s: State, field: u64) {
 }
 
 fn recipient_chips_load(mut s: State) {
+    s.recipient_editors.revealed=""
     s.recipient_editors=RecipientEditors {}
     recipient_chips_ensure(mut s)
     for field in [0u64,3u64,4u64] {recipient_chips_field_load(mut s,field)}
@@ -73,6 +76,8 @@ fn recipient_chips_focus(mut cmds: ui.Cmds<Msg>, field: u64, index: i64) {
 fn recipient_chips_handle(mut s: State, move action: RecipientMsg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     recipient_chips_ensure(mut s)
     match move action {
+        .Inspect(address) => {s.recipient_editors.revealed=address.clone()}
+        .Reveal(address) => {s.recipient_editors.revealed=if address==s.recipient_editors.revealed {""} else {address.clone()}}
         .Edit(field,change) => {
             let .Some(slot)=recipient_slot(field) else {return move cmds}
             if field>=s.fields.len() {return move cmds}
@@ -203,11 +208,19 @@ fn recipient_chips_view(s: State, mut v: ui.View<Msg>, field: u64, style: ui.Sty
                 v.row("row-${row}",ui.Box {w:.Fill,gap:4.0}) {mut v =>
                     for j in row*2..std.num.min(row*2+2,done.len()) {
                         let token=done[j]
-                        let label=if token.invalid {"Invalid address: ${clipped(token.text,25)}"} else {clipped(token.text,32)}
+                        let expanded=s.recipient_editors.revealed==token.text
+                        let label=if expanded {token.text.clone()} else if token.invalid {"Invalid address: ${clipped(token.text,25)}"} else {recipient_summary(token.text,if done.len()>1 && v.width()<500.0 {16} else {36})}
                         v.row("chip-${j}",ui.Box {w:.Fill,align:.Center,style:chip_style,gap:3.0}) {mut v =>
                             v.text_box("label",label,.Fill,.Hug,if token.invalid {invalid} else {hint})
+                            v.on_click(.Recipient(.Reveal(token.text.clone())))
                             v.button_box("remove","×",.Hug,.Hug,remove_style,.Recipient(.Remove(field,j)))
                             v.describe(0u8,if token.invalid {"Remove ${token.text} (invalid address)"} else {"Remove ${token.text}"})
+                            let address=token.text.clone()
+                            v.on_input({move ev => match move ev.kind {
+                                .Focus => .Send(Msg.Recipient(.Inspect(address.clone())))
+                                .Blur => .Send(Msg.Recipient(.Inspect("")))
+                                _ => .Pass
+                            }})
                             v.on_key(.Left,ui.Mods {},.Recipient(.Focus(field,if j==0 {0} else {j.to_i64()-1})))
                             v.on_key(.Right,ui.Mods {},.Recipient(.Focus(field,if j+1>=done.len() {-1} else {j.to_i64()+1})))
                             v.on_key(.Backspace,ui.Mods {},.Recipient(.Remove(field,j)))
@@ -242,4 +255,23 @@ fn recipient_chips_view(s: State, mut v: ui.View<Msg>, field: u64, style: ui.Sty
     if !pending.is_empty() && compose_address(pending) is .None && (pending.contains("@") || pending.contains("<")) {
         v.text_box("invalid-${field}","${title} contains an incomplete or invalid address.",.Fill,.Hug,invalid)
     }
+}
+
+fn recipient_summary(text:str,limit:u64) -> str {
+    let address=compose_address(text) ?? text.clone()
+    if address.len()<=limit {return address}
+    let parts=address.split("@")
+    if parts.len()!=2 || limit<8 || parts[1].len()<2 {return clipped(address,limit)}
+    let domain=parts[1]
+    if domain.len()+4<=limit {return "${clipped(parts[0],limit-domain.len()-2)}@${domain}"}
+    let tail=std.num.min(domain.len(),limit-5)
+    let start=domain.len()-tail
+    while start<domain.len() && (domain.byte(start)&192)==128 {start+=1}
+    "${clipped(parts[0],2)}@…${domain[start..]}"
+}
+
+test "recipient summary keeps the domain and does not edit the actual address" {
+    assert recipient_summary("Ada <alexandra.long@example.org>",18)=="alexa…@example.org"
+    assert recipient_summary("A <a@northwind-industries.example.org>",16).ends_with("example.org")
+    assert recipient_summary("A <a@example.org>",36)=="a@example.org"
 }

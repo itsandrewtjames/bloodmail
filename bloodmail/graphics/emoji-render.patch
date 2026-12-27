@@ -1,0 +1,97 @@
+--- linux/text_linux.c
++++ linux/text_linux.c
+@@ -37,3 +37,4 @@
+ #define FALLBACK_SLOT UI_FACE_SLOTS
+ #define HEBREW_SLOT (UI_FACE_SLOTS+1u)
++#define EMOJI_SLOT (UI_FACE_SLOTS+3u)
+ #define ARABIC_SLOT (UI_FACE_SLOTS+2u)
+@@ -78,5 +79,5 @@
+     float        scale;
+     FaceFile     faces[UI_FACE_SLOTS];
+-    FaceFile     fallback, hebrew, arabic;
++    FaceFile     fallback, hebrew, arabic, emoji;
+     SizedFont    fonts[FONT_CACHE];
+     uint64_t     clock;
+@@ -171,4 +172,5 @@
+         t->fallback = t->faces[0];
+     }
++    fc_find(FC_FAMILY, "Noto Color Emoji", FC_WEIGHT_REGULAR, true, &t->emoji);
+     t->hebrew.set = blood_bidi_font(HB_SCRIPT_HEBREW,t->hebrew.path,sizeof(t->hebrew.path),&t->hebrew.index);
+     t->arabic.set = blood_bidi_font(HB_SCRIPT_ARABIC,t->arabic.path,sizeof(t->arabic.path),&t->arabic.index);
+@@ -241,5 +243,8 @@
+     if (!t || size_milli == 0u) return NULL;
+     const FaceFile *ff;
+-    if (slot == FALLBACK_SLOT) {
++    if (slot == EMOJI_SLOT) {
++        if (!t->emoji.set) return NULL;
++        ff = &t->emoji;
++    } else if (slot == FALLBACK_SLOT) {
+         ff = &t->fallback;
+     } else if (slot == HEBREW_SLOT) {
+@@ -275,5 +280,6 @@
+     FT_Face face = NULL;
+     if (FT_New_Face(t->ft, ff->path, ff->index, &face) != 0) return NULL;
+-    if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
++    if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0 &&
++        !(slot == EMOJI_SLOT && face->num_fixed_sizes && FT_Select_Size(face,0)==0)) {
+         FT_Done_Face(face);
+         return NULL;
+@@ -327,5 +333,6 @@
+     FT_Vector delta = { (FT_Pos)(subbin * 16u), 0 };
+     FT_Set_Transform(f->ft, NULL, &delta);
+-    FT_Error err = FT_Load_Glyph(f->ft, gid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT);
++    bool emoji = (f->key >> 16) == EMOJI_SLOT;
++    FT_Error err = FT_Load_Glyph(f->ft, gid, emoji ? FT_LOAD_COLOR : FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT);
+     if (!err) err = FT_Render_Glyph(f->ft->glyph, FT_RENDER_MODE_NORMAL);
+     FT_Set_Transform(f->ft, NULL, NULL);
+@@ -334,5 +341,11 @@
+     uint32_t gh = err ? 0u : bm->rows;
+     size_t stride = bm->pitch >= 0 ? (size_t)bm->pitch : (size_t)(-(ptrdiff_t)bm->pitch);
+-    if (gw == 0 || gh == 0 || gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX || !bm->buffer || stride < gw || bm->pixel_mode != FT_PIXEL_MODE_GRAY) {
++    bool color = emoji && bm->pixel_mode == FT_PIXEL_MODE_BGRA;
++    if (color && gw && gh && gw<=GLYPH_MAX_PX && gh<=GLYPH_MAX_PX && stride>=4u*gw) {
++        // The atlas holds one coverage channel. Keep the internal detail of
++        // bitmap emoji by averaging premultiplied luma over each output pixel.
++        gw = gh = ((f->key & 65535u) + 2u) / 4u;
++    } else if (color) return NULL;
++    if (gw == 0 || gh == 0 || gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX || !bm->buffer || (!color && (stride < gw || bm->pixel_mode != FT_PIXEL_MODE_GRAY))) {
+         // Nothing to draw (a space, a colour bitmap): remember that, so it is not loaded again.
+         *e = (GlyphEntry){ .key = key, .used = true };
+@@ -351,4 +364,19 @@
+     uint32_t ax = t->shelf_x, ay = t->shelf_y;
+     for (uint32_t r = 0; r < gh; r++) {
++        if (color) {
++            for (uint32_t x=0;x<gw;x++) {
++                uint32_t sum=0, count=0;
++                for (uint32_t iy=r*bm->rows/gh;iy<((r+1)*bm->rows+gh-1)/gh;iy++) {
++                    size_t src=(bm->pitch>=0 ? iy : bm->rows-1-iy)*stride;
++                    for (uint32_t ix=x*bm->width/gw;ix<((x+1)*bm->width+gw-1)/gw;ix++) {
++                        const uint8_t *p=bm->buffer+src+ix*4;
++                        sum+=(p[0]+4*p[1]+2*p[2]+p[3])/8;
++                        count++;
++                    }
++                }
++                t->atlas[(size_t)(ay+r)*UI_ATLAS_DIM+ax+x]=(uint8_t)(sum/count);
++            }
++            continue;
++        }
+         // A negative pitch is FreeType's bottom-up flow: the buffer holds the last row first, so
+         // top row r sits (gh - 1 - r) rows of |pitch| bytes past the buffer, never before it.
+@@ -363,5 +391,6 @@
+         .key = key,
+         .x = (uint16_t)ax, .y = (uint16_t)ay, .w = (uint16_t)gw, .h = (uint16_t)gh,
+-        .bx = (int16_t)f->ft->glyph->bitmap_left, .by = (int16_t)f->ft->glyph->bitmap_top,
++        .bx = color ? 0 : (int16_t)f->ft->glyph->bitmap_left,
++        .by = color ? (int16_t)(gh*5/6) : (int16_t)f->ft->glyph->bitmap_top,
+         .used = true,
+     };
+@@ -415,4 +444,9 @@
+                 }
+             }
++            if (!g.gid && t->emoji.set) {
++                SizedFont *emoji=get_font(t,EMOJI_SLOT,size);
++                FT_UInt glyph=emoji ? FT_Get_Char_Index(emoji->ft,ui_utf8_scalar_at(s,len,g.cluster)) : 0;
++                if (glyph) g=(Shaped){.gid=glyph,.cluster=g.cluster,.font=emoji,.adv=(emoji->key&65535u)*0.25f};
++            }
+             t->shaped[n++]=g;w+=g.adv;
+         }

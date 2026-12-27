@@ -1,0 +1,133 @@
+namespace bloodmail
+
+// UI colors are linear. Keep small text legible on the actual row fill.
+fn mail_luma(c:ui.Color) -> f32 {0.2126*c.r+0.7152*c.g+0.0722*c.b}
+fn mail_contrast(a:ui.Color,b:ui.Color) -> f32 {
+    let x=mail_luma(a)+0.05
+    let y=mail_luma(b)+0.05
+    std.num.max(x,y)/std.num.min(x,y)
+}
+fn mail_ink(color:ui.Color,bg:ui.Color) -> ui.Color {
+    if mail_contrast(color,bg)>=4.6 {return color}
+    let target=if mail_luma(bg)<0.179 {ui.Color.srgb(255,255,255,1.0)} else {ui.Color.srgb(0,0,0,1.0)}
+    let step=0.05f32
+    while step<1.0 {
+        let candidate=blend(color,target,step)
+        if mail_contrast(candidate,bg)>=4.6 {return candidate}
+        step+=0.05
+    }
+    target
+}
+
+struct MailDates {
+    today:i64=0
+    minute:i64= -1
+    dirty:bool=true
+    local:std.Map<i64,(std.time.Date,i64)> = std.Map.new<i64,(std.time.Date,i64)>()
+}
+
+// Treat zone-free provider timestamps as local wall time, including ISO
+// dates without a clock. Only slice after the chronology parser checked ASCII.
+fn mail_wall(raw:str) -> bool {
+    if raw.len()<10 || raw.len()>160 || raw.byte(4)!=45 || chronological_stamp(raw).is_none() {return false}
+    let tail=raw[10..].clone()
+    !tail.contains("+") && !tail.contains("-") && !tail.ends_with("Z") && !tail.ends_with("z")
+}
+
+fn mail_instant(m:Letter) -> Option<i64> {
+    if m.date=="Sent" {return .None}
+    if !m.receivedAt.is_empty() {
+        if m.account.starts_with("gmail:") && chrono_epoch_millis(m.receivedAt) is .Some(stamp) {return .Some(stamp.seconds)}
+        if !mail_wall(m.receivedAt) && chronological_stamp(m.receivedAt) is .Some(stamp) {return .Some(stamp.seconds)}
+    }
+    if !mail_wall(m.date) && chronological_stamp(m.date) is .Some(stamp) {return .Some(stamp.seconds)}
+    .None
+}
+
+fn prepare_mail_dates(mut s:State) needs {std.sys.Clock} {
+    if !s.mail_dates.dirty {return}
+    s.mail_dates.dirty=false
+    let next=std.Map.new<i64,(std.time.Date,i64)>()
+    for m in s.mail.messages {
+        let .Some(stamp)=mail_instant(m) else {continue}
+        if next.get_cloned(stamp).is_some() {continue}
+        if s.mail_dates.local.get_cloned(stamp) is .Some(pair) {next.insert(stamp,pair.clone())}
+        else if calendar_form_local(stamp) is .Some((day,minute,_)) {next.insert(stamp,(day,minute))}
+    }
+    s.mail_dates.local=move next
+}
+
+fn mail_day_label(day:std.time.Date,minute:i64,today:i64,full:bool) -> str {
+    let months=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    let month=months[day.month.to_u64()-1]
+    let label="${month} ${day.day.to_u64()}"
+    if minute<0 {return if full {"${label}, ${day.year}"} else {label}}
+    let clock=calendar_drag_clock(minute)
+    if full {return "${label}, ${day.year}  ·  ${clock}"}
+    let age=today-std.time.days_from_civil(day)
+    if age==0 {clock} else if age==1 {"Yesterday"} else {label}
+}
+fn mail_date(dates:MailDates,m:Letter,full:bool) -> str {
+    if mail_instant(m) is .Some(stamp) && dates.local.get_cloned(stamp) is .Some((day,minute)) {
+        return mail_day_label(day,minute,dates.today,full)
+    }
+    if mail_wall(m.date) {
+        let day=std.time.parse_date(m.date[0..10]) catch {_=>return m.date.clone()}
+        if m.date.len()==10 {return mail_day_label(day,-1,dates.today,full)}
+        if m.date.len()>=16 && chrono_clock(m.date[11..16]) is .Some(time) {return mail_day_label(day,time.seconds/60,dates.today,full)}
+    }
+    if full {m.date.clone()} else {clipped(m.date,16)}
+}
+
+test "mail dates distinguish local days without changing raw timestamps" {
+    let day=first_day()
+    let days=std.time.days_from_civil(day)
+    assert mail_day_label(day,65,days,false)=="01:05"
+    assert mail_day_label(day,65,days+1,false)=="Yesterday"
+    assert mail_day_label(day,65,days+3,false)=="Jan 1"
+    assert mail_day_label(day,65,days,true)=="Jan 1, 1970  ·  01:05"
+}
+test "small mail text keeps contrast across light and dark selections" {
+    let p=dark_palette()
+    for bg in [p.bg,p.text,blend(p.bg,p.accent,0.15),ui.Color.srgb(230,232,241,1.0)] {
+        assert mail_contrast(mail_ink(blend(p.text,bg,0.45),bg),bg)>=4.5
+    }
+}
+
+fn mail_heading(p:ui.Theme) -> ui.Color {
+    blend(p.text,if light_palette(p) {ui.Color.srgb(0,0,0,1.0)} else {ui.Color.srgb(255,255,255,1.0)},0.24)
+}
+
+fn toggle_quote_visibility(mut s:State) {
+    s.quote_open= !(s.quote_open || s.placed_focus=="quote")
+    if !s.quote_open && s.placed_focus=="quote" {s.placed_focus=""}
+}
+
+test "hiding quoted history never excludes or edits the original" {
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {},body_quote:"> Shared text",include_quote:true}
+    toggle_quote_visibility(mut s)
+    assert s.quote_open
+    s.placed_focus="quote"
+    toggle_quote_visibility(mut s)
+    assert !s.quote_open && s.placed_focus.is_empty()
+    assert s.include_quote && s.body_quote=="> Shared text" && !s.dirty
+}
+
+test "mail list uses the viewport and keeps enough room for the reader" {
+    assert inbox_width(990.0)==334.0 && inbox_width(1440.0)>400.0 && inbox_width(2560.0)==448.0
+    let body="This is the opening sentence of an email. The project deadline is Friday."
+    assert mail_snippet(body)==body
+}
+
+test "ISO dates use the cached local day and preserve raw details" {
+    let m=Letter {id:"a",sender:"",subject:"",body:"",date:"1970-01-02T02:15:00Z"}
+    let dates=MailDates {today:std.time.days_from_civil(first_day())}
+    dates.local.insert(94500,(first_day(),1215))
+    assert mail_date(dates,m,false)=="20:15"
+    assert header_value(m,"Date")==m.date
+    assert mail_date(dates,Letter {date:"1970-01-01",..m.clone()},true)=="Jan 1, 1970"
+    assert mail_date(dates,Letter {date:"1970-01-01T06:15:00",..m.clone()},false)=="06:15"
+    assert mail_date(dates,Letter {date:"1970-日曜日",..m.clone()},false)=="1970-日曜日"
+    assert mail_date(dates,Letter {date:"Today",..m.clone()},false)=="Today"
+    assert mail_date(dates,Letter {date:"1970-01-01 06:15",..m.clone()},false)=="06:15"
+}

@@ -971,7 +971,7 @@ typedef struct {
     FT_Library        ft;
     hb_buffer_t      *buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
-    MeasureFaceFile   fallback, hebrew, arabic;
+    MeasureFaceFile   fallback, hebrew, arabic, emoji;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
@@ -1075,6 +1075,7 @@ static bool ui_measure_ensure_init_locked(void) {
         !ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
         g_measure.fallback = g_measure.sys_faces[0];
     }
+    ui_measure_fc_find(FC_FAMILY, "Noto Color Emoji", FC_WEIGHT_REGULAR, true, &g_measure.emoji);
     ui_measure_bidi_face(HB_SCRIPT_HEBREW,&g_measure.hebrew);
     ui_measure_bidi_face(HB_SCRIPT_ARABIC,&g_measure.arabic);
     if (!g_measure.sys_faces[0].set) {
@@ -1320,6 +1321,13 @@ float ui_text_measure(
                 FT_UInt fg=FT_Get_Char_Index(fb->ft,blood_bidi_mirror(ui_utf8_scalar_at(text,(uint32_t)text_len,info[i].cluster),level));
                 if (fg && FT_Load_Glyph(fb->ft,fg,FT_LOAD_DEFAULT|FT_LOAD_TARGET_LIGHT)==0) {
                     w_px+=(double)fb->ft->glyph->advance.x/64.0;
+                    continue;
+                }
+            }
+            if (!info[i].codepoint && g_measure.emoji.set) {
+                MeasureSizedFont *emoji=ui_measure_get_sized_locked(&g_measure.emoji,px_q4);
+                if (emoji && emoji->used && FT_Get_Char_Index(emoji->ft,ui_utf8_scalar_at(text,(uint32_t)text_len,info[i].cluster))) {
+                    w_px+=px_q4*0.25;
                     continue;
                 }
             }

@@ -4,7 +4,7 @@ BloodMail is a native Wayland mail reader and composer built with Blood 0.0.19. 
 
 ## Try the demo
 
-From this directory, use a Blood toolchain and a Linux environment with Wayland, `pkg-config`, `wayland-scanner`, `wayland-protocols` (including text-input-v3), EGL/GLES, Fontconfig, HarfBuzz, FreeType, FriBidi, OpenSSL and their development headers. The launcher and helpers use Bash, curl, jq, Python 3, iconv and util-linux. Noto Sans CJK helps display East Asian mail. The build scripts also check the toolchain location used by BloodCal.
+From this directory, use a Blood toolchain and a Linux environment with Wayland, `pkg-config`, `wayland-scanner`, `wayland-protocols` (including text-input-v3), EGL/GLES, Fontconfig, HarfBuzz, FreeType, FriBidi, OpenSSL and their development headers. The launcher and helpers use Bash, curl, jq, Python 3, iconv and util-linux. Noto Sans CJK helps display East Asian mail. Install Noto Color Emoji for monochrome fallback when the text fonts lack an emoji glyph. The build scripts also check the toolchain location used by BloodCal.
 
 ```sh
 blood pkg fetch
@@ -97,7 +97,9 @@ Opening a Gmail conversation checks for draft snippets in that thread. Alt+D ope
 
 In Drafts, click a message to preview it. Press Enter, O or C to edit it. Escape prompts for unsaved changes. Tab or Shift+Tab moves between Save draft, Discard and Cancel. Enter activates the selected action.
 
-Open Details to inspect message headers. Use the copy controls to copy individual values.
+The inbox shows short local dates and the reader shows local time for recognized timestamps. Open Details to inspect the original date and full sender address. Use the copy controls to copy individual values.
+
+On narrow screens, replies start with the original message folded. Show original and Hide original change the view. Exclude or Alt+Q changes whether the quote goes into the reply. To check a shortened recipient, click the address or press Left from the empty To field to focus the last address.
 
 BloodMail inserts your signature as written. Include a separator in the signature itself if you want one.
 
