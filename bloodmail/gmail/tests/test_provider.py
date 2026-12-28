@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.parse
 import urllib.request
@@ -233,6 +234,14 @@ def fake_curl():
         result = {"data": b64(bytes([0, 255, 1, 2])), "size": 4}
     elif "/threads/" in url:
         assert url.endswith("/threads/thread1?format=minimal")
+        if os.environ.get("MOCK_THREAD_HOLD"):
+            signal = Path(os.environ["MOCK_THREAD_HOLD"])
+            signal.touch()
+            for _ in range(500):
+                if not signal.exists():
+                    break
+                time.sleep(.02)
+            assert not signal.exists()
         result = {"id":"thread1", "messages":[
             {"id":"d1", "threadId":"thread1", "labelIds":["DRAFT"], "snippet":"Review tonight"},
             {"id":"m1", "threadId":"thread1", "labelIds":["INBOX"]},
@@ -907,6 +916,40 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(cards, {"drafts":[{"id":"d1","snippet":"Review tonight"}]})
         self.cli("thread-drafts","../messages",ok=False)
         self.assertEqual(len(self.requests()),before+1)
+
+    def test_thread_lookup_does_not_block_mark_read(self):
+        self.connect()
+        signal = self.root / "thread-held"
+        self.env["MOCK_THREAD_HOLD"] = str(signal)
+        with subprocess.Popen([str(BINARY), "thread-drafts", "thread1"],
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env) as job:
+            try:
+                for _ in range(300):
+                    if signal.exists() or job.poll() is not None:
+                        break
+                    time.sleep(.02)
+                self.assertTrue(signal.exists())
+                self.cli("read", "m1")
+            finally:
+                signal.unlink(missing_ok=True)
+                job.communicate(timeout=15)
+            self.assertEqual(job.returncode, 0)
+
+    def test_open_conversation_loads_only_missing_nondraft_members(self):
+        self.connect()
+        before = len(self.requests())
+        request = {"thread": "thread1", "known": ["older"]}
+        first = json.loads(self.cli("thread-open", data=json.dumps(request)).stdout)
+        self.assertEqual(first["drafts"], [{"id":"d1", "snippet":"Review tonight"}])
+        self.assertEqual([m["id"] for m in first["messages"]], ["m1"])
+        self.assertTrue(first["messages"][0]["unread"])
+        self.assertEqual(len(self.requests()), before+2)
+        request["known"].append("m1")
+        again = json.loads(self.cli("thread-open", data=json.dumps(request)).stdout)
+        self.assertEqual(again["messages"], [])
+        self.assertEqual(len(self.requests()), before+3)
+        self.cli("thread-open", data=json.dumps({**request, "thread": "../messages"}), ok=False)
+        self.assertEqual(len(self.requests()), before+3)
 
     def test_accounts_search_drafts_and_attachments(self):
         self.connect()

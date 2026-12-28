@@ -10,7 +10,7 @@ struct GmailLabels { labels: Vec<GmailLabel> = [] }
 struct LabelRequest { id:str, label:str, action:str }
 
 fn start_labels(mut s: State) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
-    if s.rows.is_empty() || s.pending.is_some() || !s.job.is_empty() {return}
+    if s.selected>=s.rows.len() || s.pending.is_some() {return}
     let m=s.mail.messages[s.rows[s.selected]]
     if !m.account.starts_with("gmail:") || m.id.starts_with("local-") {
         s.notice="Gmail labels require a synced Gmail message."
@@ -18,9 +18,11 @@ fn start_labels(mut s: State) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.
     }
     s.remote=.Some(m.clone())
     s.panel="Gmail labels"
-    s.labels=[]
-    s.label_cursor=0
-    if !launch(mut s,"labels",m.account) {s.notice="Could not load labels."}
+    if cached_gmail_labels(mut s,m.account,std.time.wall_ns()/1000000000) {
+        s.notice=if s.labels.is_empty() {"No custom Gmail labels."} else {""}
+        return
+    }
+    request_label_refresh(mut s,m.account)
 }
 
 fn label_path(s:State) -> str {
@@ -274,6 +276,7 @@ fn finish_gmail_move(mut s:State,ok:bool,path:str) -> bool needs {std.sys.Fs} {
 }
 
 fn finish_create_label(mut s:State,ok:bool,path:str) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} {
+    invalidate_gmail_labels(mut s,s.job_account.clone())
     s.notice="Label creation was not confirmed. Refresh labels before retrying."
     if !ok {return}
     let label=try {
@@ -282,17 +285,31 @@ fn finish_create_label(mut s:State,ok:bool,path:str) needs {std.sys.Fs,std.sys.E
     } catch { _ => return }
     if !label.id.starts_with("Label_") || label.name!=label_path(s) {return}
     if s.label_create_account!=s.job_account {return}
-    if s.label_create_return=="Gmail labels" && s.remote is .Some(m) && m.account==s.job_account {
+    if (s.label_create_return=="Gmail labels" || s.label_create_return=="Move to") && s.remote is .Some(m) && m.account==s.job_account {
         let found=false
         for current in s.labels {if current.id==label.id {found=true;break}}
-        if !found {s.labels.push(label.clone());index_labels(mut s)}
-        if s.panel=="New Gmail label" {s.panel="Gmail labels"}
+        if !found {s.labels.push(label.clone())}
+        index_labels(mut s)
+        if s.panel=="New Gmail label" {
+            s.panel=s.label_create_return.clone()
+            if s.panel=="Move to" {
+                for i in 0..s.labels.len() {
+                    if s.labels[i].id==label.id {
+                        s.move_picker.field.set(label.name)
+                        s.move_picker.cursor=0
+                        s.move_picker.offset=0
+                        review_gmail_move(mut s,i)
+                        return
+                    }
+                }
+            }
+        }
         s.notice="Created ${label.name}"
     } else {
         if s.panel=="New Gmail label" {s.panel=s.label_create_return.clone()}
         let account=s.job_account.clone()
         s.notice="Created ${label.name}."
-        let _=launch(mut s,"labels",account)
+        request_label_refresh(mut s,account)
     }
 }
 
@@ -372,11 +389,11 @@ fn index_labels(mut s:State) needs {std.sys.Fs} {
     let checked=s.checked.clone()
     let indexes=Vec.new<FolderIndex>()
     for index in before.indexes {if index.account!=s.job_account {indexes.push(index.clone())}}
-    indexes.push(FolderIndex {account:s.job_account.clone(),boxes:move boxes})
+    indexes.push(FolderIndex {account:s.job_account.clone(),boxes:move boxes,labelsChecked:s.job_start})
     s.mail.indexes=move indexes
     if persist(mut s,before) {
         preserve_checks(mut s,before,checked)
-        if s.folder.starts_with("Gmail label ") && !mailbox_folders(s).contains(s.folder) {s.folder="Inbox";refresh(mut s)}
+        if s.folder.starts_with("Gmail label ") && search_source(s)==s.job_account && !mailbox_folders(s).contains(s.folder) {s.folder="Inbox";refresh(mut s)}
     }
 }
 

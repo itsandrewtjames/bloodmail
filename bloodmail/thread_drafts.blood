@@ -4,7 +4,55 @@ namespace bloodmail
 struct ThreadCard {id:str,snippet:str=""}
 
 @derive(std.Json)
-struct ThreadCards {drafts:Vec<ThreadCard>=[]}
+struct ThreadCards {drafts:Vec<ThreadCard>=[],messages:Vec<Letter>=[]}
+
+@derive(std.Json)
+struct ThreadRequest {thread:str,known:Vec<str>}
+
+fn thread_request(s:State,m:Letter) -> Option<ThreadRequest> {
+    if !s.auto_sync || m.folder=="Spam" || m.folder=="Trash" || m.folder=="Drafts" {return .None}
+    let known=Vec.new<str>()
+    for item in s.mail.messages {
+        if item.account!=m.account || item.thread!=m.thread || item.id.is_empty() || item.id.len()>256 {continue}
+        known.push(item.id.clone())
+        if known.len()>4096 {return .None}
+    }
+    if known.is_empty() {return .None}
+    .Some(ThreadRequest {thread:m.thread.clone(),known})
+}
+
+// Only append absent members. An in-flight label change, draft, or read receipt
+// always takes precedence over the earlier snapshot of this conversation.
+fn new_thread_members(s:State,incoming:Vec<Letter>) -> Vec<Letter> {
+    let members=Vec.new<Letter>()
+    let .Some(pos)=thread_target(s) else {return members}
+    let root=s.mail.messages[pos]
+    if !s.auto_sync || !thread_matches(s,root) || incoming.len()>6 {return members}
+    let seen=Set.new<str>()
+    for current in s.mail.messages {if current.account==root.account {let _=seen.insert(current.id.clone())}}
+    for item in incoming {
+        if item.id.is_empty() || item.id.len()>256 || item.account!=root.account || item.thread!=root.thread ||
+            item.folder=="Drafts" || item.folder=="Spam" || item.folder=="Trash" || !item.draftId.is_empty() ||
+            !seen.insert(item.id.clone()) {continue}
+        members.push(item.clone())
+    }
+    move members
+}
+
+fn apply_thread_members(mut s:State,incoming:Vec<Letter>) needs {std.sys.Fs} {
+    if incoming.is_empty() {return}
+    let fresh=new_thread_members(s,incoming)
+    if fresh.is_empty() {return}
+    let before=s.mail.clone()
+    let prior=before.messages[s.rows[s.selected]].clone()
+    let focus=if s.focused_member.is_some() {merge_key(before.messages[reader_index(s)])} else {""}
+    let checked=s.checked.clone()
+    for item in fresh {s.mail.messages.push(item.clone())}
+    if persist(mut s,before) {
+        restore_sync_cursor(mut s,prior,focus)
+        preserve_checks(mut s,before,checked)
+    }
+}
 
 struct ThreadLookup {
     account:str=""
@@ -42,7 +90,12 @@ fn request_thread(mut s:State,id:str,now:i64) needs {std.sys.Process,std.sys.Env
     s.thread_lookup.thread=m.thread.clone()
     s.thread_lookup.requested=id.clone()
     s.thread_lookup.failed=true
-    try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(std.json.encode(target)))?} catch {_=>return}
+    let data=std.json.encode(target)
+    if id.is_empty() && thread_request(s,m) is .Some(request) {
+        data=std.json.encode(request)
+        operation="thread-open"
+    }
+    try {std.sys.Fs.write_atomic("${path}.request",std.bytes.of_str(data))?} catch {_=>return}
     let cmd=std.sys.command("setsid")
     for arg in ["-f","${root}/worker",token,operation,m.account.clone()] {std.sys.arg(mut cmd,arg.clone())}
     std.sys.timeout(mut cmd,2000000000u64)
@@ -100,14 +153,24 @@ fn poll_thread(mut s:State,now:i64) needs {std.sys.Process,std.sys.Env,std.sys.F
         s.thread_lookup.failed=true
         if thread_target(s) is .Some(pos) && thread_matches(s,s.mail.messages[pos]) {
             if s.thread_lookup.requested.is_empty() {
-                let result:Option<ThreadCards>=try {let raw=std.sys.Fs.read_regular_bounded_nofollow(ready,262144)?; .Some(std.json.decode<ThreadCards>(raw.to_str()?)?)} catch {_=>.None}
-                if result is .Some(cards) {s.thread_lookup.cards=cards.clone();s.thread_lookup.failed=false}
+                let result:Option<ThreadCards>=try {
+                    let raw=std.sys.Fs.read_regular_bounded_nofollow(ready,67108864)?
+                    .Some(std.json.decode<ThreadCards>(raw.to_str()?)?)
+                } catch {_=>.None}
+                if result is .Some(cards) {
+                    s.thread_lookup.cards=ThreadCards {drafts:cards.drafts.clone()}
+                    s.thread_lookup.failed=false
+                    apply_thread_members(mut s,cards.messages)
+                }
             } else if read_box(ready) is .Some(box) {finish_thread_edit(mut s,box)}
         }
         for suffix in [".ready",".failed",".request"] {try {std.sys.Fs.remove("${job}${suffix}")?} catch {_=>{}}}
     }
     let .Some(pos)=thread_target(s) else {s.thread_lookup=ThreadLookup {};return}
     if !thread_matches(s,s.mail.messages[pos]) {
+        // poll_job and flush_open_reads run first. Let explicit inbox actions
+        // finish before touching Gmail's shared account state for this lookup.
+        if !s.job.is_empty() || !s.deferred_reads.is_empty() {return}
         s.thread_lookup=ThreadLookup {}
         if s.panel.is_empty() {request_thread(mut s,"",now)}
     }
@@ -139,4 +202,25 @@ test "thread cards never cross mailboxes or reopen a message that lost draft sta
     assert s.panel=="Compose" && body_text(s)=="Pending" && s.provider_draft=="d"
     s.mail.messages=[draft.clone()]
     assert thread_target(s).is_none()
+}
+
+test "opening a synced thread adds only missing replies without changing local mail" {
+    let m=Letter {id:"one",account:"gmail:me@example.test",thread:"t1",sender:"Me",subject:"Hello",body:"cached",unread:false}
+    let other=Letter {id:"two",account:"gmail:second@example.test",..m.clone()}
+    let s=State {path:"",theme:dark_palette(),rows:[0],mail:Mailbox {messages:[m.clone(),other.clone()]},
+        reading:true,thread_lookup:ThreadLookup {account:m.account.clone(),thread:"t1"}}
+    assert thread_request(s,m).is_none()
+    s.auto_sync=true
+    let .Some(request)=thread_request(s,m) else {assert false;return}
+    assert request.known==["one"]
+    let reply=Letter {id:"two",body:"reply",unread:true,..m.clone()}
+    let fresh=new_thread_members(s,[Letter {unread:true,..m.clone()},reply.clone(),reply.clone(),other,
+        Letter {id:"fresh",folder:"Drafts",..m.clone()},Letter {id:"wrong",thread:"t2",..m.clone()}])
+    assert fresh.len()==1 && fresh[0].body=="reply" && fresh[0].unread
+    assert !s.mail.messages[0].unread && s.mail.messages.len()==2
+    s.reading=false
+    assert new_thread_members(s,[reply.clone()]).is_empty()
+    s.reading=true
+    s.thread_lookup.thread="changed"
+    assert new_thread_members(s,[reply]).is_empty()
 }

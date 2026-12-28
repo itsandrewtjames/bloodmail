@@ -237,7 +237,15 @@ fn poll_job(mut s: State, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys
     else if s.job_account=="calendar" {finish_calendar_access(mut s,ok,ready)}
     else if s.job_op=="rsvp" {finish_mail_rsvp(mut s,ready,ok)}
     else if s.job_op=="search-page" {finish_search_page(mut s,ready,ok,now)}
-    else if s.job_op=="labels" || s.job_op=="label" {finish_labels(mut s,ready,ok);if s.job_op=="labels" {finish_managed_labels(mut s,ok)}}
+    else if s.job_op=="labels" || s.job_op=="label" {
+        let prior=s.notice.clone()
+        let quiet=s.quiet_labels
+        s.quiet_labels=false
+        finish_labels(mut s,ready,ok)
+        if s.job_op=="labels" {finish_managed_labels(mut s,ok)}
+        else if !ok {invalidate_gmail_labels(mut s,s.job_account.clone());s.label_recheck=s.job_account.clone()}
+        if quiet {s.notice=prior.clone()}
+    }
     else if s.job_op=="check-release" || s.job_op=="stage-release" {release_result(mut s,ok,ready)}
     else if s.job_op=="create-folder" {finish_new_folder(mut s,ok,ready)}
     else if s.job_op=="move" && s.row_folder_batch.active {row_folder_batch_result(mut s,ok,ready)}

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Exercise the real V entry point, focused text field and server review using the mock worker.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${BLOODMAIL_MOVE_TEST_BINARY:?Set this to an isolated BloodMail test build}"
+[[ $BLOODMAIL_MOVE_TEST_BINARY == /* && -x $BLOODMAIL_MOVE_TEST_BINARY ]]
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bm-move-screen-XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/tests" "$scratch/home"
+cp worker label_monitor_worker.py "$scratch/"
+cp tests/screen tests/demo.json tests/row-pointer.c "$scratch/tests/"
+ln -s "$BLOODMAIL_MOVE_TEST_BINARY" "$scratch/bloodmail"
+python3 - "$scratch/tests/screen" <<'PY'
+from pathlib import Path
+import sys
+path=Path(sys.argv[1])
+screen=path.read_text()
+key='        gmail-move)'
+assert screen.count(key)==1
+# Reuse the mock Gmail endpoint, the IMAP fixture and the no-write assertion.
+screen=screen.replace(key,'''        type-move)
+            wtype -s 200 -k v -s 2000 -d 45 "ceipts" -s 170 -k Down -s 150 -k Up -s 200 -k Return -s 450
+            test ! -e "$HOME/moved" ;;
+        placed-destination)
+            wtype -s 240 -k v -s 2200
+            "$POINTER" 588 414
+            sleep .4
+            test ! -e "$HOME/moved" ;;
+        picker-new)
+            wtype -s 200 -k v -s 2000 -d 45 "Work plans" -s 200 -k Return -s 400 -k Return -s 2100
+            test -e "$HOME/created"
+            test ! -e "$HOME/moved" ;;
+        '''+key.lstrip())
+path.write_text(screen)
+PY
+check() {
+    local name=$1
+    shift
+    env -i HOME="$scratch/home" PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
+        TMPDIR="$scratch" DATA=cloud MODE=1280x800 SCALE=1 ./tests/screen "$scratch/$name.png" "$@"
+}
+cd "$scratch"
+check filtered type-move move-confirm
+check escape type-move Escape Return move-confirm
+check pointer placed-destination move-confirm
+check create picker-new
+echo "Move picker tests passed."

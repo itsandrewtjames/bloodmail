@@ -71,9 +71,11 @@ When every connected Wayland output measures under 600 logical pixels on its sho
 
 ## Finding mail and changing preferences
 
-Select a Gmail account and choose **Browse labels…** in the sidebar. Shift+F5 refreshes the label list. Use the plus or minus button beside a parent label to hide or reveal its children. Selecting the name opens cached mail. F5 refreshes that label from Gmail. V opens Gmail labels. Add keeps the current labels, while Move removes Inbox and the current custom label after confirmation. Alt+1 through Alt+9 review the first nine destinations.
+Select a Gmail account and choose **Browse labels…** in the sidebar. Shift+F5 refreshes the label list. Use the plus or minus button beside a parent label to hide or reveal its children. Selecting the name opens cached mail. F5 refreshes that label from Gmail. Press V to open **Move to**. Type to filter, use ↑ and ↓ to highlight a destination, and press Enter to review. Ctrl+Enter confirms. Ctrl+N creates a label, Ctrl+O opens its options, and Ctrl+L opens the Gmail label picker. Add keeps the current labels, while Move removes Inbox and the current custom label after confirmation. Alt+1 through Alt+9 review the first nine destinations.
 
-Press Ctrl+Shift+L on a custom Gmail label or supported IMAP or Outlook folder to see its options. In the Gmail picker, highlight a label and press O. Review the account and name before confirming deletion. Removing a Gmail label also removes its sublabels and leaves the messages in place.
+Move, Browse labels and search share the Gmail label list saved for each account. Move uses the saved list immediately, including an empty list. After five minutes, the next visit queues a refresh for when the picker closes and the mailbox worker is free. Ctrl+R in Move or Shift+F5 in the mailbox refreshes it on demand. Creating, renaming or deleting a label updates or invalidates the list.
+
+Press Ctrl+Shift+L on a custom Gmail label or supported IMAP or Outlook folder to see its options. In **Move to**, highlight a label and press Ctrl+O. Review the account and name before confirming deletion. Removing a Gmail label also removes its sublabels and leaves the messages in place.
 
 Use Settings → Monitor labels to watch unread counts per account. The first poll sets a baseline. Later increases appear in the app when notifications are enabled.
 
@@ -92,6 +94,8 @@ Press F6 to focus the desktop mailbox sidebar. Up and Down open the previous or 
 Ctrl+, opens Preferences. Ctrl+1 through Ctrl+4 select Reading, Mail, Assistant and About. F1 opens the shortcut guide. In Mail, Alt+G opens Google client setup and Alt+P expands the browser sign-in port controls. Choose Omarchy for the current desktop palette, System for the desktop light or dark preference, or a fixed Light or Dark theme. Reader size, plain text, sidebar visibility and undo time are saved locally.
 
 ## Reading and replying
+
+With automatic checks enabled in Accounts, opening a Gmail conversation also checks for missing replies in the background. Each open can add up to six missing messages. BloodMail preserves local changes and keeps draft replies separate. The regular account check catches up the inbox. In Reader mode, short newsletter labels use quieter text and section spacing. Illustrated mail uses a light background for transparent logos. If an automatic image request fails, reopen the message to retry missing pictures or use Retry image on an individual picture.
 
 Opening a Gmail conversation checks for draft snippets in that thread. Alt+D opens the first saved draft for editing. BloodMail retrieves the full draft and checks that it still belongs to the same mailbox and conversation before editing it.
 
@@ -159,7 +163,7 @@ Select a connected Google primary calendar when creating a one-off or recurring 
 
 ## Mailboxes and diagnostics
 
-Shift+F5 refreshes available folders for supported accounts. Choose a folder and press F5 to fetch its messages. In Gmail, V opens the label browser and N starts a new label. In IMAP and Outlook, Ctrl+Shift+N creates a folder. Press M twice to review move destinations for the current message.
+Shift+F5 refreshes available folders for supported accounts. Choose a folder and press F5 to fetch its messages. In Gmail, V opens Move to, Ctrl+N creates a label, and Ctrl+R refreshes the list. In IMAP and Outlook, Ctrl+Shift+N creates a folder. Press M twice to review move destinations for the current message.
 
 Use Accounts → Notification settings to turn off alerts or opt into previews. Accounts → About shows a diagnostic report you can review before copying. Checking for updates contacts the public GitHub releases endpoint. Automatic checks start disabled. Source installs link to the release page. Linux installations with a pinned update key can download a verified package after approval and install it on a clean exit or restart. An open detached window defers installation until a later launch. See [signed releases](RELEASES.md).
 

@@ -226,7 +226,7 @@ fn remote_targets(state:RemoteImageState,all:bool) -> Vec<u64> {
 }
 
 fn remote_images_load(mut s: State,all:bool) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    let automatic=s.panel.is_empty() && all && automatic_images_allowed(s)
+    let automatic=s.panel.is_empty() && automatic_images_allowed(s)
     if (!automatic && s.panel!="Remote images") || !s.remote_images.active || !s.remote_images.job.is_empty() ||
         !remote_images_current(s) || s.remote_images.entries.is_empty() { return false }
     let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
@@ -245,6 +245,7 @@ fn remote_images_load(mut s: State,all:bool) -> bool needs { std.sys.Env, std.sy
     std.sys.timeout(mut cmd, 2000000000)
     let started = try { let r = std.sys.Process.run(cmd)?; !r.timed_out && (r.status is .Code {code:0}) } catch { _ => false }
     if !started { remote_images_remove("${job}.request"); return false }
+    for i in targets {s.remote_images.entries[i].done=false}
     s.remote_images.automatic=automatic
     s.remote_images.loading=move targets
     s.remote_images.job = job
@@ -319,6 +320,21 @@ fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.
     }
 }
 
+// A background mailbox sync may leave the same message selected. Compare
+// identities and sources, even when a different message now occupies its row.
+fn remote_attempt_failed(state:RemoteImageState) -> bool {
+    if !state.active || !state.job.is_empty() {return false}
+    for entry in state.entries {
+        if entry.inline.is_none() && entry.cache.is_empty() {return true}
+    }
+    false
+}
+
+fn remote_images_retry(mut s:State) needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if !s.panel.is_empty() || !automatic_images_allowed(s) || !remote_images_current(s) {return}
+    if !remote_images_load(mut s,true) {s.remote_images.notice="Could not retry the missing images."}
+}
+
 fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, ui.WindowHost } {
     if s.remote_images.active && (!remote_images_current(s) || (s.remote_images.automatic && !automatic_images_allowed(s))) {
         remote_images_clear(mut s)
@@ -331,7 +347,8 @@ fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.P
         if automatic_images_pending(s) {
             let index=reader_index(s)
             if remote_images_prepare(mut s,index) && !remote_images_load(mut s,true) {
-                s.remote_images.notice="Could not load pictures automatically."
+                s.remote_images.notice="Could not start loading images. Use Images to retry."
+                for i in 0..s.remote_images.entries.len() {s.remote_images.entries[i].done=true}
             }
         }
         let i=s.remote_images.selected

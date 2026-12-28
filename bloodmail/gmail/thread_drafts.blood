@@ -9,17 +9,57 @@ struct DraftCard {id:str,snippet:str=""}
 @derive(std.Json)
 struct DraftCards {drafts:Vec<DraftCard>=[]}
 
-fn thread_cards(store:Store,id:str) -> Option<DraftCards> needs {std.sys.Process} {
+fn thread_metadata(store:Store,id:str) -> Option<MinimalThread> needs {std.sys.Process} {
     if !safe_id(id) {return .None}
     let .Some(raw)=http("GET","https://gmail.googleapis.com/gmail/v1/users/me/threads/${id}?format=minimal",store.access_token,"",false) else {return .None}
     let thread=try {std.json.decode<MinimalThread>(raw)?} catch {_=>return .None}
     if thread.id!=id {return .None}
+    .Some(move thread)
+}
+
+fn draft_cards(thread:MinimalThread) -> DraftCards {
     let cards=DraftCards {}
     for m in thread.messages {
-        if !m.labelIds.contains("DRAFT") || m.labelIds.contains("TRASH") || m.threadId!=id || !safe_id(m.id) {continue}
+        if !m.labelIds.contains("DRAFT") || m.labelIds.contains("TRASH") || m.threadId!=thread.id || !safe_id(m.id) {continue}
         let n=m.snippet.floor_char_boundary(std.num.min(m.snippet.len(),512u64))
         cards.drafts.push(DraftCard {id:m.id.clone(),snippet:m.snippet[0..n].clone()})
         if cards.drafts.len()==50 {break}
     }
-    .Some(move cards)
+    move cards
+}
+
+@derive(std.Json)
+struct ThreadRequest {thread:str,known:Vec<str>}
+
+@derive(std.Json)
+struct OpenThread {drafts:Vec<DraftCard>,messages:Vec<View>=[]}
+
+// Gmail lists a conversation's members even when older replies are no longer in
+// the inbox. Reuse the draft lookup, then read only the newest missing members.
+fn open_thread(store:Store) -> Option<OpenThread> needs {std.sys.Process,std.sys.Stdio,std.sys.Clock} {
+    let raw=try {std.sys.Stdio.read_all_bytes(1048577)?} catch {_=>return .None}
+    if raw.len()>1048576 {return .None}
+    let req=try {std.json.decode<ThreadRequest>(raw.to_str()?)?} catch {_=>return .None}
+    if req.known.is_empty() || req.known.len()>4096 {return .None}
+    let seen=Set.new<str>()
+    for id in req.known {
+        if !safe_id(id) {return .None}
+        let _=seen.insert(id.clone())
+    }
+    let .Some(thread)=thread_metadata(store,req.thread) else {return .None}
+    let result=OpenThread {drafts:draft_cards(thread).drafts}
+    let deadline=now()+30
+    let remaining=6u64
+    let i=thread.messages.len()
+    while i>0 && remaining>0 && now()<deadline {
+        i-=1
+        let ref=thread.messages[i]
+        if ref.threadId!=thread.id || !safe_id(ref.id) || !seen.insert(ref.id.clone()) ||
+            ref.labelIds.contains("DRAFT") || ref.labelIds.contains("TRASH") || ref.labelIds.contains("SPAM") {continue}
+        remaining-=1
+        let .Some(item)=get_message(store,ref.id) else {continue}
+        if item.thread!=thread.id || item.folder=="Drafts" || item.folder=="Trash" || item.folder=="Spam" {continue}
+        result.messages.push(move item)
+    }
+    .Some(move result)
 }

@@ -1,0 +1,304 @@
+namespace bloodmail
+
+struct MovePicker {
+    field:ui.TextField=ui.TextField {}
+    resume:bool=false
+    cursor:u64=0
+    offset:u64=0
+}
+
+enum MovePickerAction {
+    Filter(ui.FieldChange), Step(i64,u64), Choose(u64), Create, Options, Labels, Refresh
+}
+
+struct MoveChoice { index:u64, name:str }
+
+fn destination_picker(s:State) -> bool {
+    s.panel=="Move to" || s.panel=="Move message"
+}
+
+// Search by full path while preserving the provider's original indices. Prefix
+// matches outrank hits deeper in a path and an exact match always wins.
+fn move_choices(s:State) -> Vec<MoveChoice> {
+    let matches=Vec.new<MoveChoice>()
+    let .Some(m)=s.remote else {return matches}
+    let query=search_fold(s.move_picker.field.value.trim())
+    let gmail=m.account.starts_with("gmail:")
+    let order=if gmail {label_order(s)} else {[]}
+    let boxes=if gmail {Vec.new<ProviderMailbox>()} else {destinations(s,m)}
+    let count=if gmail {order.len()} else {boxes.len()}
+    let exact=Vec.new<MoveChoice>()
+    let prefix=Vec.new<MoveChoice>()
+    for pos in 0..count {
+        let i=if gmail {order[pos]} else {pos}
+        if gmail && gmail_box(m.account,s.labels[i].id)==s.folder {continue}
+        let name=if gmail {s.labels[i].name.clone()} else {boxes[i].name.clone()}
+        let folded=if query.is_empty() {""} else {search_fold(name)}
+        if !query.is_empty() && !folded.contains(query) {continue}
+        let choice=MoveChoice {index:i,name}
+        if !query.is_empty() && folded==query {exact.push(move choice)}
+        else if !query.is_empty() && folded.starts_with(query) {prefix.push(move choice)}
+        else {matches.push(move choice)}
+    }
+    if query.is_empty() {return matches}
+    for row in prefix {exact.push(row.clone())}
+    for row in matches {exact.push(row.clone())}
+    exact
+}
+
+fn move_cursor(mut picker:MovePicker,count:u64,step:i64,rows:u64) {
+    if count==0 || rows==0 {picker.cursor=0;picker.offset=0;return}
+    let next=picker.cursor.to_i64()+step
+    picker.cursor=std.num.max(0i64,std.num.min(next,(count-1).to_i64())).to_u64()
+    if picker.cursor<picker.offset {picker.offset=picker.cursor}
+    if picker.cursor>=picker.offset+rows {picker.offset=picker.cursor+1-rows}
+}
+
+fn move_picker_action(mut s:State,move action:MovePickerAction) needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if !destination_picker(s) {return}
+    let .Some(m)=s.remote else {return}
+    let gmail=m.account.starts_with("gmail:")
+    if action is .Filter(change) {
+        let old=s.move_picker.field.value.clone()
+        let _=s.move_picker.field.apply_change(change)
+        if s.move_picker.field.value!=old {
+            s.move_picker.cursor=0
+            s.move_picker.offset=0
+            if s.job.is_empty() {s.notice=""}
+        }
+        return
+    }
+    if action is .Step(delta,rows) {
+        let count=move_choices(s).len()
+        move_cursor(mut s.move_picker,count,delta,rows)
+        return
+    }
+    if !s.job.is_empty() || s.pending.is_some() {s.notice="Wait for the current task.";return}
+    if action is .Refresh {
+        if gmail {request_label_refresh(mut s,m.account)}
+        else if !launch(mut s,"folders",m.account) {s.notice="Could not refresh destinations."}
+        s.move_picker.cursor=0
+        s.move_picker.offset=0
+        return
+    }
+    if action is .Labels && gmail && s.row_folder_pick.members.is_empty() {
+        s.label_cursor=0
+        s.panel="Gmail labels"
+        return
+    }
+    if action is .Create && gmail {
+        let query=s.move_picker.field.value.trim().clone()
+        begin_label(mut s,"")
+        if s.panel=="New Gmail label" {
+            s.move_picker.resume=true
+            s.label_create_return="Move to"
+            for label in s.labels {if search_fold(label.name)==search_fold(query) {return}}
+            s.label_name.set(query)
+        }
+        return
+    }
+    let choices=move_choices(s)
+    let pos=if action is .Choose(index) {index} else {s.move_picker.cursor}
+    if pos>=choices.len() {return}
+    let i=choices[pos].index
+    if action is .Options && gmail {
+        open_managed_label(mut s,m.account,s.labels[i].id)
+    } else if action is .Choose(_) {
+        s.move_picker.cursor=pos
+        if gmail {review_gmail_move(mut s,i)} else {folder_action(mut s,.Choose(i))}
+    }
+}
+
+fn move_picker_rows(height:f32,phone:bool) -> u64 {
+    let space=std.num.min(458.0f32,height-40.0)
+    std.num.max(1.0f32,(space-174.0)/(if phone {44.0f32} else {40.0f32})).to_u64()
+}
+
+fn move_picker_height(s:State,screen:f32) -> f32 {
+    let .Some(m)=s.remote else {return 212.0}
+    // Keep the field in place as the user filters a full list.
+    let available=if m.account.starts_with("gmail:") {s.labels.len()} else {destinations(s,m).len()}
+    let visible=std.num.min(move_picker_rows(screen,s.phone),std.num.max(1u64,available))
+    174.0+visible.to_f32()*(if s.phone {44.0} else {40.0})
+}
+
+fn move_picker_keys(s:State,mut v:ui.View<Msg>) {
+    let plain=ui.Mods {}
+    let rows=move_picker_rows(v.height(),s.phone)
+    v.key(.Up,plain,.MovePick(.Step(-1,rows)))
+    v.key(.Down,plain,.MovePick(.Step(1,rows)))
+    v.key(.PageUp,plain,.MovePick(.Step(-rows.to_i64(),rows)))
+    v.key(.PageDown,plain,.MovePick(.Step(rows.to_i64(),rows)))
+    v.key(.Char {ch:114},ui.Mods {cmd:true},.MovePick(.Refresh))
+    let choices=move_choices(s)
+    if !choices.is_empty() {
+        v.key(.Enter,plain,.MovePick(.Choose(s.move_picker.cursor)))
+        for i in 0..std.num.min(9u64,choices.len()) {
+            v.key(.Char {ch:49+i.to_u32()},ui.Mods {opt:true},.MovePick(.Choose(i)))
+        }
+    }
+    if s.panel=="Move to" {
+        v.key(.Char {ch:110},ui.Mods {cmd:true},.MovePick(.Create))
+        v.key(.Char {ch:111},ui.Mods {cmd:true},.MovePick(.Options))
+        v.key(.Char {ch:108},ui.Mods {cmd:true},.MovePick(.Labels))
+        if choices.is_empty() && !s.move_picker.field.value.trim().is_empty() {
+            v.key(.Enter,plain,.MovePick(.Create))
+        }
+    }
+}
+
+fn destination_mark(mut v:ui.View<Msg>,gmail:bool,tint:ui.Color) {
+    v.canvas_static("mark",ui.Size {w:18.0,h:18.0},{mut c =>
+        let stroke=ui.canvas.StrokeStyle {ink:tint,width:1.4}
+        if gmail {
+            let a=ui.canvas.Pt.new(2.0,3.0)
+            let b=ui.canvas.Pt.new(11.0,3.0)
+            let tip=ui.canvas.Pt.new(16.0,9.0)
+            let d=ui.canvas.Pt.new(11.0,15.0)
+            let e=ui.canvas.Pt.new(2.0,15.0)
+            c.line(a,b,stroke)
+            c.line(b,tip,stroke)
+            c.line(tip,d,stroke)
+            c.line(d,e,stroke)
+            c.line(e,a,stroke)
+        } else {
+            let a=ui.canvas.Pt.new(1.0,4.0)
+            let b=ui.canvas.Pt.new(7.0,4.0)
+            let d=ui.canvas.Pt.new(9.0,6.0)
+            let e=ui.canvas.Pt.new(16.0,6.0)
+            let f=ui.canvas.Pt.new(16.0,15.0)
+            let g=ui.canvas.Pt.new(1.0,15.0)
+            c.line(a,b,stroke)
+            c.line(b,d,stroke)
+            c.line(d,e,stroke)
+            c.line(e,f,stroke)
+            c.line(f,g,stroke)
+            c.line(g,a,stroke)
+        }
+    })
+}
+
+fn move_picker_view(s:State,mut v:ui.View<Msg>) {
+    let .Some(m)=s.remote else {return}
+    let p=s.theme
+    let gmail=m.account.starts_with("gmail:")
+    let choices=move_choices(s)
+    let rows=move_picker_rows(v.height(),s.phone)
+    let compact=v.width()<460.0
+    let key=ink(mut v,blend(p.text,p.surface,0.22),12.0,false)
+    let hint=ink(mut v,blend(p.text,p.surface,0.20),13.0,false)
+    let strong=ink(mut v,p.text,16.0,true)
+    let line=v.style(ui.Style {bg:.Some(blend(p.surface,p.text,0.12))})
+    let entry=v.style(ui.Style {bg:.Some(p.surface),color:.Some(p.text),font:ui.Font {size_pt:16.0},
+        pad:ui.Insets.xy(4.0,9.0),clip_children:true})
+    let row=v.style(ui.Style {bg:.Some(p.surface),color:.Some(p.text),hover_bg:.Some(blend(p.surface,p.text,0.07)),
+        pad:ui.Insets.xy(11.0,7.0),radius:6.0,font:ui.Font {size_pt:14.0},text_align:.Some(.Left),clip_children:true})
+    let focus=blend(p.surface,p.accent,0.15)
+    let item=v.style(ui.Style {hover_bg:.Some(blend(p.surface,p.text,0.07)),radius:6.0,clip_children:true})
+    let selected=v.style(ui.Style {bg:.Some(focus),hover_bg:.Some(blend(p.surface,p.accent,0.20)),radius:6.0,clip_children:true})
+    let name_style=ink(mut v,p.text,14.0,false)
+    let current=ink(mut v,p.text,14.0,true)
+    let accent=ink(mut v,p.accent,12.0,true)
+    v.row("headline",ui.Box {w:.Fill,align:.Center,gap:8.0,pad:ui.Insets.xy(6.0,0.0)}) {mut v =>
+        let count=s.row_folder_pick.members.len()
+        v.text_box("title",if count>1 {"Move ${count} to"} else {"Move to"},.Fill,.Hug,strong)
+        if !compact {v.text_box("account",clipped(account_title(s,m.account),33),.Hug,.Hug,key)}
+        v.button_box("cancel","Esc",.Hug,.Hug,row,.Close)
+    }
+    v.col("top-rule",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:line}) {mut _v =>}
+    v.text_field("destination",if gmail {"Search or create a label"} else {"Search folders"},s.move_picker.field,
+        ui.FieldSpec {style:entry},{move change => Msg.MovePick(.Filter(move change))})
+    v.col("result-rule",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:line}) {mut _v =>}
+    let first=std.num.min(s.move_picker.offset,choices.len())
+    let last=std.num.min(first+rows,choices.len())
+    let height=ui.Sizing.Fixed {pt:if s.phone {44.0} else {40.0}}
+    let results=v.open_col("matches",ui.Box {w:.Fill,h:.Fill})
+    v.on_input {move e =>
+        if e.kind is .Wheel {dy,..} {return .Send(.MovePick(.Step(if dy>0.0 {1} else {-1},rows)))}
+        .Pass
+    }
+    if choices.is_empty() {
+        let empty=if !s.job.is_empty() && (s.job_op=="labels" || s.job_op=="folders") {"Loading destinations…"} else if !s.notice.is_empty() {s.notice.clone()}
+            else if s.move_picker.field.value.trim().is_empty() {if gmail {"No custom labels yet."} else {"No other folders."}}
+            else {if gmail {"No matching labels."} else {"No matching folders."}}
+        v.text_box("empty",empty,.Fill,.Hug,hint)
+    }
+    for pos in first..last {
+        let option=choices[pos]
+        let active=pos==s.move_picker.cursor
+        let slot=v.open_row("option-${pos}",ui.Box {w:.Fill,h:height,align:.Center,gap:12.0,
+            pad:ui.Insets.xy(12.0,0.0),style:if active {selected} else {item}})
+        v.on_click(.MovePick(.Choose(pos)))
+        destination_mark(mut v,gmail,if active {p.accent} else {blend(p.text,p.surface,0.20)})
+        let title=clipped(option.name,if compact {25u64} else {49u64})
+        v.text_box("name",title,.Fill,.Hug,if active {current} else {name_style})
+        if active {v.text_box("shortcut","Enter",.Hug,.Hug,accent)}
+        else if pos<9 && !compact {v.text_box("shortcut","Alt ${pos+1}",.Hug,.Hug,key)}
+        v.end(move slot)
+    }
+    v.end(move results)
+    v.col("bottom-rule",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:line}) {mut _v =>}
+    v.row("footer",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+        if !s.notice.is_empty() && !choices.is_empty() && s.job.is_empty() {
+            v.text_box("notice",clipped(s.notice,if compact {32u64} else {57u64}),.Fill,.Hug,hint)
+        } else if gmail && s.job.is_empty() {
+            let name=s.move_picker.field.value.trim()
+            let duplicate=!choices.is_empty() && search_fold(choices[0].name)==search_fold(name)
+            let caption=clipped(name,if compact {13u64} else {23u64})
+            let create=if name.is_empty() || duplicate {"+  New label"} else {"+  Create “${caption}”"}
+            v.button_box("new",create,.Fill,.Hug,row,.MovePick(.Create))
+            if s.row_folder_pick.members.is_empty() {v.button_box("labels","Add / remove…",.Hug,.Hug,row,.MovePick(.Labels))}
+        } else {
+            let loading= !s.job.is_empty() && (s.job_op=="labels" || s.job_op=="folders")
+            v.text_box("help",if loading {"Refreshing destinations…"} else {"↑ ↓  Choose     Enter  Review"},.Fill,.Hug,hint)
+        }
+        if !compact && !choices.is_empty() {v.text_box("position","${std.num.min(s.move_picker.cursor+1,choices.len())} / ${choices.len()}",.Hug,.Hug,key)}
+    }
+}
+
+
+test "Move filters nested Gmail paths without losing the selected provider identity" {
+    let account="gmail:demo@example.test"
+    let m=Letter {account:account.clone(),id:"r1",folder:"Inbox",sender:"",subject:"",body:""}
+    let s=State {theme:dark_palette(),path:"",panel:"Move to",mail:Mailbox {messages:[m.clone()]},rows:[0],remote:.Some(m),
+        labels:[GmailLabel {id:"Label_1",name:"Work/Receipts"},GmailLabel {id:"Label_2",name:"Receipts/Hotel"},
+            GmailLabel {id:"Label_3",name:"Receipts"},GmailLabel {id:"Label_4",name:"旅行"}]}
+    s.move_picker.field.set(" ReCeIpTs ")
+    let matches=move_choices(s)
+    assert matches.len()==3 && matches[0].index==2 && matches[1].index==1 && matches[2].index==0
+    s.folder=gmail_box(account,"Label_3")
+    assert move_choices(s).len()==2
+    s.move_picker.field.set("HOTEL")
+    assert move_choices(s).len()==1 && move_choices(s)[0].index==1
+    s.move_picker.field.set("旅行")
+    assert move_choices(s).len()==1 && move_choices(s)[0].index==3
+    s.move_picker.field.set("Family")
+    assert move_choices(s).is_empty()
+}
+
+test "Move selection stays visible and resets when filtering removes the destinations" {
+    let picker=MovePicker {}
+    move_cursor(mut picker,23,8,7)
+    assert picker.cursor==8 && picker.offset==2
+    move_cursor(mut picker,23,50,7)
+    assert picker.cursor==22 && picker.offset==16
+    move_cursor(mut picker,23,-24,7)
+    assert picker.cursor==0 && picker.offset==0
+    move_cursor(mut picker,23,14,7)
+    move_cursor(mut picker,0,1,7)
+    assert picker.cursor==0 && picker.offset==0
+}
+
+test "Move search uses only folders belonging to the original message account and excludes drafts" {
+    let m=Letter {account:"imap",id:"10.20:Inbox",folder:"Inbox",sender:"",subject:"",body:""}
+    let s=State {theme:dark_palette(),path:"",panel:"Move message",remote:.Some(m),mail:Mailbox {indexes:[
+        FolderIndex {account:"other",boxes:[ProviderMailbox {id:"Team",name:"Team",folder:"Team",kind:"folder"}]},
+        FolderIndex {account:"imap",boxes:[
+            ProviderMailbox {id:"Inbox",name:"Inbox",folder:"Inbox",kind:"folder"},
+            ProviderMailbox {id:"Drafts",name:"Drafts",folder:"Drafts",kind:"folder"},
+            ProviderMailbox {id:"Plans",name:"Projects/Plans",folder:"IMAP folder Projects/Plans",kind:"folder"}]}]}}
+    let choices=move_choices(s)
+    assert choices.len()==1 && choices[0].name=="Projects/Plans" && choices[0].index==0
+    s.move_picker.field.set("Plans")
+    assert move_choices(s).len()==1
+}

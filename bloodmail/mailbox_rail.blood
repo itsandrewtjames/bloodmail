@@ -1,7 +1,7 @@
 namespace bloodmail
 
 @derive(std.Json)
-struct FolderIndex {account:str, boxes:Vec<ProviderMailbox>,readOnly:bool=false}
+struct FolderIndex {account:str, boxes:Vec<ProviderMailbox>,readOnly:bool=false,labelsChecked:i64=0}
 
 fn supports_folders(account:str) -> bool {
     is_graph(account) || is_jmap(account) || account=="hey" || is_imap(account) || is_outlook(account)
@@ -18,7 +18,7 @@ fn provider_folder(s:State,account:str,folder:str) -> str {
 fn request_folders(mut s:State) needs {std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Fs} {
     let source=search_source(s)
     if source.starts_with("gmail:") {
-        if !launch(mut s,"labels",source) {s.notice="Could not load labels."}
+        request_label_refresh(mut s,source)
         return
     }
     if !supports_folders(source) {return}

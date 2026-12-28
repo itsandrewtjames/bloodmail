@@ -539,13 +539,15 @@ fn mail_font(kind: u64, flags: u64, size: f32) -> ui.Font {
     let face=if flags & 4 != 0 {ui.FACE_MONO}
         else if flags & 2 != 0 {if bold {ui.FACE_USER+3u8} else {ui.FACE_USER+2u8}}
         else if bold {ui.FACE_BOLD} else {ui.FACE_REGULAR}
-    let scale=if kind==1 {size+6.0} else if kind==2 {size+3.0} else if flags & 64 != 0 {size*0.88} else {size}
+    let scale=if kind==1 {size+6.0} else if kind==2 {size+3.0}
+        else if flags & 64 != 0 {size*0.88} else if flags & 4 != 0 && kind==0 {size*0.84} else {size}
     ui.Font.sized(scale,face)
 }
 
 fn mail_style(mut v: ui.View<Msg>, kind: u64, flags: u64, theme: ui.Theme, size: f32, sender:SenderStyle,text:str,selectable:bool) -> ui.StyleId {
-    let color=if flags & 128 != 0 {theme.accent} else if kind==4 || flags & 8 != 0 {blend(theme.text,theme.bg,0.25)} else {theme.text}
-    let bg:Option<ui.Color>=if flags & 4 != 0 || kind==3 || flags & 32 != 0 { .Some(blend(theme.surface,theme.accent,if flags & 32 != 0 {0.18} else {0.04})) } else {.None}
+    let color=if flags & 128 != 0 && kind!=1 && kind!=2 {theme.accent}
+        else if kind==4 || flags & 8 != 0 || (flags & 4 != 0 && kind==0) {blend(theme.text,theme.bg,0.25)} else {theme.text}
+    let bg:Option<ui.Color>=if kind==3 || flags & 32 != 0 { .Some(blend(theme.surface,theme.accent,if flags & 32 != 0 {0.18} else {0.04})) } else {.None}
     if sender.background is .Some(surface) {
         color=sender_readable(sender.foreground,surface)
         bg=.None
@@ -684,7 +686,7 @@ fn mail_render_text(mut v: ui.View<Msg>, block: MailBlock, theme: ui.Theme, size
                                 v.col("strike",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:rule}) {mut _v =>}
                             }
                         }
-                    } else if flags & 16 != 0 || flags & 128 != 0 {
+                    } else if flags & 16 != 0 || (flags & 128 != 0 && block.kind!=1 && block.kind!=2) {
                         v.col("run-${j}",ui.Box {w:.Fixed {pt:w},gap:0.0}) {mut v =>
                             mail_run_text(mut v,selection,offset,run,"text",style,.Fill,block.source)
                             let rule=v.style(ui.Style {bg:.Some(if flags & 128 != 0 {theme.accent} else {theme.text})})
@@ -734,16 +736,22 @@ fn formatted_body_render(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,ava
     let inline:Option<ReaderInline>=if selection is .Some(saved) && !source.is_empty() && document.len()<=65536 {
         .Some(reader_inline_context(saved,source,html,if original {"Original"} else {"Reader"},document))
     } else {.None}
-    // Many illustrated mailings use transparent marks designed for white paper.
-    // Keep the message surface stable while its artwork arrives.
-    let page=if newsletter {day_palette()} else {theme.clone()}
-    let margin=if !newsletter {0.0f32} else if width<460.0 {16.0f32} else {32.0f32}
-    let sheet=v.style(ui.Style {bg:if newsletter {.Some(ui.Color.srgb(255,255,255,1.0))} else {.None},
-        pad:ui.Insets.all(margin),clip_children:true})
-    let inner=width-2.0*margin
+    // Transparent artwork in illustrated mailings often assumes white paper.
+    // Keep text editions on the reader theme, even when they contain a beacon.
+    let paper=false
     if newsletter {
-        page.bg=ui.Color.srgb(255,255,255,1.0)
+        for block in blocks {if block.picture.is_some() {paper=true;break}}
+    }
+    let page=if paper {day_palette()} else {theme.clone()}
+    if !original && selection.is_some() {
+        page.bg=if paper {ui.Color.srgb(255,255,255,1.0)} else {blend(theme.bg,theme.surface,0.25)}
         page.surface=page.bg
+    }
+    let margin=if !newsletter {0.0f32} else if width<460.0 {16.0f32} else if paper {32.0f32} else {24.0f32}
+    let sheet=v.style(ui.Style {bg:if paper {.Some(page.bg)} else {.None},
+        pad:ui.Insets.xy(margin,if paper {margin} else if newsletter {18.0} else {0.0}),clip_children:true})
+    let inner=width-2.0*margin
+    if paper {
         for i in 0..blocks.len() {
             if blocks[i].picture is .Some(pic) && blocks[i].grid.id==0 && blocks[i].inline_group==0 {
                 blocks[i].picture=.Some(newsletter_picture(pic,inner))
@@ -754,6 +762,38 @@ fn formatted_body_render(mut v:ui.View<Msg>,html:str,theme:ui.Theme,zoom:i64,ava
         render_blocks(mut v,blocks,page,size,inner,rtl,inline,offsets,newsletter)
     }
     embedded
+}
+
+// A sender choosing a monospace font for a short section label is common in
+// newsletters. Keep preformatted blocks distinct without shading each text run.
+fn reader_kicker(block:MailBlock) -> bool {
+    if block.kind!=0 || block.text.is_empty() || block.text.len()>96 || block.spans.is_empty() {return false}
+    for span in block.spans {if span.flags & 4 == 0 {return false}}
+    true
+}
+
+fn reader_section_start(block:MailBlock,next:MailBlock) -> bool {
+    reader_kicker(next) && (block.text.contains("·") || next.text.contains("·"))
+}
+
+fn reader_block_gap(block:MailBlock,next:MailBlock,size:f32,newsletter:bool) -> f32 {
+    if block.kind==5 || next.kind==5 {return 5.0}
+    if !newsletter {return 5.0}
+    if block.picture.is_some() || next.picture.is_some() {return size*1.4}
+    if reader_kicker(next) {return if next.text.contains("·") {size*1.55} else {size*1.12}}
+    if reader_kicker(block) {return size*0.55}
+    if next.kind==1 || next.kind==2 {return size*1.15}
+    if block.kind==1 || block.kind==2 {return size*0.8}
+    size*0.95
+}
+
+test "Newsletter sections leave more space before a category than after it" {
+    let blocks=mail_blocks("<p>Opening</p><div style='font-family:monospace'>01 · Systems</div><h2><a href='https://example.org'>The headline</a></h2><p>Article</p>")
+    assert blocks.len()==4 && reader_kicker(blocks[1]) && !reader_kicker(blocks[0])
+    assert reader_section_start(blocks[0],blocks[1])
+    assert reader_block_gap(blocks[0],blocks[1],15.0,true)>reader_block_gap(blocks[1],blocks[2],15.0,true)
+    assert reader_block_gap(blocks[2],blocks[3],15.0,false)==5.0
+    assert blocks[2].spans[0].anchor!=0
 }
 
 fn render_blocks(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,theme:ui.Theme,size:f32,width:f32,root_rtl:bool,inline:Option<ReaderInline>,offsets:Vec<u64>,newsletter:bool) {
@@ -890,10 +930,12 @@ fn render_layout_range(mut v:ui.View<Msg>,blocks:Vec<MailBlock>,start:u64,stop:u
         }
         if i<stop {
             let next=blocks[i]
-            let gap=if !newsletter || depth>0 || block.kind==5 || next.kind==5 {5.0f32}
-                else if block.picture.is_some() || next.picture.is_some() {size*1.4}
-                else if block.kind==1 || block.kind==2 {size*0.45}
-                else {size*0.85}
+            let gap=if depth>0 {5.0f32} else {reader_block_gap(block,next,size,newsletter)}
+            if newsletter && reader_section_start(block,next) && i>start+1 && width>=320.0 {
+                let rule=v.style(ui.Style {bg:.Some(blend(theme.bg,theme.text,0.14))})
+                v.spacer("section-space-${i}",.Fill,.Fixed {pt:size*0.35})
+                v.col("section-rule-${i}",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:rule}) {mut _v =>}
+            }
             v.spacer("formatted-gap-${i}",.Fill,.Fixed {pt:gap})
         }
     }

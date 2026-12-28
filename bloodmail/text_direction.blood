@@ -206,10 +206,50 @@ test "Body direction ignores leading image markers and respects explicit modes" 
     assert direction_mode("unknown")=="Auto" && direction_mode("")=="Auto"
 }
 
+// Some providers leave newsletter links and image placeholders in the text
+// alternative. Work only on a bounded preview; keep ordinary URLs and brackets.
+fn snippet_links(text:str) -> str {
+    let out=""
+    let start=0u64
+    let at=0u64
+    let label=text.len()
+    while at<text.len() {
+        let c=text.byte(at)
+        if c==91 {label=at}
+        if c==10 || c==13 {label=text.len()}
+        if c!=40 || !(text[at..].starts_with("(https://") || text[at..].starts_with("(http://")) {
+            at+=1
+            continue
+        }
+        let before=text[start..at]
+        let caption=if label+1<at && before.ends_with("]") {text[label+1..at-1].trim().clone()} else {""}
+        let image=lower(before.trim().clone())=="view image:"
+        if !image && caption.is_empty() {at+=1;continue}
+        let end=try {text.find_from(")",at+1)?} catch {_=>text.len()}
+        if !image {
+            let name=if caption.len()>4 && caption.starts_with("**") && caption.ends_with("**") {
+                caption[2..caption.len()-2].clone()
+            } else {caption.clone()}
+            let picture=label>start && text.byte(label-1)==33
+            let prefix=if picture {label-1} else {label}
+            out.push(text[start..prefix])
+            let title=lower(name)
+            if title!="view image" && title!="read online" && title!="view in browser" {out.push(name)}
+        }
+        start=if end<text.len() {end+1} else {end}
+        label=text.len()
+        at=start
+    }
+    out.push(text[start..])
+    out.trim().clone()
+}
+
 // Flattening two independent paragraphs into one can reorder their words
 // under the bidi algorithm. Keep the first preview when a paragraph is RTL.
 fn mail_snippet(body:str) -> str {
     let sample=clipped(body,256)
+    if sample.contains("(http") {sample=clipped(snippet_links(clipped(body,1024)),256)}
+    if sample.contains("&") {sample=mail_entities(sample)}
     if !sample.contains("\n") && !sample.contains("\r") {return sample}
     let preview=""
     for line in sample.replace("\r","\n").split("\n") {
@@ -228,4 +268,14 @@ test "mail snippets preserve RTL paragraph boundaries and collapse CRLF" {
     assert mail_snippet("مرحبا Alex 123\nשלום Dana")=="مرحبا Alex 123"
     assert mail_snippet("Hello\nמחר")=="Hello"
     assert mail_snippet("\r\n\nHello,\r\n\r\nteam")=="Hello, team"
+}
+
+test "inbox previews decode entities and keep newsletter headlines instead of tracking destinations" {
+    assert mail_snippet("Andrew&#39;s note to AT&amp;T")=="Andrew's note to AT&T"
+    assert mail_snippet("View image: (https://example.org/promo)\n[**Read online**](https://example.org/view) Today&amp;tomorrow")=="Today&tomorrow"
+    assert mail_snippet("Read [this](https://example.org) or go to https://example.org")=="Read this or go to https://example.org"
+    assert mail_snippet("[**مرحبا**](https://example.org)\nHello")=="مرحبا"
+    assert mail_snippet("A [**long headline**](https://example.org/tracking?token=123")=="A long headline"
+    assert mail_snippet("[**Read online**](https://example.org)\nActual headline")=="Actual headline"
+    assert mail_snippet("Keep [brackets] and (ordinary remarks)")=="Keep [brackets] and (ordinary remarks)"
 }

@@ -140,6 +140,8 @@ struct InlinePicture {
     height:u64
     display_width:u64=0
     display_height:u64=0
+    loading:bool=false
+    failed:bool=false
     review_message:Option<u64>=.None
     alt:str=""
 }
@@ -158,7 +160,7 @@ fn inline_dimension(tag:str,name:str) -> u64 {
 fn inline_picture_sized(picture:InlinePicture,tag:str) -> InlinePicture {
     InlinePicture {remote:picture.remote,id:picture.id.clone(),index:picture.index,image:picture.image,
         width:picture.width,height:picture.height,display_width:inline_dimension(tag,"width"),
-        display_height:inline_dimension(tag,"height"),review_message:picture.review_message,
+        display_height:inline_dimension(tag,"height"),review_message:picture.review_message,loading:picture.loading,failed:picture.failed,
         alt:if picture.review_message.is_some() {image_alt_label(tag)} else {""}}
 }
 
@@ -214,12 +216,16 @@ fn approved_pictures(s:State,m:Letter) -> Vec<InlinePicture> {
 // parse URLs outside the existing gallery allowlist or add alt labels to copied text.
 fn reader_pictures(s:State,m:Letter,index:u64,urls:Vec<str>) -> Vec<InlinePicture> {
     let pics=approved_pictures(s,m)
+    let current=remote_matches(s.remote_images,m)
+    let active=s.selected<s.rows.len() && s.rows[s.selected]<s.mail.messages.len() && index==reader_index(s) &&
+        (automatic_images_pending(s) || (current && s.remote_images.automatic))
     for i in 0..urls.len() {
         let present=false
         for p in pics {if p.remote && p.id==urls[i] {present=true;break}}
         if !present {
             pics.push(InlinePicture {remote:true,id:urls[i].clone(),index:i,image:ui.ImageId.none(),width:0,height:0,
-                review_message:.Some(index)})
+                loading:active && (!current || !s.remote_images.entries[i].done),
+                failed:current && s.remote_images.entries[i].done && automatic_images_allowed(s),review_message:.Some(index)})
         }
     }
     pics
@@ -235,7 +241,8 @@ fn image_review_row(mut v:ui.View<Msg>,pic:InlinePicture,theme:ui.Theme,width:f3
         let title=if !pic.alt.is_empty() {pic.alt.clone()} else if embedded_picture(pic.id) {"Embedded image"} else {"Remote image"}
         let capacity=(std.num.max(54.0f32,width-144.0)/7.5).to_u64()
         v.text_box("alt",clipped(title,capacity),.Fill,.Hug,quiet)
-        v.button_box("inspect","Review image",.Hug,.Hug,button,.ReviewPicture(message,pic.index))
+        if pic.loading {v.text("pending","Loading…",quiet)}
+        else {v.button_box("inspect",if pic.failed {"Retry image"} else {"Review image"},.Hug,.Hug,button,.ReviewPicture(message,pic.index))}
     }
 }
 
@@ -358,9 +365,8 @@ test "Reader omits pixel trackers and limits repeated review prompts without alt
     assert image_alt_label("img alt='https://unsafe.example.org/view?token=1'").is_empty()
 }
 
-// Keep regular correspondence and small signature marks on the user's theme.
+// Give text newsletters the same paragraph rhythm as illustrated editions.
 fn newsletter_content(item:Letter,pictures:Vec<InlinePicture>) -> bool {
-    if pictures.is_empty() {return false}
     if !item.listUnsubscribe.is_empty() {return true}
     for pic in pictures {
         if pic.remote && pic.width>=420 && pic.height>=140 {return true}
@@ -383,6 +389,7 @@ test "Newsletter artwork fits the reading column and keeps small marks at sender
     let hero=InlinePicture {id:"art",index:1,remote:true,image:ui.ImageId {raw:2},width:1080,height:720,display_width:460}
     let item=Letter {id:"a",sender:"Studio",subject:"News",body:""}
     assert !newsletter_content(item,[]) && newsletter_content(item,[hero.clone()])
+    assert newsletter_content(Letter {listUnsubscribe:"<mailto:news@example.org>",..item.clone()},[])
     let size=inline_picture_box(newsletter_picture(hero,600.0),600.0)
     assert size.w==600.0 && size.h==400.0
     let logo=InlinePicture {display_width:150,display_height:40,..hero.clone()}

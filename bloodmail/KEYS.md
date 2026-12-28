@@ -6,7 +6,12 @@ The upstream reference is [the original keymap](https://github.com/huacnlee/omam
 
 | Key | Action |
 | --- | --- |
-| `V` then `O` | Open options for the highlighted Gmail label |
+| `V` | Search Move destinations by typing a label or folder name |
+| `Up`, `Down`, `Page Up`, `Page Down` in Move | Highlight a matching destination |
+| `Enter`, `Alt+1` through `Alt+9` in Move | Review the highlighted or numbered match. `Ctrl+Enter` confirms the server change |
+| `Ctrl+N` or `Enter` with no matching Gmail label | Start a label using the search text. After creation, review the move |
+| `Ctrl+O` / `Ctrl+L` in Gmail Move | Open options for the highlighted label or switch to adding and removing labels |
+| `Ctrl+R` in Move | Refresh the current account’s destinations |
 | `Ctrl+Shift+L` | Manage the current custom Gmail label or supported IMAP or Outlook folder |
 | `R`, `S`, `M`, `T`, `D` in options | Rename, add a Gmail sublabel, review a move, toggle monitoring or review deletion where supported |
 | `J` / `K`, `Down` / `Up` | Move between conversations |

@@ -1,0 +1,67 @@
+namespace bloodmail
+
+// The mailbox's per-account index is the single source for Move, Browse and
+// label searches. A successful empty response is a cache hit too.
+fn gmail_labels_fresh(index:FolderIndex,now:i64) -> bool {
+    index.labelsChecked>0 && now>=index.labelsChecked && now-index.labelsChecked<300
+}
+
+fn cached_gmail_labels(mut s:State,account:str,now:i64) -> bool {
+    s.labels=[]
+    s.label_cursor=0
+    if !account.starts_with("gmail:") {return false}
+    for index in s.mail.indexes {
+        if index.account!=account {continue}
+        for box in index.boxes {
+            if box.kind=="label" && box.folder==gmail_box(account,box.id) && gmail_label_id(box.id) {
+                s.labels.push(GmailLabel {id:box.id.clone(),name:box.name.clone()})
+            }
+        }
+        if index.labelsChecked==0 && s.labels.is_empty() {return false}
+        if !gmail_labels_fresh(index,now) {s.label_recheck=account.clone()}
+        return true
+    }
+    false
+}
+
+fn invalidate_gmail_labels(mut s:State,account:str) {
+    for i in 0..s.mail.indexes.len() {
+        if s.mail.indexes[i].account==account {s.mail.indexes[i].labelsChecked=0}
+    }
+}
+
+fn request_label_refresh(mut s:State,account:str) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} {
+    if !account.starts_with("gmail:") {return}
+    if !s.job.is_empty() && s.job_op=="labels" && s.job_account==account {return}
+    if launch(mut s,"labels",account) {
+        if s.label_recheck==account {s.label_recheck=""}
+    } else {s.notice="Could not refresh labels. Cached labels are still available."}
+}
+
+// Keep the mailbox worker free for filing while the user chooses a destination.
+fn refresh_stale_labels(mut s:State) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} {
+    if s.label_recheck.is_empty() || !s.panel.is_empty() || !s.job.is_empty() || s.pending.is_some() ||
+        !s.group.accounts.is_empty() || !s.mail.batchToken.is_empty() {return}
+    let account=s.label_recheck.clone()
+    s.label_recheck=""
+    if !s.accounts.contains(account) || s.offline.contains(account) {return}
+    let old=s.notice.clone()
+    if launch(mut s,"labels",account) {s.quiet_labels=true;s.notice=old.clone()}
+}
+
+test "Gmail picker reads per-account cached names, including an empty list, and queues stale reads" {
+    let account="gmail:cached@example.org"
+    let other="gmail:second@example.org"
+    let box=ProviderMailbox {id:"Label_7",kind:"label",name:"Team",folder:gmail_box(account,"Label_7")}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {indexes:[
+        FolderIndex {account:account.clone(),boxes:[box],labelsChecked:100},
+        FolderIndex {account:other.clone(),boxes:[],labelsChecked:200}]}}
+    assert cached_gmail_labels(mut s,account,399) && s.labels.len()==1 && s.labels[0].name=="Team"
+    assert s.label_recheck.is_empty()
+    assert cached_gmail_labels(mut s,other,399) && s.labels.is_empty()
+    assert !cached_gmail_labels(mut s,"gmail:absent@example.org",399) && s.labels.is_empty()
+    assert cached_gmail_labels(mut s,account,400) && s.label_recheck==account && s.labels.len()==1
+    invalidate_gmail_labels(mut s,account)
+    assert !gmail_labels_fresh(s.mail.indexes[0],201) && gmail_labels_fresh(s.mail.indexes[1],201)
+    assert !gmail_labels_fresh(s.mail.indexes[1],199)
+}

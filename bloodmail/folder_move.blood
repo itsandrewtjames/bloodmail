@@ -9,7 +9,7 @@ struct GmailFiling {id:str,target:str,source:str}
 @derive(std.Json)
 struct MoveReceipt {ok:bool,id:str="",uncertain:bool=false}
 
-struct FolderMove {account:str="",id:str="",source:str="",target:str="",folder:str="",name:str=""}
+struct FolderMove {from_picker:bool=false,account:str="",id:str="",source:str="",target:str="",folder:str="",name:str=""}
 
 enum FolderAction { Browse, Choose(u64), Apply }
 
@@ -30,7 +30,7 @@ fn destinations(s:State,m:Letter) -> Vec<ProviderMailbox> {
 }
 
 fn review_gmail_move(mut s:State,i:u64) {
-    if s.panel!="Gmail labels" || i>=s.labels.len() || !s.job.is_empty() || s.pending.is_some() {return}
+    if (s.panel!="Gmail labels" && s.panel!="Move to") || i>=s.labels.len() || !s.job.is_empty() || s.pending.is_some() {return}
     let .Some(m)=s.remote else {return}
     if !m.account.starts_with("gmail:") || m.id.starts_with("local-") || m.folder=="Drafts" || !m.sendToken.is_empty() {return}
     let label=s.labels[i]
@@ -43,8 +43,9 @@ fn review_gmail_move(mut s:State,i:u64) {
         row_folder_batch_review(mut s,target,folder)
         return
     }
-    s.moving=FolderMove {account:m.account.clone(),id:m.id.clone(),source:s.folder.clone(),target:label.id.clone(),folder,name:label.name.clone()}
+    s.moving=FolderMove {from_picker:s.panel=="Move to",account:m.account.clone(),id:m.id.clone(),source:s.folder.clone(),target:label.id.clone(),folder,name:label.name.clone()}
     s.notice=""
+    s.move_picker.resume=s.moving.from_picker
     s.panel="Confirm move"
 }
 
@@ -55,6 +56,7 @@ fn folder_action(mut s:State,action:FolderAction) needs {std.sys.Env,std.sys.Fs,
     if s.offline.contains(m.account) {s.notice="Reconnect this mailbox first.";return}
     if gmail && !(action is .Apply) {return}
     if action is .Browse && s.panel=="Server actions" {
+        s.move_picker=MovePicker {}
         s.panel="Move message"
         s.notice=""
         if destinations(s,m).is_empty() && !launch(mut s,"folders",m.account) {s.notice="Could not load folders."}
@@ -154,25 +156,13 @@ test "IMAP direct move reconciliation validates IDs and account collisions" {
 
 fn move_view(s:State,mut v:ui.View<Msg>,field:ui.StyleId,primary:ui.StyleId,hint:ui.StyleId) {
     let .Some(m)=s.remote else {return}
-    if !s.row_folder_pick.members.is_empty() && s.panel=="Move message" {
-        v.text_box("subject","Move ${s.row_folder_pick.members.len()} selected messages in ${account_title(s,m.account)}.",.Fill,.Hug,hint)
-    } else {v.text_box("subject",clipped(m.subject,64),.Fill,.Hug,hint)}
-    if s.panel=="Confirm move" {
-        v.text_box("account","Move this message in ${account_title(s,m.account)} to ${s.moving.name}? This changes the server copy.",.Fill,.Hug,hint)
-        if m.account.starts_with("gmail:") {
-            let label=gmail_source_id(m.account,s.moving.source)
-            v.text_box("filing",if label.is_empty() {"Gmail removes Inbox and keeps other labels."} else {"Gmail removes Inbox and the current label. Other labels stay."},.Fill,.Hug,hint)
-        }
-        v.button_box("cancel","Cancel",.Fill,.Hug,field,.Close)
-        v.button_box("apply","Move message",.Fill,.Hug,primary,.Folder(.Apply))
-    } else {
-        let boxes=destinations(s,m)
-        v.scroll("list",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
-            if boxes.is_empty() && s.job.is_empty() {v.text_box("empty","No other folders available.",.Fill,.Hug,hint)}
-            for i in 0..boxes.len() {
-                v.button_box("box-${i}",boxes[i].name,.Fill,.Hug,field,.Folder(.Choose(i)))
-            }
-        }
+    v.text_box("subject",clipped(m.subject,64),.Fill,.Hug,hint)
+    v.text_box("account","Move this message in ${account_title(s,m.account)} to ${s.moving.name}? This changes the server copy.",.Fill,.Hug,hint)
+    if m.account.starts_with("gmail:") {
+        let label=gmail_source_id(m.account,s.moving.source)
+        v.text_box("filing",if label.is_empty() {"Gmail removes Inbox and keeps other labels."} else {"Gmail removes Inbox and the current label. Other labels stay."},.Fill,.Hug,hint)
     }
+    v.button_box("cancel","Cancel",.Fill,.Hug,field,.Close)
+    v.button_box("apply","Move message",.Fill,.Hug,primary,.Folder(.Apply))
     v.text_box("notice",s.notice,.Fill,.Hug,hint)
 }

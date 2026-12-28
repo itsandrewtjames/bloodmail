@@ -1931,7 +1931,7 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         return 2
     }
     let action = args[0]
-    if !(((action == "setup" || action=="replace-client") && args.len() == 2) || ((action == "search-page" || action=="resource" || action=="watch-inbox") && args.len()==1) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
+    if !(((action == "setup" || action=="replace-client") && args.len() == 2) || ((action == "search-page" || action=="thread-open" || action=="resource" || action=="watch-inbox") && args.len()==1) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
          ((action == "thread-drafts" || action == "attachments" || action == "reply-info" || action == "draft-get" || action == "draft-send") && args.len() == 2 && safe_id(args[1])) ||
          (action == "create-label" && args.len() == 2 && label_path_safe(args[1])) ||
          (action == "rename-label" && args.len() == 4 && custom_label_id(args[1]) && label_path_safe(args[2]) && label_path_safe(args[3])) ||
@@ -2010,6 +2010,24 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         }
         let .Some(result)=people_contacts(store,args[1]) else {return 1}
         if print_json(std.json.encode(result)) {return 0}
+        return 1
+    }
+    if action=="thread-drafts" || action=="thread-open" {
+        // The reader opens in parallel with a read receipt. Keep refresh and
+        // token persistence atomic, but release the lock before the GETs.
+        let store={
+            let .Some(fd)=lock(dir) else {return 1}
+            defer std.sys.Fs.close_quiet(move fd)
+            let .Some(value)=active_store(dir,email) else {return 1}
+            value
+        }
+        if action=="thread-drafts" {
+            let .Some(thread)=thread_metadata(store,args[1]) else {return 1}
+            if print_json(std.json.encode(draft_cards(thread))) {return 0}
+        } else {
+            let .Some(thread)=open_thread(store) else {return 1}
+            if print_json(views_json(std.json.encode(thread))) {return 0}
+        }
         return 1
     }
     let .Some(fd) = lock(dir) else { std.sys.Stdio.eprintln("Gmail state is busy or unavailable."); return 1 }
@@ -2096,9 +2114,6 @@ fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys
         let search = if action == "search" { args[1].clone() } else { "" }
         let .Some(inbox) = sync(store, folder, search) else { std.sys.Stdio.eprintln("Gmail sync failed."); return 1 }
         if print_json(views_json(std.json.encode(inbox))) { return 0 }
-    } else if action=="thread-drafts" {
-        let .Some(cards)=thread_cards(store,args[1]) else {return 1}
-        if print_json(std.json.encode(cards)) {return 0}
     } else if action == "reply-info" {
         let .Some(info) = reply_info(store, args[1]) else { return 1 }
         if print_json(std.json.encode(info)) { return 0 }

@@ -346,6 +346,7 @@ case "$*" in
     else exit 2; fi ;;
   'gmail --account reader@example.test move a1 Label_7 ') [[ $# == 7 && -z $7 ]] || exit 2; touch "$HOME/moved"; echo '{"ok":true,"id":"a1"}' ;;
   'gmail --account reader@example.test labels')
+      echo fetch >>"$HOME/label-requests"
       if [[ -e $HOME/virtual-tree ]]; then echo '{"labels":[{"id":"Label_9","name":"Receipts/Hotel"}]}'
       elif [[ -e $HOME/removed-label ]]; then echo '{"labels":[]}'
       elif [[ -e $HOME/renamed-label ]]; then echo '{"labels":[{"id":"Label_7","name":"Travel"},{"id":"Label_9","name":"Travel/Hotel"}]}'
@@ -1225,8 +1226,8 @@ SIGNATURE
             [[ $DATA == remote-auto && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             sleep 1.2
             test ! -e "$HOME/requested"
-            wtype -k Return
-            for i in {1..45}; do
+            wtype -s 250 -k Return -s 300
+            for i in {1..60}; do
                 if [[ -e "$HOME/requested" ]] && ! compgen -G "$BLOODMAIL_DIR/remote-*" >/dev/null; then break; fi
                 sleep .1
             done
@@ -1251,6 +1252,13 @@ SIGNATURE
             test ! -e "$HOME/created-folder"
             wtype -s 180 -M ctrl -k Return -m ctrl -s 2000
             test -e "$HOME/created-folder" || { grim "$1"; exit 1; } ;;
+        cached-labels)
+            [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            wtype -s 220 -k v -s 2100 -k Escape -s 400 -k v -s 520
+            [[ $(wc -l < "$HOME/label-requests") == 1 ]]
+            jq -e '.indexes[0].labelsChecked>0 and (.indexes[0].boxes|length)==2' "$tmp/mail.json"
+            wtype -M ctrl -k r -m ctrl -s 2050
+            [[ $(wc -l < "$HOME/label-requests") == 2 ]] ;;
         gmail-move)
             wtype -s 250 -k v -s 2200 -M alt -k 1 -m alt -s 350
             test ! -e "$HOME/moved" ;;
@@ -1287,7 +1295,7 @@ SIGNATURE
             test -e "$HOME/created-child" || { grim "$1"; exit 1; } ;;
         manage-label)
             [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
-            wtype -s 350 -k v -s 1700 -k o -s 500 ;;
+            wtype -s 350 -k v -s 1700 -M ctrl -k o -m ctrl -s 500 ;;
         label-rename)
             [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             settings="$BLOODMAIL_DIR/label-monitor-settings.json"
@@ -1300,7 +1308,7 @@ SIGNATURE
             jq -e '.labels[0].name=="Travel"' "$settings" ;;
         label-delete-review)
             [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
-            wtype -s 450 -k o -s 400 -k d -s 350 -k Escape -s 350 -k d -s 350
+            wtype -s 450 -M ctrl -k o -m ctrl -s 400 -k d -s 350 -k Escape -s 350 -k d -s 350
             test ! -e "$HOME/removed-label" ;;
         label-delete-confirm)
             [[ $DATA == cloud && $BLOODMAIL_ROOT == "$tmp/mock" ]]
@@ -1312,7 +1320,7 @@ SIGNATURE
             test -e "$HOME/removed-label"
             jq -e '.labels | length == 0' "$BLOODMAIL_DIR/label-monitor-settings.json" ;;
         new-label)
-            wtype -s 200 -k v -s 1500 -k n -s 250 -d 60 "Work plans" -k Return -s 1400
+            wtype -s 200 -k v -s 1500 -M ctrl -k n -m ctrl -s 250 -d 60 "Work plans" -k Return -s 1400
             test -e "$HOME/created" || { grim "$1"; exit 1; } ;;
         identity-form)
             [[ $DATA == cloud && $CLOUD_ACCOUNT == imap && $BLOODMAIL_ROOT == "$tmp/mock" ]]

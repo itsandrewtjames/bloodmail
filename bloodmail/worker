@@ -335,6 +335,13 @@ case "$2" in
                 then .date=(try ($date|tonumber / 1000|floor|strflocaltime("%Y-%m-%d %H:%M")) catch $date) else . end)
         ' >"$path.tmp"
         [[ -s $path.tmp ]] || exit 1 ;;
+    thread-open)
+        [[ $kind == gmail && -s $path.request ]] || exit 2
+        "${provider[@]}" thread-open <"$path.request" | jq -ce --arg account "$account" '
+            select((.drafts | type=="array" and length<=50) and (.messages | type=="array" and length<=6)) |
+            .messages |= map(.account=$account | .receivedAt=.date |
+                if .date|test("^-?[0-9]{1,15}$") then .date=(try (.date|tonumber/1000|floor|strflocaltime("%Y-%m-%d %H:%M")) catch .date) else . end)
+            ' >"$path.tmp" ;;
     thread-drafts|thread-edit)
         [[ $kind == gmail ]] || exit 2
         target=$(jq -er 'select(type=="string" and test("^[a-zA-Z0-9_-]{1,256}$"))' "$path.request")
