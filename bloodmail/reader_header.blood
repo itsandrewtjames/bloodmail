@@ -57,21 +57,17 @@ fn message_header(s:State,mut v:ui.View<Msg>,item:Letter,label:ui.StyleId,detail
             }
         }
         v.col("author",ui.Box {w:.Fill,gap:4.0}) {mut v =>
-            let name=contact_name_from_header(item.sender)
             let from_style=message_ink(mut v,item.sender,p.text,15.0,true,resolve_body_rtl(item.sender,s.direction),label)
-            v.text_box("from",if width<380.0 && !s.header_details && !name.is_empty() {name.clone()} else {item.sender.clone()},.Fill,.Hug,from_style)
+            v.text_box("from",item.sender.clone(),.Fill,.Hug,from_style)
             let date=mail_date(s.mail_dates,item,true)
-            let account=account_title(s,item.account)
+            let recipients=header_summary(item)
+            let account=if recipients.is_empty() || s.header_details {account_title(s,item.account)} else {clipped(recipients,if width<440.0 {25u64} else {58u64})}
             let caption=if date.is_empty() {account.clone()} else if account.is_empty() {date.clone()} else {"${date}    ·    ${account}"}
             if !caption.is_empty() {v.text_box("date",caption,.Fill,.Hug,detail)}
         }
         v.button_box("details",if s.header_details {"Hide details"} else {"Details"},.Hug,.Hug,btn,.HeaderDetails)
     }
-    if !s.header_details {
-        let summary=header_summary(item)
-        if !summary.is_empty() {v.text_box("recipients",clipped(summary,if width<400.0 {40u64} else {76u64}),.Fill,.Hug,detail)}
-        return
-    }
+    if !s.header_details {return}
     for kind in ["Subject","From","Date","To","Cc","Bcc","Reply-To","Message ID"] {
         let value=header_value(item,kind)
         if value.is_empty() {continue}
@@ -118,4 +114,51 @@ test "inbox and reader identity labels handle display names, addresses and missi
     assert message_initials("m@example.org")=="M"
     assert message_initials("")=="?"
     assert message_initials("李 明")=="李明"
+}
+
+fn reading_measure(original:bool,zoom:i64) -> f32 {
+    if original {800.0f32} else {std.num.min(880.0f32,reader_points(zoom)*44.0)}
+}
+
+fn reader_tool(mut v:ui.View<Msg>,p:ui.Theme,background:ui.Color,active:bool) -> ui.StyleId {
+    v.style(ui.Style {bg:.Some(if active {blend(p.bg,p.accent,0.19)} else {background}),
+        color:.Some(if active {p.accent} else {blend(p.text,p.bg,0.12)}),
+        hover_bg:.Some(blend(p.surface,p.text,0.09)),radius:5.0,
+        font:ui.Font.sized(13.0,if active {ui.FACE_SEMIBOLD} else {ui.FACE_REGULAR}),
+        pad:ui.Insets.xy(8.0,6.0),text_align:.Some(.Center),clip_children:true})
+}
+
+fn reader_tools(s:State,mut v:ui.View<Msg>,item:Letter,i:u64,width:f32,pictures:bool) {
+    let html=!item.html.is_empty()
+    let links=!message_links(item).is_empty()
+    let unsubscribe=!item.listUnsubscribe.is_empty() && !unsubscribe_options(item).is_empty()
+    if !html && !links && !unsubscribe {return}
+    let paper=blend(s.theme.bg,s.theme.surface,0.25)
+    let plain=reader_tool(mut v,s.theme,paper,false)
+    let actions=if links {65.0f32} else {0.0f32}
+    if unsubscribe {actions+=115.0}
+    if pictures {actions+=85.0}
+    let split=html && actions>0.0 && width<actions+252.0
+    let line=v.style(ui.Style {bg:.Some(blend(s.theme.bg,s.theme.text,0.12))})
+    let row=v.open_row("tools",ui.Box {w:.Fill,align:.Center,gap:2.0})
+    if html {
+        let track=blend(s.theme.bg,s.theme.surface,0.85)
+        let group=v.style(ui.Style {bg:.Some(track),radius:7.0,pad:ui.Insets.all(2.0)})
+        let inactive=reader_tool(mut v,s.theme,track,false)
+        let active=reader_tool(mut v,s.theme,track,true)
+        v.row("modes",ui.Box {w:.Hug,style:group,gap:1.0}) {mut v =>
+            for mode in ["Reader","Original","Plain text"] {
+                v.button_box(mode,mode,.Hug,.Hug,if mode==s.body_mode {active} else {inactive},.ReadMode(mode.clone()))
+            }
+        }
+    }
+    if split {
+        v.end(move row)
+        row=v.open_row("tools-extra",ui.Box {w:.Fill,align:.Center,gap:2.0})
+    } else if html && actions>0.0 {v.spacer("space",.Fill,.Hug)}
+    if pictures {v.button_box("images","Images…",.Hug,.Hug,plain,.ShowRemoteImages(i))}
+    if links {v.button_box("links","Links…",.Hug,.Hug,plain,.Links(i))}
+    if unsubscribe {v.button_box("unsubscribe","Unsubscribe…",.Hug,.Hug,plain,.ListAction(.Options(i)))}
+    v.end(move row)
+    v.col("rule",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:line}) {mut _v =>}
 }

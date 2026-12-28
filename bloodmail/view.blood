@@ -434,7 +434,15 @@ fn rail(s: State, mut v: ui.View<Msg>) {
         v.spacer("space",.Fill,.Fixed {pt:4.0})
         v.text("mailboxes","  MAILBOXES",small)
         v.scroll("boxes",ui.Box {w:.Fill,h:.Fill,gap:3.0}) { mut v =>
-            if supports_folders(search_source(s)) || search_source(s).starts_with("gmail:") {v.button_box("refresh-folders",if search_source(s)=="hey" || search_source(s).starts_with("gmail:") {"Refresh labels"} else {"Refresh folders"},.Fill,.Hug,control(mut v,p,false),.RefreshFolders)}
+            if search_source(s).starts_with("gmail:") {
+                v.button_box("refresh-folders","Browse labels…",.Fill,.Hug,control(mut v,p,false),.Act("Browse folders"))
+                if interactive {
+                    v.on_key(.Enter,ui.Mods {},.Act("Browse folders"))
+                    v.on_key(.Space,ui.Mods {},.Act("Browse folders"))
+                }
+            } else if supports_folders(search_source(s)) {
+                v.button_box("refresh-folders",if search_source(s)=="hey" {"Refresh labels"} else {"Refresh folders"},.Fill,.Hug,control(mut v,p,false),.RefreshFolders)
+            }
             if can_create_folder(search_source(s)) {v.button_box("new-folder","New folder…",.Fill,.Hug,control(mut v,p,false),.NewFolder(.Open))}
             if interactive && (refresh || create) {v.on_key(.Tab,ui.Mods {},.RailKey(false,0,.EnterRail,v.height()))}
             let roots=mailbox_rail_roots(s)
@@ -571,15 +579,20 @@ fn listing(s: State, mut v: ui.View<Msg>, wide: bool) {
 
 fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
     let p = s.theme
-    let reader_width = v.width() - 44.0 - (if wide {inbox_width(v.width())} else {0.0}) - (if !s.phone && v.width() >= 670.0 && s.sidebar {174.0} else {0.0})
+    let available = v.width() - (if wide {inbox_width(v.width())} else {0.0}) - (if !s.phone && v.width() >= 670.0 && s.sidebar {174.0} else {0.0})
+    let margin=if available<440.0 {10.0f32} else {22.0f32}
+    let reader_width=std.num.min(available-margin*2.0,reading_measure(s.body_mode=="Original",s.zoom))
+    let inset=(available-reader_width)*0.5
+    let paper=blend(p.bg,p.surface,0.25)
+    let tool=reader_tool(mut v,p,paper,false)
     let hero = ink(mut v,mail_heading(p),22.0,true)
     let body = ink(mut v,p.text,reader_points(s.zoom),false)
     let detail = ink(mut v,mail_ink(blend(p.text,p.bg,0.18),p.surface),13.0,false)
     let label = ink(mut v,p.accent,14.0,true)
     let btn = control(mut v,p,false)
     let selected = control(mut v,p,true)
-    let bg = v.style(ui.Style {bg:.Some(blend(p.bg,p.surface,0.25)),pad:ui.Insets.all(22.0),clip_children:true})
-    v.col("reader",ui.Box {w:.Fill,h:.Fill,style:bg,gap:17.0}) { mut v =>
+    let bg = v.style(ui.Style {bg:.Some(paper),pad:ui.Insets.xy(inset,14.0),clip_children:true})
+    v.col("reader",ui.Box {w:.Fill,h:.Fill,style:bg,gap:12.0}) { mut v =>
         if s.mail.messages.is_empty() {
             v.spacer("above",.Fill,.Fill)
             v.text_box("title","Bring your mail into BloodMail",.Fill,.Hug,hero)
@@ -644,18 +657,9 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                     if i!=reader_index(s) {v.col("divider-${i}",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:divider}) {mut _v =>}}
                     let item = s.mail.messages[i]
                     v.col("message-${i}",ui.Box {w:.Fill,gap:8.0}) { mut v =>
-                        message_header(s,mut v,item,label,detail,btn,reader_width)
-                        v.spacer("gap",.Fill,.Fixed {pt:6.0})
-                        if !item.listUnsubscribe.is_empty() && !unsubscribe_options(item).is_empty() {
-                            v.button_box("unsubscribe","Unsubscribe…",.Hug,.Hug,btn,.ListAction(.Options(i)))
-                        }
-                        if !message_links(item).is_empty() {
-                            v.button_box("links","Review links…",.Hug,.Hug,btn,.Links(i))
-                        }
-                        if !item.html.is_empty() {
-                            if !remote_image_sources(item).is_empty() {v.button_box("images","Pictures…",.Hug,.Hug,btn,.ShowRemoteImages(i))}
-                            reading_modes(mut v,s.body_mode,btn,selected)
-                        }
+                        message_header(s,mut v,item,label,detail,tool,reader_width)
+                        let sources=remote_image_sources(item)
+                        reader_tools(s,mut v,item,i,reader_width,!sources.is_empty())
                         let embedded=Vec.new<u64>()
                         let deferred=defer_rich(s,item)
                         if deferred {
@@ -663,7 +667,7 @@ fn reader(s: State, mut v: ui.View<Msg>, wide: bool) {
                             v.button_box("show-large","Show formatting anyway",.Hug,.Hug,btn,.ExpandBody(merge_key(item)))
                         }
                         if !item.html.is_empty() && s.body_mode!="Plain text" && !deferred {
-                            embedded=formatted_body_selectable(mut v,item.html,p,s.zoom,reader_width,s.body_mode=="Original",s.direction,merge_key(item),approved_pictures(s,item),s.reader_inline)
+                            embedded=formatted_body_selectable(mut v,item.html,p,s.zoom,reader_width+12.0,s.body_mode=="Original",s.direction,merge_key(item),reader_pictures(s,item,i,sources),s.reader_inline)
                         } else {
                             let plain=reader_plain_text(item.body)
                             let lines=plain.lines()

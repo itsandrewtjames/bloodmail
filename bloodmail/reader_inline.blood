@@ -67,12 +67,13 @@ fn reader_inline_piece(mut v:ui.View<Msg>,inline:ReaderInline,start:u64,end:u64,
 fn reader_inline_change(mut s:State,source:str,start:u64,end:u64,c:ui.FieldChange) {
     if !(c.operation is .Select) || s.selected>=s.rows.len() {return}
     let found:Option<Letter> = .None
+    let found_index=0u64
     for i in reader_sequence(s) {
-        if merge_key(s.mail.messages[i])==source {found=.Some(s.mail.messages[i].clone());break}
+        if merge_key(s.mail.messages[i])==source {found=.Some(s.mail.messages[i].clone());found_index=i;break}
     }
     let .Some(item)=found else {return}
     if item.html.is_empty() || s.body_mode=="Plain text" || defer_rich(s,item) {return}
-    let blocks=parse_reader_blocks(item.html,s.body_mode=="Original",false,approved_pictures(s,item))
+    let blocks=parse_reader_blocks(item.html,s.body_mode=="Original",false,reader_pictures(s,item,found_index,remote_image_sources(item)))
     let (document,_)=reader_blocks_document(blocks)
     if document.len()>65536 {return}
     let inline=s.reader_inline.clone()

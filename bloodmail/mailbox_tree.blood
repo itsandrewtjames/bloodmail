@@ -41,6 +41,7 @@ fn mailbox_rail_boxes(s: State) -> Vec<ProviderMailbox> {
 }
 
 fn mailbox_rail_roots(s: State) -> Vec<str> {
+    if search_source(s).starts_with("gmail:") {return folders()}
     let custom=Set.new<str>()
     for box in mailbox_rail_boxes(s) {let _=custom.insert(box.folder.clone())}
     let roots=Vec.new<str>()
@@ -158,7 +159,6 @@ fn mailbox_rail_tree(s: State) -> Vec<MailboxRailRow> {
 fn mailbox_slots(s: State) -> Vec<str> {
     let slots=mailbox_rail_roots(s)
     for row in mailbox_rail_tree(s) {if row.selectable {slots.push(row.folder.clone())}}
-    for label in gmail_branches(s) {if label.selectable {slots.push(label.folder.clone())}}
     slots
 }
 
@@ -217,7 +217,7 @@ test "provider folder parents use IDs and malformed cycles remain browsable" {
     }
 }
 
-test "Gmail and HEY retain their existing rail and visible shortcuts" {
+test "Gmail metadata stays available to Browse labels without adding shortcuts to the rail" {
     let account="gmail:one@example.test"
     let entries=[
         ProviderMailbox {id:"1",name:"Work",folder:gmail_box(account,"1"),kind:"label"},
@@ -227,9 +227,11 @@ test "Gmail and HEY retain their existing rail and visible shortcuts" {
     for box in entries {boxes.push(box.clone())}
     let s=State {theme:dark_palette(),path:"",account:account.clone(),mail:Mailbox {indexes:[FolderIndex {account:account.clone(),boxes}]}}
     assert mailbox_rail_tree(s).is_empty()
-    assert mailbox_slots(s).contains(gmail_box(account,"2"))
+    assert mailbox_slots(s)==folders()
+    assert gmail_branches(s).len()==2
     toggle_branch(mut s,gmail_box(account,"1"))
-    assert !mailbox_slots(s).contains(gmail_box(account,"2"))
+    assert gmail_branches(s).len()==1
+    assert mailbox_slots(s)==folders()
     s.account="hey"
     s.mail.heyLabels=[ProviderMailbox {id:"label:12",name:"Work",folder:"HEY label 12",kind:"label"}]
     assert mailbox_rail_tree(s).is_empty() && mailbox_slots(s).contains("HEY label 12")

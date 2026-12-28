@@ -124,9 +124,10 @@ fn visible_image_src(tag:str) -> Option<str> {
     if remote_image_hidden(tag) ||
         remote_image_small(remote_image_attr(tag, "width") ?? "") ||
         remote_image_small(remote_image_attr(tag, "height") ?? "") { return .None }
-    let style = lower(remote_image_attr(tag, "style") ?? "").replace(" ", "").replace("\t", "")
-    if style.contains("width:0px") || style.contains("width:1px") || style.contains("width:2px") ||
-        style.contains("height:0px") || style.contains("height:1px") || style.contains("height:2px") { return .None }
+    // Match a declaration, not a substring of e.g. line-height:1px.
+    for key in ["width","height","max-width","max-height"] {
+        if remote_image_small(reader_css(tag,key)) {return .None}
+    }
     remote_image_attr(tag, "src")
 }
 
@@ -139,10 +140,15 @@ struct InlinePicture {
     height:u64
     display_width:u64=0
     display_height:u64=0
+    review_message:Option<u64>=.None
+    alt:str=""
 }
 
 fn inline_dimension(tag:str,name:str) -> u64 {
-    let value=(remote_image_attr(tag,name) ?? "").trim().clone()
+    let css=reader_css(tag,name)
+    let value=if css.is_empty() || css=="auto" || css.ends_with("%") {remote_image_attr(tag,name) ?? ""} else {css}
+    let value=lower(value.trim())
+    if css.ends_with("px") && value.ends_with("px") {value=value[0..value.len()-2].clone()}
     if value.is_empty() || value.len()>5 {return 0}
     for i in 0..value.len() {if value.byte(i)<48 || value.byte(i)>57 {return 0}}
     let n=try {std.num.parse_u64(value)?} catch {_=>return 0}
@@ -152,7 +158,20 @@ fn inline_dimension(tag:str,name:str) -> u64 {
 fn inline_picture_sized(picture:InlinePicture,tag:str) -> InlinePicture {
     InlinePicture {remote:picture.remote,id:picture.id.clone(),index:picture.index,image:picture.image,
         width:picture.width,height:picture.height,display_width:inline_dimension(tag,"width"),
-        display_height:inline_dimension(tag,"height")}
+        display_height:inline_dimension(tag,"height"),review_message:picture.review_message,
+        alt:if picture.review_message.is_some() {image_alt_label(tag)} else {""}}
+}
+
+// Alternative text is untrusted display text. Never copy tracking URLs or
+// unrestricted sender-provided labels into the review affordance.
+fn image_alt_label(tag:str) -> str {
+    let raw=remote_image_attr(tag,"alt") ?? ""
+    let alt=std.text.join(std.text.split_whitespace(raw)," ")
+    if alt.is_empty() || alt.contains("://") || lower(alt).starts_with("data:") || alt.starts_with("cid:") {return ""}
+    for ch in alt.chars() {
+        if ch<32 || (ch>=127 && ch<=159) || (ch>=8234 && ch<=8238) || (ch>=8294 && ch<=8297) {return ""}
+    }
+    clipped(alt,60)
 }
 
 fn inline_picture_box(pic:InlinePicture,column:f32) -> ui.Size {
@@ -189,6 +208,35 @@ fn approved_pictures(s:State,m:Letter) -> Vec<InlinePicture> {
         out.push(InlinePicture {id:item.part.contentId.clone(),index:i,image:item.image,width,height})
     }
     out
+}
+
+// Only reader renders have review actions. Never synthesize attachments,
+// parse URLs outside the existing gallery allowlist or add alt labels to copied text.
+fn reader_pictures(s:State,m:Letter,index:u64,urls:Vec<str>) -> Vec<InlinePicture> {
+    let pics=approved_pictures(s,m)
+    for i in 0..urls.len() {
+        let present=false
+        for p in pics {if p.remote && p.id==urls[i] {present=true;break}}
+        if !present {
+            pics.push(InlinePicture {remote:true,id:urls[i].clone(),index:i,image:ui.ImageId.none(),width:0,height:0,
+                review_message:.Some(index)})
+        }
+    }
+    pics
+}
+
+fn image_review_row(mut v:ui.View<Msg>,pic:InlinePicture,theme:ui.Theme,width:f32,index:u64,message:u64) {
+    let bg=blend(theme.bg,theme.surface,0.78)
+    let tray=v.style(ui.Style {bg:.Some(bg),radius:6.0,pad:ui.Insets.xy(10.0,5.0),clip_children:true})
+    let quiet=v.style(ui.Style {color:.Some(blend(theme.text,theme.bg,0.18)),font:ui.Font {size_pt:13.0},clip_children:true})
+    let button=v.style(ui.Style {bg:.Some(bg),color:.Some(theme.accent),hover_bg:.Some(theme.surface),
+        font:ui.Font.sized(13.0,ui.FACE_SEMIBOLD),pad:ui.Insets.xy(5.0,5.0),radius:4.0,clip_children:true})
+    v.row("withheld-${index}",ui.Box {w:.Fill,align:.Center,style:tray,gap:6.0}) {mut v =>
+        let title=if !pic.alt.is_empty() {pic.alt.clone()} else if embedded_picture(pic.id) {"Embedded image"} else {"Remote image"}
+        let capacity=(std.num.max(54.0f32,width-144.0)/7.5).to_u64()
+        v.text_box("alt",clipped(title,capacity),.Fill,.Hug,quiet)
+        v.button_box("inspect","Review image",.Hug,.Hug,button,.ReviewPicture(message,pic.index))
+    }
 }
 
 fn inline_picture(mut v:ui.View<Msg>,pic:InlinePicture,width:f32,index:u64) {
@@ -264,4 +312,48 @@ test "Reader image boxes use sender dimensions and fit the column without losing
         let second=inline_picture_box(b,600.0)
         assert first.w==100.0 && first.h==50.0 && second.w==200.0 && second.h==100.0
     }
+}
+
+test "Reader holds newsletter images in place with safe labels and keeps copied text clean" {
+    let url="https://images.example.org/banner"
+    let html="<p>Start</p><table><tr><td><picture><img src='${url}' style='line-height:1px;width:540px' alt='Coats &amp; hats'></picture></td></tr></table><p>End</p>"
+    let m=Letter {id:"story",sender:"a",subject:"s",body:"",html:html.clone()}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[m.clone()]},rows:[0]}
+    let pics=reader_pictures(s,m,3,remote_image_sources(m))
+    assert pics.len()==1 && !s.remote_images.active && s.remote_images.job.is_empty()
+    for original in [false,true] {
+        let blocks=parse_reader_blocks(html,original,false,pics)
+        assert blocks.len()==3
+        let .Some(pic)=blocks[1].picture else {assert false;return}
+        assert pic.image.is_none() && pic.review_message==.Some(3) && pic.index==0
+        assert pic.alt=="Coats & hats" && pic.display_width==540
+        let (text,offsets)=reader_blocks_document(blocks)
+        assert text=="Start\nEnd" && offsets.len()==3 && offsets[2]==6
+    }
+    s.remote_images=RemoteImageState {active:true,requested:true,account:m.account.clone(),identity:m.id.clone(),
+        entries:[RemoteImageEntry {url:url.clone(),width:640,height:320,inline:ui.ImageId {raw:42}}]}
+    let loaded=parse_reader_blocks(html,true,false,reader_pictures(s,m,3,remote_image_sources(m)))
+    assert loaded.len()==3
+    let .Some(pic)=loaded[1].picture else {assert false;return}
+    assert pic.review_message.is_none() && !pic.image.is_none()
+    let box=inline_picture_box(pic,340.0)
+    assert box.w==340.0 && box.h==170.0
+}
+
+test "Reader omits pixel trackers and limits repeated review prompts without altering gallery indices" {
+    let html="<img src='https://images.example.org/open' style='width:1px'><img src='https://images.example.org/icon' width='24' alt='Icon'><img src='https://images.example.org/art' width='332' alt=''><img src='https://images.example.org/art' width='332'>"
+    for i in 0..6 {html.push("<img src='https://images.example.org/photo-${i}' alt='Portrait'>")}
+    let m=Letter {id:"story",sender:"a",subject:"s",body:"",html:html.clone()}
+    let s=State {theme:dark_palette(),path:"",mail:Mailbox {messages:[m.clone()]},rows:[0]}
+    let pics=reader_pictures(s,m,0,remote_image_sources(m))
+    assert pics.len()==8
+    assert inline_dimension("img width=27 style='width:100%'","width")==27
+    let blocks=parse_reader_blocks(html,false,false,pics)
+    assert blocks.len()==4
+    let .Some(pic)=blocks[0].picture else {assert false;return}
+    assert pic.index==1 && pic.alt.is_empty()
+    let single=Letter {html:"<img src='https://images.example.org/art'>",..m.clone()}
+    let fallback=parse_reader_blocks(single.html,false,false,reader_pictures(s,single,0,remote_image_sources(single)))
+    assert fallback.len()==1 && fallback[0].picture.is_some()
+    assert image_alt_label("img alt='https://unsafe.example.org/view?token=1'").is_empty()
 }

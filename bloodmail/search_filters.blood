@@ -1,6 +1,10 @@
 namespace bloodmail
 
-struct SearchWord { field:str="", value:str="", negative:bool=false, alternative:bool=false }
+struct SearchWord {
+    field:str="", value:str="", negative:bool=false, alternative:bool=false
+    folders:Vec<str>=[]
+    operatorEnd:u64=0
+}
 
 fn search_fold(value:str) -> str {
     if std.text.is_ascii(value) {return std.text.ascii_lower_str(value)}
@@ -38,7 +42,10 @@ fn search_words(query:str) -> Option<Vec<SearchWord>> {
     let had_quote=false
     let first_quoted=false
     let escape=false
+    let position=0u64
+    let operator_end=0u64
     for c in std.text.chars(query) {
+        position+=1
         if escape {
             if c!=34 && c!=92 {std.text.push_char(mut word,std.text.Char(92))}
             std.text.push_char(mut word,c)
@@ -52,21 +59,66 @@ fn search_words(query:str) -> Option<Vec<SearchWord>> {
             if word.is_empty() {continue}
             let prefix=if word.starts_with("-") {word[1..].clone()} else {word.clone()}
             if colon.is_some() && prefix.ends_with(":") && search_field(search_fold(prefix[0..prefix.len()-1].clone())) {continue}
-            words.push(search_word(word,colon,had_quote,first_quoted))
+            words.push(SearchWord {operatorEnd:operator_end,..search_word(word,colon,had_quote,first_quoted)})
             if words.len()>256 {return .None}
             word=""
             colon=.None
             had_quote=false
             first_quoted=false
         } else {
-            if !quoted && c==58 && colon.is_none() {colon=.Some(word.len())}
+            if !quoted && c==58 && colon.is_none() {colon=.Some(word.len());operator_end=position}
             std.text.push_char(mut word,c)
         }
     }
     if escape {std.text.push_char(mut word,std.text.Char(92))}
-    if !word.is_empty() {words.push(search_word(word,colon,had_quote,first_quoted))}
+    if !word.is_empty() {words.push(SearchWord {operatorEnd:operator_end,..search_word(word,colon,had_quote,first_quoted)})}
     if words.len()>256 {return .None}
     .Some(words)
+}
+
+// Resolve display names once per query. The folder keys include the account,
+// since different Gmail accounts can reuse the same Label_N identifier.
+fn resolve_search_labels(mail:Mailbox,account:str,mut words:Vec<SearchWord>) {
+    for i in 0..words.len() {
+        if words[i].field!="in" && words[i].field!="label" {continue}
+        let value=words[i].value
+        for index in mail.indexes {
+            if !index.account.starts_with("gmail:") || (!account.is_empty() && index.account!=account) {continue}
+            for box in index.boxes {
+                if box.kind=="label" && search_fold(box.name)==value && box.folder==gmail_box(index.account,box.id) {
+                    words[i].folders.push(box.folder.clone())
+                }
+            }
+        }
+        if account.is_empty() || account=="hey" {
+            for box in mail.heyLabels {
+                if box.kind=="label" && search_fold(box.name)==value {words[i].folders.push(box.folder.clone())}
+            }
+        }
+    }
+}
+
+// Gmail uses label: for custom labels. Preserve the original spelling,
+// quoting, exclusions and native in: scopes when opening or paging a search.
+fn gmail_search_query(query:str) -> str {
+    let .Some(words)=search_words(query) else {return query.clone()}
+    let starts=Set.new<u64>()
+    let scopes:Vec<str>=["inbox","anywhere","all","all mail","unread","starred","draft","drafts","sent","archive","archived",
+            "trash","spam","snoozed","chats","scheduled","important"]
+    for word in words {
+        if word.field!="in" || scopes.contains(word.value) {continue}
+        let _=starts.insert(word.operatorEnd-3)
+    }
+    if starts.is_empty() {return query.clone()}
+    let result=""
+    let pos=0u64
+    let skip=0u64
+    for c in std.text.chars(query) {
+        if starts.contains(pos) {result.push("label:");skip=3}
+        if skip>0 {skip-=1} else {std.text.push_char(mut result,c)}
+        pos+=1
+    }
+    result
 }
 
 fn search_contains(text:str,value:str) -> bool {
@@ -107,8 +159,7 @@ fn search_in(m:Letter,value:str) -> bool {
     if value=="starred" {return m.starred}
     if value=="draft" || value=="drafts" {return m.folder=="Drafts"}
     if value=="archive" || value=="archived" {return m.folder=="Archive"}
-    if value=="sent" {return search_label(m,value)}
-    search_fold(m.folder)==value
+    search_label(m,value)
 }
 
 fn search_day(value:str) -> Option<i64> {
@@ -181,6 +232,7 @@ fn search_word_matches(m:Letter,word:SearchWord) -> bool {
     if field=="bcc" {return search_contains(m.bcc,value)}
     if field=="subject" {return search_contains(m.subject,value)}
     if field=="body" {return search_contains(m.body,value)}
+    for folder in word.folders {if folder_match(m,folder) {return true}}
     if field=="in" {return search_in(m,value)}
     if field=="label" {return search_label(m,value)}
     if field=="has" {
@@ -305,4 +357,27 @@ test "search scopes spam and trash positively without leaking accounts" {
     assert visible(mail,"Inbox","label:trash",account).len()==1
     assert visible(mail,"Inbox","in:anywhere",account).len()==3
     assert visible(mail,"Spam","report",account).len()==2
+}
+
+test "Custom label searches resolve exact names by account, preserving exclusions and built-in scopes" {
+    let account="gmail:a@example.org"
+    let other="gmail:b@example.org"
+    let a=Letter {id:"a",account:account.clone(),sender:"Tester",body:"",subject:"Invoice",folder:"Archive",labelIds:["Label_7"]}
+    let mail=Mailbox {indexes:[
+        FolderIndex {account:account.clone(),boxes:[ProviderMailbox {id:"Label_7",kind:"label",name:"Work/Tax forms",folder:gmail_box(account,"Label_7")}]},
+        FolderIndex {account:other.clone(),boxes:[ProviderMailbox {id:"Label_7",kind:"label",name:"Personal",folder:gmail_box(other,"Label_7")}]}
+    ],messages:[a.clone(),Letter {id:"b",account:other.clone(),..a.clone()},Letter {id:"t",folder:"Trash",..a.clone()}]}
+    assert visible(mail,"Inbox","in:\"WORK/Tax forms\" subject:invoice","")==[0u64]
+    assert visible(mail,"Inbox","label:\"work/tax forms\"",account)==[0u64]
+    assert visible(mail,"Inbox","in:personal","")==[1u64]
+    assert visible(mail,"Inbox","-in:personal","")==[0u64]
+    assert visible(mail,"Inbox","in:work",account).is_empty()
+    assert visible(mail,"Inbox","in:Label_7",account)==[0u64]
+    assert visible(mail,"Inbox","in:archive",account)==[0u64]
+}
+
+test "Gmail maps custom in operators to labels and preserves native scopes and quoted text" {
+    assert gmail_search_query("in:Work -in:\"Tax forms\" OR in:Reports/2026")=="label:Work -label:\"Tax forms\" OR label:Reports/2026"
+    assert gmail_search_query("in:inbox in:anywhere -in:spam label:Team subject:\"in:Work here\" \"in:Foo\"")==
+        "in:inbox in:anywhere -in:spam label:Team subject:\"in:Work here\" \"in:Foo\""
 }
