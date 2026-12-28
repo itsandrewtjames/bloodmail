@@ -16,6 +16,7 @@ struct RemoteImageState {
     loading:Vec<u64> = []
     export_index:Option<u64> = .None
     active: bool = false
+    automatic: bool = false
     account: str = ""
     identity: str = ""
     entries: Vec<RemoteImageEntry> = []
@@ -170,20 +171,36 @@ fn remote_images_show(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
     if s.remote_images.image.is_none() { s.remote_images.notice = "The image renderer is unavailable." }
 }
 
-fn remote_images_open(mut s: State, index: u64) needs { std.sys.Fs, ui.WindowHost } {
-    if index >= s.mail.messages.len() || !s.remote_images.job.is_empty() { return }
-    let m = s.mail.messages[index]
-    let urls = remote_image_sources(m)
-    if urls.is_empty() { return }
-    if remote_matches(s.remote_images,m) {
-        s.panel="Remote images"
-        return
-    }
+fn remote_images_prepare(mut s:State,index:u64) -> bool needs {std.sys.Fs,ui.WindowHost} {
+    if index>=s.mail.messages.len() {return false}
+    let m=s.mail.messages[index]
+    if remote_matches(s.remote_images,m) {return s.remote_images.job.is_empty() || s.remote_images.automatic}
+    if !s.remote_images.job.is_empty() {return false}
+    let urls=remote_image_sources(m)
+    if urls.is_empty() {return false}
     remote_images_clear(mut s)
-    let state = RemoteImageState { active: true, account: m.account.clone(), identity: m.id.clone() }
-    for url in urls { state.entries.push(RemoteImageEntry { url: url.clone() }) }
-    s.remote_images = move state
-    s.panel = "Remote images"
+    let state=RemoteImageState {active:true,account:m.account.clone(),identity:m.id.clone()}
+    for url in urls {state.entries.push(RemoteImageEntry {url:url.clone()})}
+    s.remote_images=move state
+    true
+}
+
+fn remote_images_open(mut s: State, index: u64) needs { std.sys.Fs, ui.WindowHost } {
+    if remote_images_prepare(mut s,index) {s.panel="Remote images"}
+}
+
+fn automatic_images_allowed(s:State) -> bool {
+    if !s.auto_images || !s.reading || s.detached || s.body_mode=="Plain text" ||
+        s.selected>=s.rows.len() || s.rows[s.selected]>=s.mail.messages.len() {return false}
+    let m=s.mail.messages[reader_index(s)]
+    if m.folder=="Spam" || m.folder=="Trash" || m.folder=="Drafts" || m.labelIds.contains("SPAM") ||
+        m.labelIds.contains("TRASH") || s.offline.contains(m.account) || m.html.is_empty() {return false}
+    !defer_rich(s,m)
+}
+
+fn automatic_images_pending(s:State) -> bool {
+    s.panel.is_empty() && !s.searching && !s.remote_images.active && s.remote_images.job.is_empty() &&
+        s.checked.is_empty() && automatic_images_allowed(s)
 }
 
 fn remote_matches(state:RemoteImageState,m:Letter) -> bool {
@@ -195,7 +212,7 @@ fn remote_matches(state:RemoteImageState,m:Letter) -> bool {
 }
 
 fn remote_images_current(s:State) -> bool {
-    if s.rows.is_empty() || s.selected>=s.rows.len() {return false}
+    if s.selected>=s.rows.len() || s.rows[s.selected]>=s.mail.messages.len() {return false}
     return remote_matches(s.remote_images,s.mail.messages[reader_index(s)])
 }
 
@@ -209,7 +226,8 @@ fn remote_targets(state:RemoteImageState,all:bool) -> Vec<u64> {
 }
 
 fn remote_images_load(mut s: State,all:bool) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    if s.panel!="Remote images" || !s.remote_images.active || !s.remote_images.job.is_empty() ||
+    let automatic=s.panel.is_empty() && all && automatic_images_allowed(s)
+    if (!automatic && s.panel!="Remote images") || !s.remote_images.active || !s.remote_images.job.is_empty() ||
         !remote_images_current(s) || s.remote_images.entries.is_empty() { return false }
     let .Some(root) = std.sys.Env.var("BLOODMAIL_ROOT") else { return false }
     let .Some(dir) = std.sys.Env.var("BLOODMAIL_DIR") else { return false }
@@ -227,6 +245,7 @@ fn remote_images_load(mut s: State,all:bool) -> bool needs { std.sys.Env, std.sy
     std.sys.timeout(mut cmd, 2000000000)
     let started = try { let r = std.sys.Process.run(cmd)?; !r.timed_out && (r.status is .Code {code:0}) } catch { _ => false }
     if !started { remote_images_remove("${job}.request"); return false }
+    s.remote_images.automatic=automatic
     s.remote_images.loading=move targets
     s.remote_images.job = job
     s.remote_images.started = std.time.wall_ns() / 1000000000
@@ -235,31 +254,25 @@ fn remote_images_load(mut s: State,all:bool) -> bool needs { std.sys.Env, std.sy
     true
 }
 
-// Only retain decoded pixels for the current reader. Limit them to 16 MiB.
+// Transfer the decoded raster to the reader without giving the gallery a
+// second owning handle. Polling caps the whole message at 16 MiB.
+fn remote_image_inline(mut s:State,i:u64) needs {std.sys.Fs,ui.WindowHost} {
+    if s.remote_images.entries[i].cache.is_empty() {return}
+    let selected=s.remote_images.selected
+    s.remote_images.selected=i
+    remote_images_show(mut s)
+    s.remote_images.entries[i].inline=s.remote_images.image
+    s.remote_images.image=ui.ImageId.none()
+    s.remote_images.selected=selected
+    remote_images_remove(s.remote_images.entries[i].cache)
+    s.remote_images.entries[i].cache=""
+}
+
 fn remote_images_close(mut s:State) needs {std.sys.Fs,ui.WindowHost} {
-    if s.remote_images.job.is_empty() && s.remote_images.requested && remote_images_current(s) {
-        let remaining=4194304u64
-        let selected=s.remote_images.selected
-        for i in 0..s.remote_images.entries.len() {
-            let entry=s.remote_images.entries[i]
-            let pixels=entry.width*entry.height
-            if entry.cache.is_empty() || pixels>remaining {continue}
-            s.remote_images.selected=i
-            remote_images_show(mut s)
-            s.remote_images.entries[i].inline=s.remote_images.image
-            s.remote_images.image=ui.ImageId.none()
-            remaining-=pixels
-        }
+    if s.remote_images.requested && remote_images_current(s) && (s.remote_images.job.is_empty() || s.remote_images.automatic) {
+        for i in 0..s.remote_images.entries.len() {remote_image_inline(mut s,i)}
         remote_images_release(mut s)
-        s.remote_images.selected=selected
-        for i in 0..s.remote_images.entries.len() {
-            remote_images_remove(s.remote_images.entries[i].cache)
-            s.remote_images.entries[i].cache=""
-        }
-        s.panel=""
-        return
-    }
-    remote_images_clear(mut s)
+    } else {remote_images_clear(mut s)}
     s.panel=""
 }
 
@@ -272,6 +285,7 @@ fn remote_images_clear(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
     if s.remote_images.job.is_empty() { s.remote_images = RemoteImageState {} }
     else {
         s.remote_images.active = false
+        s.remote_images.entries=[]
         try { std.sys.Fs.write_atomic("${s.remote_images.job}.cancel", std.bytes.of_str("cancel"))? } catch { _ => {} }
     }
 }
@@ -306,12 +320,20 @@ fn handle_remote_images(mut s: State, move msg: RemoteImageMsg) needs { std.sys.
 }
 
 fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, ui.WindowHost } {
-    if s.remote_images.active && !remote_images_current(s) {
+    if s.remote_images.active && (!remote_images_current(s) || (s.remote_images.automatic && !automatic_images_allowed(s))) {
         remote_images_clear(mut s)
         if s.panel=="Remote images" {s.panel=""}
     }
     let job = s.remote_images.job.clone()
     if job.is_empty() {
+        // Retain even a failed attempt for this reader. Only an explicit retry
+        // in the gallery may restart it while the same message stays open.
+        if automatic_images_pending(s) {
+            let index=reader_index(s)
+            if remote_images_prepare(mut s,index) && !remote_images_load(mut s,true) {
+                s.remote_images.notice="Could not load pictures automatically."
+            }
+        }
         let i=s.remote_images.selected
         if s.panel=="Remote images" && i<s.remote_images.entries.len() && !s.remote_images.entries[i].done &&
             embedded_picture(s.remote_images.entries[i].url) {
@@ -342,13 +364,16 @@ fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.P
             s.remote_images.entries[i].height = dims.height
             s.remote_images.entries[i].natural_width=if dims.naturalWidth>0 && dims.naturalWidth<=16384 {dims.naturalWidth} else {dims.width}
             s.remote_images.entries[i].natural_height=if dims.naturalHeight>0 && dims.naturalHeight<=16384 {dims.naturalHeight} else {dims.height}
-            if s.remote_images.selected == i { remote_images_show(mut s) }
+            if s.remote_images.automatic {remote_image_inline(mut s,i)}
+            else if s.remote_images.selected == i { remote_images_show(mut s) }
         } else { remote_images_remove(cache) }
-        s.remote_images.entries[i].done = true
+        if s.remote_images.active {s.remote_images.entries[i].done = true}
     }
     let elapsed = std.time.wall_ns() / 1000000000 - s.remote_images.started
     if !ready && elapsed < 160 { return }
-    for i in s.remote_images.loading {s.remote_images.entries[i].done=true}
+    if s.remote_images.active {
+        for i in s.remote_images.loading {s.remote_images.entries[i].done=true}
+    }
     for i in 0..24 {
         remote_images_remove("${job}.${i}.json")
         remote_images_remove("${job}.${i}.json.tmp")
@@ -362,6 +387,7 @@ fn poll_remote_images(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.P
     remote_images_remove("${job}.cancel")
     s.remote_images.loading=[]
     s.remote_images.job = ""
+    s.remote_images.automatic=false
     if !s.remote_images.active { s.remote_images = RemoteImageState {}; return }
     let loaded = 0u64
     for entry in s.remote_images.entries { if !entry.cache.is_empty() || !entry.inline.is_none() { loaded += 1 } }
@@ -449,5 +475,57 @@ test "Remote gallery opens and navigates without loading a message's images" {
     assert !remote_images_current(s)
     handle_remote_images(mut s, .Close)
     assert !s.remote_images.active && s.panel.is_empty()
+    }
+}
+
+test "automatic pictures require an explicitly opened, formatted and eligible message" {
+    let s=State {theme:dark_palette(),path:"",rows:[0],mail:Mailbox {messages:[
+        Letter {id:"test",account:"imap",folder:"Inbox",sender:"test",subject:"Pictures",body:""}]}}
+    s.mail.messages[0].html="<img src='https://images.example.org/story'>"
+    s.reading=true
+    assert !automatic_images_pending(s)
+    s.auto_images=true
+    assert automatic_images_pending(s)
+    s.reading=false
+    assert !automatic_images_pending(s)
+    s.reading=true
+    s.panel="Settings"
+    assert !automatic_images_pending(s)
+    s.panel=""
+    s.body_mode="Plain text"
+    assert !automatic_images_pending(s)
+    s.body_mode="Reader"
+    for folder in ["Spam","Trash","Drafts"] {
+        s.mail.messages[0].folder=folder.clone()
+        assert !automatic_images_pending(s)
+    }
+    s.mail.messages[0].folder="Inbox"
+    s.mail.messages[0].labelIds=["SPAM"]
+    assert !automatic_images_pending(s)
+    s.mail.messages[0].labelIds=[]
+    s.offline.insert("imap")
+    assert !automatic_images_pending(s)
+}
+
+test "automatic picture attempts stay scoped to one message and leave failures available for manual retry" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s=State {theme:dark_palette(),path:"",rows:[0],mail:Mailbox {messages:[
+        Letter {id:"test",account:"imap",folder:"Inbox",sender:"test",subject:"Pictures",body:""}]}}
+        s.mail.messages[0].html="<img src='https://images.example.org/story'>"
+        s.reading=true
+        s.auto_images=true
+        let prepared=remote_images_prepare(mut s,0)
+        assert prepared
+        assert s.panel.is_empty() && !automatic_images_pending(s)
+        s.remote_images.entries[0].done=true
+        s.remote_images.requested=true
+        remote_images_open(mut s,0)
+        assert s.panel=="Remote images" && remote_targets(s.remote_images,true)==[0u64]
+        remote_images_close(mut s)
+        assert s.panel.is_empty() && !automatic_images_pending(s)
+        s.mail.messages[0].id="different"
+        assert !remote_images_current(s)
+        remote_images_clear(mut s)
+        assert automatic_images_pending(s)
     }
 }

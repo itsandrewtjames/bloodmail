@@ -240,11 +240,14 @@ echo '{"accepted":true}'
 FIXTURE
         chmod +x "$BLOODMAIL_ROOT/providers/bloodmail-provider"
         jq '.messages|=map(.account="graph") | .messages[0].listUnsubscribe="<mailto:leave@example.test?subject=Stop&body=Remove%20me>, <https://example.org/unsubscribe>" | .messages[0].listUnsubscribePost="List-Unsubscribe=One-Click"' tests/demo.json > "$tmp/mail.json" ;;
-    remote-picture|remote-select)
+    remote-picture|remote-select|remote-auto)
         export BLOODMAIL_ROOT="$tmp/mock" BLOODMAIL_DIR="$tmp/data/bloodmail"
         mkdir -p "$BLOODMAIL_ROOT/providers" "$BLOODMAIL_DIR"
         mock_gallery_worker
         jq '.messages[0].html="<p>Before approval sample</p><img src=\"https://example.test/approved\"><img width=\"1\" src=\"https://example.test/pixel\"><p>After approval sample</p>"' tests/demo.json >"$tmp/mail.json"
+        if [[ $DATA == remote-auto ]]; then
+            echo '{"autoImages":true}' > "$tmp/mail.json.settings"
+        fi
         if [[ $DATA == remote-select ]]; then
             jq '.messages[0].html="<img src=\"https://example.test/blocked\">"+.messages[0].html' "$tmp/mail.json" > "$tmp/selected.json"
             mv "$tmp/selected.json" "$tmp/mail.json"
@@ -1218,6 +1221,17 @@ SIGNATURE
             test ! -e "$HOME/requested"
             wtype -s 250 -M ctrl -k Return -m ctrl -s 1800
             test -e "$HOME/requested" ;;
+        remote-auto)
+            [[ $DATA == remote-auto && $BLOODMAIL_ROOT == "$tmp/mock" ]]
+            sleep 1.2
+            test ! -e "$HOME/requested"
+            wtype -k Return
+            for i in {1..45}; do
+                if [[ -e "$HOME/requested" ]] && ! compgen -G "$BLOODMAIL_DIR/remote-*" >/dev/null; then break; fi
+                sleep .1
+            done
+            test -e "$HOME/requested"
+            ! compgen -G "$BLOODMAIL_DIR/remote-*" >/dev/null ;;
         remote-review)
             [[ $DATA == remote-picture && $BLOODMAIL_ROOT == "$tmp/mock" ]]
             wtype -s 200 -M alt -k i -m alt -s 450

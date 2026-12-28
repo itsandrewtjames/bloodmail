@@ -357,3 +357,36 @@ test "Reader omits pixel trackers and limits repeated review prompts without alt
     assert fallback.len()==1 && fallback[0].picture.is_some()
     assert image_alt_label("img alt='https://unsafe.example.org/view?token=1'").is_empty()
 }
+
+// Keep regular correspondence and small signature marks on the user's theme.
+fn newsletter_content(item:Letter,pictures:Vec<InlinePicture>) -> bool {
+    if pictures.is_empty() {return false}
+    if !item.listUnsubscribe.is_empty() {return true}
+    for pic in pictures {
+        if pic.remote && pic.width>=420 && pic.height>=140 {return true}
+    }
+    false
+}
+
+// Let a sufficiently detailed photograph use the available measure. Keep logos,
+// small attachments and deliberately cropped artwork at their authored size.
+fn newsletter_picture(pic:InlinePicture,column:f32) -> InlinePicture {
+    if pic.width<420 || pic.height<140 || pic.display_height>0 && pic.display_width==0 {return pic.clone()}
+    if pic.display_width>0 && pic.display_width<360 {return pic.clone()}
+    if pic.display_height>0 && pic.display_height<120 {return pic.clone()}
+    let width=std.num.min(column,pic.width.to_f32())
+    if pic.display_width.to_f32()>=width {return pic.clone()}
+    InlinePicture {display_width:width.to_u64(),display_height:0,..pic.clone()}
+}
+
+test "Newsletter artwork fits the reading column and keeps small marks at sender size" {
+    let hero=InlinePicture {id:"art",index:1,remote:true,image:ui.ImageId {raw:2},width:1080,height:720,display_width:460}
+    let item=Letter {id:"a",sender:"Studio",subject:"News",body:""}
+    assert !newsletter_content(item,[]) && newsletter_content(item,[hero.clone()])
+    let size=inline_picture_box(newsletter_picture(hero,600.0),600.0)
+    assert size.w==600.0 && size.h==400.0
+    let logo=InlinePicture {display_width:150,display_height:40,..hero.clone()}
+    assert newsletter_picture(logo,600.0).display_width==150
+    assert newsletter_picture(hero,300.0).display_width==460
+    assert inline_picture_box(newsletter_picture(hero,300.0),300.0).w==300.0
+}
